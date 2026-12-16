@@ -471,3 +471,24 @@ def find_image(png, piece, threshold=0.92):
     if score < threshold:
         return None
     return loc[0] + small.shape[1] / 2, loc[1] + small.shape[0] / 2
+
+
+def field_right_of(png, right, cy, h):
+    """Punto (x, y) dentro del campo de texto que hay a la derecha de una etiqueta, o None si no se distingue."""
+    import cv2
+    import numpy as np
+    img = cv2.imdecode(np.frombuffer(png, np.uint8), cv2.IMREAD_GRAYSCALE)
+    edges = cv2.dilate(cv2.Canny(img, 12, 40), np.ones((3, 3), np.uint8))
+    contours, _ = cv2.findContours(edges, cv2.RETR_LIST, cv2.CHAIN_APPROX_SIMPLE)
+    best = None
+    for c in contours:
+        x, y, w, hh = cv2.boundingRect(c)
+        if w < 60 or not (max(14, h) <= hh <= max(70, h * 5)) or not (y <= cy <= y + hh):
+            continue
+        if x < right - 4 or x > right + 420:
+            continue
+        if best is None or x < best[0]:
+            best = (x, y, w, hh)
+    if not best:
+        return None
+    return best[0] + min(40, best[2] / 2), best[1] + best[3] / 2

@@ -265,6 +265,9 @@ class Run:
             self.note(f"Después de «{cmd[:50]}» aparece en pantalla: {', '.join(new)}.")
         first = cmd.split()[0] if cmd.split() else ""
         if first not in ("clear", "cls", "reset", "exit", "logout") and not errs and not vmlib.shows_command(items, cmd):
+            self.sleep(1.2)       # segunda lectura antes de avisar: a veces la pantalla aún se estaba pintando
+            items = vmlib.read_screen(self.machine().screenshot(), scale=3)
+        if first not in ("clear", "cls", "reset", "exit", "logout") and not errs and not vmlib.shows_command(items, cmd):
             same = re.sub(r"[^a-z0-9]", "", vmlib.norm(cmd))[:20]
             seen = re.sub(r"[^a-z0-9]", "", vmlib.norm(" ".join(it["text"] for it in items)))
             if same and same in seen:
@@ -422,7 +425,10 @@ class Run:
         elif fn in ("omple", "marca"):
             for _ in range(60):
                 self.screen = self.awake()
-                span = vmlib.find_span(vmlib.read_screen(self.screen), a[0], 1)
+                items = vmlib.read_screen(self.screen)
+                # una etiqueta es un texto corto: se descartan primero los renglones largos (p. ej. la terminal)
+                short = [it for it in items if len(it["text"]) <= len(a[0]) + 25]
+                span = vmlib.find_span(short, a[0], 1) or vmlib.find_span(items, a[0], 1)
                 if span or _ >= 12:
                     break
                 self.sleep(0.6)
@@ -433,7 +439,8 @@ class Run:
             if fn == "marca":
                 self.click(left - max(12, h * 0.9), cy)
             else:
-                m.click(right + max(60, h * 4), cy)
+                spot = vmlib.field_right_of(self.screen, right, cy, h) or (right + max(60, h * 4), cy)
+                m.click(spot[0], spot[1])
                 self.sleep(0.4)
                 m.key("ctrl+a")
                 self.sleep(0.2)
