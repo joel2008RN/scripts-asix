@@ -19,6 +19,7 @@ KEYS = {
     "backspace": [0x0E], "delete": [0xE0, 0x53], "insert": [0xE0, 0x52], "up": [0xE0, 0x48], "down": [0xE0, 0x50],
     "left": [0xE0, 0x4B], "right": [0xE0, 0x4D], "home": [0xE0, 0x47], "end": [0xE0, 0x4F],
     "prior": [0xE0, 0x49], "page_up": [0xE0, 0x49], "next": [0xE0, 0x51], "page_down": [0xE0, 0x51],
+    "pageup": [0xE0, 0x49], "pagedown": [0xE0, 0x51], "repag": [0xE0, 0x49], "avpag": [0xE0, 0x51], "supr": [0xE0, 0x53],
     "menu": [0xE0, 0x5D], "print": [0xE0, 0x37],
     "ctrl": CTRL, "control": CTRL, "shift": SHIFT, "alt": ALT, "altgr": ALTGR,
     "super": SUPER, "win": SUPER, "windows": SUPER, "meta": SUPER,
@@ -115,7 +116,9 @@ class VM:
         """Rueda del ratón sobre un punto: positivo baja, negativo sube."""
         self.move(x, y)
         time.sleep(0.15)
-        step = -1 if notches > 0 else 1     # en VirtualBox el signo va al revés
+        step = 1 if notches > 0 else -1
+        if self.os_kind() != "windows":     # comprobado: Ubuntu y Windows reciben la rueda con el signo contrario
+            step = -step
         for _ in range(abs(int(notches))):
             self.console.mouse.putMouseEventAbsolute(int(x) + 1, int(y) + 1, step, 0, 0)
             time.sleep(0.08)
@@ -368,7 +371,7 @@ def count_text(items, query):
 PASSWORD_RE = re.compile(r"(\[sudo\]|password|contrasena|contrasenya|passphrase)")
 ERROR_TEXTS = ("command not found", "orden no encontrada", "no se encontro la orden", "permission denied",
                "permiso denegado", "no such file or directory", "no existe el archivo o el directorio", "no existe el archivo o directorio", "no existeix el fitxer",
-               "is not recognized as", "no se reconoce como", "unable to locate package",
+               "is not recognized as", "no se reconoce como", "commandnotfoundexception", "fullyqualifiederrorid", "unable to locate package",
                "no se ha podido localizar el paquete", "sorry, try again", "lo siento, pruebe otra vez",
                "authentication failure", "fallo de autenticacion", "syntax error", "error de sintaxis",
                "access is denied", "acceso denegado", "connection refused", "conexion rehusada",
@@ -566,3 +569,16 @@ def closest_label(png, items, query, floor=0.58):
         return None
     it = scored[0][1]
     return it["x"] + it["w"] / 2, it["y"] + it["h"] / 2, it["x"], it["x"] + it["w"], it["h"]
+
+
+def checkbox_checked(png, x, y):
+    """True si la casilla con centro en (x, y) está marcada, False si está vacía, None si no se distingue."""
+    import cv2
+    import numpy as np
+    img = cv2.imdecode(np.frombuffer(png, np.uint8), cv2.IMREAD_COLOR)
+    patch = img[int(y) - 4:int(y) + 5, int(x) - 4:int(x) + 5].astype(int)
+    if patch.shape[:2] != (9, 9):
+        return None
+    gray = patch.mean(axis=2)
+    colour = (patch.max(axis=2) - patch.min(axis=2)).mean()      # relleno de color (Ubuntu) = marcada
+    return bool(gray.std() > 22 or colour > 60 or gray.mean() < 110)

@@ -27,6 +27,7 @@ obre "lusrmgr.msc"
 espera_text "Usuarios y grupos locales" 20
 si_falla manual "Obre-la tu"
 omple "Nombre de usuario" "admin$COGNOM"
+desmarca "El usuario debe cambiar"
 marca "La contraseña nunca expira"
 clic_icona "X de tancar"
 si_falla tecla "alt+F4"
@@ -79,6 +80,7 @@ class Pantalla(unittest.TestCase):
         self.assertTrue(vm.prompt_back([box("C:\\Users\\joel>", 10, 30)], 800))
         self.assertFalse(vm.prompt_back([box("joel@pc:~$ sleep 5", 10, 10), box("Leyendo lista de paquetes", 10, 30)], 800))
         self.assertIn("permiso denegado", vm.error_counts([box("cat: x: Permiso denegado", 10, 10)]))
+        self.assertTrue(vm.error_counts([box("+ FullyQualifiedErrorId : CommandNotFoundException", 10, 10)]))
 
 
 class RespuestasIA(unittest.TestCase):

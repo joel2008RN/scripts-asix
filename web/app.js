@@ -21,6 +21,7 @@ const DEF = {
   obre: ["Abrir programa", [["Nombre o comanda: lusrmgr.msc, cmd, Terminal, Configuración…", "l"]]],
   omple: ["Rellenar campo", [["Etiqueta que hay a la izquierda del campo", "l"], ["Texto que se escribe", "l"]]],
   marca: ["Marcar casilla", [["Texto que hay al lado de la casilla", "l"]]],
+  desmarca: ["Desmarcar casilla", [["Texto que hay al lado de la casilla", "l"]]],
   roda: ["Rueda del ratón", [["avall o amunt", "s", "avall"], ["pasos", "n", "3"]]],
   clic_icona: ["Clic en icono (IA)", [["Descripción del icono: engranaje de ajustes, X de cerrar…", "l"]]],
   espera_text: ["Esperar texto", [["Texto que tiene que aparecer en la VM", "l"], ["seg máx", "n", "60"]]],

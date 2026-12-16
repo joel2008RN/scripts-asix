@@ -30,7 +30,7 @@ TOKEN = secrets.token_urlsafe(24)
 
 FUNCS = ("titol", "text", "pregunta", "manual", "vm", "executa", "escriu", "tecleja", "tecla", "clic", "doble_clic",
          "clic_dret", "mou", "espera", "clic_text", "doble_clic_text", "clic_dret_text", "espera_text", "clic_icona",
-         "obre", "omple", "marca", "roda",
+         "obre", "omple", "marca", "desmarca", "roda",
          "captura_vm", "captura", "final")
 STUDENT_VARS = {"ALUMNE", "COGNOM", "INICIALS", "USUARI"}
 COND_RE = re.compile(r'^(si_falla|si_veu\s+"(?:[^"\\]|\\.)*")\s+')   # condición delante de un paso
@@ -166,7 +166,7 @@ def scan_line(line):
 ARITY = {"titol": 2, "text": 1, "pregunta": 2, "manual": 1, "vm": 2, "executa": 2, "escriu": 1,
          "tecla": 1, "captura_vm": 2, "captura": 2, "tecleja": 1, "clic": 3, "doble_clic": 3, "clic_dret": 3,
          "mou": 2, "espera": 1, "clic_text": 2, "doble_clic_text": 2, "clic_dret_text": 2, "espera_text": 2, "clic_icona": 1,
-         "obre": 1, "omple": 2, "marca": 1, "roda": 2}
+         "obre": 1, "omple": 2, "marca": 1, "desmarca": 1, "roda": 2}
 OPTIONAL = {("vm", 1), ("executa", 1), ("clic", 2), ("doble_clic", 2), ("clic_dret", 2), ("clic_text", 1),
             ("doble_clic_text", 1), ("clic_dret_text", 1), ("espera_text", 1), ("roda", 1)}
 NAMES = {"titol": ("el número", "el título"), "text": ("el texto",), "pregunta": ("la variable", "qué se pregunta"),
@@ -178,7 +178,7 @@ NAMES = {"titol": ("el número", "el título"), "text": ("el texto",), "pregunta
          "clic_text": ("el texto que hay que buscar", "cuál"), "doble_clic_text": ("el texto que hay que buscar", "cuál"),
          "clic_dret_text": ("el texto que hay que buscar", "cuál"), "espera_text": ("el texto que hay que esperar", "los segundos"),
          "clic_icona": ("la descripción del icono",), "obre": ("el programa",),
-         "omple": ("la etiqueta del campo", "el texto"), "marca": ("la etiqueta de la casilla",), "roda": ("la dirección", "cuántos pasos")}
+         "omple": ("la etiqueta del campo", "el texto"), "marca": ("la etiqueta de la casilla",), "desmarca": ("la etiqueta de la casilla",), "roda": ("la dirección", "cuántos pasos")}
 
 
 def clean(v):

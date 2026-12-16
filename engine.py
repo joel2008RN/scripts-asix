@@ -348,6 +348,7 @@ class Run:
     def click(self, x, y, button=1, double=False):
         """Hace clic y comprueba que la pantalla ha reaccionado; si no, lo repite una vez."""
         m = self.machine()
+        self.last_point = (x, y)
         before = m.screenshot()
         m.click(x, y, button, double)
         if self.changed(before):
@@ -423,7 +424,7 @@ class Run:
                 m.enter()
             self.sleep(2.5)
             self.settle(6)
-        elif fn in ("omple", "marca"):
+        elif fn in ("omple", "marca", "desmarca"):
             for _ in range(60):
                 self.screen = self.awake()
                 items = vmlib.read_screen(self.screen, scale=3 if _ % 2 else None)
@@ -444,9 +445,19 @@ class Run:
                 raise vmlib.VMError(f"No encuentro la etiqueta «{a[0]}» en la pantalla de la VM.")
             cx, cy, left, right, h = span
             m = self.machine()
-            if fn == "marca":
-                spot = vmlib.checkbox_near(self.screen, left, cy, h) or (left - max(12, h * 0.9), cy)
-                self.click(spot[0], spot[1])
+            if fn in ("marca", "desmarca"):
+                box = vmlib.checkbox_near(self.screen, left, cy, h)
+                state = vmlib.checkbox_checked(self.screen, *box) if box else None
+                if state is (fn == "marca"):
+                    self.say(f"La casilla «{a[0]}» ya estaba {'marcada' if state else 'desmarcada'}: no la toco.", "info")
+                else:
+                    if state is None:
+                        self.note(f"No distingo si la casilla «{a[0]}» está marcada; hago clic igualmente. Repásala.")
+                    spot = box or (left - max(12, h * 0.9), cy)
+                    self.click(spot[0], spot[1])
+                    after = vmlib.checkbox_checked(self.machine().screenshot(), *spot) if box else None
+                    if after is not None and after is not (fn == "marca"):
+                        self.note(f"He hecho clic en la casilla «{a[0]}» pero no ha cambiado (puede estar bloqueada). Repásala.")
             else:
                 spot = vmlib.field_right_of(self.screen, right, cy, h) or (right + max(60, h * 4), cy)
                 m.click(spot[0], spot[1])
@@ -459,8 +470,12 @@ class Run:
             m = self.machine()
             w, h = m.size()
             n = int(num(a[1], 3))
-            m.scroll(w / 2, h / 2, -n if vmlib.norm(a[0]).startswith(("am", "ar", "up", "pu")) else n)
+            x, y = getattr(self, "last_point", None) or (w / 2, h / 2)   # sobre la ventana del último clic
+            before = m.screenshot()
+            m.scroll(x, y, -n if vmlib.norm(a[0]).startswith(("am", "ar", "up", "pu")) else n)
             self.sleep(0.8)
+            if vmlib.same_screen(before, m.screenshot()):
+                self.note("He movido la rueda pero la pantalla no ha cambiado: puede que la lista ya estuviera al final o que el ratón no estuviera encima.")
         elif fn == "clic_icona":
             point = self.find_icon(a[0])
             if not point:
