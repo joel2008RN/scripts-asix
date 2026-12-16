@@ -364,6 +364,24 @@ def asks_password(items, height):
     return False
 
 
+def prompt_back(items, height):
+    """True si la última línea de texto de la pantalla es un indicador de terminal esperando (… $, … #, C:\\…>)."""
+    body = [it for it in items if it["y"] + it["h"] < height * 0.94 and it["text"].strip()]
+    if not body:
+        return False
+    low = max(it["y"] for it in body)
+    last = min((it for it in body if it["y"] >= low - 6), key=lambda it: it["x"])["text"].strip()
+    if re.search(r"[$#>]\s*$", last):
+        return True
+    return ("@" in last and last[-1] in "sS5") or bool(re.match(r"^(PS )?[A-Za-z]:\\.*[>)]$", last))
+
+
+def is_locked(items):
+    """Pantalla de bloqueo o de inicio de sesión: casi sin texto y con un campo de contraseña."""
+    texts = [norm(it["text"]).strip(" :") for it in items]
+    return len(texts) <= 10 and any(t in ("contrasena", "password", "contrasenya", "pin", "nombre de usuario", "username", "nom d'usuari") for t in texts)
+
+
 def error_counts(items):
     """Cuántas veces sale cada mensaje de error conocido."""
     text = " \n ".join(norm(it["text"]) for it in items)

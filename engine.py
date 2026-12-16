@@ -245,8 +245,16 @@ class Run:
 
     def after_command(self, cmd, next_fn):
         """Mira la pantalla después de una comanda: contraseña pendiente, errores, o que no se haya escrito."""
-        png = self.settle(6)
-        items = vmlib.read_screen(png)
+        # se espera a que la terminal vuelva a mostrar su indicador: la comanda ha terminado
+        m, end = self.machine(), time.time() + 12
+        height = m.size()[1]
+        while True:
+            png = self.settle(4)
+            items = vmlib.read_screen(png)
+            if vmlib.prompt_back(items, height) or vmlib.asks_password(items, height) or time.time() > end:
+                break
+            self.sleep(0.8)
+        self.last_cmd = cmd
         if next_fn != "escriu" and vmlib.asks_password(items, self.machine().size()[1]):
             self.ask("manual", "La VM está pidiendo una contraseña. Escríbela tú en la VM, pulsa Enter allí y luego Continuar.")
             return
@@ -264,7 +272,22 @@ class Run:
             else:
                 self.note(f"No veo «{cmd[:50]}» escrita en la pantalla: puede que la terminal no estuviera delante.")
 
+    def unlocked(self):
+        """Antes de escribir nada: si la VM está en la pantalla de bloqueo, se para y lo pide al alumno.
+        Así nunca se escribe una comanda dentro de un campo de contraseña."""
+        if time.time() - getattr(self, "_lock_checked", 0) < 20:
+            return
+        while True:
+            self.screen = self.awake()
+            if not vmlib.is_locked(vmlib.read_screen(self.screen)):
+                break
+            self.say("La VM está bloqueada o sin sesión iniciada.", "warn")
+            self.ask("manual", "La VM está en la pantalla de bloqueo. Inicia sesión tú en la VM y pulsa Continuar. "
+                               "(Consejo: en la VM, desactiva el bloqueo automático de pantalla.)")
+        self._lock_checked = time.time()
+
     def type(self, text, enter=False):
+        self.unlocked()
         m = self.machine()
         missing = m.type(text, slow=len(text) > 60)
         if missing:
@@ -272,7 +295,7 @@ class Run:
         if enter:
             m.enter()
 
-    def locate(self, text, nth, timeout, warn=False):
+    def locate(self, text, nth, timeout, warn=False, skip_cmd=None):
         """Espera a que el texto aparezca en la pantalla de la VM y devuelve dónde está."""
         m, end = self.machine(), time.time() + timeout
         while True:
@@ -281,6 +304,8 @@ class Run:
             self.screen = self.awake()
             self._last_shot = time.time()
             items = vmlib.read_screen(self.screen)
+            if skip_cmd:      # la comanda recién escrita no cuenta: se ve en la terminal aunque no haya pasado nada
+                items = [it for it in items if not vmlib.shows_command([it], skip_cmd)]
             point = vmlib.find_text(items, text, nth)
             last = time.time() > end
             if not point and last and timeout > 3:
@@ -359,6 +384,7 @@ class Run:
             self.type(a[0])
             self.sleep(0.5)
         elif fn == "tecla":
+            self.unlocked()
             self.machine().key(a[0])
             self.sleep(1)
         elif fn == "espera":
@@ -380,6 +406,7 @@ class Run:
             self.sleep(0.7)
         elif fn == "obre":
             m = self.machine()
+            self.unlocked()
             if m.os_kind() == "windows":
                 m.key("super+r")
                 self.locate("Ejecutar|Run|Executar|Abrir", 1, 6)
@@ -425,7 +452,9 @@ class Run:
             self.click(point[0], point[1])
             self.sleep(0.7)
         elif fn == "espera_text":
-            if not self.locate(a[0], 1, num(a[1], 60)):
+            prev = self.steps[self.i - 1] if 0 < self.i < len(self.steps) else {}
+            cmd = getattr(self, "last_cmd", None) if prev.get("fn") == "executa" else None
+            if not self.locate(a[0], 1, num(a[1], 60), skip_cmd=cmd if cmd and len(cmd) > 8 else None):
                 raise vmlib.VMError(f"He esperado y no aparece «{a[0]}» en la pantalla de la VM.")
         elif fn == "captura_vm":
             self.settle(8)

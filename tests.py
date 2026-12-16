@@ -1,0 +1,100 @@
+"""Pruebas rápidas de las partes que no necesitan una máquina virtual.
+
+    .venv/bin/python -m unittest tests -v
+"""
+import os
+import tempfile
+import unittest
+
+_tmp = tempfile.mkdtemp()
+os.environ.update(SCRIPTS_ASIX_DATA=_tmp, SCRIPTS_ASIX_OUT=_tmp, SCRIPTS_ASIX_CONF=_tmp + "/conf",
+                  SCRIPTS_ASIX_IA=_tmp + "/ia.json", SCRIPTS_ASIX_MEM=_tmp + "/mem")
+
+import ai  # noqa: E402
+import server  # noqa: E402
+import vm  # noqa: E402
+
+
+def box(text, x, y, w=200, h=16):
+    return {"text": text, "x": x, "y": y, "w": w, "h": h}
+
+
+CODE = '''PRACTICA="T1"
+TITOL="Prova"
+
+manual "Engega la VM"
+obre "lusrmgr.msc"
+espera_text "Usuarios y grupos locales" 20
+si_falla manual "Obre-la tu"
+omple "Nombre de usuario" "admin$COGNOM"
+marca "La contraseña nunca expira"
+clic_icona "X de tancar"
+si_falla tecla "alt+F4"
+si_veu "¿Desea continuar?" escriu "s"
+roda "avall" "3"
+captura_vm "a" "b"
+final'''
+
+
+class Validador(unittest.TestCase):
+    def test_ida_y_vuelta(self):
+        doc, problems = server.import_script(CODE)
+        errors, _, code, _ = server.build_doc(doc)
+        self.assertEqual((problems, errors), ([], []))
+        self.assertEqual(server.import_script(code)[0], doc)
+
+    def test_rechaza_lo_peligroso(self):
+        for bad in ('executa "ls"; rm -rf /', 'rm -rf /', 'executa $(whoami)', 'funcio_inventada "x"'):
+            doc, problems = server.import_script('PRACTICA="T"\nTITOL="t"\n' + bad + "\nfinal")
+            errors = server.build_doc(doc)[0]
+            self.assertTrue(problems or errors, bad)
+
+    def test_variable_desconocida(self):
+        # una variable que nadie ha preguntado no se sustituye: se deja tal cual para la terminal de la VM
+        doc, _ = server.import_script('PRACTICA="T"\nTITOL="t"\nmanual "x"\nexecuta "ping $IP_KALI"\nfinal')
+        self.assertIn('\\$IP_KALI', server.build_doc(doc)[2])
+
+
+class Pantalla(unittest.TestCase):
+    def test_buscar_texto(self):
+        items = [box("Siguiénte", 0, 0, 90), box("Canceiar", 0, 20, 80), box("Nombre de usuario:", 100, 50, 180)]
+        self.assertIsNotNone(vm.find_text(items, "Next|Siguiente"))
+        self.assertIsNotNone(vm.find_text(items, "Cancelar"))          # una letra mal leída
+        self.assertIsNone(vm.find_text(items, "Aceptar"))
+        cx, cy, left, right, h = vm.find_span(items, "Nombre de usuario")
+        self.assertEqual((left, right), (100.0, 270.0))
+
+    def test_contrasena(self):
+        self.assertTrue(vm.asks_password([box("[sudo] contraseña para joel:", 10, 120, 300)], 800))
+        self.assertFalse(vm.asks_password([box("[sudo] contraseña para joel:", 10, 120, 300),
+                                           box("joel@pc:~$ ls", 10, 140, 300)], 800))
+
+    def test_bloqueo(self):
+        self.assertTrue(vm.is_locked([box("Ubuntu-Client-Joel", 500, 460), box("Contraseña", 510, 525)]))
+        self.assertFalse(vm.is_locked([box("joel@pc:~$ passwd", 10, 10), box("Contraseña:", 10, 30)] +
+                                      [box(f"linea {n}", 10, 50 + 20 * n) for n in range(12)]))
+
+    def test_terminal(self):
+        self.assertTrue(vm.prompt_back([box("hola", 10, 10), box("joel@pc:~$", 10, 30)], 800))
+        self.assertTrue(vm.prompt_back([box("C:\\Users\\joel>", 10, 30)], 800))
+        self.assertFalse(vm.prompt_back([box("joel@pc:~$ sleep 5", 10, 10), box("Leyendo lista de paquetes", 10, 30)], 800))
+        self.assertIn("permiso denegado", vm.error_counts([box("cat: x: Permiso denegado", 10, 10)]))
+
+
+class RespuestasIA(unittest.TestCase):
+    T = ["iNo esta en la lista?", "Ubuntu"]
+
+    def test_acciones_permitidas(self):
+        self.assertEqual(ai.parse('clic_text "No está en la lista"', self.T), ("clic_text", "No está en la lista"))
+        self.assertEqual(ai.parse('<think>mmm</think>\nsalta', self.T), ("salta", ""))
+        self.assertEqual(ai.parse('espera "500"', self.T), ("espera", "60"))
+        self.assertEqual(ai.parse('clic_marca "3"', self.T, 5), ("clic_marca", "3"))
+
+    def test_acciones_rechazadas(self):
+        for bad in ('executa "rm -rf /"', 'escriu "contrasenya"', 'tecla "rm -rf"', 'clic_text "Boton inventado"',
+                    'clic_marca "9"', "haz clic donde quieras"):
+            self.assertIsNone(ai.parse(bad, self.T, 5), bad)
+
+
+if __name__ == "__main__":
+    unittest.main()

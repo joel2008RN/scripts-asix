@@ -30,6 +30,14 @@ python3 -m venv --system-site-packages .venv
 Se abre una ventana en `http://127.0.0.1:8765/`. Se pega el código que da la skill, se pulsa
 «Preparar práctica» y luego «Ejecutar». El resultado queda en `~/practiques/<PRACTICA>/`.
 
+## Pruebas
+
+```bash
+.venv/bin/python -m unittest tests -v
+```
+
+Comprueban el validador, la lectura de pantalla y las respuestas de la IA, sin necesitar ninguna VM.
+
 ## Archivos
 
 | Archivo | Para qué sirve |
@@ -38,6 +46,7 @@ Se abre una ventana en `http://127.0.0.1:8765/`. Se pega el código que da la sk
 | `engine.py` | Motor que ejecuta los pasos, comprueba resultados y monta el Word |
 | `vm.py` | Control de la VM (pantalla, ratón, teclado), lectura de pantalla e iconos |
 | `ai.py` | IA de apoyo opcional (solo actúa cuando un paso falla) |
+| `tests.py` | Pruebas automáticas |
 | `web/` | La ventana de la aplicación |
 | `skill/` | La skill de Claude que genera el código de cada práctica |
 
