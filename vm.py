@@ -271,9 +271,9 @@ def read_screen(png, scale=None):
         from rapidocr_onnxruntime import RapidOCR
         _ocr = RapidOCR()
     img = Image.open(io.BytesIO(png)).convert("RGB")
-    scale = scale or (2 if img.width < 1500 else 1)   # las letras pequeñas se leen mejor ampliadas
+    scale = scale or (2 if img.width < 3000 else 1)   # las letras pequeñas se leen mejor ampliadas
     if scale > 1:
-        img = img.resize((img.width * scale, img.height * scale), Image.LANCZOS)
+        img = img.resize((int(img.width * scale), int(img.height * scale)), Image.LANCZOS)
     result, _ = _ocr(np.array(img))
     items = []
     for box, text, _score in result or []:
@@ -298,7 +298,7 @@ def find_span(items, query, nth=1):
     return None
 
 
-def _find_one(items, query, nth):
+def _find_one(items, query, nth, every=False):
     q = norm(query)
     if not q:
         return None
@@ -319,15 +319,41 @@ def _find_one(items, query, nth):
         import difflib
         for it in items:
             t = norm(it["text"])
-            if abs(len(t) - len(q)) <= 2 and difflib.SequenceMatcher(None, q, t).ratio() >= 0.84:
+            if len(q) >= 5 and abs(len(t) - len(q)) <= 2 and difflib.SequenceMatcher(None, q, t).ratio() >= 0.8:
                 hits.append((3, it["y"], it["x"], it["x"] + it["w"] / 2, it["y"] + it["h"] / 2, it["x"], it["x"] + it["w"], it["h"]))
+    if not hits and len(q) >= 8:
+        # letra pequeña mal leída: se busca un trozo de renglón que se parezca mucho al texto
+        import difflib
+        for it in items:
+            t = norm(it["text"])
+            if len(t) < len(q) - 2:
+                continue
+            best_r, best_i = 0, 0
+            for i in range(0, max(1, len(t) - len(q) + 1)):
+                r = difflib.SequenceMatcher(None, q, t[i:i + len(q)], autojunk=False).ratio()
+                if r > best_r:
+                    best_r, best_i = r, i
+            if best_r >= 0.8:
+                a, n = best_i / max(len(t), 1), len(q) / max(len(t), 1)
+                hits.append((4, it["y"], it["x"], it["x"] + it["w"] * (a + n / 2), it["y"] + it["h"] / 2,
+                             it["x"] + it["w"] * a, it["x"] + it["w"] * min(1, a + n), it["h"]))
     if not hits:
         return None
+    if every:
+        return [h[3:8] for h in sorted(hits)]
     best = min(h[0] for h in hits)
     hits = sorted(h for h in hits if h[0] == best)
     if nth > len(hits):
         return None
     return hits[nth - 1][3:8]
+
+
+def find_all(items, query):
+    """Todas las apariciones del texto, de la más exacta a la menos: [(cx, cy, izquierda, derecha, alto)]."""
+    out = []
+    for option in query.split("|"):
+        out += _find_one(items, option, 1, every=True) or []
+    return out
 
 
 def count_text(items, query):
@@ -492,3 +518,51 @@ def field_right_of(png, right, cy, h):
     if not best:
         return None
     return best[0] + min(40, best[2] / 2), best[1] + best[3] / 2
+
+
+def checkbox_near(png, left, cy, h):
+    """Centro (x, y) de la casilla cuadrada que hay justo a la izquierda (o al principio) de un texto, o None."""
+    import cv2
+    import numpy as np
+    img = cv2.imdecode(np.frombuffer(png, np.uint8), cv2.IMREAD_GRAYSCALE)
+    x0, y0 = int(max(0, left - 45)), int(max(0, cy - h * 1.2))
+    roi = img[y0:int(cy + h * 1.2), x0:int(left + 30)]
+    if roi.size == 0:
+        return None
+    edges = cv2.dilate(cv2.Canny(roi, 20, 70), np.ones((2, 2), np.uint8))
+    contours, _ = cv2.findContours(edges, cv2.RETR_LIST, cv2.CHAIN_APPROX_SIMPLE)
+    best = None
+    for c in contours:
+        x, y, w, hh = cv2.boundingRect(c)
+        if not (9 <= w <= 26 and 9 <= hh <= 26 and 0.8 <= w / hh <= 1.25):
+            continue
+        dy = abs((y0 + y + hh / 2) - cy)
+        if dy > max(5, h * 0.4):
+            continue
+        score = dy + 0.2 * abs((x0 + x + w / 2) - left)
+        if best is None or score < best[4]:
+            best = (x, y, w, hh, score)
+    if not best:
+        return None
+    return x0 + best[0] + best[2] / 2, y0 + best[1] + best[3] / 2
+
+
+def closest_label(png, items, query, floor=0.58):
+    """Etiqueta con un campo a su derecha que más se parece al texto, para letra pequeña mal leída.
+
+    Solo vale si gana con claridad a las demás etiquetas. Devuelve (cx, cy, izquierda, derecha, alto) o None."""
+    import difflib
+    q, scored = norm(query).rstrip(":").strip(), []
+    for it in items:
+        t = norm(it["text"]).rstrip(":").strip()
+        if not t or abs(len(t) - len(q)) > max(3, len(q) // 3):
+            continue
+        r = difflib.SequenceMatcher(None, q, t, autojunk=False).ratio()
+        cy = it["y"] + it["h"] / 2
+        if r >= floor and field_right_of(png, it["x"] + it["w"], cy, it["h"]):
+            scored.append((r, it))
+    scored.sort(key=lambda s: -s[0])
+    if not scored or (len(scored) > 1 and scored[0][0] - scored[1][0] < 0.12):
+        return None
+    it = scored[0][1]
+    return it["x"] + it["w"] / 2, it["y"] + it["h"] / 2, it["x"], it["x"] + it["w"], it["h"]

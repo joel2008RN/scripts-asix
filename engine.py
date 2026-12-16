@@ -300,13 +300,14 @@ class Run:
 
     def locate(self, text, nth, timeout, warn=False, skip_cmd=None):
         """Espera a que el texto aparezca en la pantalla de la VM y devuelve dónde está."""
-        m, end = self.machine(), time.time() + timeout
+        m, end, turn = self.machine(), time.time() + timeout, 0
         while True:
             if self._stop:
                 raise Stopped()
             self.screen = self.awake()
             self._last_shot = time.time()
-            items = vmlib.read_screen(self.screen)
+            turn += 1      # se alternan dos ampliaciones: la letra pequeña a veces se lee bien solo con una
+            items = vmlib.read_screen(self.screen, scale=None if turn % 2 else 3)
             if skip_cmd:      # la comanda recién escrita no cuenta: se ve en la terminal aunque no haya pasado nada
                 items = [it for it in items if not vmlib.shows_command([it], skip_cmd)]
             point = vmlib.find_text(items, text, nth)
@@ -425,10 +426,17 @@ class Run:
         elif fn in ("omple", "marca"):
             for _ in range(60):
                 self.screen = self.awake()
-                items = vmlib.read_screen(self.screen)
+                items = vmlib.read_screen(self.screen, scale=3 if _ % 2 else None)
                 # una etiqueta es un texto corto: se descartan primero los renglones largos (p. ej. la terminal)
-                short = [it for it in items if len(it["text"]) <= len(a[0]) + 25]
-                span = vmlib.find_span(short, a[0], 1) or vmlib.find_span(items, a[0], 1)
+                short = [it for it in items if len(it["text"]) <= len(a[0]) + (25 if fn == "omple" else 60)]
+                spans = vmlib.find_all(short, a[0]) or vmlib.find_all(items, a[0])
+                if fn == "omple":     # de todas las apariciones, la que tiene un campo a su derecha
+                    spans = [s for s in spans if vmlib.field_right_of(self.screen, s[3], s[1], s[4])] or spans
+                span = spans[0] if spans else None
+                if not span and fn == "omple":
+                    span = vmlib.closest_label(self.screen, items, a[0])
+                    if span:
+                        self.note(f"La etiqueta «{a[0]}» no se lee bien; uso la que más se parece y tiene un campo al lado.")
                 if span or _ >= 12:
                     break
                 self.sleep(0.6)
@@ -437,7 +445,8 @@ class Run:
             cx, cy, left, right, h = span
             m = self.machine()
             if fn == "marca":
-                self.click(left - max(12, h * 0.9), cy)
+                spot = vmlib.checkbox_near(self.screen, left, cy, h) or (left - max(12, h * 0.9), cy)
+                self.click(spot[0], spot[1])
             else:
                 spot = vmlib.field_right_of(self.screen, right, cy, h) or (right + max(60, h * 4), cy)
                 m.click(spot[0], spot[1])
