@@ -1,0 +1,102 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="token" content="__TOKEN__">
+<title>Scripts ASIX</title>
+<link rel="stylesheet" href="/app.css">
+</head>
+<body>
+<aside id="side">
+  <div class="brand"><span class="logo">sh</span> Scripts ASIX</div>
+  <button id="new" class="primary wide">+ Pegar código nuevo</button>
+  <button id="import" class="wide">Abrir un archivo (.sh o .txt)</button>
+  <input type="file" id="importfile" accept=".sh,.txt,text/plain" hidden>
+  <div class="label">Prácticas</div>
+  <nav id="list"></nav>
+  <details id="settings">
+    <summary>Tus datos y teclado</summary>
+    <label>Nombre y apellidos <input id="s_ALUMNE"></label>
+    <label>Primer apellido (sin acentos) <input id="s_COGNOM"></label>
+    <label>Iniciales en minúsculas <input id="s_INICIALS"></label>
+    <label>Usuario de la VM <input id="s_USUARI"></label>
+    <label>Teclado de la VM <select id="s_layout"><option value="es">Español</option><option value="us">Inglés (EE. UU.)</option></select></label>
+    <label>Si un paso falla <select id="s_onfail"><option value="ask">Parar y preguntarme</option><option value="auto">No parar: reintentar y seguir</option><option value="ia">No parar: que lo resuelva la IA gratuita</option></select></label>
+    <div id="s_ia" class="iabox"></div>
+    <button id="s_save" class="wide">Guardar datos</button>
+  </details>
+  <div id="envbox"></div>
+</aside>
+
+<main id="editor">
+  <div id="meta">
+    <label>Código <input id="practica" placeholder="ISO-A2.3" maxlength="40"></label>
+    <label class="grow">Título de la actividad <input id="titol" placeholder="Activitat 2.3: Usuaris i grups en Linux" maxlength="200"></label>
+  </div>
+  <div id="vars">Variables que puedes usar en los textos y comandas: <span id="varlist"></span></div>
+  <div id="steps"></div>
+  <div id="palette">
+    <div class="pgroup"><span>Documento</span>
+      <button data-add="titol">Título</button><button data-add="text">Texto</button>
+      <button data-add="captura_vm">Captura de la VM</button><button data-add="captura">Captura manual</button></div>
+    <div class="pgroup"><span>Teclado</span>
+      <button data-add="executa">Comanda</button><button data-add="escriu">Respuesta</button>
+      <button data-add="tecleja">Escribir sin Enter</button><button data-add="tecla">Tecla</button></div>
+    <div class="pgroup"><span>Ratón</span>
+      <button data-add="clic_text">Clic en un texto</button><button data-add="doble_clic_text">Doble clic en texto</button>
+      <button data-add="clic_dret_text">Clic derecho en texto</button><button data-add="espera_text">Esperar un texto</button><button data-add="clic_icona">Clic en icono (IA)</button><button data-add="obre">Abrir programa</button><button data-add="omple">Rellenar campo</button><button data-add="marca">Marcar casilla</button><button data-add="roda">Rueda del ratón</button>
+      <button data-add="clic">Clic en un punto</button><button data-add="doble_clic">Doble clic</button>
+      <button data-add="clic_dret">Clic derecho</button><button data-add="mou">Mover</button></div>
+    <div class="pgroup"><span>Otros</span>
+      <button data-add="manual">Acción manual</button><button data-add="pregunta">Pregunta</button>
+      <button data-add="espera">Esperar</button><button data-add="vm">Cambiar de VM</button>
+      <button id="combo">Comanda + captura</button><button id="paste">Pegar varias comandas</button></div>
+  </div>
+</main>
+
+<section id="panel">
+  <header>
+    <div>
+      <div id="fname">Sin práctica</div>
+      <div id="fmeta"></div>
+    </div>
+    <div class="actions">
+      <button id="edit" class="ghost">Editar pasos</button>
+      <button id="showcode" class="ghost">Ver código</button>
+      <button id="folder" class="ghost">Abrir carpeta</button>
+      <button id="runfrom" class="ghost" hidden>▶ Desde el paso elegido</button>
+      <button id="stop" class="ghost" hidden>■ Parar</button>
+      <button id="run" class="primary">▶ Ejecutar</button>
+    </div>
+  </header>
+  <div id="problems"></div>
+  <div id="runview">
+    <div id="prompt" hidden></div>
+    <div id="screenwrap"><img id="screen" alt="Pantalla de la máquina virtual"><div id="noscreen">Aquí verás la pantalla de la máquina virtual cuando haya una encendida.</div></div>
+    <div id="log"></div>
+  </div>
+  <div id="codeview" hidden><button id="copy" class="ghost">Copiar código</button><pre id="code"></pre></div>
+</section>
+
+<dialog id="pastedlg">
+  <form method="dialog">
+    <h2>Pegar varias comandas</h2>
+    <p>Una comanda por línea. Cada una se convierte en un paso «Comanda».</p>
+    <textarea id="pastetext" rows="10"></textarea>
+    <div class="row"><span class="hint"></span><button value="no">Cancelar</button><button value="ok" class="primary">Añadir</button></div>
+  </form>
+</dialog>
+
+<dialog id="pickdlg">
+  <form method="dialog">
+    <h2>Elegir el punto del clic</h2>
+    <p>Haz clic en el punto de la pantalla de la VM donde tenga que ir el ratón.</p>
+    <div class="row"><button type="button" id="pickvm">Usar la pantalla de la VM ahora</button><input type="file" id="pickfile" accept="image/*"><span class="hint" id="pickpos"></span></div>
+    <div id="pickwrap"><img id="pickimg" alt="Captura de la VM"><span id="pickdot" hidden></span></div>
+    <div class="row"><span class="hint"></span><button value="no">Cancelar</button><button value="ok" class="primary" id="pickok" disabled>Usar este punto</button></div>
+  </form>
+</dialog>
+<script src="/app.js"></script>
+</body>
+</html>

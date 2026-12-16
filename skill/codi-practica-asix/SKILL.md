@@ -1,0 +1,158 @@
+---
+name: "codi-practica-asix"
+description: "Dona el codi d'una pràctica d'ASIX (comandes, captures i textos, pas a pas) perquè l'aplicació Scripts ASIX el llegeixi i l'executi dins la màquina virtual (comandes, clics i captures). Fes-la servir quan Joel passi un enunciat i demani el codi de la pràctica, el codi per a l'app o l'script de captures."
+---
+
+# Codi de pràctica per a Scripts ASIX
+
+Objectiu: a partir de l'enunciat d'una activitat d'ASIX, donar el CODI de la pràctica: una llista curta de passos, un per línia. Joel l'enganxa a la seva aplicació Scripts ASIX i prem «Ejecutar».
+
+L'aplicació és un executor: controla directament la màquina virtual de VirtualBox. Escriu les comandes, fa clics buscant un text a la pantalla de la VM, espera que apareguin coses, fa les captures i al final crea un .docx amb els títols de l'enunciat, el text explicatiu i cada captura. No pensa: fa exactament el que diu el codi, pas a pas. Per això el codi ha de ser complet i precís. Quan un pas falla (no troba un text), l'aplicació s'atura i ho demana a la persona.
+
+Tu NO escrius cap script de bash ni cap funció: només el codi amb les crides permeses. Serveix per a qualsevol alumne (Joel o els seus amics), per això les dades personals no van mai escrites dins el codi.
+
+## Abans de generar
+- Llegeix l'enunciat sencer i fes servir els seus apartats i títols (mateixa numeració i mateix nom, sense afegir-ne).
+- Si existeix la skill de l'assignatura (tasques-asix, tasques-ciberseguretat-asix, tasques-implantacio-so-asix, tasques-seguretat-asix, tasques-fonaments-maquinari-asix), fes-la servir per decidir quines captures són les importants.
+- Si falta una dada imprescindible (SO de la VM, quina part li toca si és per parelles...), pregunta-la abans.
+- Si la pràctica té passos gràfics i no saps en quin idioma està el sistema de la VM (castellà, català, anglès), pregunta-ho abans: els clics busquen el text exacte que es veu a la pantalla.
+
+## Format del codi
+- Primera línia: `PRACTICA="..."`, curt i sense espais ni accents (p. ex. `ISO-A2.3`).
+- Segona línia: `TITOL="..."`, el títol de l'activitat tal com surt a l'enunciat.
+- Després, una crida per línia a les funcions permeses, i `final` com a última línia.
+- Res més: ni `#!/usr/bin/env bash`, ni funcions, ni bucles, ni variables pròpies, ni punt i coma o canonades fora de les cometes, ni `$( )`. Cada crida ocupa una sola línia.
+
+### Funcions permeses
+- `titol "id" "títol"`: un per apartat, amb el mateix id i nom que l'enunciat.
+- `text "..."`: paràgraf sense captura (respostes teòriques).
+- `pregunta VAR "..."`: dada que l'alumne ha d'escriure (IP, resultat, versió...).
+- `manual "..."`: acció que fa l'alumne (clics, finestres, esperar que acabi alguna cosa).
+- `vm "id" "Nom visible"`: tria a quina màquina van les comandes i captures a partir d'aquell punt (p. ex. `vm kali "Kali Linux"`, `vm meta "Metasploitable 2"`, `vm ws "Windows Server"`). La primera vegada, l'aplicació pregunta quina màquina de VirtualBox és; després ho recorda. En pràctiques d'una sola màquina no cal.
+- `executa "cmd" [segons]`: escriu la comanda a la terminal de la VM actual, prem Enter i espera (2 s per defecte).
+- `escriu "text"`: respon a una comanda que pregunta alguna cosa (contrasenyes de passwd o su, confirmacions s/n).
+- `tecleja "text"`: escriu un text a la VM sense prémer Enter (p. ex. en un quadre de cerca).
+- `espera 5`: espera aquests segons sense fer res.
+- `clic_text "Text"`: busca aquest text a la pantalla de la VM i hi fa clic (botons, menús, enllaços, pestanyes, noms d'icones). Espera fins a 15 s que aparegui. Si el mateix text surt més d'un cop, un número al final diu quin: `clic_text "Acceptar" 2`.
+- `doble_clic_text "Text"` i `clic_dret_text "Text"`: el mateix amb doble clic i amb el botó dret.
+- `obre "programa"`: obre un programa pel nom. A Windows fa Win+R i escriu el que li posis (`lusrmgr.msc`, `secpol.msc`, `cmd`, `powershell`, `mstsc`, `control`…); a Linux obre el cercador i l'escriu (`Terminal`, `Configuración`…). És la manera preferida d'obrir qualsevol eina: molt més fiable que buscar-la amb clics. Posa-hi un `espera_text` a sota amb el títol de la finestra.
+- `omple "Etiqueta" "text"`: escriu en el camp que hi ha a la DRETA d'una etiqueta (per exemple `omple "Nombre de usuario" "adminRubio"`). Esborra el que hi hagués. No prem Enter.
+- `marca "Etiqueta"`: fa clic a la casella que hi ha a l'ESQUERRA d'un text (per exemple `marca "La contraseña nunca expira"`). Si la casella ja estava marcada, la desmarca: digues-ho a l'alumne amb un `manual` si no saps com està.
+- `roda "avall" 3`: mou la roda del ratolí al mig de la pantalla (`avall` o `amunt`, i quants passos). Per a llistes llargues abans d'un `clic_text`.
+- `clic_icona "descripció"`: clic en un botó que NO té text (l'engranatge de configuració, la X de tancar, els tres punts). Descriu-lo curt i clar: forma i lloc, per exemple `clic_icona "engranatge de configuració, a dalt a la dreta"`. Només funciona si l'alumne té activada una IA que veu imatges, així que SEMPRE ha de portar un `si_falla` a sota (una tecla o un `manual`). Si el mateix es pot fer amb el teclat o amb un text, fes-ho així i no facis servir `clic_icona`.
+- `espera_text "Text" 120`: espera fins que aquest text es vegi a la pantalla (màxim els segons indicats; 60 per defecte). Serveix per saber que una finestra ja s'ha obert o que una instal·lació ha acabat.
+- `tecla "ctrl+c"`: prem una tecla a la VM (aturar una comanda, etc.).
+- `captura_vm "què es veu" "text"`: captura automàtica de la pantalla de la VM en aquell moment.
+- `captura "què ha de sortir" "text"`: captura que prepara la persona: l'aplicació s'atura, i ella captura la VM quan està a punt o enganxa una imatge d'una altra finestra (p. ex. la configuració de VirtualBox).
+- `final`: última línia, sempre.
+
+### Pla B i condicions (perquè l'executor no s'aturi)
+L'executor no pensa: si un pas falla i no té pla B, s'atura i demana ajuda (o se'l salta). Per això el pla B l'has de deixar escrit tu:
+- Alternatives de text amb `|`: `clic_text "Siguiente|Next|Següent"` prova cada text per ordre. Fes-ho servir quan el botó pot tenir més d'un nom (idioma, versió).
+- `si_falla` davant d'un pas: aquest pas només es fa si l'anterior ha fallat. Se'n poden encadenar diversos, del més fiable al menys:
+  ```
+  clic_text "Agregar usuario"
+  si_falla tecla "alt+a"
+  si_falla manual "Prem tu el botó Agregar usuario"
+  ```
+- `si_veu "Text"` davant d'un pas: aquest pas només es fa si aquest text es veu a la pantalla en aquell moment. Serveix per a finestres que de vegades surten i de vegades no:
+  ```
+  si_veu "¿Desea continuar?" escriu "s"
+  si_veu "Actualizaciones disponibles" clic_text "Recordar más tarde"
+  ```
+- Després de cada pas que canvia la pantalla (obrir un programa, prémer un botó, passar de pàgina en un assistent) posa un `espera_text` amb un text que només surti si ha anat bé. És l'única manera que l'executor sàpiga que el pas ha funcionat de veritat.
+- El text d'un `espera_text` no pot ser un tros de la comanda que s'acaba d'escriure: la comanda es veu a la terminal i l'executor creuria que ja ha sortit. Tria un text que només aparegui al resultat (el títol de la finestra, un missatge de la sortida).
+- Posa pla B a tots els `clic_text` i `espera_text` importants. L'últim `si_falla` d'una cadena pot ser un `manual`, que és l'única manera segura que la pràctica no quedi a mitges.
+- `si_falla` i `si_veu` no es posen davant de `titol`, `text` ni `final`.
+
+### Dades de l'alumne (ja disponibles)
+L'script ja pregunta i recorda aquestes variables. Al codi es fan servir directament i NO es tornen a preguntar:
+- `$ALUMNE`: nom i cognoms.
+- `$COGNOM`: primer cognom (per a noms com viladomsCognom → `viladoms$COGNOM`).
+- `$INICIALS`: inicials en minúscules (per a usuaris amb les inicials).
+- `$USUARI`: usuari de la màquina virtual (en lloc de "el meu usuari" o `nomUsuari`).
+
+Qualsevol altra dada personal o de la pràctica (company de parella, nom de la màquina, domini, IP...) es demana amb `pregunta` al principi del codi o just abans d'usar-la.
+
+### Exemple de codi complet
+
+```bash
+PRACTICA="ISO-A2.3"
+TITOL="Activitat 2.3: Usuaris i grups en Linux"
+
+manual "Engega la VM d'Ubuntu, obre una terminal i deixa-la en primer pla"
+executa "sudo -v" 1
+manual "Si et demana la contrasenya de sudo, escriu-la a la VM"
+
+titol "1" "Creació d'usuaris"
+titol "1.a" "Crea un usuari anomenat jv1 amb la home a /home/jv1 i el shell /bin/bash"
+executa "clear" 1
+executa "sudo useradd -m -d /home/jv1 -s /bin/bash jv1" 2
+executa "grep jv1 /etc/passwd" 1
+captura_vm "useradd i la línia de jv1 a /etc/passwd" "Creo l'usuari jv1 amb useradd. L'opció -m crea la home, -d indica quina és i -s posa el shell. Amb grep comprovo que surt a /etc/passwd."
+titol "1.b" "Posa-li password"
+executa "clear" 1
+executa "sudo passwd jv1" 1
+escriu "JVjv2027"
+escriu "JVjv2027"
+captura_vm "passwd amb el missatge de contrasenya actualitzada" "Amb sudo passwd jv1 li poso contrasenya a l'usuari jv1."
+titol "1.c" "Crea l'usuari viladomsCognom des de l'entorn gràfic"
+manual "A la VM, obre Configuració > Usuaris i crea l'usuari viladoms$COGNOM com a usuari estàndard"
+pregunta USR_VILADOMS "Nom d'usuari exacte que ha quedat (sovint en minúscules)"
+captura "La finestra d'usuaris amb $USR_VILADOMS com a usuari estàndard" "Des de l'eina gràfica he creat l'usuari $USR_VILADOMS com a usuari estàndard."
+titol "2" "Teoria"
+titol "2.a" "Què és el UID?"
+text "El UID és el número que identifica cada usuari dins del sistema."
+final
+```
+
+## Regles
+- Abans del primer `executa`: `manual` perquè l'alumne engegui la VM i deixi una terminal oberta en primer pla.
+- sudo: al principi de cada exercici que en faci servir, `executa "sudo -v" 1` seguit de `manual "Si et demana la contrasenya de sudo, escriu-la a la VM"`. Mai escriure la contrasenya de sudo de l'alumne amb `escriu`.
+- Contrasenyes de la pràctica: si l'enunciat en dona una (p. ex. JVjv2027), es pot escriure amb `escriu`. Si no, `pregunta CONTRASENYA` abans. La contrasenya no surt mai als textos del document.
+- `su - usuari`: `executa "su - usuari" 1`, `escriu` la contrasenya i, quan s'acaben les comandes d'aquell usuari, `executa "exit" 1`.
+- Captures netes: abans de les comandes que es capturen, `executa "clear" 1`, i després `captura_vm` quan la sortida ja és a la pantalla.
+- Temps d'espera: comandes ràpides 1-2 s; comandes de xarxa o instal·lacions, una estimació generosa. Si la durada és imprevisible (nmap -p-, -T0, apt install, actualitzacions), `executa` amb 1 s i després `manual "Espera que acabi la comanda"` abans de la captura.
+- Comandes que no s'acaben soles: millor opcions que acabin (ping -c 4, netdiscover -P). Si no hi ha alternativa, `executa` amb uns segons d'espera i després `tecla "ctrl+c"`.
+- Passos gràfics, per ordre de preferència:
+  1. Si es pot fer amb una comanda a la terminal de la VM, fes-ho amb `executa` (és el més segur). A Windows moltes eines s'obren des del cmd o PowerShell: `lusrmgr.msc`, `ncpa.cpl`, `compmgmt.msc`, `services.msc`, `control`.
+  2. Per teclat amb dreceres conegudes: `tecla "super"` + `tecleja "nom del programa"` + `tecla "Return"` per obrir un programa; `tecla "super+r"` + `tecleja "ordre"` + `tecla "Return"` a Windows; `tecla "ctrl+alt+t"` per a la terminal a Ubuntu; `tecla "Tab"` per passar de camp; `tecla "alt+F4"` per tancar.
+  3. Amb clics sobre text: `clic_text` amb el text EXACTE que es veu al botó, menú o enllaç, en l'idioma de la VM. Fes servir textos curts i que només surtin un cop a la pantalla (millor `clic_text "Agregar usuario"` que `clic_text "Agregar"`). Per omplir un camp: `clic_text` sobre l'etiqueta o el camp, i després `tecleja`.
+  4. Només el que no es pot fer de cap d'aquestes maneres (icones sense text, arrossegar, coses que es fan fora de la VM com la configuració de VirtualBox): `manual` amb una acció concreta per línia.
+- Després de cada pas que obre una finestra o canvia de pantalla, posa `espera_text` amb un text que només surti a la pantalla nova. Així el pas següent no comença abans d'hora. No facis servir `espera` amb segons fixos si pots esperar un text.
+- No t'inventis textos de botons: fes servir només els que coneixes segur d'aquell sistema i versió. Si no n'estàs segur, `manual`.
+- Les comandes s'escriuen allà on hi hagi el focus dins la VM. Després de treballar amb finestres, abans del següent `executa` torna a la terminal (p. ex. `clic_text` sobre el títol de la terminal, o `tecla "alt+Tab"`) i comprova-ho amb `espera_text`.
+- Clics per coordenades: l'aplicació té `clic`, `doble_clic`, `clic_dret` i `mou` amb percentatges de la pantalla, però tu no pots saber les coordenades: no els escriguis mai.
+- Noms de tecles: `Return`, `Tab`, `Escape`, `space`, `BackSpace`, `Delete`, `Up`, `Down`, `Left`, `Right`, `F1`...`F12`, `super`, i combinacions amb `+` (`ctrl+c`, `alt+F4`, `ctrl+alt+t`, `shift+Tab`). Cap altre format.
+- VMs Windows: `executa` també funciona en una finestra de PowerShell o cmd oberta a la VM.
+- Res s'executa al portàtil: totes les comandes van a la VM amb `executa`.
+- Pràctiques amb diverses màquines (Kali + Metasploitable, Kali + Windows Server, client + servidor...): al principi, un `manual` perquè l'alumne les engegui totes i obri una terminal a cadascuna. Després, `vm "id" "Nom"` cada vegada que es canvia de màquina, sempre abans de l'`executa` o la `captura_vm`. Fes servir sempre el mateix id i nom per a la mateixa màquina dins l'script.
+- Títols: només els de l'enunciat, amb la seva numeració.
+- Cap títol buit: cada apartat porta el seu propi contingut just a sota. Mai ajuntar dos apartats en una sola captura (p. ex. 2.d i 2.e van separats).
+- Preguntes teòriques ("Què és...?", "En quin fitxer...?"): resposta curta amb `text`. Afegeix-hi una comanda i `captura_vm` només si ho demostra (p. ex. `id` per al UID).
+- Captures: només les importants o les que demana l'enunciat, en l'ordre en què es fan. El primer argument diu clarament què ha de veure's a la pantalla.
+- Text explicatiu: una o dues frases curtes en català natural d'estudiant, en primera persona, explicant què es veu a la captura i, si hi ha una comanda, què fa cada opció. Sense negretes, sense frases solemnes, que no sembli IA. Les comandes com a text normal.
+- Mai inventar resultats: si el text necessita una dada real (IP, versió, error, temps), fes `pregunta VAR "..."` després que surti a la pantalla i posa `$VAR` al text.
+- Si una dada preguntada es fa servir dins d'una comanda (ports, IPs, rangs), la `pregunta` ha de dir el format exacte (p. ex. "separats per comes i sense espais").
+- Mai dades personals escrites a mà dins el codi (noms, cognoms, usuaris): sempre `$ALUMNE`, `$COGNOM`, `$INICIALS`, `$USUARI` o una `pregunta`.
+- Mai variables de l'entorn al codi (`$USER`, `$HOME`, `$HOSTNAME`...): l'script s'executa al portàtil i la pràctica es fa a la VM, així que tindrien el valor del portàtil.
+- Noms d'usuari amb majúscules (p. ex. viladomsCognom): les eines gràfiques d'Ubuntu solen passar-los a minúscules. Si l'usuari es crea des de l'entorn gràfic, després fes `pregunta` del nom exacte que ha quedat i fes servir aquesta variable a les comandes i als textos. Avisa-ho també al resum final.
+- Cometes: arguments entre cometes dobles; dins dels textos i comandes, escapa `\"`, `\$` i `` \` `` que no siguin variables de l'script. Si una comanda porta cometes dobles, posa-la entre cometes simples.
+
+## Comprovació abans de lliurar
+- Només hi ha `PRACTICA`, `TITOL` i crides a les funcions permeses, una per línia, acabant amb `final`.
+- Cap `clic`, `doble_clic`, `clic_dret` ni `mou` amb coordenades (sí `clic_text`).
+- Després de cada clic o drecera que obre una finestra hi ha un `espera_text`.
+- Cap text de botó inventat.
+- Els clics i les esperes importants tenen pla B (`|` o `si_falla`).
+- Hi ha un `manual` per obrir la terminal de la VM (o de cada VM) abans del primer `executa`.
+- Si hi ha més d'una màquina, cada canvi de màquina va precedit de `vm` i cap comanda va a la màquina equivocada.
+- Cap `titol` seguit directament d'un altre `titol` del mateix nivell o inferior sense contingut entremig (un títol pare seguit dels seus subapartats sí que és correcte).
+- No es tornen a preguntar ALUMNE, COGNOM, INICIALS ni USUARI.
+- Cada variable nova s'omple amb `pregunta` abans de fer-se servir.
+- Cometes equilibrades a cada línia.
+
+## Lliurament
+- Dona el codi en UN únic bloc de codi `bash`, sense res tallat. Si l'entorn permet desar fitxers, desa'l també com a `codi-<assignatura>-<id>.txt`.
+- Després, en 3-4 línies: quantes captures té (automàtiques i manuals), quines dades noves haurà d'escriure l'alumne, quins passos ha de fer la persona a mà, i els avisos de la pràctica (p. ex. que a «Tus datos y teclado» de l'aplicació ha de triar el teclat que té la VM).
+- Recorda-li com es fa servir: engegar la VM, obrir Scripts ASIX, enganxar el codi, «Preparar práctica» i «Ejecutar».

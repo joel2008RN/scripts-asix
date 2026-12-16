@@ -1,0 +1,5 @@
+rapidocr-onnxruntime
+python-docx
+opencv-python
+numpy
+pillow
