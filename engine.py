@@ -572,15 +572,30 @@ class Run:
         """Deja el ratón sobre un candidato y lee el rótulo que saca el sistema («Papelera», «Cerrar»…)."""
         m = self.machine()
         x, y = box["x"] + box["w"] / 2, box["y"] + box["h"] / 2
+        slow = m.os_kind() == "windows"
+        base = m.screenshot()       # foto justo antes: así no cuenta lo que cambia solo (reloj, el tiempo, anuncios)
+        for _ in range(6 if slow else 0):       # en Windows el rótulo anterior se borra poco a poco: se espera a que no quede
+            self.sleep(0.2)
+            again = m.screenshot()
+            if again == base:
+                break
+            base = again
         m.move(x - 3, y - 2)
         time.sleep(0.15)
         m.move(x, y)
-        end, got = time.time() + 1.3, []
-        while time.time() < end and not got:
+        # en Windows el rótulo tarda 1,5 s en salir y aparece poco a poco: se da por bueno cuando dos lecturas coinciden
+        end, got, prev = time.time() + (3.4 if slow else 1.3), [], None
+        while time.time() < end and not self._stop:
             self.sleep(0.4)
             shot = m.screenshot()
             self.screen, self._last_shot = shot, time.time()
             got = vmlib.new_labels(base, shot, box)
+            if got and (not slow or got == prev):
+                break
+            if got and prev is None:
+                end = max(end, time.time() + 1.6)
+            prev = got or prev
+        got = got or prev or []
         m.move(*park)
         self.sleep(0.25)
         return " ".join(got)
@@ -628,12 +643,17 @@ class Run:
                 return point
         if not boxes:
             return None
+        thumb = vmlib.thumb(png)
+        miss = getattr(self, "_icon_miss", None)
+        if self.onfail != "ask" and miss and miss[0] == (desc, zone) and vmlib.same_thumb(miss[1], thumb):
+            self.icon_seen = miss[2]        # ya se buscó en esta misma pantalla: repetirlo no cambia nada
+            return None
 
         # 2) el sistema dice cómo se llama: se pasa el ratón por encima de cada candidato
         near = (rec["x"] * size[0], rec["y"] * size[1]) if "x" in rec else None
         cands = icons.order(boxes, size, zones, near)[:45]
         self.say(f"Busco el icono «{desc}» leyendo los rótulos de {len(cands)} iconos…")
-        best, labels, base, base_at, deadline = (0.0, None, ""), {}, png, time.time(), time.time() + 80
+        best, labels, base, base_at, deadline = (0.0, None, ""), {}, png, time.time(), time.time() + 150
         for b in cands:
             if time.time() > deadline or self._stop:
                 break
@@ -664,6 +684,9 @@ class Run:
             self.icon_remember(f, png, b, label, "ia", size)
             return b["x"] + b["w"] / 2, b["y"] + b["h"] / 2
         self.say(f"No lo encuentro por el rótulo y la IA tampoco: {who}.", "warn")
+        m.move(*park)
+        self.sleep(0.5)
+        self._icon_miss = ((desc, zone), vmlib.thumb(m.screenshot()), self.icon_seen)
 
         # 4) que lo señale el alumno una vez; a partir de ahí se recuerda
         if self.onfail == "ask":

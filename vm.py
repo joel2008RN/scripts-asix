@@ -482,24 +482,63 @@ def icon_boxes(png, items, limit=70):
     import cv2
     import numpy as np
     img = cv2.imdecode(np.frombuffer(png, np.uint8), cv2.IMREAD_GRAYSCALE)
-    edges = cv2.Canny(img, 18, 60)
-    edges = cv2.dilate(edges, np.ones((5, 5), np.uint8))
-    contours, _ = cv2.findContours(edges, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    raw = cv2.Canny(img, 18, 60)
+    edges = cv2.dilate(raw, np.ones((5, 5), np.uint8))
+    # todos los contornos, no solo los de fuera: el marco de una ventana encierra todo lo que tiene dentro
+    contours, _ = cv2.findContours(edges, cv2.RETR_LIST, cv2.CHAIN_APPROX_SIMPLE)
     texts = [(it["x"], it["y"], it["x"] + it["w"], it["y"] + it["h"]) for it in items if len(it["text"].strip()) >= 3]
-    out = []
-    for c in contours:
+    rects = [cv2.boundingRect(c) for c in contours]
+    # segunda pasada para barras de herramientas: allí los iconos son pequeños y los bordes de la barra los unen,
+    # así que se buscan por lo que destaca del fondo (color o contraste) y se quitan las líneas rectas
+    bgr = cv2.imdecode(np.frombuffer(png, np.uint8), cv2.IMREAD_COLOR)
+    sat = bgr.max(axis=2).astype(int) - bgr.min(axis=2).astype(int)
+    dev = np.abs(img.astype(int) - cv2.medianBlur(img, 31).astype(int))
+    mask = ((dev > 45) | ((sat > 70) & (dev > 12))).astype(np.uint8) * 255
+    lines = (cv2.morphologyEx(mask, cv2.MORPH_OPEN, np.ones((1, 26), np.uint8))
+             | cv2.morphologyEx(mask, cv2.MORPH_OPEN, np.ones((26, 1), np.uint8)))
+    loose = cv2.dilate(mask & ~lines, np.ones((3, 3), np.uint8))
+    for c in cv2.findContours(loose, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)[0]:
         x, y, w, h = cv2.boundingRect(c)
+        if 13 <= w <= 34 and 13 <= h <= 34 and 0.7 <= w / h <= 1.45:      # más o menos cuadrado: una palabra no lo es
+            rects.append((x, y, w, h))
+    out = []
+    for x, y, w, h in rects:
         if not (10 <= w <= 72 and 10 <= h <= 72 and 0.4 <= w / h <= 2.5):
             continue
         cx, cy = x + w / 2, y + h / 2
         if any(a - 3 <= cx <= c2 + 3 and b - 3 <= cy <= d + 3 for a, b, c2, d in texts):
             continue      # es parte de un texto, no un icono
+        if w <= 34 and h <= 34 and any(
+                max(0, min(x + w, c2) - max(x, a)) * max(0, min(y + h, d) - max(y, b)) >= 0.35 * w * h
+                for a, b, c2, d in texts):
+            continue      # un trozo de una línea de texto (una palabra de color, el cursor)
         out.append({"x": x, "y": y, "w": w, "h": h})
+    kept = []          # un botón y el dibujo de dentro son el mismo icono: se queda el de fuera
+    for b in sorted(out, key=lambda b: -b["w"] * b["h"]):
+        def inside(k):
+            ix = max(0, min(b["x"] + b["w"], k["x"] + k["w"]) - max(b["x"], k["x"]))
+            iy = max(0, min(b["y"] + b["h"], k["y"] + k["h"]) - max(b["y"], k["y"]))
+            return ix * iy >= 0.6 * b["w"] * b["h"]
+        if not any(inside(k) for k in kept):
+            kept.append(b)
+    out = kept
     out.sort(key=lambda b: (round(b["y"] / 24), b["x"]))
     out = out[:limit]
     for n, b in enumerate(out, 1):
         b["n"] = n
     return out
+
+
+def thumb(png):
+    """Miniatura en gris de una captura, para saber si la pantalla sigue igual."""
+    import cv2
+    import numpy as np
+    return cv2.resize(cv2.imdecode(np.frombuffer(png, np.uint8), cv2.IMREAD_GRAYSCALE), (96, 60), interpolation=cv2.INTER_AREA)
+
+
+def same_thumb(a, b):
+    import numpy as np
+    return a.shape == b.shape and float(np.abs(a.astype(int) - b.astype(int)).mean()) < 2.5
 
 
 def draw_marks(png, boxes):
@@ -670,10 +709,13 @@ def new_labels(before_png, after_png, box, reach=(460, 230)):
             continue
         x, w, y, h = x + int(xs.min()), int(xs.max() - xs.min()) + 1, y + int(ys.min()), int(ys.max() - ys.min()) + 1
         piece = b[max(0, y0 + y - 2):y0 + y + h + 2, max(0, x0 + x - 2):x0 + x + w + 2]
+        if piece.shape[0] < 60:      # un rótulo de una línea: sin algo de aire alrededor el lector no ve las letras
+            piece = cv2.copyMakeBorder(piece, 14, 14, 14, 14, cv2.BORDER_REPLICATE)
         buf = io.BytesIO()
         Image.fromarray(piece[:, :, ::-1]).save(buf, "PNG")
         for it in read_screen(buf.getvalue(), scale=3 if h < 40 else 2):
             t = it["text"].strip()
-            if len(t) >= 2 and t not in out and not re.fullmatch(r"\d{1,2}[:.]\d{2}", t):
+            if (len(t) >= 2 and t not in out and not re.fullmatch(r"\d{1,2}[:.]\d{2}", t)
+                    and re.search(r"[A-Za-zÀ-ÿ]{2}", t)):       # un nombre tiene letras; lo demás son dibujos mal leídos
                 out.append(t)
     return out

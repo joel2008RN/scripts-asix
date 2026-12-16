@@ -96,7 +96,7 @@ def _close(a, b):
 
 def score(desc, label):
     """De 0 a 1: cuánto se parece un rótulo leído en pantalla a lo que se busca."""
-    lab = words(label)
+    lab = words(re.sub(r"\([^)]*\)?", " ", str(label)))      # sin el atajo entre paréntesis: «Actualizar (Ctrl+R)»
     if not lab:
         return 0.0
     best = 0.0
