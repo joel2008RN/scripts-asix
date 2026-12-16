@@ -13,6 +13,7 @@ import time
 from pathlib import Path
 
 import ai
+import eyes
 import icons
 import vm as vmlib
 
@@ -620,8 +621,10 @@ class Run:
 
     def find_icon(self, desc, zone=""):
         """Dónde está un icono sin texto. Por capas, de la más barata a la más cara:
-        1) de memoria (recorte guardado), 2) leyendo el rótulo que saca el sistema al pasar el ratón,
-        3) una IA, 4) que el alumno lo señale una vez. Lo que se aprende se guarda para la próxima."""
+        1) de memoria (recorte guardado), 2) el modelo local señala y el rótulo del sistema lo confirma,
+        3) leyendo los rótulos de todos los candidatos al pasar el ratón, 4) una IA configurada,
+        5) lo que señala el modelo local donde no hay rótulo, 6) que el alumno lo señale una vez.
+        Lo que se aprende se guarda para la próxima."""
         m = self.machine()
         self.unlocked()
         size = m.size()
@@ -649,11 +652,43 @@ class Run:
             self.icon_seen = miss[2]        # ya se buscó en esta misma pantalla: repetirlo no cambia nada
             return None
 
-        # 2) el sistema dice cómo se llama: se pasa el ratón por encima de cada candidato
+        # 2) el ojo local (un modelo que mira la captura) propone sitios y el rótulo del sistema los confirma.
+        #    Se le pregunta de tres maneras y mira dos veces cada una: medido con 114 iconos, el bueno sale en el 79 %.
+        labels, spots, looks, hovered = {}, [], 0, set()
+        for nq, q in enumerate(self.eye_queries(desc, zones)):
+            if self._stop:
+                break
+            g = eyes.locate(png, q)
+            if not g:
+                break
+            for px, py in (g["first"], (g["x"], g["y"])):
+                looks += 1
+                spot = icons.spot_at(spots, px, py)
+                if spot:
+                    spot["votes"] += 1
+                    spot["main"] += nq == 0
+                    continue
+                b = icons.box_at(boxes, px, py)
+                if len(spots) >= 4 or not icons.in_zone(b, zones, size) or (px < 8 and py < 8):
+                    continue
+                label = self.hover_label(b, png, park)
+                spots.append({"box": b, "label": label, "votes": 1, "main": int(nq == 0)})
+                hovered.add((b["x"], b["y"]))
+                if label and b.get("n"):
+                    labels[b["n"]] = label
+                if label and icons.score(desc, label) >= 0.62:
+                    self.say(f"Icono «{desc}» encontrado: lo ha señalado el modelo local y el rótulo lo confirma («{label[:40]}»).", "ok")
+                    self.icon_remember(f, png, b, label, "ojo+rotulo", size)
+                    return b["x"] + b["w"] / 2, b["y"] + b["h"] / 2
+        spots.sort(key=lambda s: (-s["main"], -s["votes"]))
+
+        # 3) el sistema dice cómo se llama: se pasa el ratón por encima de cada candidato
         near = (rec["x"] * size[0], rec["y"] * size[1]) if "x" in rec else None
-        cands = icons.order(boxes, size, zones, near)[:45]
+        if not near and spots:      # si el modelo se ha quedado cerca, el bueno suele ser un vecino
+            near = (spots[0]["box"]["x"] + spots[0]["box"]["w"] / 2, spots[0]["box"]["y"] + spots[0]["box"]["h"] / 2)
+        cands = [b for b in icons.order(boxes, size, zones, near) if (b["x"], b["y"]) not in hovered][:45]
         self.say(f"Busco el icono «{desc}» leyendo los rótulos de {len(cands)} iconos…")
-        best, labels, base, base_at, deadline = (0.0, None, ""), {}, png, time.time(), time.time() + 150
+        best, base, base_at, deadline = (0.0, None, ""), png, time.time(), time.time() + 150
         for b in cands:
             if time.time() > deadline or self._stop:
                 break
@@ -668,14 +703,14 @@ class Run:
                 best = (sc, b, label)
             if sc >= 0.93:
                 break
-        self.icon_seen = sorted({v for v in labels.values() if len(v) < 40})
+        self.icon_seen = sorted({v for v in list(labels.values()) + [g["label"] for g in spots] if v and len(v) < 40})
         if best[0] >= 0.62:
             sc, b, label = best
             self.say(f"Icono «{desc}» encontrado por su rótulo: «{label[:40]}».", "ok")
             self.icon_remember(f, png, b, label, "rotulo", size)
             return b["x"] + b["w"] / 2, b["y"] + b["h"] / 2
 
-        # 3) una IA: con vista mira la captura numerada; sin vista elige entre los rótulos leídos
+        # 4) una IA: con vista mira la captura numerada; sin vista elige entre los rótulos leídos
         n, who = ai.find_icon(desc, vmlib.draw_marks(png, boxes), len(boxes), labels)
         if n:
             b = next(x for x in boxes if x["n"] == n)
@@ -688,16 +723,48 @@ class Run:
         self.sleep(0.5)
         self._icon_miss = ((desc, zone), vmlib.thumb(m.screenshot()), self.icon_seen)
 
-        # 4) que lo señale el alumno una vez; a partir de ahí se recuerda
+        # 5) lo que ha señalado el ojo sin rótulo que lo confirme: solo si está bastante seguro (icons.blind_pick).
+        #    Acierta 8 de cada 10, por eso se avisa en el informe y no se guarda en la memoria.
+        blind, maybe = icons.blind_pick(spots, looks)
+        if blind and self.onfail != "ask":
+            self.note(f"El icono «{desc}» lo ha señalado el modelo local, sin rótulo del sistema que lo confirme: repásalo.")
+            self.say(f"Icono «{desc}»: voy donde señala el modelo local (ahí el sistema no da nombre). Repásalo.", "warn")
+            return blind["x"] + blind["w"] / 2, blind["y"] + blind["h"] / 2
+
+        # 6) que lo señale el alumno una vez (o diga si el modelo ha acertado); a partir de ahí se recuerda
         if self.onfail == "ask":
-            ans = self.ask("icona", f"No encuentro solo el icono «{desc}». Haz clic encima de él en la imagen de la VM de aquí abajo; "
-                                    "me lo apunto para la próxima vez.", labels=self.icon_seen[:24])
+            if maybe:
+                gx, gy = maybe["x"] + maybe["w"] / 2, maybe["y"] + maybe["h"] / 2
+                ans = self.ask("icona", f"Creo que el icono «{desc}» es el que he marcado en la imagen de la VM, pero el sistema no me "
+                                        "dice su nombre. Si es ese, pulsa «Sí, es ese»; si no, haz clic encima del bueno.",
+                               labels=self.icon_seen[:24], guess={"x": gx / size[0], "y": gy / size[1]})
+            else:
+                ans = self.ask("icona", f"No encuentro solo el icono «{desc}». Haz clic encima de él en la imagen de la VM de aquí "
+                                        "abajo; me lo apunto para la próxima vez.", labels=self.icon_seen[:24])
             if isinstance(ans, dict) and "x" in ans:
                 x, y = float(ans["x"]) * size[0], float(ans["y"]) * size[1]
                 self.icon_remember(f, png, icons.box_at(boxes, x, y), "", "alumno", size)
                 self.say(f"Apuntado dónde está el icono «{desc}».", "ok")
                 return x, y
         return None
+
+    def eye_queries(self, desc, zones):
+        """Cómo preguntarle al ojo local por un icono: en inglés (es como mejor entiende), tal cual, y las dos cosas juntas."""
+        if not eyes.installed():
+            return []
+        if not eyes.up():
+            self.say("Pongo en marcha el modelo local que mira la pantalla (unos 20 segundos la primera vez)…")
+        if not eyes.start():
+            self.say("El modelo local no ha arrancado (¿falta memoria en la tarjeta gráfica?). Sigo sin él.", "warn")
+            return []
+        first = str(desc).split("|")[0].strip()
+        en, quality = icons.english(desc)
+        if quality < 2:      # la tabla no tiene el nombre entero: que lo traduzca el propio modelo
+            en = eyes.english(first) or (en if quality == 1 else "")
+        where = icons.zone_english(zones)
+        if en and vmlib.norm(en) != vmlib.norm(first):
+            return [f"{en}{where}", f"{first}{where}", f"{first} ({en}){where}"]
+        return [f"{first}{where}"]
 
     def ai_help(self, i, error, tried):
         """Pide a la IA una acción para desatascar el paso. True si ha hecho algo y hay que reintentar."""

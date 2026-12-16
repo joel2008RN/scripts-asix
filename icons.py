@@ -59,29 +59,48 @@ def words(s):
     return [w for w in re.findall(r"[a-z0-9]+", vmlib.norm(s)) if w not in STOP and (len(w) > 1 or w.isdigit())]
 
 
+def _groups():
+    """Cada nombre conocido (ya sin artículos ni acentos) → todos los de su grupo, él primero."""
+    table = {}
+    for group in CONCEPTS:
+        terms = list(dict.fromkeys(" ".join(words(t)) for t in group if words(t)))
+        for t in terms:
+            table.setdefault(t, tuple([t] + [o for o in terms if o != t]))
+    return table
+
+
+_GROUP = _groups()
+
+
+def pieces(text):
+    """Trocea un nombre en conceptos conocidos (el más largo primero: «centro de aplicaciones» antes que
+    «aplicaciones») y palabras sueltas. Devuelve [(trozo, conocido)]."""
+    toks, out, i = words(text), [], 0
+    while i < len(toks):
+        for n in (4, 3, 2, 1):
+            term = " ".join(toks[i:i + n])
+            if i + n <= len(toks) and term in _GROUP:
+                out.append((term, True))
+                i += n
+                break
+        else:
+            out.append((toks[i], False))
+            i += 1
+    return out
+
+
 def expand(desc):
     """Todas las maneras de decir lo que se busca: las alternativas con «|» y las mismas con cada sinónimo conocido.
 
-    El sinónimo sustituye a la palabra dentro de la frase («usuari nou» → «usuario nuevo»), nunca la frase entera:
+    El sinónimo sustituye a su trozo dentro de la frase («usuari nou» → «usuario nuevo»), nunca la frase entera:
     así «usuario nuevo» no se confunde con «nueva terminal»."""
     out = []
     for alt in str(desc).split("|"):
-        alt = " ".join(words(alt))
-        if not alt:
-            continue
-        variants = [alt]
-        for group in CONCEPTS:
-            for term in sorted(group, key=len, reverse=True):
-                grown = []
-                for v in variants:
-                    if f" {term} " in f" {v} ":
-                        grown += [(f" {v} ".replace(f" {term} ", f" {t} ", 1)).strip() for t in group if t != term]
-                if grown:
-                    variants += [g for g in grown if g not in variants]
-                    break
-            if len(variants) > 400:
-                break
-        out += [v for v in variants if v not in out]
+        variants = [""]
+        for term, known in pieces(alt):
+            options = _GROUP[term] if known else (term,)
+            variants = [(v + " " + o).strip() for v in variants for o in options][:400]
+        out += [v for v in variants if v and v not in out]
     return out
 
 
@@ -196,6 +215,82 @@ def box_at(boxes, x, y, side=36):
     if inside:
         return min(inside, key=lambda b: b["w"] * b["h"])
     return {"x": int(x - side / 2), "y": int(y - side / 2), "w": side, "h": side, "n": 0}
+
+
+# ---------------------------------------------------------------- en inglés, para el ojo local
+
+# El modelo que mira la pantalla entiende mucho mejor los nombres en inglés (medido: del 63 % al 90 % de aciertos).
+# Por cada grupo de CONCEPTS (su primer término) el nombre inglés habitual, y algunos términos con nombre propio.
+ENGLISH = {
+    "paperera": "Trash", "papelera de reciclaje": "Recycle Bin", "recycle bin": "Recycle Bin", "configuracio": "Settings",
+    "fitxers": "Files", "explorador de archivos": "File Explorer", "explorador de fitxers": "File Explorer",
+    "file explorer": "File Explorer", "terminal": "Terminal", "simbolo del sistema": "Command Prompt",
+    "command prompt": "Command Prompt", "tancar": "Close", "minimitzar": "Minimize", "maximitzar": "Maximize",
+    "restaurar": "Restore", "restaura": "Restore", "restore": "Restore", "cerca": "Search", "inici": "Start",
+    "aplicacions": "Show Applications", "xarxa": "Network", "so": "Volume", "ajuda": "Help", "actualitzar": "Refresh",
+    "enrere": "Back", "endavant": "Forward", "desar": "Save", "eliminar": "Delete", "propietats": "Properties",
+    "nou": "New", "afegir": "Add", "afegeix": "Add", "anadir": "Add", "agregar": "Add", "add": "Add",
+    "imprimir": "Print", "copiar": "Copy", "enganxar": "Paste", "retallar": "Cut", "desfer": "Undo", "menu": "Menu",
+    "pestanya": "Tab", "navegador": "Web browser", "firefox": "Firefox", "microsoft edge": "Microsoft Edge",
+    "edge": "Microsoft Edge", "chrome": "Chrome", "botiga": "App Center", "microsoft store": "Microsoft Store",
+    "notificacions": "Notifications", "vista de tasques": "Task View", "exportar": "Export",
+    "exportar lista": "Export List", "apagar": "Power", "usuari": "User", "amunt": "Up",
+    "subir un nivel": "Up One Level", "puja un nivell": "Up One Level",
+}
+_EN = {}
+for _group in CONCEPTS:
+    for _term in _group:
+        _EN[" ".join(words(_term))] = ENGLISH.get(_term) or ENGLISH[_group[0]]
+
+
+def english(desc):
+    """El nombre en inglés de lo que se busca, con la tabla. Devuelve (texto, calidad): 2 si la tabla tiene el nombre
+    entero, 1 si lo ha traducido trozo a trozo (el orden puede quedar raro: mejor que lo traduzca el modelo) y
+    0 si algún trozo no se ha sabido traducir."""
+    best = ("", 0)
+    for alt in str(desc).split("|"):
+        parts = pieces(alt)
+        if not parts:
+            continue
+        text = " ".join(_EN[t] if known else t for t, known in parts)
+        quality = 0 if not all(known for _, known in parts) else 2 if len(parts) == 1 else 1
+        if quality > best[1] or not best[0]:
+            best = (text, quality)
+        if quality == 2:
+            break
+    return best
+
+
+def zone_english(zone):
+    """«dalt dreta» → « at the top right of the screen», para decírselo al modelo."""
+    v = "top" if "top" in zone else "bottom" if "bottom" in zone else ""
+    h = "left" if "left" in zone else "right" if "right" in zone else ""
+    where = " ".join(x for x in (v, h) if x) or ("center" if "centre" in zone else "")
+    return f" at the {where} of the screen" if where else ""
+
+
+def spot_at(spots, x, y):
+    """El sitio ya propuesto por el ojo que contiene este punto (cada mirada que cae en él es un voto), o None."""
+    for s in spots:
+        b = s["box"]
+        if b["x"] - 6 <= x <= b["x"] + b["w"] + 6 and b["y"] - 6 <= y <= b["y"] + b["h"] + 6:
+            return s
+    return None
+
+
+def blind_pick(spots, looks):
+    """Qué hacer con lo que señala el ojo cuando ningún rótulo lo confirma. Devuelve (seguro, quizá):
+
+    «seguro» es la caja a la que se puede ir sin preguntar: ahí el sistema no da nombre (si diera otro, es otra cosa),
+    han caído las dos miradas de la pregunta principal y alguna más. Medido con 114 iconos: acierta 8 de cada 10.
+    «quizá» es la que vale la pena enseñarle al alumno para que diga si es esa."""
+    if not spots:
+        return None, None
+    top = max(spots, key=lambda s: (s["main"], s["votes"]))
+    if top["label"]:
+        return None, None
+    sure = top["main"] >= 2 and top["votes"] >= min(3, looks)
+    return (top["box"] if sure else None), (top["box"] if top["votes"] >= 2 else None)
 
 
 # ---------------------------------------------------------------- botones de ventana

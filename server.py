@@ -8,6 +8,7 @@ import os
 import re
 import secrets
 import shutil
+import signal
 import subprocess
 import sys
 import threading
@@ -19,6 +20,7 @@ from urllib.parse import parse_qs, urlparse
 
 import ai
 import engine
+import eyes
 import vm as vmlib
 
 APP = Path(__file__).resolve().parent
@@ -446,7 +448,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send(200, {"docs": list_docs(), "vms": vmlib.running_vms(), "out": str(OUT),
                                        "student": engine.load_student(), "layout": load_settings().get("layout", "es"),
                                        "onfail": load_settings().get("onfail", "ask"),
-                                       "ia": ai.status() if load_settings().get("onfail") == "ia" else None})
+                                       "ia": ai.status() if load_settings().get("onfail") == "ia" else None,
+                                       "eye": eyes.installed()})
             if u.path == "/api/run":
                 LAST_PING = time.time()
                 return self.send(200, RUN.state() if RUN else {"status": "idle"})
@@ -537,7 +540,11 @@ def main():
         sys.exit(0)  # ya hay una copia abierta
     if "--stay" not in sys.argv:
         threading.Thread(target=watchdog, args=(server,), daemon=True).start()
-    server.serve_forever()
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))      # al cerrar, que se apague también el modelo local
+    try:
+        server.serve_forever()
+    finally:
+        eyes.stop()
 
 
 if __name__ == "__main__":

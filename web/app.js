@@ -99,6 +99,7 @@ async function refreshList(fillSettings) {
   box.replaceChildren();
   box.append(el("div", s.vms.length ? "note good" : "note",
     s.vms.length ? "VM encendida: " + s.vms.join(", ") : "No hay ninguna máquina virtual encendida en VirtualBox."));
+  if (s.eye) box.append(el("div", "note good", "Modelo local para encontrar iconos: instalado (se enciende solo cuando hace falta)."));
 }
 
 $("s_save").onclick = async () => {
@@ -315,6 +316,9 @@ function renderPrompt() {
   if (key === promptKey) return;
   promptKey = key;
   $("screen").classList.toggle("pick", !!p && p.kind === "icona");
+  const mark = $("guess");          // dónde cree el modelo local que está el icono
+  mark.hidden = !(p && p.kind === "icona" && p.guess);
+  if (!mark.hidden) { mark.style.left = p.guess.x * 100 + "%"; mark.style.top = p.guess.y * 100 + "%"; }
   const box = $("prompt");
   box.replaceChildren();
   box.className = "";
@@ -360,6 +364,7 @@ function renderPrompt() {
   } else if (p.kind === "icona") {
     box.append(el("div", "q", "🎯 " + p.text));
     if ((p.labels || []).length) box.append(el("div", "sub", "Nombres que sí he podido leer: " + p.labels.join(" · ")));
+    if (p.guess) btn("Sí, es ese", { x: p.guess.x, y: p.guess.y }, "primary");
     btn("No está en la pantalla", "no");
     setTimeout(() => box.scrollIntoView({ block: "start", behavior: "smooth" }), 50);   // que se vean la pregunta y la VM
   } else if (p.kind === "error") {
