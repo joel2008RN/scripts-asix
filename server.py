@@ -30,6 +30,7 @@ TOKEN = secrets.token_urlsafe(24)
 
 FUNCS = ("titol", "text", "pregunta", "manual", "vm", "executa", "escriu", "tecleja", "tecla", "clic", "doble_clic",
          "clic_dret", "mou", "espera", "clic_text", "doble_clic_text", "clic_dret_text", "espera_text", "clic_icona",
+         "doble_clic_icona", "clic_dret_icona",
          "obre", "omple", "marca", "desmarca", "roda",
          "captura_vm", "captura", "final")
 STUDENT_VARS = {"ALUMNE", "COGNOM", "INICIALS", "USUARI"}
@@ -165,10 +166,11 @@ def scan_line(line):
 
 ARITY = {"titol": 2, "text": 1, "pregunta": 2, "manual": 1, "vm": 2, "executa": 2, "escriu": 1,
          "tecla": 1, "captura_vm": 2, "captura": 2, "tecleja": 1, "clic": 3, "doble_clic": 3, "clic_dret": 3,
-         "mou": 2, "espera": 1, "clic_text": 2, "doble_clic_text": 2, "clic_dret_text": 2, "espera_text": 2, "clic_icona": 1,
+         "mou": 2, "espera": 1, "clic_text": 2, "doble_clic_text": 2, "clic_dret_text": 2, "espera_text": 2, "clic_icona": 2, "doble_clic_icona": 2, "clic_dret_icona": 2,
          "obre": 1, "omple": 2, "marca": 1, "desmarca": 1, "roda": 2}
 OPTIONAL = {("vm", 1), ("executa", 1), ("clic", 2), ("doble_clic", 2), ("clic_dret", 2), ("clic_text", 1),
-            ("doble_clic_text", 1), ("clic_dret_text", 1), ("espera_text", 1), ("roda", 1)}
+            ("doble_clic_text", 1), ("clic_dret_text", 1), ("espera_text", 1), ("roda", 1),
+            ("clic_icona", 1), ("doble_clic_icona", 1), ("clic_dret_icona", 1)}
 NAMES = {"titol": ("el número", "el título"), "text": ("el texto",), "pregunta": ("la variable", "qué se pregunta"),
          "manual": ("la acción",), "vm": ("el id", "el nombre"), "executa": ("la comanda", "los segundos"),
          "escriu": ("el texto",), "tecla": ("la tecla",), "captura_vm": ("qué se ve", "el texto explicativo"),
@@ -177,7 +179,8 @@ NAMES = {"titol": ("el número", "el título"), "text": ("el texto",), "pregunta
          "clic_dret": ("la X", "la Y", "los segundos"), "mou": ("la X", "la Y"), "espera": ("los segundos",),
          "clic_text": ("el texto que hay que buscar", "cuál"), "doble_clic_text": ("el texto que hay que buscar", "cuál"),
          "clic_dret_text": ("el texto que hay que buscar", "cuál"), "espera_text": ("el texto que hay que esperar", "los segundos"),
-         "clic_icona": ("la descripción del icono",), "obre": ("el programa",),
+         "clic_icona": ("el nombre del icono", "la zona"), "doble_clic_icona": ("el nombre del icono", "la zona"),
+         "clic_dret_icona": ("el nombre del icono", "la zona"), "obre": ("el programa",),
          "omple": ("la etiqueta del campo", "el texto"), "marca": ("la etiqueta de la casilla",), "desmarca": ("la etiqueta de la casilla",), "roda": ("la dirección", "cuántos pasos")}
 
 

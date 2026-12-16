@@ -633,3 +633,47 @@ def asks_admin(items):
     text = norm(" ".join(it["text"] for it in items))
     return len(items) <= 14 and ("control de cuentas de usuario" in text or "user account control" in text
                                  or "control de comptes d'usuari" in text)
+
+
+def new_labels(before_png, after_png, box, reach=(460, 230)):
+    """Textos que han aparecido cerca de un icono entre dos fotos (el rótulo que saca el sistema al pasar el ratón).
+
+    Solo se lee la zona que ha cambiado, sin contar el propio icono: así no se confunde con lo que ya había."""
+    import cv2
+    import numpy as np
+    from PIL import Image
+    a = cv2.imdecode(np.frombuffer(before_png, np.uint8), cv2.IMREAD_COLOR)
+    b = cv2.imdecode(np.frombuffer(after_png, np.uint8), cv2.IMREAD_COLOR)
+    if a is None or b is None or a.shape != b.shape:
+        return []
+    H, W = a.shape[:2]
+    cx, cy = box["x"] + box["w"] / 2, box["y"] + box["h"] / 2
+    x0, y0 = int(max(0, cx - reach[0])), int(max(0, cy - reach[1]))
+    x1, y1 = int(min(W, cx + reach[0])), int(min(H, cy + reach[1]))
+    diff = (np.abs(a[y0:y1, x0:x1].astype(int) - b[y0:y1, x0:x1].astype(int)).max(axis=2) > 26).astype(np.uint8)
+    pad = 5      # el icono suele iluminarse al pasar por encima: eso no es un rótulo
+    diff[max(0, int(box["y"]) - pad - y0):int(box["y"] + box["h"]) + pad - y0,
+         max(0, int(box["x"]) - pad - x0):int(box["x"] + box["w"]) + pad - x0] = 0
+    blobs, _ = cv2.findContours(cv2.dilate(diff, np.ones((9, 27), np.uint8)), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    def gap(r):       # distancia del recuadro que ha cambiado al icono
+        x, y, w, h = r
+        dx = max(box["x"] - (x0 + x + w), (x0 + x) - (box["x"] + box["w"]), 0)
+        dy = max(box["y"] - (y0 + y + h), (y0 + y) - (box["y"] + box["h"]), 0)
+        return (dx * dx + dy * dy) ** 0.5
+    rects = sorted((r for r in map(cv2.boundingRect, blobs) if r[2] >= 26 and 12 <= r[3] <= 300), key=gap)
+    out = []
+    for x, y, w, h in rects[:2]:
+        if out and gap((x, y, w, h)) > 90:
+            break         # ya hay rótulo y esto queda lejos: es otra cosa (el cursor de una terminal, el reloj)
+        ys, xs = np.where(diff[y:y + h, x:x + w])       # el recuadro justo de lo que ha cambiado, sin el margen añadido
+        if len(xs) == 0:
+            continue
+        x, w, y, h = x + int(xs.min()), int(xs.max() - xs.min()) + 1, y + int(ys.min()), int(ys.max() - ys.min()) + 1
+        piece = b[max(0, y0 + y - 2):y0 + y + h + 2, max(0, x0 + x - 2):x0 + x + w + 2]
+        buf = io.BytesIO()
+        Image.fromarray(piece[:, :, ::-1]).save(buf, "PNG")
+        for it in read_screen(buf.getvalue(), scale=3 if h < 40 else 2):
+            t = it["text"].strip()
+            if len(t) >= 2 and t not in out and not re.fullmatch(r"\d{1,2}[:.]\d{2}", t):
+                out.append(t)
+    return out

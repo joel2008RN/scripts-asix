@@ -13,6 +13,7 @@ import time
 from pathlib import Path
 
 import ai
+import icons
 import vm as vmlib
 
 STUDENT_VARS = ("ALUMNE", "COGNOM", "INICIALS", "USUARI")
@@ -505,11 +506,19 @@ class Run:
             self.sleep(0.8)
             if vmlib.same_screen(before, m.screenshot()):
                 self.note("He movido la rueda pero la pantalla no ha cambiado: puede que la lista ya estuviera al final o que el ratón no estuviera encima.")
-        elif fn == "clic_icona":
-            point = self.find_icon(a[0])
+        elif fn == "clic_icona" and not a[1] and icons.window_key(a[0], self.machine().os_kind()):
+            key = icons.window_key(a[0], self.machine().os_kind())
+            self.unlocked()
+            self.say(f"«{a[0]}» es un botón de ventana: uso el teclado ({key}), que actúa sobre la ventana de delante.")
+            self.machine().key(key)
+            self.sleep(1)
+        elif fn in ("clic_icona", "doble_clic_icona", "clic_dret_icona"):
+            point = self.find_icon(a[0], a[1])
             if not point:
-                raise vmlib.VMError(f"No encuentro el icono «{a[0]}». Hace falta una IA que vea imágenes, o un plan B.")
-            self.click(point[0], point[1])
+                seen = getattr(self, "icon_seen", [])
+                raise vmlib.VMError(f"No encuentro el icono «{a[0]}»." + (" Rótulos que sí he leído: " + ", ".join(seen[:15]) + "." if seen else
+                                                                         " No he podido leer ningún rótulo en esta pantalla."))
+            self.click(point[0], point[1], 2 if fn == "clic_dret_icona" else 1, fn == "doble_clic_icona")
             self.sleep(0.7)
         elif fn == "espera_text":
             prev = self.steps[self.i - 1] if 0 < self.i < len(self.steps) else {}
@@ -559,32 +568,113 @@ class Run:
         self.sleep(1)
         return True
 
-    def find_icon(self, desc):
-        """Dónde está un icono sin texto: primero de memoria (recorte guardado) y, si no, con una IA con vista."""
-        png = self.awake()
-        self.screen = png
-        f = icon_file(desc)
-        if f.exists():
-            point = vmlib.find_image(png, f.read_bytes())
-            if point:
-                self.say(f"Icono «{desc}» encontrado de memoria.")
-                return point
-        boxes = vmlib.icon_boxes(png, vmlib.read_screen(png))
-        if not boxes:
-            return None
-        self.say(f"Pregunto a la IA dónde está el icono «{desc}»…")
-        n, who = ai.find_icon(desc, vmlib.draw_marks(png, boxes), len(boxes))
-        if not n:
-            self.say(f"La IA no ha encontrado el icono: {who}.", "warn")
-            return None
-        b = boxes[n - 1]
-        self.note(f"IA ({who}): el icono «{desc}» es la marca {n}.")
+    def hover_label(self, box, base, park):
+        """Deja el ratón sobre un candidato y lee el rótulo que saca el sistema («Papelera», «Cerrar»…)."""
+        m = self.machine()
+        x, y = box["x"] + box["w"] / 2, box["y"] + box["h"] / 2
+        m.move(x - 3, y - 2)
+        time.sleep(0.15)
+        m.move(x, y)
+        end, got = time.time() + 1.3, []
+        while time.time() < end and not got:
+            self.sleep(0.4)
+            shot = m.screenshot()
+            self.screen, self._last_shot = shot, time.time()
+            got = vmlib.new_labels(base, shot, box)
+        m.move(*park)
+        self.sleep(0.25)
+        return " ".join(got)
+
+    def icon_memory(self, desc, zone):
+        f = icon_file(desc + (" " + zone if zone else ""))
+        try:
+            rec = json.loads(f.with_suffix(".json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            rec = {}
+        return f, rec
+
+    def icon_remember(self, f, png, box, label, how, size):
         try:
             f.parent.mkdir(parents=True, exist_ok=True)
-            f.write_bytes(vmlib.crop(png, b))
+            f.write_bytes(vmlib.crop(png, {k: int(box[k]) for k in ("x", "y", "w", "h")}))
+            f.with_suffix(".json").write_text(json.dumps({
+                "label": label, "how": how, "x": (box["x"] + box["w"] / 2) / size[0], "y": (box["y"] + box["h"] / 2) / size[1]},
+                ensure_ascii=False), encoding="utf-8")
         except OSError:
             pass
-        return b["x"] + b["w"] / 2, b["y"] + b["h"] / 2
+
+    def find_icon(self, desc, zone=""):
+        """Dónde está un icono sin texto. Por capas, de la más barata a la más cara:
+        1) de memoria (recorte guardado), 2) leyendo el rótulo que saca el sistema al pasar el ratón,
+        3) una IA, 4) que el alumno lo señale una vez. Lo que se aprende se guarda para la próxima."""
+        m = self.machine()
+        self.unlocked()
+        size = m.size()
+        park = (size[0] * 0.5, size[1] * 0.62)
+        m.move(*park)
+        self.sleep(0.6)
+        png = self.awake()
+        self.screen = png
+        boxes = icons.complete(vmlib.icon_boxes(png, vmlib.read_screen(png), limit=90))
+        zones = icons.parse_zone(zone)
+        f, rec = self.icon_memory(desc, zone)
+        self.icon_seen = []
+
+        # 1) de memoria
+        if f.exists():
+            point = vmlib.find_image(png, f.read_bytes(), 0.93)
+            if point:
+                self.say(f"Icono «{desc}» encontrado de memoria" + (f" («{rec['label']}»)." if rec.get("label") else "."))
+                return point
+        if not boxes:
+            return None
+
+        # 2) el sistema dice cómo se llama: se pasa el ratón por encima de cada candidato
+        near = (rec["x"] * size[0], rec["y"] * size[1]) if "x" in rec else None
+        cands = icons.order(boxes, size, zones, near)[:45]
+        self.say(f"Busco el icono «{desc}» leyendo los rótulos de {len(cands)} iconos…")
+        best, labels, base, base_at, deadline = (0.0, None, ""), {}, png, time.time(), time.time() + 80
+        for b in cands:
+            if time.time() > deadline or self._stop:
+                break
+            if time.time() - base_at > 25:      # el reloj y la pantalla cambian: foto de referencia nueva
+                base, base_at = m.screenshot(), time.time()
+            label = self.hover_label(b, base, park)
+            if not label:
+                continue
+            labels[b["n"]] = label
+            sc = icons.score(desc, label)
+            if sc > best[0]:
+                best = (sc, b, label)
+            if sc >= 0.93:
+                break
+        self.icon_seen = sorted({v for v in labels.values() if len(v) < 40})
+        if best[0] >= 0.62:
+            sc, b, label = best
+            self.say(f"Icono «{desc}» encontrado por su rótulo: «{label[:40]}».", "ok")
+            self.icon_remember(f, png, b, label, "rotulo", size)
+            return b["x"] + b["w"] / 2, b["y"] + b["h"] / 2
+
+        # 3) una IA: con vista mira la captura numerada; sin vista elige entre los rótulos leídos
+        n, who = ai.find_icon(desc, vmlib.draw_marks(png, boxes), len(boxes), labels)
+        if n:
+            b = next(x for x in boxes if x["n"] == n)
+            label = labels.get(n) or self.hover_label(b, m.screenshot(), park)
+            self.note(f"IA ({who}): el icono «{desc}» es el número {n}" + (f", con rótulo «{label[:40]}»." if label else ", sin rótulo: repásalo."))
+            self.icon_remember(f, png, b, label, "ia", size)
+            return b["x"] + b["w"] / 2, b["y"] + b["h"] / 2
+        self.say(f"No lo encuentro por el rótulo y la IA tampoco: {who}.", "warn")
+
+        # 4) que lo señale el alumno una vez; a partir de ahí se recuerda
+        if self.onfail == "ask":
+            ans = self.ask("icona", f"No encuentro solo el icono «{desc}». Haz clic encima de él en la imagen de la VM de aquí abajo; "
+                                    "me lo apunto para la próxima vez.", labels=self.icon_seen[:24])
+            if isinstance(ans, dict) and "x" in ans:
+                x, y = float(ans["x"]) * size[0], float(ans["y"]) * size[1]
+                self.icon_remember(f, png, icons.box_at(boxes, x, y), "", "alumno", size)
+                self.say(f"Apuntado dónde está el icono «{desc}».", "ok")
+                return x, y
+        return None
 
     def ai_help(self, i, error, tried):
         """Pide a la IA una acción para desatascar el paso. True si ha hecho algo y hay que reintentar."""

@@ -210,26 +210,40 @@ def advise(step_line, error, next_lines, screen_texts, tried, image=None, marks=
     return None, None, last
 
 
-def find_icon(description, image, marks):
-    """Pregunta a una IA con vista qué número de marca es el icono descrito. Devuelve (n, servicio) o (None, motivo)."""
+def find_icon(description, image, marks, labels=None):
+    """Pregunta a una IA qué número de recuadro es el icono descrito. Devuelve (n, servicio) o (None, motivo).
+
+    Con vista mira la captura numerada. Sin vista también sirve si se han leído rótulos: elige entre ellos."""
     ready = [s for s in services() if s.get("on") and (_local(s) or s.get("key"))]
-    system = ("Recibes una captura de pantalla con los iconos y botones sin texto recuadrados en rosa y numerados. "
-              "Te describen un icono. Contesta SOLO con el número de su recuadro, o 0 si no está.")
-    messages = [{"role": "system", "content": system},
-                {"role": "user", "content": f"Icono buscado: {description}\nHay {marks} recuadros."}]
-    last = "no hay ninguna IA con vista configurada"
+    labels = labels or {}
+    listed = "\n".join(f"{n}: {t[:60]}" for n, t in sorted(labels.items()))
+    last = "no hay ninguna IA configurada"
     for s in ready:
         try:
-            reply = _chat(s, messages, 120 if _local(s) else 30, image)
+            see = _sees(s, s.get("model") or _model(s))
+            if not see and not labels:
+                last = f"{s.get('name')}: no ve imágenes y no hay rótulos que darle"
+                continue
+            if see:
+                system = ("Recibes una captura de pantalla con los iconos y botones sin texto recuadrados en rosa y numerados. "
+                          "Te describen un icono. Contesta SOLO con el número de su recuadro, o 0 si no está.")
+                user = f"Icono buscado: {description}\nHay {marks} recuadros." + (
+                    f"\nRótulos que muestra el sistema en algunos de ellos:\n{listed}" if listed else "")
+            else:
+                system = ("Te dan una lista numerada con los rótulos (tooltips) de los iconos de una pantalla, en castellano, "
+                          "catalán o inglés, a veces con ruido. Te describen un icono. Contesta SOLO con el número del que "
+                          "corresponde, o 0 si ninguno corresponde claramente.")
+                user = f"Icono buscado: {description}\nRótulos:\n{listed}"
+            reply = _chat(s, [{"role": "system", "content": system}, {"role": "user", "content": user}],
+                          120 if _local(s) else 30, image if see else None)
         except urllib.error.HTTPError as e:
             last = f"{s.get('name')}: respuesta {e.code}"
             continue
         except (OSError, ValueError, KeyError, IndexError) as e:
-            if str(e) != "no ve imágenes":
-                last = f"{s.get('name')}: no responde ({type(e).__name__})"
+            last = f"{s.get('name')}: no responde ({type(e).__name__})"
             continue
         m = re.search(r"\d+", re.sub(r"<think>.*?</think>", "", reply, flags=re.S))
-        if m and 1 <= int(m.group()) <= marks:
+        if m and 1 <= int(m.group()) <= marks and (see or int(m.group()) in labels):
             return int(m.group()), s.get("name", "IA")
         last = f"{s.get('name')}: dice que no lo ve"
     return None, last

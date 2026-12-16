@@ -11,6 +11,7 @@ os.environ.update(SCRIPTS_ASIX_DATA=_tmp, SCRIPTS_ASIX_OUT=_tmp, SCRIPTS_ASIX_CO
                   SCRIPTS_ASIX_IA=_tmp + "/ia.json", SCRIPTS_ASIX_MEM=_tmp + "/mem")
 
 import ai  # noqa: E402
+import icons  # noqa: E402
 import server  # noqa: E402
 import vm  # noqa: E402
 
@@ -29,6 +30,8 @@ si_falla manual "Obre-la tu"
 omple "Nombre de usuario" "admin$COGNOM"
 desmarca "El usuario debe cambiar"
 marca "La contraseña nunca expira"
+clic_icona "Paperera" "esquerra"
+clic_dret_icona "Fitxers"
 clic_icona "X de tancar"
 si_falla tecla "alt+F4"
 si_veu "¿Desea continuar?" escriu "s"
@@ -85,6 +88,43 @@ class Pantalla(unittest.TestCase):
         self.assertFalse(vm.prompt_back([box("joel@pc:~$ sleep 5", 10, 10), box("Leyendo lista de paquetes", 10, 30)], 800))
         self.assertIn("permiso denegado", vm.error_counts([box("cat: x: Permiso denegado", 10, 10)]))
         self.assertTrue(vm.error_counts([box("+ FullyQualifiedErrorId : CommandNotFoundException", 10, 10)]))
+
+
+class Iconos(unittest.TestCase):
+    def test_nombres(self):
+        self.assertEqual(icons.score("Paperera", "Papelera"), 1)
+        self.assertEqual(icons.score("icona de la paperera", "Papelera"), 1)
+        self.assertEqual(icons.score("engranatge", "Ajustes"), 1)
+        self.assertEqual(icons.score("Usuari nou", "Usuario nuevo"), 1)
+        self.assertEqual(icons.score("Configuració de xarxa", "Configuración de red"), 1)
+        self.assertGreater(icons.score("Terminal", "Terminal"), icons.score("Terminal", "Nueva terminal"))
+        self.assertGreater(icons.score("Menú principal", "Menu principal 12:03"), 0.62)
+
+    def test_no_se_confunde(self):
+        for desc, label in (("Paperera", "Firefox"), ("Usuario nuevo", "Nueva terminal"), ("carpeta", "Archivos"),
+                            ("Exportar", "Importar lista"), ("Icona que no existeix", "Mostrar aplicaciones")):
+            self.assertLess(icons.score(desc, label), 0.62, (desc, label))
+
+    def test_zonas(self):
+        self.assertEqual(icons.parse_zone("a dalt a la dreta"), {"top", "right"})
+        b = {"x": 1200, "y": 10, "w": 20, "h": 20}
+        self.assertTrue(icons.in_zone(b, {"top", "right"}, (1280, 800)))
+        self.assertFalse(icons.in_zone(b, {"bottom"}, (1280, 800)))
+
+    def test_candidatos(self):
+        col = [{"x": 10, "y": 40 + 64 * k, "w": 46, "h": 46, "n": k} for k in (0, 1, 2, 3, 5, 6)]
+        full = icons.complete(col)
+        self.assertEqual(len(full), 7)                       # añade el que falta en la columna
+        self.assertTrue(any(b.get("guess") and abs(b["y"] - 296) < 3 for b in full))
+        first = icons.order(full, (1280, 800), near=(33, 319))[0]
+        self.assertTrue(first.get("guess"))                  # empieza por donde estaba la otra vez
+        self.assertEqual(icons.box_at(full, 500, 500)["n"], 0)
+
+    def test_botones_de_ventana(self):
+        self.assertEqual(icons.window_key("X de tancar la finestra", "linux"), "alt+F4")
+        self.assertEqual(icons.window_key("Cerrar", "windows"), "alt+F4")
+        self.assertIsNone(icons.window_key("Cerrar pestaña", "linux"))
+        self.assertIsNone(icons.window_key("Paperera", "linux"))
 
 
 class RespuestasIA(unittest.TestCase):

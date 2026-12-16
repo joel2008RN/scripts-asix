@@ -30,6 +30,17 @@ python3 -m venv --system-site-packages .venv
 Se abre una ventana en `http://127.0.0.1:8765/`. Se pega el código que da la skill, se pulsa
 «Preparar práctica» y luego «Ejecutar». El resultado queda en `~/practiques/<PRACTICA>/`.
 
+## Cómo encuentra un icono sin texto
+
+`clic_icona "Paperera"` no necesita ninguna IA. Va por capas, de la más barata a la más cara:
+
+1. **Memoria**: si ya lo encontró otra vez, busca el recorte guardado.
+2. **Rótulos del sistema**: pasa el ratón por encima de cada icono y lee el nombre que saca el propio sistema («Papelera», «Cerrar»…). Entiende catalán, castellano e inglés.
+3. **IA** (si hay una configurada): con vista mira la captura numerada; sin vista elige entre los rótulos leídos.
+4. **El alumno lo señala** una vez con un clic sobre la imagen de la VM, y queda guardado.
+
+Lo aprendido se guarda en `~/.local/share/scripts-asix/memoria/iconos/`. Para que vuelva a buscar un icono, borra sus dos archivos de ahí.
+
 ## Pruebas
 
 ```bash
@@ -45,6 +56,7 @@ Comprueban el validador, la lectura de pantalla y las respuestas de la IA, sin n
 | `server.py` | Servidor local y validador del código de práctica |
 | `engine.py` | Motor que ejecuta los pasos, comprueba resultados y monta el Word |
 | `vm.py` | Control de la VM (pantalla, ratón, teclado), lectura de pantalla e iconos |
+| `icons.py` | Encontrar iconos sin texto: nombres, sinónimos, zonas y candidatos |
 | `ai.py` | IA de apoyo opcional (solo actúa cuando un paso falla) |
 | `tests.py` | Pruebas automáticas |
 | `web/` | La ventana de la aplicación |

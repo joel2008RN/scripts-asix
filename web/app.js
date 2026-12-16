@@ -23,7 +23,9 @@ const DEF = {
   marca: ["Marcar casilla", [["Texto que hay al lado de la casilla", "l"]]],
   desmarca: ["Desmarcar casilla", [["Texto que hay al lado de la casilla", "l"]]],
   roda: ["Rueda del ratón", [["avall o amunt", "s", "avall"], ["pasos", "n", "3"]]],
-  clic_icona: ["Clic en icono (IA)", [["Descripción del icono: engranaje de ajustes, X de cerrar…", "l"]]],
+  clic_icona: ["Clic en icono", [["Nombre del icono tal como lo llama el sistema: Papelera, Configuración, Cerrar…", "l"], ["zona (opcional)", "z", "dalt dreta"]]],
+  doble_clic_icona: ["Doble clic en icono", [["Nombre del icono tal como lo llama el sistema: Papelera, Configuración, Cerrar…", "l"], ["zona (opcional)", "z", "dalt dreta"]]],
+  clic_dret_icona: ["Clic dcho. en icono", [["Nombre del icono tal como lo llama el sistema: Papelera, Configuración, Cerrar…", "l"], ["zona (opcional)", "z", "dalt dreta"]]],
   espera_text: ["Esperar texto", [["Texto que tiene que aparecer en la VM", "l"], ["seg máx", "n", "60"]]],
   clic: ["Clic en punto", [...XY, SEG]],
   doble_clic: ["Doble clic", [...XY, SEG]],
@@ -312,6 +314,7 @@ function renderPrompt() {
   const key = JSON.stringify(p) + run.status + (run.result || "");
   if (key === promptKey) return;
   promptKey = key;
+  $("screen").classList.toggle("pick", !!p && p.kind === "icona");
   const box = $("prompt");
   box.replaceChildren();
   box.className = "";
@@ -354,6 +357,11 @@ function renderPrompt() {
     box.append(el("div", "q", "📸 Prepara la pantalla: " + p.text),
       el("div", "sub", "Cuando la VM muestre lo que toca, pulsa el botón. Si la captura es de otra ventana (por ejemplo VirtualBox), haz la captura con el portátil y pégala aquí con Ctrl+V."));
     btn("Capturar la VM ahora", { mode: "vm" }, "primary");
+  } else if (p.kind === "icona") {
+    box.append(el("div", "q", "🎯 " + p.text));
+    if ((p.labels || []).length) box.append(el("div", "sub", "Nombres que sí he podido leer: " + p.labels.join(" · ")));
+    btn("No está en la pantalla", "no");
+    setTimeout(() => box.scrollIntoView({ block: "start", behavior: "smooth" }), 50);   // que se vean la pregunta y la VM
   } else if (p.kind === "error") {
     box.classList.add("error");
     box.append(el("div", "q", "⚠ " + p.text), el("div", "sub", "Puedes arreglarlo tú en la VM y seguir."));
@@ -363,6 +371,13 @@ function renderPrompt() {
   }
   box.append(btns);
 }
+
+// cuando el programa no encuentra un icono, el alumno lo señala con un clic sobre la imagen de la VM
+$("screen").addEventListener("click", (e) => {
+  if (!(busy() && run.prompt && run.prompt.kind === "icona")) return;
+  const r = $("screen").getBoundingClientRect();
+  answer({ x: (e.clientX - r.left) / r.width, y: (e.clientY - r.top) / r.height });
+});
 
 document.addEventListener("paste", async (e) => {
   if (!(busy() && run.prompt && run.prompt.kind === "captura")) return;
