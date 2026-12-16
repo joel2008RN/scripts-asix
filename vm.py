@@ -92,11 +92,28 @@ def running_vms():
     return re.findall(r'^"(.+)" \{', out, re.M)
 
 
+_mgr = None
+
+
+def manager():
+    """Una sola conexión con VirtualBox para todo el programa.
+
+    No se crea una por máquina: cuando Python desecha una, deja inservible la conexión para las siguientes."""
+    global _mgr
+    if _mgr is None:
+        from vboxapi import VirtualBoxManager
+        _mgr = VirtualBoxManager(None, None)
+    return _mgr
+
+
 class VM:
     def __init__(self, name, layout="es"):
-        from vboxapi import VirtualBoxManager
         self.name, self.layout = name, layout
-        self.mgr = VirtualBoxManager(None, None)
+        self.mgr = manager()
+        try:
+            self.mgr.initPerThread()      # cada práctica va en su propio hilo
+        except Exception:  # noqa: BLE001
+            pass
         try:
             machine = self.mgr.getVirtualBox().findMachine(name)
             self.session = self.mgr.getSessionObject()
@@ -116,9 +133,7 @@ class VM:
         """Rueda del ratón sobre un punto: positivo baja, negativo sube."""
         self.move(x, y)
         time.sleep(0.15)
-        step = 1 if notches > 0 else -1
-        if self.os_kind() != "windows":     # comprobado: Ubuntu y Windows reciben la rueda con el signo contrario
-            step = -step
+        step = 1 if notches > 0 else -1      # medido en Ubuntu y en Windows: positivo baja
         for _ in range(abs(int(notches))):
             self.console.mouse.putMouseEventAbsolute(int(x) + 1, int(y) + 1, step, 0, 0)
             time.sleep(0.08)
@@ -162,8 +177,21 @@ class VM:
         w, h = self.size()
         if not w or not h:
             raise VMError("La máquina todavía no tiene pantalla.")
-        data = self.console.display.takeScreenShotToArray(0, w, h, self.mgr.constants.BitmapFormat_PNG)
-        return bytes(data)
+        for attempt in range(4):
+            try:
+                return bytes(self.console.display.takeScreenShotToArray(0, w, h, self.mgr.constants.BitmapFormat_PNG))
+            except Exception:  # noqa: BLE001
+                # Windows apaga la pantalla al rato de no usarse y entonces no se puede fotografiar: se la despierta
+                if attempt == 3:
+                    raise VMError("No puedo ver la pantalla de la máquina: está apagada o suspendida. "
+                                  "Haz clic dentro de la VM para despertarla.")
+                try:
+                    self.wake()
+                    if attempt:
+                        self.console.mouse.putMouseEventAbsolute(w - 3, h // 2 + attempt, 0, 0, 0)
+                except Exception:  # noqa: BLE001
+                    pass
+                time.sleep(2)
 
     # ---- ratón
     def move(self, x, y, buttons=0):
@@ -408,7 +436,23 @@ def prompt_back(items, height):
 def is_locked(items):
     """Pantalla de bloqueo o de inicio de sesión: casi sin texto y con un campo de contraseña."""
     texts = [norm(it["text"]).strip(" :") for it in items]
-    return len(texts) <= 10 and any(t in ("contrasena", "password", "contrasenya", "pin", "nombre de usuario", "username", "nom d'usuari") for t in texts)
+    if len(texts) <= 10 and any(t in ("contrasena", "password", "contrasenya", "pin", "nombre de usuario", "username",
+                                      "nom d'usuari", "iniciar sesion", "sign in", "inicia la sessio") for t in texts):
+        return True
+    # inicio de sesión de Windows (puede listar muchos usuarios): un campo «Contraseña» suelto y ningún reloj a la vista
+    import difflib
+    clock = any(re.search(r"\b\d{1,2}:\d{2}\b", it["text"]) for it in items)
+    shell = any(re.search(r"[\w.-]+@[\w.-]+:|^(PS )?[A-Za-z]:\\\\", it["text"].strip()) for it in items)   # hay una terminal abierta
+    if not clock and not shell and len(texts) <= 45 and any(
+            difflib.SequenceMatcher(None, t, w).ratio() >= 0.86 for t in texts for w in ("contrasena", "password", "contrasenya")):
+        return True
+    # la «cortina» de bloqueo: solo un reloj enorme (la primera tecla la quita y lo siguiente iría a la contraseña)
+    for it in items:
+        if re.fullmatch(r"\d{1,2}[:.]\d{2}", it["text"].strip()) and it["h"] >= 45 and len(items) <= 14:
+            others = sorted(o["h"] for o in items if o is not it) or [0]
+            if it["h"] >= others[len(others) // 2] * 1.8:
+                return True
+    return False
 
 
 def error_counts(items):
@@ -582,3 +626,10 @@ def checkbox_checked(png, x, y):
     gray = patch.mean(axis=2)
     colour = (patch.max(axis=2) - patch.min(axis=2)).mean()      # relleno de color (Ubuntu) = marcada
     return bool(gray.std() > 22 or colour > 60 or gray.mean() < 110)
+
+
+def asks_admin(items):
+    """True si Windows está mostrando el aviso de permiso de administrador (Control de cuentas de usuario)."""
+    text = norm(" ".join(it["text"] for it in items))
+    return len(items) <= 14 and ("control de cuentas de usuario" in text or "user account control" in text
+                                 or "control de comptes d'usuari" in text)

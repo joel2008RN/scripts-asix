@@ -72,6 +72,10 @@ class Pantalla(unittest.TestCase):
 
     def test_bloqueo(self):
         self.assertTrue(vm.is_locked([box("Ubuntu-Client-Joel", 500, 460), box("Contraseña", 510, 525)]))
+        self.assertTrue(vm.is_locked([box("11:47", 100, 900, 300, 134), box("miércoles, 16 de diciembre", 100, 1050, 600, 64)]))
+        self.assertTrue(vm.is_locked([box("Joel", 900, 700), box("Contrasenia", 900, 760)] +
+                                     [box(f"Usuari{n}", 30, 900 + 30 * n) for n in range(20)]))
+        self.assertFalse(vm.is_locked([box("Papelera", 10, 10), box("11:47", 2450, 1444, 40, 14), box("16/12/2026", 2437, 1459, 70, 14)]))
         self.assertFalse(vm.is_locked([box("joel@pc:~$ passwd", 10, 10), box("Contraseña:", 10, 30)] +
                                       [box(f"linea {n}", 10, 50 + 20 * n) for n in range(12)]))
 

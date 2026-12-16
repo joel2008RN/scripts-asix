@@ -79,8 +79,14 @@ class Run:
         self.outdir = Path(out_root or Path.home() / "practiques") / (doc.get("practica") or "practica")
         self._last_shot = 0
         self.progress = self.outdir / "progres.json"
+        self.vm_hint = {}
         if start > 0:
             self.load_progress()
+        else:      # al repetir la práctica entera se recuerda qué máquina era cada una, si sigue encendida
+            try:
+                self.vm_hint = json.loads(self.progress.read_text(encoding="utf-8")).get("vms") or {}
+            except (OSError, ValueError, AttributeError):
+                pass
         # qué variables existen en cada paso: las del alumno y las de las preguntas anteriores
         known, self.known = set(STUDENT_VARS), []
         for st in self.steps:
@@ -190,6 +196,10 @@ class Run:
             label = self.vm_names.get(self.cur, self.cur)
             taken = {v.name for v in self.vms.values()}
             name = self.vm_real.get(self.cur)
+            hint = self.vm_hint.get(self.cur)
+            if not name and hint in vmlib.running_vms() and hint not in taken:
+                name = hint
+                self.say(f"Uso «{name}» como {label}, igual que la última vez.")
             while name not in vmlib.running_vms():
                 free = [n for n in vmlib.running_vms() if n not in taken]
                 ids = {st["a"][0].strip() for st in self.steps if st["fn"] == "vm"} | {"vm"}
@@ -254,7 +264,10 @@ class Run:
             if vmlib.prompt_back(items, height) or vmlib.asks_password(items, height) or time.time() > end:
                 break
             self.sleep(0.8)
-        self.last_cmd = cmd
+        self.last_cmd, self._err_stale = cmd, False
+        if vmlib.asks_admin(items):
+            self.admin_prompt(items)
+            return
         if next_fn != "escriu" and vmlib.asks_password(items, self.machine().size()[1]):
             self.ask("manual", "La VM está pidiendo una contraseña. Escríbela tú en la VM, pulsa Enter allí y luego Continuar.")
             return
@@ -272,8 +285,16 @@ class Run:
             seen = re.sub(r"[^a-z0-9]", "", vmlib.norm(" ".join(it["text"] for it in items)))
             if same and same in seen:
                 self.note(f"«{cmd[:50]}» se ha escrito con símbolos distintos: revisa que el teclado elegido en «Tus datos y teclado» sea el de la VM.")
-            else:
+            elif len(items) < 25:     # con la pantalla llena de salida, la comanda simplemente ha quedado arriba
                 self.note(f"No veo «{cmd[:50]}» escrita en la pantalla: puede que la terminal no estuviera delante.")
+
+    def admin_prompt(self, items):
+        """Si Windows pide permiso de administrador, lo contesta el alumno: el programa no lo acepta por su cuenta."""
+        while vmlib.asks_admin(items):
+            self.say("Windows pide permiso de administrador.", "warn")
+            self.ask("manual", "Windows pregunta si permites que la aplicación haga cambios (permiso de administrador). "
+                               "Contesta tú en la VM (Sí, o escribe la contraseña si la pide) y pulsa Continuar.")
+            items = vmlib.read_screen(self.machine().screenshot())
 
     def unlocked(self):
         """Antes de escribir nada: si la VM está en la pantalla de bloqueo, se para y lo pide al alumno.
@@ -282,7 +303,9 @@ class Run:
             return
         while True:
             self.screen = self.awake()
-            if not vmlib.is_locked(vmlib.read_screen(self.screen)):
+            items = vmlib.read_screen(self.screen)
+            self.admin_prompt(items)
+            if not vmlib.is_locked(items):
                 break
             self.say("La VM está bloqueada o sin sesión iniciada.", "warn")
             self.ask("manual", "La VM está en la pantalla de bloqueo. Inicia sesión tú en la VM y pulsa Continuar. "
@@ -363,6 +386,8 @@ class Run:
 
     def step(self, st):
         fn = st["fn"]
+        if fn not in ("executa", "titol", "text", "espera", "captura_vm", "espera_text", "pregunta"):
+            self._err_stale = True
         a = [self.subst(x) for x in st["a"]]
         num = lambda v, d: float(v.replace(",", ".")) if v else d  # noqa: E731
         if fn == "titol":
@@ -375,9 +400,13 @@ class Run:
             self.vars[st["a"][0].strip()] = str(self.ask("pregunta", a[1], var=st["a"][0].strip()) or "").strip()
         elif fn == "vm":
             self.cur = a[0]
+            self.last_point, self._err_stale = None, True
             self.vm_names[a[0]] = a[1] or a[0]
             self.machine()
         elif fn == "executa":
+            if getattr(self, "_err_stale", True):     # la pantalla ha cambiado por otra vía: se anota lo que ya había
+                self.unlocked()
+                self.err_prev = vmlib.error_counts(vmlib.read_screen(self.machine().screenshot()))
             self.type(a[0], enter=True)
             self.sleep(num(a[1], 2))
             nxt = self.steps[self.i + 1]["fn"] if self.i + 1 < len(self.steps) else ""
@@ -423,7 +452,7 @@ class Run:
                 self.sleep(2)
                 m.enter()
             self.sleep(2.5)
-            self.settle(6)
+            self.admin_prompt(vmlib.read_screen(self.settle(6)))
         elif fn in ("omple", "marca", "desmarca"):
             for _ in range(60):
                 self.screen = self.awake()
@@ -646,7 +675,7 @@ class Run:
                             continue
                         self.say(f"{e} Sigo sin este paso.", "error")
                         self.failed.append({"i": i, "msg": str(e)})
-                        prev_failed, tries, i = True, 0, i + 1
+                        prev_failed, tries, tried, i = True, 0, [], i + 1
                         continue
                     self.say(str(e), "error")
                     choice = self.ask("error", str(e))
