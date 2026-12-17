@@ -14,7 +14,7 @@ CONCEPTS = [
     ("paperera", "papelera", "papelera de reciclaje", "trash", "recycle bin", "rubbish bin"),
     ("configuracio", "configuracion", "ajustes", "ajustos", "parametres", "settings", "preferencias", "preferencies", "engranatge", "engranaje"),
     ("fitxers", "archivos", "files", "explorador de archivos", "explorador de fitxers", "file explorer", "carpetes", "carpetas", "nautilus"),
-    ("terminal", "consola", "simbolo del sistema", "command prompt"),
+    ("terminal", "consola", "simbolo del sistema", "cmd", "command prompt"),
     ("tancar", "tanca", "cerrar", "close"),
     ("minimitzar", "minimitza", "minimizar", "minimize"),
     ("maximitzar", "maximitza", "maximizar", "maximize", "restaurar", "restaura", "restore"),
@@ -56,7 +56,9 @@ ZONES = {"top": ("amunt", "dalt", "arriba", "superior", "top", "up"), "bottom": 
 
 
 def words(s):
-    return [w for w in re.findall(r"[a-z0-9]+", vmlib.norm(s)) if w not in STOP and (len(w) > 1 or w.isdigit())]
+    # «símbolo del sistema» es un nombre propio: sin esto se quedaba en «sistema» y cualquier «Sistema» era la terminal
+    text = re.sub(r"\bsimbol[o]? del sistema\b", "cmd", vmlib.norm(s))
+    return [w for w in re.findall(r"[a-z0-9]+", text) if w not in STOP and (len(w) > 1 or w.isdigit())]
 
 
 def _groups():

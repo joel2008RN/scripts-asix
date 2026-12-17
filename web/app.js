@@ -371,6 +371,7 @@ function renderPrompt() {
     box.classList.add("error");
     box.append(el("div", "q", "⚠ " + p.text), el("div", "sub", "Puedes arreglarlo tú en la VM y seguir."));
     btn("Reintentar", "retry", "primary");
+    if (p.escape) btn("Pulsar Escape y reintentar", "escape");
     btn("Ya lo he hecho yo, seguir", "skip");
     btn("Parar", "stop");
   }

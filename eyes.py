@@ -215,3 +215,33 @@ def english(name):
     if not out or len(out.split()) > 5 or len(out) > 40 or "\n" in out or out.lower() == str(name).strip().lower():
         return None
     return out
+
+
+# ---------------------------------------------------------------- traducir nombres (para el rescate)
+
+TRANSLATE_UI = ("You translate short labels of desktop user interfaces (buttons, menu entries, window titles, settings sections). "
+                "The label may be written in Catalan, Spanish or English. Say how that same button or entry is called on a Spanish "
+                "(Spain) Windows or Ubuntu desktop, and on an English one. Give 1 to 3 likely names for each language, the most usual first.")
+_NAMES = {"type": "array", "items": {"type": "string", "maxLength": 50}, "minItems": 1, "maxItems": 3}
+TRANSLATE_SCHEMA = {"type": "object", "properties": {"es": _NAMES, "en": _NAMES}, "required": ["es", "en"]}
+
+
+def _json(body, timeout):
+    try:
+        return json.loads(_post(body, timeout))
+    except (OSError, ValueError, KeyError, IndexError):
+        return None
+
+
+def translate(label):
+    """Cómo se llama ese botón o menú en un escritorio en castellano y en uno en inglés: [castellano, inglés] (o []).
+
+    Se pide una lista de nombres porque así acierta más, pero solo se usa el primero de cada idioma: los demás son
+    relleno («Sistema» → «Configuración»). Medido con 47 rótulos (39 en catalán o inglés y 8 ya en castellano): 43 bien."""
+    if not start():
+        return []
+    out = _json({"model": NAME, "temperature": 0, "max_tokens": 120,
+                 "messages": [{"role": "system", "content": TRANSLATE_UI}, {"role": "user", "content": str(label)[:80]}],
+                 "response_format": {"type": "json_schema", "json_schema": {"name": "names", "schema": TRANSLATE_SCHEMA}}}, 30) or {}
+    names = [str((out.get(lang) or [""])[0]).strip() for lang in ("es", "en")]
+    return list(dict.fromkeys(n for n in names if n))

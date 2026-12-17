@@ -293,6 +293,30 @@ def same_screen(a, b):
     return int((abs(ga - gb) > 30).sum()) < 60
 
 
+def quiet_spot(png):
+    """Un sitio tranquilo donde dejar el ratón: la zona más lisa de la parte central de la pantalla (fondo vacío),
+    donde no hay nada que saque un cartelito por tener el ratón encima. Lejos de los bordes y las esquinas."""
+    g = gray(png)
+    h, w = g.shape
+    r = max(16, w // 64)
+    best, where = None, (w * 0.5, h * 0.62)
+    for fy in (0.62, 0.5, 0.7, 0.4, 0.3):
+        for fx in (0.5, 0.6, 0.4, 0.7, 0.3, 0.8, 0.2):
+            x, y = int(w * fx), int(h * fy)
+            rough = float(g[y - r:y + r, x - r:x + r].std())
+            if best is None or rough < best - 1:      # a igualdad, el primero: el más cerca del centro
+                best, where = rough, (x, y)
+    return where
+
+
+def changed_share(a, b):
+    """Qué parte de la pantalla es distinta entre dos capturas, de 0 a 1 (1 si no tienen el mismo tamaño)."""
+    ga, gb = gray(a), gray(b)
+    if ga.shape != gb.shape:
+        return 1.0
+    return float((abs(ga - gb) > 30).mean())
+
+
 def read_screen(png, scale=None):
     """Lista de textos que se ven: [{text, x, y, w, h}] en píxeles de la pantalla de la VM."""
     global _ocr
@@ -438,6 +462,9 @@ def is_locked(items):
     texts = [norm(it["text"]).strip(" :") for it in items]
     if len(texts) <= 10 and any(t in ("contrasena", "password", "contrasenya", "pin", "nombre de usuario", "username",
                                       "nom d'usuari", "iniciar sesion", "sign in", "inicia la sessio") for t in texts):
+        return True
+    # la lista de usuarios de Ubuntu antes de elegir uno: aún no hay campo de contraseña, pero es el inicio de sesión
+    if len(texts) <= 10 and any(re.search(r"no esta en la lista|not listed|no (sou|ets|es) a la llista", t) for t in texts):
         return True
     # inicio de sesión de Windows (puede listar muchos usuarios): un campo «Contraseña» suelto y ningún reloj a la vista
     import difflib

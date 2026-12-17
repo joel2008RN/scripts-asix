@@ -7,7 +7,7 @@ description: "Dona el codi d'una pràctica d'ASIX (comandes, captures i textos, 
 
 Objectiu: a partir de l'enunciat d'una activitat d'ASIX, donar el CODI de la pràctica: una llista curta de passos, un per línia. Joel l'enganxa a la seva aplicació Scripts ASIX i prem «Ejecutar».
 
-L'aplicació és un executor: controla directament la màquina virtual de VirtualBox. Escriu les comandes, fa clics buscant un text a la pantalla de la VM, espera que apareguin coses, fa les captures i al final crea un .docx amb els títols de l'enunciat, el text explicatiu i cada captura. No pensa: fa exactament el que diu el codi, pas a pas. Per això el codi ha de ser complet i precís. Quan un pas falla (no troba un text), l'aplicació s'atura i ho demana a la persona.
+L'aplicació és un executor: controla directament la màquina virtual de VirtualBox. Escriu les comandes, fa clics buscant un text a la pantalla de la VM, espera que apareguin coses, fa les captures i al final crea un .docx amb els títols de l'enunciat, el text explicatiu i cada captura. No pensa: fa exactament el que diu el codi, pas a pas. Per això el codi ha de ser complet i precís. Quan un pas no troba un text, l'aplicació prova unes quantes coses sola (vegeu «Què arregla sola l'aplicació») i, si no se'n surt, s'atura i ho demana a la persona.
 
 Tu NO escrius cap script de bash ni cap funció: només el codi amb les crides permeses. Serveix per a qualsevol alumne (Joel o els seus amics), per això les dades personals no van mai escrites dins el codi.
 
@@ -39,7 +39,7 @@ Tu NO escrius cap script de bash ni cap funció: només el codi amb les crides p
 - `omple "Etiqueta" "text"`: escriu en el camp que hi ha a la DRETA d'una etiqueta (per exemple `omple "Nombre de usuario" "adminRubio"`). Esborra el que hi hagués. No prem Enter.
 - `marca "Etiqueta"`: deixa MARCADA la casella que hi ha al costat d'un text (per exemple `marca "La contraseña nunca expira"`). Si ja estava marcada no la toca.
 - `desmarca "Etiqueta"`: deixa DESMARCADA la casella. Si ja estava desmarcada no la toca. Compte: al diàleg «Usuario nuevo» de Windows, «El usuario debe cambiar la contraseña en el siguiente inicio de sesión» ja ve marcada i s'ha de fer `desmarca` abans de poder fer `marca "La contraseña nunca expira"`.
-- Permís d'administrador de Windows (finestra «Control de cuentas de usuario»): l'aplicació NO el contesta mai; s'atura sola i demana a l'alumne que premi Sí. No cal posar-hi cap `clic_text "Sí"`. El mateix amb la pantalla de bloqueig o d'inici de sessió: s'atura i ho demana.
+- Permís d'administrador de Windows (finestra «Control de cuentas de usuario»): l'aplicació NO el contesta mai; s'atura sola i demana a l'alumne que premi Sí. No cal posar-hi cap `clic_text "Sí"`. El mateix amb la pantalla de bloqueig o d'inici de sessió i amb la finestra d'Ubuntu que demana la contrasenya per donar permís («Se necesita autenticación», per exemple en prémer «Desbloquear» a Usuaris): s'atura i ho demana. Després del pas que fa sortir aquesta finestra posa-hi igualment un `manual "Escriu la teva contrasenya a la VM"`, i mai un `escriu` ni un `tecleja` amb la contrasenya de l'alumne.
 - `roda "avall" 3`: mou la roda del ratolí allà on s'ha fet l'últim clic (`avall` o `amunt`, i quants passos); fes abans un `clic_text` dins de la llista que vols desplaçar. Per a llistes llargues abans d'un `clic_text`.
 - `clic_icona "Nom" "zona"`: clic en un botó que NO té text (la paperera de la barra, l'engranatge, la lupa, un botó d'una barra d'eines). L'aplicació passa el ratolí per sobre de cada icona i llegeix el rètol que treu el sistema («Papelera», «Configuración», «Exportar lista»…), així que el primer argument ha de ser EL NOM de la icona, no la seva forma: `clic_icona "Paperera"`, `clic_icona "Configuració"`, `clic_icona "Exportar lista"`. Regles:
   - Escriu el nom curt, tal com el diria el sistema. Pots posar-lo en català, castellà o anglès: els noms habituals (paperera, configuració, fitxers, cerca, xarxa, so, ajuda, desar, eliminar, propietats, nou, actualitzar, enrere…) es tradueixen sols. Si dubtes entre dos noms, posa'ls amb `|`: `clic_icona "Usuario nuevo|Nuevo usuario"`.
@@ -72,6 +72,12 @@ L'executor no pensa: si un pas falla i no té pla B, s'atura i demana ajuda (o s
 - El text d'un `espera_text` no pot ser un tros de la comanda que s'acaba d'escriure: la comanda es veu a la terminal i l'executor creuria que ja ha sortit. Tria un text que només aparegui al resultat (el títol de la finestra, un missatge de la sortida).
 - Posa pla B a tots els `clic_text` i `espera_text` importants. L'últim `si_falla` d'una cadena pot ser un `manual`, que és l'única manera segura que la pràctica no quedi a mitges.
 - `si_falla` i `si_veu` no es posen davant de `titol`, `text` ni `final`.
+
+### Què arregla sola l'aplicació (i què no)
+Quan un `clic_text`, `omple`, `marca` o `espera_text` no troba el seu text, abans de fallar l'aplicació prova, per aquest ordre: el mateix botó en un altre idioma («Desa» → «Guardar»), la finestra de darrere (Alt+Tab), baixar i pujar per la llista, obrir els menús de la finestra (Archivo, Edición…) i, si no hi ha ningú al davant, Escape per si alguna cosa ho tapa. Si un text surt més d'un cop i el primer no reacciona al clic, prova el següent. Tot el que ha hagut de rescatar surt als avisos de l'informe.
+- Això és una xarxa de seguretat, no una excusa: escriu igualment el text exacte en l'idioma de la VM, posa el `roda` i el `clic_text` del menú que toquin, i deixa el pla B escrit. Cada rescat costa entre 5 i 60 segons.
+- NO arregla: un botó que és en un apartat o una pestanya on encara no s'ha entrat, un programa que no està obert, ni un text inventat. Això ha d'estar bé al codi.
+- Si Joel t'enganxa els avisos de l'informe («està dins del menú Archivo», «en aquesta màquina es diu…», «indica quin amb el número»), corregeix el codi amb el que diuen.
 
 ### Dades de l'alumne (ja disponibles)
 L'script ja pregunta i recorda aquestes variables. Al codi es fan servir directament i NO es tornen a preguntar:
@@ -146,6 +152,7 @@ final
 - Mai variables de l'entorn al codi (`$USER`, `$HOME`, `$HOSTNAME`...): l'script s'executa al portàtil i la pràctica es fa a la VM, així que tindrien el valor del portàtil.
 - Noms d'usuari amb majúscules (p. ex. viladomsCognom): les eines gràfiques d'Ubuntu solen passar-los a minúscules. Si l'usuari es crea des de l'entorn gràfic, després fes `pregunta` del nom exacte que ha quedat i fes servir aquesta variable a les comandes i als textos. Avisa-ho també al resum final.
 - Cometes: arguments entre cometes dobles; dins dels textos i comandes, escapa `\"`, `\$` i `` \` `` que no siguin variables de l'script. Si una comanda porta cometes dobles, posa-la entre cometes simples.
+- Rutes de Windows: s'escriuen normals, amb una sola barra invertida (`obre "C:\Windows\System32"`, `executa "dir C:\Users\Public"`). L'única cosa prohibida és acabar l'argument en barra (`"C:\Users\"`), perquè tancaria malament les cometes: treu la barra final.
 
 ## Comprovació abans de lliurar
 - Només hi ha `PRACTICA`, `TITOL` i crides a les funcions permeses, una per línia, acabant amb `final`.

@@ -15,6 +15,7 @@ from pathlib import Path
 import ai
 import eyes
 import icons
+import rescue
 import vm as vmlib
 
 STUDENT_VARS = ("ALUMNE", "COGNOM", "INICIALS", "USUARI")
@@ -82,6 +83,8 @@ class Run:
         self._last_shot = 0
         self.progress = self.outdir / "progres.json"
         self.vm_hint = {}
+        self.swap = {}       # paso → texto que hay que buscar en su lugar (el mismo botón con otro nombre)
+        self.last_point = None
         if start > 0:
             self.load_progress()
         else:      # al repetir la práctica entera se recuerda qué máquina era cada una, si sigue encendida
@@ -370,19 +373,33 @@ class Run:
                 return True
         return False
 
-    def click(self, x, y, button=1, double=False):
-        """Hace clic y comprueba que la pantalla ha reaccionado; si no, lo repite una vez."""
+    def click(self, x, y, button=1, double=False, quiet=False):
+        """Hace clic y comprueba que la pantalla ha reaccionado; si no, lo repite una vez. Devuelve si ha reaccionado."""
         m = self.machine()
         self.last_point = (x, y)
         before = m.screenshot()
         m.click(x, y, button, double)
         if self.changed(before):
-            return
+            return True
         m.move(x + 6, y + 4)      # un pequeño movimiento, por si el botón necesitaba notar el ratón encima
         self.sleep(0.3)
         m.click(x, y, button, double)
-        if not self.changed(before):
+        if self.changed(before):
+            return True
+        if not quiet:
             self.note("He hecho clic pero la pantalla no ha cambiado.")
+        return False
+
+    def park(self):
+        """Aparta el ratón a una zona vacía. Después de pulsar un icono, su cartelito («Papelera», «Propiedades»…) no debe
+        salir en la captura ni hacer creer al paso siguiente que «ya ha salido el texto» que espera."""
+        m = self.machine()
+        try:
+            x, y = vmlib.quiet_spot(m.screenshot())
+        except Exception:  # noqa: BLE001
+            x, y = m.size()[0] * 0.5, m.size()[1] * 0.62
+        m.move(x, y)
+        self.sleep(0.5)
 
     # ---------------------------------------------------------------- pasos
 
@@ -391,6 +408,8 @@ class Run:
         if fn not in ("executa", "titol", "text", "espera", "captura_vm", "espera_text", "pregunta"):
             self._err_stale = True
         a = [self.subst(x) for x in st["a"]]
+        if self.i in self.swap and self.i < len(self.steps) and st is self.steps[self.i]:
+            a[0] = self.swap[self.i]      # el rescate vio que aquí ese botón se llama de otra manera
         num = lambda v, d: float(v.replace(",", ".")) if v else d  # noqa: E731
         if fn == "titol":
             self.add("h", a[0].count(".") + 1, f"{a[0]} {a[1]}")
@@ -438,7 +457,23 @@ class Run:
             point = self.locate(a[0], int(num(a[1], 1)), 15, warn=True)
             if not point:
                 raise vmlib.VMError(f"No encuentro el texto «{a[0]}» en la pantalla de la VM.")
-            self.click(point[0], point[1], 2 if fn == "clic_dret_text" else 1, fn == "doble_clic_text")
+            button, double = 2 if fn == "clic_dret_text" else 1, fn == "doble_clic_text"
+            if not self.click(point[0], point[1], button, double, quiet=not a[1]) and not a[1]:
+                # no ha pasado nada: si el texto sale más veces, el primero puede ser un título y el bueno otro
+                items = vmlib.read_screen(self.machine().screenshot())
+                for nth in (2, 3):
+                    other = vmlib.find_text(items, a[0], nth)
+                    if not other:
+                        self.note("He hecho clic pero la pantalla no ha cambiado.")
+                        break
+                    if self.click(other[0], other[1], button, double, quiet=True):
+                        if self.notes and self.notes[-1]["i"] == self.i and self.notes[-1]["msg"].endswith("uso la primera."):
+                            self.notes.pop()      # ese aviso ya no es verdad: al final se ha usado otra
+                        self.note(f"«{a[0]}» sale varias veces: el primero no hacía nada y he pulsado el {nth}.º, que sí. "
+                                  f"Para ir directo, indica cuál en el paso (clic_text \"{a[0]}\" \"{nth}\").")
+                        break
+                else:
+                    self.note(f"«{a[0]}» sale varias veces y ninguno ha reaccionado al clic.")
             self.sleep(0.7)
         elif fn == "obre":
             m = self.machine()
@@ -521,6 +556,7 @@ class Run:
                                                                          " No he podido leer ningún rótulo en esta pantalla."))
             self.click(point[0], point[1], 2 if fn == "clic_dret_icona" else 1, fn == "doble_clic_icona")
             self.sleep(0.7)
+            self.park()
         elif fn == "espera_text":
             prev = self.steps[self.i - 1] if 0 < self.i < len(self.steps) else {}
             cmd = getattr(self, "last_cmd", None) if prev.get("fn") == "executa" else None
@@ -548,6 +584,11 @@ class Run:
                 self.click(b["x"] + b["w"] / 2, b["y"] + b["h"] / 2)
         elif fn in ("clic_text", "doble_clic_text", "clic_dret_text", "tecla", "espera"):
             self.step({"fn": fn, "a": [arg, "", ""]})
+        elif fn == "igual":       # el texto del paso, aquí, se llama de otra manera
+            self.swap[self.i] = arg
+        elif fn == "roda":
+            way, _, n = arg.partition(" ")
+            self.step({"fn": "roda", "a": [way, n or "5", ""]})
 
     def key(self, i):
         return (self.doc.get("practica") or "") + " | " + self.line(self.steps[i])
@@ -766,6 +807,190 @@ class Run:
             return [f"{en}{where}", f"{first}{where}", f"{first} ({en}){where}"]
         return [f"{first}{where}"]
 
+    # ---------------------------------------------------------------- rescate de un paso que no encuentra su texto
+
+    def unstick(self, i, tried):
+        """Un paso no encuentra su texto: prueba, de lo más inocente a lo más atrevido, a dejarlo a la vista.
+
+        True si lo ha conseguido y hay que repetir el paso. Cada prueba se comprueba sola (¿se ve ahora el texto?) y,
+        si no sirve, se deshace. Lo que ha funcionado queda en `tried` (para recordarlo) y en los avisos del informe."""
+        st = self.steps[i]
+        rungs = rescue.ladder(st["fn"])
+        wanted = (self.swap.get(i) or self.subst(st["a"][0])).strip()
+        if not rungs or not wanted or "(rescate)" in tried:
+            return False
+        tried.append("(rescate)")
+        m, extra, skip, nice = self.machine(), [], None, {}
+        if st["fn"] == "espera_text" and i > 0 and self.steps[i - 1]["fn"] == "executa":
+            cmd = getattr(self, "last_cmd", None)      # la orden recién escrita no cuenta como «ya ha salido el texto»
+            skip = cmd if cmd and len(cmd) > 8 else None
+
+        def look(wait=0.0):
+            """Lee la pantalla: (el texto con el que seguir —el buscado u otro que dice lo mismo— o None, lo leído)."""
+            if wait:
+                self.sleep(wait)
+            self.screen = self.awake()
+            items = vmlib.read_screen(self.screen)
+            if skip:
+                items = [it for it in items if not vmlib.shows_command([it], skip)]
+            if vmlib.find_text(items, wanted):
+                return wanted, items
+            hit = rescue.same(wanted, items, extra)
+            if hit:
+                nice[hit[0]] = hit[1]      # el lector puede haber pegado las palabras: para contarlo se usa el nombre limpio
+            return (hit[0] if hit else None), items
+
+        def found(text, how, action=None):
+            if text != wanted:
+                self.swap[i] = text
+                tried.append(f'igual "{text}"')
+                how = how.replace(f"«{text}»", f"«{nice.get(text, text)}»")
+                how += f" (En el código pone «{wanted}»; en esta máquina se llama «{nice.get(text, text)}».)"
+            if action:
+                tried.append(action)
+            self.note(how)
+            return True
+
+        def secret(items):
+            """La pantalla pide una contraseña o un permiso: eso lo contesta el alumno, nunca el rescate."""
+            return (vmlib.is_locked(items) or vmlib.asks_admin(items) or rescue.asks_auth(items)
+                    or vmlib.asks_password(items, m.size()[1]))
+
+        text, items = look()
+        if secret(items):
+            if getattr(self, "_secret_asked", None) == i:      # ya se le pidió en este paso y sigue ahí: el paso falla sin tocar nada
+                return False
+            self._secret_asked = i
+            if vmlib.is_locked(items) or vmlib.asks_admin(items):
+                self._lock_checked = 0
+                self.unlocked()
+            else:
+                self.say("La VM está pidiendo una contraseña.", "warn")
+                self.ask("manual", "La VM está pidiendo una contraseña. Escríbela tú en la VM (o cancela) y pulsa Continuar.")
+            tried.remove("(rescate)")      # resuelto eso, el paso se repite y, si hace falta, se puede rescatar de verdad
+            return True
+        if text == wanted:      # ya está a la vista (la pantalla tardó): basta con repetir el paso
+            return True
+        self.say(f"No veo «{wanted}». Pruebo a encontrarlo de otra manera…", "warn")
+
+        # 1. el mismo botón con otro nombre o en otro idioma
+        if not text and st["fn"] != "espera_text" and len(wanted) <= 60:
+            asked = [q.strip() for q in wanted.split("|") if q.strip()]
+            extra = [n for q in asked for n in eyes.translate(q) if vmlib.norm(n) not in map(vmlib.norm, asked)]
+            hit = rescue.same(wanted, items, extra) if extra else None
+            if hit:
+                text, nice[hit[0]] = hit
+        if text:
+            return found(text, "El botón está en pantalla con otro nombre: uso ese. Si no era lo mismo, corrige el paso.")
+
+        # 2. está en la ventana de detrás
+        if "ventana" in rungs:
+            self.say("Miro en la ventana de detrás (Alt+Tab)…")
+            m.key("alt+Tab")
+            text, _ = look(1.3)
+            if text:
+                return found(text, f"«{text}» no estaba a la vista y ha aparecido al cambiar de ventana con Alt+Tab (estaba en la "
+                                   "ventana de detrás, o algo la tapaba). Conviene que el paso anterior deje delante la ventana correcta.",
+                             'tecla "alt+Tab"')
+            m.key("alt+Tab")
+            self.sleep(1.2)
+
+        # 3. puede que la orden aún no haya acabado: se espera otra vez lo mismo (entre 10 y 90 segundos)
+        if "espera" in rungs:
+            try:
+                more = min(max(float(str(st["a"][1]).replace(",", ".") or 60), 10), 90)
+            except ValueError:
+                more = 60
+            self.say(f"Espero {int(more)} s más, por si aún no ha terminado…")
+            if self.locate(wanted, 1, more, skip_cmd=skip):
+                return found(wanted, f"«{wanted}» ha tardado en salir más de lo que decía el paso: he esperado otra vez. "
+                                     "Sube el tiempo de ese espera_text.")
+
+        # 4. está más abajo o más arriba en la lista
+        if "lista" in rungs:
+            # cuánto girar de cada vez: que lo de antes y lo de después se solapen, para no saltarse nada
+            linux = m.os_kind() != "windows"
+            notch, looks = (3, 12) if linux else (max(5, round(m.size()[1] / 150)), 8)
+            end = time.time() + 75
+            text, items = look()
+            if text:
+                return found(text, f"«{text}» ha aparecido al volver a mirar la pantalla.")
+            for x, y, left in rescue.scroll_points(items, m.size(), self.last_point):      # encima de cada lista que se ve
+                m.move(x, y)
+                self.sleep(1.2)      # que salga ya el cartelito del ratón, si lo hay, y no se confunda con un movimiento
+                for way, name, word in ((1, "bajando", "avall"), (-1, "subiendo", "amunt")):
+                    moved = 0
+                    for _ in range(looks):
+                        if time.time() > end:      # una lista larguísima: no se pasa aquí toda la tarde
+                            break
+                        before = m.screenshot()
+                        m.scroll(x, y, way * notch)
+                        self.sleep(0.7)
+                        if vmlib.changed_share(before, m.screenshot()) < 0.003:      # no se mueve: no hay lista o se ha acabado
+                            break
+                        text, now = look()
+                        if not text and rescue.same_rows(items, now, left, m.size()[0]):      # los textos siguen en su sitio
+                            break
+                        items = now
+                        if not moved:
+                            self.say(f"Lo busco {name} en la lista…")
+                        moved += notch
+                        if text:
+                            self.last_point = (x, y)      # para que un «roda» recordado gire sobre la misma lista
+                            return found(text, f"«{text}» no estaba a la vista: lo he encontrado {name} en la lista. "
+                                               "Añade antes un paso «roda» para que no haga falta buscarlo.", f'roda "{word} {moved}"')
+                    if moved:
+                        m.scroll(x, y, -way * moved)      # se deja la lista donde estaba
+                        self.sleep(0.7)
+
+        # 5. es una entrada de un menú que está cerrado
+        if "menu" in rungs:
+            text, items = look()
+            if text:
+                return found(text, f"«{text}» ha aparecido al volver a mirar la pantalla.")
+            bar = rescue.menu_bar(items)
+            if bar:
+                self.say("Lo busco dentro de los menús de la ventana…")
+                before = self.screen
+                for name, x, y in bar[:8]:
+                    m.click(x, y)
+                    text, _ = look(0.8)
+                    if text:
+                        return found(text, f"«{text}» está dentro del menú «{name.capitalize()}»: lo he abierto antes. "
+                                           "Añade al código un clic_text con ese menú.", f'clic_text "{name}"')
+                    m.click(x, y)      # volver a pulsar el nombre cierra el menú
+                    self.sleep(0.5)
+                if vmlib.changed_share(before, m.screenshot()) > 0.03:      # al pulsar se ha puesto delante otra ventana
+                    m.key("alt+Tab")
+                    self.sleep(1.2)
+
+        # 6. algo lo tapa. Escape no se puede deshacer: con el alumno delante se le ofrece; sin nadie, se pulsa
+        if "escape" in rungs:
+            if self.onfail == "ask":
+                self._offer_escape = i
+                return False
+            text, items = look()
+            if text:
+                return found(text, f"«{text}» ha aparecido al volver a mirar la pantalla.")
+            if secret(items):      # no se cierra con Escape una ventana que pide contraseña: el paso falla y ya está
+                return False
+            self.say("Pulso Escape por si algo lo tapa…")
+            m.key("Escape")
+            text, _ = look(1.2)
+            if text:
+                return found(text, f"Algo tapaba «{text}» (un aviso o un menú abierto): lo he cerrado con Escape. Repasa las capturas de ese punto.",
+                             'tecla "Escape"')
+        return False
+
+    def try_unstick(self, i, tried):
+        try:
+            return self.unstick(i, tried)
+        except Stopped:
+            raise
+        except Exception as e:  # noqa: BLE001
+            self.say(f"No he podido probar otras maneras: {e}", "warn")
+            return False
+
     def ai_help(self, i, error, tried):
         """Pide a la IA una acción para desatascar el paso. True si ha hecho algo y hay que reintentar."""
         try:
@@ -779,7 +1004,7 @@ class Run:
         self.say("Pregunto a la IA qué hacer…")
         nxt = [self.line(s) for s in self.steps[i + 1:i + 4]]
         fn, arg, who = ai.advise(self.line(self.steps[i]), error, nxt, texts,
-                                 [t for t in tried if t != "(memoria)"], image, len(boxes))
+                                 [t for t in tried if not t.startswith("(")], image, len(boxes))
         if not fn:
             self.say(f"La IA no ha ayudado: {who}.", "warn")
             return False
@@ -819,7 +1044,7 @@ class Run:
                         prev_failed, i = False, i + 1
                         continue
                     self.step(st)
-                    fixes = [t for t in tried if t != "(memoria)" and not t.startswith(("reintenta", "clic_marca"))]
+                    fixes = [t for t in tried if not t.startswith(("(", "reintenta", "clic_marca"))]
                     if fixes and "(memoria)" not in tried:
                         mem_save(self.key(i), fixes)
                         self.say("Guardo esta solución para la próxima vez.")
@@ -835,9 +1060,11 @@ class Run:
                         continue
                     if self.onfail in ("ia", "auto") and self.remembered(i, tried):
                         continue
+                    if isinstance(e, vmlib.VMError) and self.try_unstick(i, tried):
+                        continue
                     if self.onfail == "ia":
                         tries += 1
-                        if tries == 1:
+                        if tries == 1 and "(rescate)" not in tried:      # si ya se ha buscado de todas las maneras, repetir no aporta
                             self.say(f"{e} Reintento.", "warn")
                             self.sleep(3)
                             continue
@@ -849,7 +1076,7 @@ class Run:
                         continue
                     if self.onfail == "auto":
                         tries += 1
-                        if tries <= 2:
+                        if tries <= 2 and "(rescate)" not in tried:
                             self.say(f"{e} Reintento ({tries}/2).", "warn")
                             self.sleep(3)
                             continue
@@ -858,12 +1085,20 @@ class Run:
                         prev_failed, tries, tried, i = True, 0, [], i + 1
                         continue
                     self.say(str(e), "error")
-                    choice = self.ask("error", str(e))
+                    choice = self.ask("error", str(e), escape=getattr(self, "_offer_escape", None) == i)
+                    if choice == "escape":      # el alumno ve la pantalla y decide cerrar lo que tapa
+                        self._offer_escape = None      # se ofrece una sola vez por paso
+                        tried.append('tecla "Escape"')
+                        try:
+                            self.do_action('tecla "Escape"')
+                        except vmlib.VMError:
+                            pass
+                        continue
                     if choice == "retry":
                         continue
                     if choice == "stop":
                         raise Stopped()
-                    prev_failed = False
+                    prev_failed, tries, tried = False, 0, []      # lo probado en este paso no es del siguiente
                 self.done_steps.append(i)
                 self.save_progress()
                 i += 1

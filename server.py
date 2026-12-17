@@ -142,7 +142,9 @@ def scan_line(line):
             if c == "\\":
                 if i + 1 >= n:
                     return "barra invertida al final de la línia", used, words
-                cur.append(line[i + 1]); i += 2
+                # como en bash: dentro de comillas dobles la barra solo «escapa» a \ " $ y `; delante de cualquier
+                # otra letra se queda tal cual. Así una ruta de Windows escrita normal ("C:\Windows") no pierde las barras
+                cur.append(line[i + 1] if line[i + 1] in '\\"$`' else c + line[i + 1]); i += 2
                 continue
             if c == '"':
                 state = None
