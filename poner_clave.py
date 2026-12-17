@@ -16,10 +16,15 @@ data = json.loads(path.read_text(encoding="utf-8"))
 found = [s for s in data.get("servicios", []) if str(s.get("name", "")).lower().startswith(name)]
 if not found:
     sys.exit("No hay ningún servicio con ese nombre. Los que hay: " + ", ".join(s.get("name", "?") for s in data.get("servicios", [])))
-key = getpass.getpass(f"Pega la clave de {found[0]['name']} y pulsa Enter (no se verá): ").strip()
-if not key:
+has = bool(found[0].get("key"))
+key = getpass.getpass(f"Pega la clave de {found[0]['name']} y pulsa Enter (no se verá)"
+                      + (" · o solo Enter para dejar la que ya hay" if has else "") + ": ").strip()
+if not key and not has:
     sys.exit("No has escrito nada: no cambio nada.")
-found[0]["key"], found[0]["on"] = key, True
+found[0]["key"], found[0]["on"] = key or found[0]["key"], True
+if "googleapis" in found[0].get("url", "") and found[0].get("model"):
+    print(f"Tenías escrito el modelo «{found[0]['model']}», que Google puede haber retirado: lo dejo en «elegir solo».")
+    found[0]["model"] = ""
 path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
 os.chmod(path, 0o600)
 print(f"Guardada y activada. Probando {found[0]['name']}…")
