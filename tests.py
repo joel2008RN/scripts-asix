@@ -1073,7 +1073,7 @@ class RevisorIA(unittest.TestCase):
         names = ["models/gemini-3.8-flash", "models/gemini-3.6-flash", "models/gemini-3.5-flash-lite", "models/gemini-2.5-flash",
                  "models/gemini-4-hydrogen", "models/gemini-3.8-flash-image", "models/gemini-3-flash-preview", "models/gemini-embedding-001"]
         self.assertEqual(ai.rank(names, "https://generativelanguage.googleapis.com/v1beta/openai"),
-                         ["gemini-3.8-flash", "gemini-3.5-flash-lite", "gemini-3.6-flash"])
+                         ["gemini-3.5-flash-lite", "gemini-3.8-flash", "gemini-3.6-flash"])      # primero el rápido
         self.assertEqual(ai.rank(["a/b:free", "c/d", "e/vision-x:free"], "https://openrouter.ai/api/v1"), ["e/vision-x:free", "a/b:free"])
 
     def test_solo_se_aceptan_etiquetas_de_la_tanda(self):
@@ -1117,6 +1117,16 @@ class RevisorIA(unittest.TestCase):
             fake.close()
         self.assertEqual((got, who), ({5: ("OK", "")}, "Mía"))
         self.assertEqual([s["model"] for s in fake.seen], ["modelo-viejo", "modelo-nuevo"])
+
+    def test_un_modelo_saturado_se_salta_como_uno_sin_cupo(self):
+        fake = FakeAI([503, "5 OK"], models=("lento", "rapido"))
+        try:
+            with fake_services({"name": "Mía", "url": fake.url, "model": ""}, local=True):
+                self.assertEqual(ai.judge(ITEMS[:1])[:2], ({5: ("OK", "")}, "Mía"))
+                self.assertEqual(ai._skip[(fake.url, "lento")][1], 503)
+        finally:
+            fake.close()
+        self.assertEqual([s["model"] for s in fake.seen], ["lento", "rapido"])
 
     def test_un_modelo_escrito_a_mano_no_se_cambia_por_otro(self):
         gone, full = FakeAI([404], models=("otro-de-pago",)), FakeAI([429], models=("otro-de-pago",))

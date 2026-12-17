@@ -134,7 +134,9 @@ def rank(models, url):
             return (float(g.group(1)), bool(g.group(2))) if g else None
         full = sorted((m for m in models if ver(m) and not ver(m)[1]), key=ver, reverse=True)
         lite = sorted((m for m in models if ver(m) and ver(m)[1]), key=ver, reverse=True)
-        return full[:1] + lite[:1] + full[1:2]
+        # primero el «lite»: para poner etiquetas sobra y contesta en un segundo; los «flash» grandes van a menudo
+        # saturados en la versión gratuita (medido el 17-12-2026: errores 503 o más de 45 s por pregunta)
+        return lite[:1] + full[:2]
     if "openrouter" in url:
         models = [m for m in models if m.endswith(":free")]
     seeing = [m for m in models if VISION_RE.search(m)]      # mejor uno que sepa mirar imágenes
@@ -176,7 +178,7 @@ class NoModel(Refused):
     def __init__(self, s):
         now = time.time()
         resting = [code for (url, _m), (until, code) in _skip.items() if url == s["url"] and until > now]
-        self.code = 429 if 429 in resting else 404 if resting else 0
+        self.code = 429 if 429 in resting else 503 if 503 in resting else 404 if resting else 0
         super().__init__("no tiene ningún modelo descargado" if _local(s) else "escribe el nombre del modelo en «model»")
 
 
@@ -262,8 +264,15 @@ def _chat(s, messages, timeout, image=None, max_tokens=600):
                     _models(s, refresh=True)      # se mira qué modelos ofrece ahora el servicio
             elif e.code == 429:
                 _skip[(s["url"], model)] = (time.time() + _retry_after(e), 429)
+            elif e.code in (500, 502, 503, 504) and not s.get("model"):
+                _skip[(s["url"], model)] = (time.time() + 120, 503)      # saturado: un rato sin él, y se prueba el siguiente
             else:
                 raise
+        except TimeoutError as e:
+            if s.get("model") or _local(s):
+                raise
+            last = e
+            _skip[(s["url"], model)] = (time.time() + 120, 503)      # no contesta a tiempo: lo mismo
     raise last
 
 
@@ -468,6 +477,8 @@ def _why(s, e):
         return f"{name}: cupo gratuito agotado por ahora"
     if code in (401, 403):
         return f"{name}: la clave no vale (respuesta {code})"
+    if code == 503:
+        return f"{name}: está saturado ahora mismo"
     if code == 404:
         return f"{name}: ese modelo ya no existe (deja «model» vacío en el archivo de claves)"
     if isinstance(e, Refused):

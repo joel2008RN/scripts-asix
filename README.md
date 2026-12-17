@@ -68,7 +68,7 @@ Con la casilla «Que una IA gratuita revise cada paso» (en «Tus datos y teclad
 - En el modo «que lo resuelva la IA» (aparte del revisor), cuando un paso falla en una máquina virtual se envía además la captura de su pantalla. De la pantalla de este ordenador (Packet Tracer) solo sale texto, y solo si el revisor está encendido: ninguna IA decide teclas ni clics aquí.
 - «Probar la IA» manda dos casos de ejemplo y dice si contesta y acierta. `bench_ia.py` mide cualquier IA con 37 casos reales (Linux, Windows, Cisco, capturas) y cuenta aciertos, falsas alarmas y fallos que se le escapan.
 
-Probado el 17-12-2026 con un servicio de mentira que habla el mismo formato (protocolo, tandas, cupo agotado, modelo retirado, marcas en la ventana) en Ubuntu y en Windows. **No se ha medido todavía con una IA de verdad**: hace falta la clave de cada uno; para medirla, `bench_ia.py`.
+Probado el 17-12-2026 con un servicio de mentira que habla el mismo formato (protocolo, tandas, cupo agotado, modelo retirado, marcas en la ventana) en Ubuntu y en Windows. Medido con Gemini de verdad el 17-12-2026 (clave gratuita, modelo `gemini-3.5-flash-lite`): **37 de 37 casos acertados**, sin falsas alarmas ni fallos escapados, a 2,2 s por tanda de 6. Los modelos «flash» grandes estaban saturados ese día (errores 503 o más de 45 s), por eso la app usa primero el «lite» y salta los saturados. Para guardar la clave sin que se vea: `.venv/bin/python poner_clave.py`.
 
 ## Qué hace cuando un paso no encuentra lo que busca
 
