@@ -135,6 +135,19 @@ body.view .pastebox textarea { border: 1px solid var(--line); background: var(--
 #prompt input { width: 100%; font-size: 15px; }
 #log { font: 12.5px/1.6 ui-monospace, monospace; color: #b9bcc4; }
 #log .ok { color: #7ed99a; } #log .warn { color: #f2c46d; } #log .error { color: #ff9c91; }
+#log .ia { color: #9fd0ff; }
+.aimark { grid-column: 2 / 4; font-size: 12px; font-weight: 600; letter-spacing: .01em; }
+.aimark:empty { display: none; }
+.aimark.v-ok { color: #2f9e5b; } .aimark.v-fallo { color: #d24b3e; } .aimark.v-duda { color: #a87a12; }
+.step.ok .aimark.v-fallo, .step.ok .aimark.v-duda { opacity: 1; }
+.step:has(.aimark.v-fallo) { opacity: 1; border-color: #d24b3e; }
+#prompt .aisum { font-weight: 600; opacity: 1; }
+#settings label.check { flex-direction: row; align-items: flex-start; gap: 8px; cursor: pointer; }
+#settings label.check input { width: auto; margin-top: 3px; flex: none; }
+label.check small { display: block; opacity: .7; font-weight: 400; }
+.iabox .hint { opacity: .75; line-height: 1.45; }
+.iabox .good { color: #7ed99a; } .iabox .bad { color: #f2c46d; }
+.iatest { display: grid; gap: 4px; }
 .step.cur { outline: 2px solid var(--acc); background: color-mix(in srgb, var(--acc) 14%, var(--card)); }
 .step.ok { opacity: .55; }
 body.view .step { cursor: pointer; }

@@ -14,6 +14,7 @@ from pathlib import Path
 
 import ai
 import eyes
+import host
 import icons
 import rescue
 import vm as vmlib
@@ -33,6 +34,162 @@ def mem_load():
         return json.loads((MEM / "soluciones.json").read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return {}
+
+
+class Verifier:
+    """El revisor: una IA (la que cada uno tenga puesta con su clave) mira lo que ha salido después de cada orden y de
+    cada captura y dice si está bien. Solo opina: no toca la máquina ni para la práctica por su cuenta.
+
+    Trabaja en un hilo aparte y manda los pasos en tandas pequeñas, para no frenar la práctica ni gastar el cupo
+    gratuito. Si se queda sin cupo o nadie contesta, se apaga con un aviso y la práctica sigue igual que sin él."""
+    BATCH, HOLD, QUIET = 8, 8.0, ("clear", "cls", "exit", "reset", "logout")
+
+    def __init__(self, run):
+        self.run, self.q, self.lock, self.wake = run, [], threading.Lock(), threading.Event()
+        self.busy = self.urgent = self.off = self.closed = False
+        self.count = {"OK": 0, "FALLO": 0, "DUDA": 0, "sin": 0}
+        self.marks, self.fails, self.told, self.misses = {}, [], 0, 0
+        threading.Thread(target=self._loop, daemon=True).start()
+
+    def add(self, i, kind, what, screen=None, shots=None, **more):
+        """Apunta un paso para revisar. `screen` es el texto ya leído; si no lo hay, `shots` = (captura de antes,
+        captura de después) y el texto lo lee el propio revisor, en su hilo."""
+        if kind == "orden" and what.strip().lower() in self.QUIET:
+            return      # no hay nada que juzgar en un «clear»
+        if self.off or self.closed:
+            self.count["sin"] += 1
+            return
+        with self.lock:
+            self.q = [it for it in self.q if it["i"] != i]      # si el paso se ha repetido, vale el último intento
+            self.q.append({"i": i, "n": i + 1, "kind": kind, "what": what, "screen": screen, "shots": shots,
+                           "t": time.time(), **more})
+        self.wake.set()
+
+    def pending(self):
+        with self.lock:
+            return len(self.q) + (1 if self.busy else 0)
+
+    def flush(self, wait):
+        """Pide revisar ya lo pendiente y espera la respuesta como mucho `wait` segundos (la práctica no se cuelga)."""
+        self.urgent = True
+        self.wake.set()
+        end = time.time() + wait
+        while self.pending() and not self.off and time.time() < end:
+            self.run.sleep(0.2)
+        self.urgent = False
+
+    def news(self):
+        """Los fallos que la IA ha encontrado y todavía no se le han contado al alumno."""
+        fresh, self.told = self.fails[self.told:], len(self.fails)
+        return fresh
+
+    def summary(self):
+        c = self.count
+        if not sum(c.values()):
+            return ""
+        bad = ", ".join(str(f["i"] + 1) for f in self.fails)
+        parts = [f"{c['OK']} bien", f"{c['FALLO']} con fallo" + (f" (pasos {bad})" if bad else "")]
+        parts += [f"{c['DUDA']} dudosos"] if c["DUDA"] else []
+        parts += [f"{c['sin']} sin revisar"] if c["sin"] else []
+        return "Revisión de la IA: " + ", ".join(parts) + "."
+
+    def close(self):
+        self.closed = True
+        self.wake.set()
+
+    def _read(self, it):
+        """El texto de la pantalla de un paso: la orden y lo que ha salido debajo."""
+        if it["screen"] is not None or not it["shots"]:
+            return it["screen"] or ""
+        before, after = it.pop("shots")
+        items, tall = it.pop("items", None), vmlib.changed_height(before, after) if before else None
+        if not items or tall is None or tall > 120:      # lo que ya leyó el motor (el final) no lo cubre todo: se lee entero
+            items = (vmlib.read_changed_tail(before, after, tall=None) if before else None) or vmlib.read_screen(after)
+        return vmlib.output_text(items, it["what"], it.get("prompt", ""))
+
+    def _loop(self):
+        while not self.closed:
+            self.wake.wait(0.5)
+            self.wake.clear()
+            with self.lock:
+                go = self.q and (self.urgent or len(self.q) >= self.BATCH or time.time() - self.q[0]["t"] >= self.HOLD)
+                batch = self.q[:self.BATCH] if go else []
+                del self.q[:len(batch)]
+                self.busy = bool(batch)
+            if not batch:
+                continue
+            try:
+                size = 0
+                for k, it in enumerate(batch):
+                    it["screen"] = self._read(it)
+                    size += min(len(it["screen"]), 2600)
+                    if size > 9000 and k:      # demasiado texto para una sola pregunta: el resto va en la siguiente
+                        with self.lock:
+                            self.q[:0] = batch[k:]
+                        del batch[k:]
+                        self.wake.set()
+                        break
+                verdicts, who, problem = ai.judge(batch, self.run.secrets())
+            except Exception as e:  # noqa: BLE001  (el revisor nunca tumba la práctica)
+                verdicts, who, problem = {}, None, f"error al revisar ({type(e).__name__})"
+            self._report(batch, verdicts, who, problem)
+            self.busy = False
+
+    def _report(self, batch, verdicts, who, problem):
+        run, good = self.run, []
+        for it in batch:
+            verdict, why = verdicts.get(it["n"], ("", ""))
+            if not verdict:
+                self.count["sin"] += 1
+                continue
+            self.count[verdict] += 1
+            self.marks[str(it["i"])] = [verdict, why]
+            what = ("la captura «" if it["kind"] == "captura" else "«") + it["what"][:60] + "»"
+            if verdict == "OK":
+                good.append(it["n"])
+            elif verdict == "FALLO":
+                msg = f"La IA ({who}) cree que {what} no ha salido bien: {why or 'no dice por qué'}."
+                self.fails.append({"i": it["i"], "msg": msg})
+                run.note(msg, it["i"])
+            else:
+                run.say(f"IA ({who}): no lo tiene claro en {what}: {why or 'sin motivo'}.", "info", it["i"])
+        if good:
+            nums = ", ".join(map(str, good[:-1])) + (" y " if len(good) > 1 else "") + str(good[-1])
+            run.say(f"IA ({who}): {'pasos' if len(good) > 1 else 'paso'} {nums} bien ✓", "ia", batch[-1]["i"])
+        if verdicts:
+            self.misses = 0
+            return
+        self.misses += 1
+        if problem.startswith("cupo") or self.misses >= 3:
+            self.off = True
+            with self.lock:
+                self.count["sin"] += len(self.q)
+                self.q = []
+            run.say(f"La IA deja de revisar ({problem.replace('cupo: ', '')}). La práctica sigue igual, sin su revisión.",
+                    "warn", batch[-1]["i"])
+        elif self.misses == 1:
+            run.say(f"La IA no ha podido revisar esta tanda ({problem}).", "info", batch[-1]["i"])
+
+
+class NoRetry(vmlib.VMError):
+    """Un fallo que repetir no arregla (por ejemplo, el programa no está instalado en esa máquina)."""
+
+
+def kb_load():
+    """El teclado que se ha visto que tiene cada máquina (cuando no es el elegido en los ajustes)."""
+    try:
+        return json.loads((MEM / "teclados.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+
+
+def kb_save(name, layout):
+    data = {**kb_load(), name: layout}
+    try:
+        MEM.mkdir(parents=True, exist_ok=True)
+        (MEM / "teclados.json").write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
+    except OSError:
+        pass
 
 
 def mem_save(key, actions):
@@ -68,10 +225,15 @@ def save_student(d):
 
 
 class Run:
-    def __init__(self, doc, layout="es", start=0, out_root=None, onfail="ask"):
+    verify, verifier = False, None      # la revisión con IA es opcional: sin ella, nada cambia
+
+    def __init__(self, doc, layout="es", start=0, out_root=None, onfail="ask", verify=False):
         self.doc, self.layout, self.start, self.onfail = doc, layout, start, onfail
+        self.verify, self.verifier = verify, None
         self.failed, self.notes = [], []     # pasos que no han salido y avisos para repasar
         self.vm_real, self.err_prev, self.last_png = {}, {}, None
+        self._dead = self._ended = None      # qué pasó con la última orden: no se abrió / ya había terminado
+        self._odd_prompt, self._blurry = set(), set()
         self.steps = doc.get("steps") or []
         self.status, self.i, self.log, self.prompt = "running", start, [], None
         self.screen, self.result, self.done_steps = None, None, []
@@ -96,7 +258,7 @@ class Run:
         known, self.known = set(STUDENT_VARS), []
         for st in self.steps:
             self.known.append(set(known))
-            if st["fn"] == "pregunta":
+            if st["fn"] in ("pregunta", "ip_de"):
                 known.add(st["a"][0].strip())
         threading.Thread(target=self._main, daemon=True).start()
 
@@ -105,6 +267,7 @@ class Run:
     def state(self):
         return {"status": self.status, "i": self.i, "log": self.log[-200:], "prompt": self.prompt,
                 "result": self.result, "done": self.done_steps, "failed": self.failed, "notes": self.notes[-40:], "doc": self.doc.get("id"),
+                "ai": dict(self.verifier.marks) if self.verifier else {}, "ai_summary": self.verifier.summary() if self.verifier else "",
                 "vm": self.vms[self.cur].name if self.cur in self.vms else None}
 
     def answer(self, value):
@@ -115,13 +278,58 @@ class Run:
         self._stop = True
         self._event.set()
 
-    def say(self, msg, kind="info"):
-        self.log.append({"i": self.i, "msg": msg, "kind": kind})
+    def secrets(self):
+        """Lo que no se manda a ninguna IA: lo que la práctica ha contestado con `escriu` (suelen ser contraseñas) y
+        los datos del alumno con nombre de contraseña. Una contraseña escrita dentro de una orden sí se ve."""
+        named = [v for k, v in self.vars.items() if re.search(r"PASS|CONTRAS|CLAU|CLAVE|PWD|SECRET", k, re.I)]
+        return [v for v in [*named, *getattr(self, "_answered", ())] if len(v) >= 4]
 
-    def note(self, msg):
+    def say(self, msg, kind="info", i=None):
+        self.log.append({"i": self.i if i is None else i, "msg": msg, "kind": kind})
+
+    def note(self, msg, i=None):
         """Aviso que no para la práctica pero conviene repasar al final."""
-        self.say(msg, "warn")
-        self.notes.append({"i": self.i, "msg": msg})
+        self.say(msg, "warn", i)
+        self.notes.append({"i": self.i if i is None else i, "msg": msg})
+
+    # ---------------------------------------------------------------- revisión con IA
+
+    def context(self):
+        """El apartado y la explicación más cercana al paso: le dicen al revisor qué se pretendía."""
+        before = self.steps[max(0, self.i - 40):self.i]
+        title = next((self.subst(s["a"][-1]) for s in reversed(before) if s["fn"] == "titol"), "")
+        text = next((self.subst(s["a"][0]) for s in reversed(before[-3:]) if s["fn"] == "text"), "")
+        caption = next((self.subst(s["a"][-1]) for s in self.steps[self.i + 1:self.i + 5] if s["fn"] == "captura_vm"), "")
+        return " · ".join(x[:150] for x in (title, text, caption and f"después se captura: «{caption}»") if x)
+
+    def review_command(self, cmd, sent, png, prompt, new, items=None):
+        if self.verifier:
+            m = self.machine()
+            kind = ("la consola de un aparato de Cisco Packet Tracer" if getattr(m, "host", False)
+                    else "Windows (cmd o PowerShell)" if m.os_kind() == "windows" else "Linux")
+            self.verifier.add(self.i, "orden", cmd, shots=(sent, png), os=kind, ctx=self.context(), prompt=prompt,
+                              seen=", ".join(new), items=items)
+
+    def review_capture(self, png, caption):
+        """Antes de guardar una captura, que el revisor la mire (y, de paso, lo que tuviera pendiente). Devuelve True
+        si el alumno ha tenido que intervenir: entonces la pantalla ha podido cambiar y hay que volver a capturar."""
+        if not self.verifier or self.verifier.off:
+            return False
+        text = "\n".join(r["text"] for r in vmlib.text_rows(vmlib.read_screen(png)))
+        self.verifier.add(self.i, "captura", caption, screen=text, ctx=self.context())
+        self.verifier.flush(15)
+        return self.review_pause()
+
+    def review_pause(self):
+        """Cuenta al alumno los fallos nuevos que ha visto el revisor. En modo «parar y preguntarme» espera a que los
+        mire; en los modos sin parar ya han quedado apuntados como avisos. True si se ha parado a preguntar."""
+        fresh = self.verifier.news() if self.verifier else []
+        if not fresh or self.onfail != "ask":
+            return False
+        lines = "\n".join(f"· Paso {f['i'] + 1}: {f['msg']}" for f in fresh[:4])
+        self.ask("manual", f"{lines}\nMíralo en la máquina y arréglalo a mano si hace falta. Después pulsa Continuar "
+                           "(si la IA se equivoca, Continuar también).")
+        return True
 
     def add(self, kind, *rest):
         self.entries.append((self.i, kind, *rest))
@@ -162,7 +370,8 @@ class Run:
         """Actualiza la imagen de la VM que se ve en la ventana."""
         if self.cur in self.vms and (force or time.time() - self._last_shot > 1.2):
             try:
-                self.screen = self.vms[self.cur].screenshot()
+                m = self.vms[self.cur]      # una ventana de este ordenador se mira sin traerla delante
+                self.screen = (m.peek() if hasattr(m, "peek") else m.screenshot()) or self.screen
             except Exception:  # noqa: BLE001
                 pass
             self._last_shot = time.time()
@@ -196,7 +405,44 @@ class Run:
             return m.group(0)
         return VAR_RE.sub(rep, re.sub(r"[\r\n\t]+", " ", s or "").strip())
 
+    def open_pc(self, title):
+        """Una ventana de Packet Tracer de este ordenador. Se pide permiso al alumno una vez por ejecución."""
+        if not getattr(self, "_pc_ok", False):
+            self.ask("manual", "Esta práctica va a manejar con el ratón y el teclado la ventana de Packet Tracer de ESTE "
+                               "ordenador (solo esa ventana). Mientras trabaja, no toques el ratón ni el teclado. "
+                               "Activa «No molestar» si no quieres que un aviso de mensaje salga en una captura. "
+                               "Pulsa Continuar para permitirlo.")
+            self._pc_ok = True
+        for attempt in range(4):
+            try:
+                w = host.Window(title)
+                break
+            except host.Unavailable as e:      # no es cosa de esta ventana: aquí no se puede ver o manejar la pantalla
+                host.stop()
+                raise NoRetry(f"{e} Haz tú este apartado en Packet Tracer.") from e
+            except vmlib.VMError as e:
+                if attempt == 3:
+                    raise NoRetry(f"{e} Haz tú este apartado en Packet Tracer.") from e
+                self.ask("manual", f"{e} Ábrela (en Packet Tracer, haz clic en ese aparato), déjala a la vista y pulsa Continuar.")
+        self.say(f"Manejo la ventana «{title}» de este ordenador.")
+        return w
+
+    def pc_lost(self):
+        """Se ha cortado el permiso para ver y manejar la pantalla de este ordenador (el alumno ha dejado de
+        compartirla, o se ha bloqueado): se suelta todo y, si se sigue, se le vuelve a pedir permiso."""
+        for k in [k for k in self.vms if k.startswith("pc:")]:
+            self.vms.pop(k)
+        host.stop()
+        self._pc_ok = False
+
+    def on_pc(self):
+        return self.cur.startswith("pc:")
+
     def machine(self):
+        if self.cur.startswith("pc:"):
+            if self.cur not in self.vms:
+                self.vms[self.cur] = self.open_pc(self.cur[3:])
+            return self.vms[self.cur]
         if self.cur not in self.vms:
             label = self.vm_names.get(self.cur, self.cur)
             taken = {v.name for v in self.vms.values()}
@@ -216,7 +462,7 @@ class Run:
                     name = free[0]
                 else:
                     name = self.ask("vm", f"¿Cuál de estas es {label}?", options=free)
-            self.vms[self.cur] = vmlib.VM(name, self.layout)
+            self.vms[self.cur] = vmlib.VM(name, kb_load().get(name) if kb_load().get(name) in vmlib.LAYOUTS else self.layout)
             self.vm_real[self.cur] = name
             self.say(f"{label} = «{name}»")
             for n in self.vms[self.cur].ready():
@@ -244,12 +490,18 @@ class Run:
                     self.note("La pantalla de la VM está en negro o apagada.")
         return png
 
-    def settle(self, limit=8):
+    def floor(self):
+        """Hasta dónde llega la parte útil de la pantalla. En Windows se quita la barra de tareas; en Linux no se quita
+        nada: una terminal llena llega hasta abajo del todo y ahí está su último renglón."""
+        m = self.machine()
+        return m.size()[1] * (0.94 if getattr(m, "windows", False) else 1.0)
+
+    def settle(self, limit=8, step=0.4):
         """Espera a que la pantalla de la VM deje de cambiar (la comanda ha acabado de escribir su salida)."""
         m, end = self.machine(), time.time() + limit
         prev, calm = m.screenshot(), 0
         while time.time() < end:
-            self.sleep(0.4)
+            self.sleep(step)
             cur = m.screenshot()
             calm = calm + 1 if vmlib.same_screen(prev, cur) else 0
             prev = cur
@@ -258,40 +510,184 @@ class Run:
         self.screen = prev
         return prev
 
-    def after_command(self, cmd, next_fn):
-        """Mira la pantalla después de una comanda: contraseña pendiente, errores, o que no se haya escrito."""
-        # se espera a que la terminal vuelva a mostrar su indicador: la comanda ha terminado
-        m, end = self.machine(), time.time() + 12
-        height = m.size()[1]
+    def after_command(self, cmd, next_fn, limit=12.0, left=None, prompt="", sent=None):
+        """Después de pulsar Enter: espera a que la terminal vuelva a pedir órdenes (como mucho `limit` segundos) y mira
+        si hay una contraseña pendiente o errores nuevos. `left` es dónde empieza el renglón de la orden, `prompt` lo que
+        había escrito delante de ella (el indicador de la terminal) y `sent` la captura de justo antes del Enter."""
+        m = self.machine()
+        height, stays, end, asked, gone = self.floor(), vmlib.stays_open(cmd), time.time() + limit, 0, False
+        self.sleep(0.3)
         while True:
-            png = self.settle(4)
-            items = vmlib.read_screen(png)
-            if vmlib.prompt_back(items, height) or vmlib.asks_password(items, height) or time.time() > end:
+            png = self.settle(4, 0.3)
+            items, last, back = None, "", False
+            if sent:      # primero, solo la parte de abajo de lo que ha cambiado: casi siempre basta y es mucho más rápido
+                tail = vmlib.read_changed_tail(sent, png)
+                if tail and (left is None or any(abs(it["x"] - left) <= 14 for it in tail)):      # se ve la terminal
+                    items, last = tail, vmlib.last_line(tail, height, left)
+                    back = vmlib.is_prompt(last, cmd)
+            if items is None:
+                items = vmlib.read_screen(png)
+                last = vmlib.last_line(items, height, left)
+                back = vmlib.is_prompt(last, cmd)
+            if vmlib.asks_admin(items):
+                self.admin_prompt(items)
+                self.last_cmd = cmd
+                return
+            if not back and (vmlib.asks_password(items, height) or rescue.asks_auth(items)):
+                if next_fn == "escriu" or asked >= 2:
+                    break
+                asked += 1
+                self.ask("manual", "La VM está pidiendo una contraseña. Escríbela tú en la VM, pulsa Enter allí y luego Continuar.")
+                end = time.time() + limit      # ahora es cuando la orden empieza de verdad
+                self.sleep(0.5)
+                continue
+            if back or stays or time.time() > end or vmlib.is_more(last):
+                break      # (una salida paginada no va a seguir sola: el guion pulsa espacio o q en el paso siguiente)
+            if sent and cmd.strip().lower() in ("exit", "logout") and vmlib.changed_share(sent, png) > 0.04:
+                gone = True      # la ventana de la terminal se ha cerrado: ya no hay indicador que esperar
                 break
-            self.sleep(0.8)
-        self.last_cmd, self._err_stale = cmd, False
-        if vmlib.asks_admin(items):
-            self.admin_prompt(items)
+            # la pregunta que el guion va a contestar en el paso siguiente
+            asking = next_fn in ("escriu", "tecla", "tecleja") and re.search(r"[?:\])]\s*$", last)
+            if asking:
+                break
+            # quieta y sin acabar: se espera a que cambie algo (mirar si cambia es barato; leerla, no)
+            until = min(end, time.time() + (3 if next_fn == "escriu" else 10))
+            while time.time() < until and vmlib.same_screen(png, m.screenshot()):
+                self.sleep(0.5)
+            if next_fn == "escriu" and time.time() >= until:
+                break      # lleva un rato parada y el guion trae una respuesta: es que está preguntando
+        self.last_cmd = cmd
+        if back:
+            self._prompts = {**getattr(self, "_prompts", {}), m.name: last}
+        if not vmlib.is_locked(items):
+            self._lock_checked = time.time()      # se acaba de ver la pantalla: no hace falta volver a mirarla para teclear
+        new = vmlib.output_errors(items, cmd, last if back else prompt)
+        ours = back and (not prompt or vmlib.same_prompt(prompt, last))      # el indicador de nuestra terminal, no el de otro programa
+        if stays:      # un editor, un paginador u otra sesión
+            if ours and new:
+                w = cmd.split()
+                self._dead = w[1] if w[0] == "sudo" and len(w) > 1 else w[0]
+                raise NoRetry(f"«{cmd[:50]}» no se ha abierto: en la pantalla sale «{new[0]}».")
+            if ours and vmlib.is_pager(cmd):
+                self._ended = "pager"      # cabía en una pantalla y ya ha terminado: no hay que pulsar q
             return
-        if next_fn != "escriu" and vmlib.asks_password(items, self.machine().size()[1]):
-            self.ask("manual", "La VM está pidiendo una contraseña. Escríbela tú en la VM, pulsa Enter allí y luego Continuar.")
-            return
-        errs = vmlib.error_counts(items)
-        new = [e for e, n in errs.items() if n > self.err_prev.get(e, 0)]
-        self.err_prev = errs
+        if ours:
+            self._ended = "cmd"      # ha terminado sin preguntar nada
+        if not gone and (back or next_fn not in ("escriu", "tecla", "tecleja")):      # (si aún está preguntando, no ha acabado)
+            self.review_command(cmd, sent, png, prompt, new, items)
+        if not back and not gone and left is not None and limit > 20 and next_fn != "escriu" and not vmlib.is_more(last):
+            self.note(f"«{cmd[:50]}» seguía sin terminar después de {int(limit)} s y he continuado: dale más segundos a ese executa.")
         if new:
             self.note(f"Después de «{cmd[:50]}» aparece en pantalla: {', '.join(new)}.")
-        first = cmd.split()[0] if cmd.split() else ""
-        if first not in ("clear", "cls", "reset", "exit", "logout") and not errs and not vmlib.shows_command(items, cmd):
-            self.sleep(1.2)       # segunda lectura antes de avisar: a veces la pantalla aún se estaba pintando
-            items = vmlib.read_screen(self.machine().screenshot(), scale=3)
-        if first not in ("clear", "cls", "reset", "exit", "logout") and not errs and not vmlib.shows_command(items, cmd):
-            same = re.sub(r"[^a-z0-9]", "", vmlib.norm(cmd))[:20]
-            seen = re.sub(r"[^a-z0-9]", "", vmlib.norm(" ".join(it["text"] for it in items)))
-            if same and same in seen:
-                self.note(f"«{cmd[:50]}» se ha escrito con símbolos distintos: revisa que el teclado elegido en «Tus datos y teclado» sea el de la VM.")
-            elif len(items) < 25:     # con la pantalla llena de salida, la comanda simplemente ha quedado arriba
-                self.note(f"No veo «{cmd[:50]}» escrita en la pantalla: puede que la terminal no estuviera delante.")
+
+    def clear_typed(self, n, line=False):
+        """Borra lo que se acaba de teclear, con retrocesos: vale en una terminal y en cualquier otro sitio.
+        Con `line`, además vacía el renglón entero de la terminal (había algo escrito de antes)."""
+        m = self.machine()
+        m.backspace(n + 4)
+        if line:
+            m.key("Escape" if m.windows else "ctrl+u")
+        self.sleep(0.4)
+
+    def type_command(self, cmd):
+        """Escribe una orden y, ANTES de pulsar Enter, comprueba que ha salido bien escrita (así trabaja openQA, con lo
+        que openSUSE, Fedora y Debian prueban sus sistemas). Si sale como con el otro teclado, o con las mayúsculas
+        cambiadas, lo corrige sola y lo recuerda para esa máquina. Devuelve (dónde empieza el renglón de la orden,
+        qué había escrito delante: el indicador de la terminal, la captura con la orden ya escrita)."""
+        import difflib
+        m = self.machine()
+        self.unlocked()
+        m.release_keys()
+        flipped, last_seen, dirty = False, None, 0
+        if getattr(self, "_half", None) == m.name:      # la vez anterior se quedó a medio escribir: primero se vacía el renglón
+            self._half = None
+            self.clear_typed(len(cmd), line=True)
+        known = getattr(self, "_prompts", {}).get(m.name, "")      # el indicador que tenía esa terminal la última vez
+        for attempt in range(5):
+            before = m.screenshot()
+            try:
+                missing = m.type(cmd, slow=attempt > 0)      # deprisa; como se comprueba antes del Enter, despacio solo si hace falta
+            except vmlib.VMError:
+                self._half = m.name
+                raise
+            self.sleep(0.4)
+            after = m.screenshot()
+            self.screen, self._last_shot = after, time.time()
+            if missing:
+                self.clear_typed(len(cmd))
+                raise NoRetry("No sé escribir estos caracteres con el teclado de esa máquina: " + " ".join(sorted(set(missing))))
+            verdict, score, row, front = "nada", 0.0, None, ""
+            for wide in (False, True):      # primero la franja que ha cambiado; si no convence, la pantalla entera
+                rows = vmlib.typed_rows(before, after, wide)
+                if rows is None:
+                    break
+                got = vmlib.typed_verdict(rows, cmd, m.layout) if rows else ("nada", 0.0, None, "")
+                if got[1] > score or verdict == "nada":
+                    verdict, score, row, front = got
+                if verdict in ("ok", "otro", "mayus"):
+                    break
+            if verdict == "no" and score < 0.35:
+                verdict = "nada"
+            if verdict == "ok":
+                clean = re.search(r"[$#>%s]$", front) or vmlib.like_prompt(known, front)      # (la lectura a veces confunde el «#»)
+                if front and not clean and not dirty and m.name not in self._odd_prompt:
+                    dirty = 1      # delante de la orden había algo escrito que no es el indicador: se vacía el renglón
+                    self.clear_typed(len(cmd), line=True)
+                    continue
+                if dirty and front and not clean:
+                    self._odd_prompt.add(m.name)      # es que el indicador de esa terminal es así
+                return (row["x"] if row else None), front, after
+            seen = (row or {}).get("text", "")
+            if verdict == "nada":
+                items = vmlib.read_screen(after)
+                if vmlib.asks_admin(items):
+                    self.admin_prompt(items)
+                    continue
+                self.clear_typed(len(cmd))      # por si ha ido a parar a algún sitio: nunca se deja a medias
+                if vmlib.is_locked(items) or vmlib.asks_password(items, self.floor()) or rescue.asks_auth(items):
+                    self._lock_checked = 0
+                    self.say("La VM está pidiendo una contraseña.", "warn")
+                    self.ask("manual", "La VM está pidiendo una contraseña (o está bloqueada). Escríbela tú en la VM y pulsa Continuar.")
+                    continue
+                raise vmlib.VMError(f"He tecleado «{cmd[:50]}» y no ha salido en la pantalla: la terminal no está delante.")
+            if verdict in ("duda", "no") and last_seen is not None and score >= 0.5 and \
+                    difflib.SequenceMatcher(None, seen, last_seen).ratio() >= 0.9:
+                # dos veces lo mismo y casi entera: se ha escrito igual las dos veces y es que no se puede leer mejor
+                # (letra muy pequeña, algo que la tapa a medias, o un teclado que no es ni español ni inglés)
+                if m.name not in self._blurry:
+                    self._blurry.add(m.name)
+                    self.note(f"No he podido comprobar del todo que «{cmd[:40]}» se ha escrito bien en «{m.name}»: en la pantalla "
+                              f"leo «{seen[-50:]}». Puede que algo tape la terminal o que la letra sea muy pequeña. Repasa las capturas.")
+                return (row["x"] if row else None), front, after
+            self.clear_typed(len(cmd))
+            if verdict == "otro" and not flipped and not getattr(m, "host", False):
+                flipped = True
+                m.layout = "us" if m.layout == "es" else "es"
+                kb_save(m.name, m.layout)
+                self.note(f"«{m.name}» tiene el teclado en {'inglés' if m.layout == 'us' else 'español'}, no el elegido en «Tus datos y "
+                          "teclado»: lo he cambiado solo para esa máquina y lo recordaré.")
+            elif verdict == "mayus":
+                m.key("capslock")
+                self.sleep(0.3)
+                self.say("La VM tenía las mayúsculas bloqueadas: las he quitado.", "warn")
+            elif attempt >= 2:
+                raise vmlib.VMError(f"No consigo escribir bien «{cmd[:50]}»: en la pantalla sale «{seen[-60:]}». "
+                                    "Revisa el teclado elegido en «Tus datos y teclado».")
+            else:
+                self.sleep(4)      # si lo tapaba un aviso del sistema, se le da tiempo a irse antes de volver a escribir
+            last_seen = seen
+        raise vmlib.VMError(f"No consigo escribir bien «{cmd[:50]}» en la VM.")
+
+    def vm_name_of(self, vid, label=""):
+        """El nombre en VirtualBox de la máquina con ese id, sin cambiar la máquina en la que se está trabajando."""
+        cur = self.cur
+        try:
+            self.cur = vid
+            if label:
+                self.vm_names.setdefault(vid, label)
+            return self.machine().name
+        finally:
+            self.cur = cur
 
     def admin_prompt(self, items):
         """Si Windows pide permiso de administrador, lo contesta el alumno: el programa no lo acepta por su cuenta."""
@@ -304,8 +700,8 @@ class Run:
     def unlocked(self):
         """Antes de escribir nada: si la VM está en la pantalla de bloqueo, se para y lo pide al alumno.
         Así nunca se escribe una comanda dentro de un campo de contraseña."""
-        if time.time() - getattr(self, "_lock_checked", 0) < 20:
-            return
+        if time.time() - getattr(self, "_lock_checked", 0) < 20 or getattr(self.machine(), "host", False):
+            return      # (este ordenador no se mira entero nunca, y si la app funciona es que no está bloqueado)
         while True:
             self.screen = self.awake()
             items = vmlib.read_screen(self.screen)
@@ -320,6 +716,7 @@ class Run:
     def type(self, text, enter=False):
         self.unlocked()
         m = self.machine()
+        m.release_keys()
         missing = m.type(text, slow=len(text) > 60)
         if missing:
             self.say("No he podido escribir estos caracteres: " + " ".join(sorted(set(missing))), "warn")
@@ -407,6 +804,20 @@ class Run:
         fn = st["fn"]
         if fn not in ("executa", "titol", "text", "espera", "captura_vm", "espera_text", "pregunta"):
             self._err_stale = True
+        if fn in ("tecleja", "tecla", "escriu"):
+            key = st["a"][0].strip().lower()
+            if self._dead:      # el programa donde había que teclear esto no llegó a abrirse: en la terminal sería otra cosa
+                if self._dead != "(dicho)":
+                    self.note(f"No he tecleado los pasos que iban dentro de «{self._dead}», porque no se abrió.")
+                    self._dead = "(dicho)"
+                return
+            if (fn == "escriu" and self._ended) or (fn == "tecla" and self._ended == "pager" and key in ("q", "space", "espacio", "return", "enter")):
+                self.say("No hace falta: la orden anterior ya había terminado sin preguntar nada.")
+                return
+        elif fn not in ("titol", "text", "espera", "captura_vm", "captura", "espera_text", "pregunta", "ip_de", "pc"):
+            self._dead = self._ended = None
+        if fn == "tecleja":
+            self._ended = None
         a = [self.subst(x) for x in st["a"]]
         if self.i in self.swap and self.i < len(self.steps) and st is self.steps[self.i]:
             a[0] = self.swap[self.i]      # el rescate vio que aquí ese botón se llama de otra manera
@@ -419,20 +830,32 @@ class Run:
             self.ask("manual", a[0])
         elif fn == "pregunta":
             self.vars[st["a"][0].strip()] = str(self.ask("pregunta", a[1], var=st["a"][0].strip()) or "").strip()
+        elif fn == "ip_de":
+            var, label = st["a"][0].strip(), a[2] or self.vm_names.get(a[1], a[1])
+            ip = vmlib.guest_ip(self.vm_name_of(a[1] or "vm", a[2]))
+            if ip:
+                self.say(f"La IP de {label} es {ip} (me la da VirtualBox).")
+            else:
+                ip = str(self.ask("pregunta", f"No he podido saber sola la IP de {label}. Míralo en esa máquina (ip a, ipconfig) "
+                                              "y escríbela aquí.", var=var) or "").strip()
+            self.vars[var] = ip
+        elif fn == "pc":
+            self.cur = "pc:" + a[0]
+            self.last_point = None
+            self.machine()
         elif fn == "vm":
             self.cur = a[0]
             self.last_point, self._err_stale = None, True
             self.vm_names[a[0]] = a[1] or a[0]
             self.machine()
         elif fn == "executa":
-            if getattr(self, "_err_stale", True):     # la pantalla ha cambiado por otra vía: se anota lo que ya había
-                self.unlocked()
-                self.err_prev = vmlib.error_counts(vmlib.read_screen(self.machine().screenshot()))
-            self.type(a[0], enter=True)
-            self.sleep(num(a[1], 2))
+            left, prompt, sent = self.type_command(a[0])
+            self.machine().enter()
             nxt = self.steps[self.i + 1]["fn"] if self.i + 1 < len(self.steps) else ""
-            self.after_command(a[0], nxt)
+            # los segundos son el máximo que puede tardar: en cuanto la terminal vuelve, se sigue
+            self.after_command(a[0], nxt, num(a[1], 2) + 12, left, prompt, sent)
         elif fn == "escriu":
+            self._answered = {*getattr(self, "_answered", ()), a[0]}
             self.type(a[0], enter=True)
             self.sleep(1)
         elif fn == "tecleja":
@@ -477,6 +900,8 @@ class Run:
             self.sleep(0.7)
         elif fn == "obre":
             m = self.machine()
+            if getattr(m, "host", False):
+                raise NoRetry("En este ordenador la app no abre programas: ábrelo tú (pon antes un paso manual).")
             self.unlocked()
             if m.os_kind() == "windows":
                 m.key("super+r")
@@ -564,7 +989,11 @@ class Run:
                 raise vmlib.VMError(f"He esperado y no aparece «{a[0]}» en la pantalla de la VM.")
         elif fn == "captura_vm":
             self.settle(8)
-            self.shot(self.awake(), a[1])
+            png = self.awake()
+            if self.review_capture(png, a[1]):      # el alumno ha tocado algo: la captura buena es la de ahora
+                self.settle(8)
+                png = self.awake()
+            self.shot(png, a[1])
         elif fn == "captura":
             self.machine()
             ans = self.ask("captura", a[0]) or {}
@@ -596,7 +1025,7 @@ class Run:
     def remembered(self, i, tried):
         """Aplica la solución que funcionó otra vez para este mismo paso. True si ha hecho algo."""
         actions = mem_load().get(self.key(i))
-        if not actions or "(memoria)" in tried:
+        if not actions or "(memoria)" in tried or self.on_pc():      # (en este ordenador no se repiten atajos de memoria)
             return False
         tried.append("(memoria)")
         self.note("Aplico la solución que funcionó la otra vez: " + ", ".join(actions))
@@ -854,7 +1283,7 @@ class Run:
         def secret(items):
             """La pantalla pide una contraseña o un permiso: eso lo contesta el alumno, nunca el rescate."""
             return (vmlib.is_locked(items) or vmlib.asks_admin(items) or rescue.asks_auth(items)
-                    or vmlib.asks_password(items, m.size()[1]))
+                    or vmlib.asks_password(items, self.floor()))
 
         text, items = look()
         if secret(items):
@@ -983,6 +1412,8 @@ class Run:
         return False
 
     def try_unstick(self, i, tried):
+        if self.on_pc():
+            return False      # en este ordenador no se prueban atajos ni se cambia de ventana: se pregunta al alumno
         try:
             return self.unstick(i, tried)
         except Stopped:
@@ -993,6 +1424,8 @@ class Run:
 
     def ai_help(self, i, error, tried):
         """Pide a la IA una acción para desatascar el paso. True si ha hecho algo y hay que reintentar."""
+        if self.on_pc():
+            return False      # una IA no decide teclas ni clics en este ordenador, ni recibe su pantalla: solo en las máquinas
         try:
             self.screen = self.awake()
             items = vmlib.read_screen(self.screen)
@@ -1004,7 +1437,7 @@ class Run:
         self.say("Pregunto a la IA qué hacer…")
         nxt = [self.line(s) for s in self.steps[i + 1:i + 4]]
         fn, arg, who = ai.advise(self.line(self.steps[i]), error, nxt, texts,
-                                 [t for t in tried if not t.startswith("(")], image, len(boxes))
+                                 [t for t in tried if not t.startswith("(")], image, len(boxes), self.secrets())
         if not fn:
             self.say(f"La IA no ha ayudado: {who}.", "warn")
             return False
@@ -1028,10 +1461,18 @@ class Run:
             for k in STUDENT_VARS:
                 self.value(k)
             i, prev_failed, tries, tried = self.start, False, 0, []
+            if self.verify:
+                if ai.ready():
+                    self.verifier = Verifier(self)
+                    self.say("Revisión con IA activada: irá diciendo si cada orden y cada captura han salido bien.")
+                else:
+                    self.say("La revisión con IA está activada pero no hay ninguna IA lista (falta poner la clave en "
+                             "«Tus datos y teclado»). Sigo sin ella.", "warn")
             while i < len(self.steps):
                 self.i = i
                 if self._stop:
                     raise Stopped()
+                self.review_pause()      # si el revisor ha visto un fallo en un paso anterior, se cuenta antes de seguir
                 st = self.steps[i]
                 cond = st.get("c") or ""
                 has_plan_b = i + 1 < len(self.steps) and self.steps[i + 1].get("c") == "falla"
@@ -1052,11 +1493,18 @@ class Run:
                 except Stopped:
                     raise
                 except Exception as e:  # noqa: BLE001
-                    if not isinstance(e, vmlib.VMError):
+                    if isinstance(e, host.Unavailable) or (self.on_pc() and not isinstance(e, vmlib.VMError)):
+                        self.pc_lost()       # ya no se puede ver o manejar la pantalla de este ordenador
+                    elif not isinstance(e, vmlib.VMError):
                         self.reconnect()     # fallo de conexión con VirtualBox: se vuelve a conectar al reintentar
                     if has_plan_b:
                         self.say(f"{e} Pruebo el plan B.", "warn")
                         prev_failed, i = True, i + 1
+                        continue
+                    if isinstance(e, NoRetry) and self.onfail in ("ia", "auto"):
+                        self.say(f"{e} Sigo sin este paso.", "error")
+                        self.failed.append({"i": i, "msg": str(e)})
+                        prev_failed, tries, tried, i = True, 0, [], i + 1
                         continue
                     if self.onfail in ("ia", "auto") and self.remembered(i, tried):
                         continue
@@ -1102,6 +1550,12 @@ class Run:
                 self.done_steps.append(i)
                 self.save_progress()
                 i += 1
+            self.i = len(self.steps) - 1
+            if self.verifier:
+                self.verifier.flush(25)      # los últimos pasos, antes de cerrar
+                self.review_pause()
+                if self.verifier.summary():
+                    self.say(self.verifier.summary(), "warn" if self.verifier.fails else "ia")
             self.i = len(self.steps)
             self.result = self.write_docx()
             self.say("Documento creado: " + self.result, "ok")
@@ -1114,8 +1568,11 @@ class Run:
             self.status = "error"
         finally:
             self.prompt = None
+            if self.verifier:
+                self.verifier.close()
             for m in self.vms.values():
                 m.close()
+            host.stop()      # deja de compartir la pantalla de este ordenador (y GNOME quita su indicador)
 
     def write_docx(self):
         from docx import Document

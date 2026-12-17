@@ -29,7 +29,9 @@ Tu NO escrius cap script de bash ni cap funció: només el codi amb les crides p
 - `pregunta VAR "..."`: dada que l'alumne ha d'escriure (IP, resultat, versió...).
 - `manual "..."`: acció que fa l'alumne (clics, finestres, esperar que acabi alguna cosa).
 - `vm "id" "Nom visible"`: tria a quina màquina van les comandes i captures a partir d'aquell punt (p. ex. `vm kali "Kali Linux"`, `vm meta "Metasploitable 2"`, `vm ws "Windows Server"`). La primera vegada, l'aplicació pregunta quina màquina de VirtualBox és; després ho recorda. En pràctiques d'una sola màquina no cal.
-- `executa "cmd" [segons]`: escriu la comanda a la terminal de la VM actual, prem Enter i espera (2 s per defecte).
+- `executa "cmd" [segons]`: escriu la comanda a la terminal de la VM actual, comprova que ha quedat ben escrita, prem Enter i espera que la terminal torni a demanar ordres. Els segons són el MÀXIM que pot trigar (2 per defecte): si acaba abans, segueix de seguida. Posa-hi un màxim generós a les comandes llargues (`executa "sudo apt install -y vsftpd" 300`, `executa "nmap -sV $IP_META" 180`).
+- `ip_de VAR id "Nom visible"`: desa a la variable la IP d'una màquina (l'aplicació la demana a VirtualBox, sense entrar a la màquina; si no la sap, la pregunta a l'alumne). Exemple: `ip_de IP_META meta "Metasploitable 2"` i després `executa "ping -c 4 $IP_META" 15`. Fes-ho servir en lloc de `pregunta` sempre que la dada sigui la IP d'una de les màquines de la pràctica.
+- `pc "Títol de la finestra"`: a partir d'aquí, les comandes, clics i captures van a una finestra de Cisco Packet Tracer de l'ordinador de l'alumne (no a una VM). El títol és el de la finestra: `pc "Cisco Packet Tracer"` (la principal) o el nom de l'aparat que s'ha obert amb un clic (`pc "R1"`, `pc "PC0"`). Només funciona amb Packet Tracer. Per tornar a una màquina virtual, `vm`.
 - `escriu "text"`: respon a una comanda que pregunta alguna cosa (contrasenyes de passwd o su, confirmacions s/n).
 - `tecleja "text"`: escriu un text a la VM sense prémer Enter (p. ex. en un quadre de cerca).
 - `espera 5`: espera aquests segons sense fer res.
@@ -72,6 +74,16 @@ L'executor no pensa: si un pas falla i no té pla B, s'atura i demana ajuda (o s
 - El text d'un `espera_text` no pot ser un tros de la comanda que s'acaba d'escriure: la comanda es veu a la terminal i l'executor creuria que ja ha sortit. Tria un text que només aparegui al resultat (el títol de la finestra, un missatge de la sortida).
 - Posa pla B a tots els `clic_text` i `espera_text` importants. L'últim `si_falla` d'una cadena pot ser un `manual`, que és l'única manera segura que la pràctica no quedi a mitges.
 - `si_falla` i `si_veu` no es posen davant de `titol`, `text` ni `final`.
+
+### Packet Tracer (pràctiques de xarxes)
+Packet Tracer és a l'ordinador de l'alumne, no en una VM. L'aplicació hi pot escriure a la consola dels aparats i fer les captures; muntar la topologia no.
+- Muntar la topologia (posar aparats, cablejar, canviar-los el nom) és sempre `manual`, amb una acció concreta per línia i dient el nom exacte que ha de tenir cada aparat (`manual "Posa un router 2911 i canvia-li el nom a R1"`).
+- Consola d'un router o switch (provat): `manual "Fes clic sobre R1, obre la pestanya CLI i fes un clic dins de la consola"`, `pc "R1"`, i després `executa` per a cada comanda de l'IOS (`enable`, `configure terminal`, `interface gigabitEthernet 0/0`, `ip address ...`, `no shutdown`, `end`, `show ip interface brief`, `copy running-config startup-config`). L'aplicació espera l'indicador (`Router>`, `R1#`, `R1(config-if)#`) igual que en una terminal.
+- Un router acabat de posar pregunta «Would you like to enter the initial configuration dialog?»: posa `si_veu "initial configuration dialog" escriu "no"` i després `tecla "Return"` abans del primer `executa`.
+- `copy running-config startup-config` pregunta el nom del fitxer: posa `tecla "Return"` a la línia següent. Les sortides llargues (`show running-config`) s'aturen a `--More--`: posa `tecla "space"` les vegades que calgui o `tecla "q"`; si la sortida cap sencera, l'aplicació se'ls salta sola.
+- Els noms de les interfícies depenen del model (un 2911 té `gigabitEthernet 0/0`, un 1841 té `fastEthernet 0/0`): fes servir el model que digui l'enunciat i, si no en diu cap, digues-lo tu al `manual` de la topologia.
+- Configurar la IP d'un PC i fer-hi ping des del seu «Command Prompt» no està provat amb l'aplicació: fes-ho amb `manual` (una acció per línia amb les dades exactes) i després `pc "PC0"` + `captura_vm`.
+- Les captures es fan amb `captura_vm` després d'un `pc`: surt només aquella finestra.
 
 ### Què arregla sola l'aplicació (i què no)
 Quan un `clic_text`, `omple`, `marca` o `espera_text` no troba el seu text, abans de fallar l'aplicació prova, per aquest ordre: el mateix botó en un altre idioma («Desa» → «Guardar»), la finestra de darrere (Alt+Tab), baixar i pujar per la llista, obrir els menús de la finestra (Archivo, Edición…) i, si no hi ha ningú al davant, Escape per si alguna cosa ho tapa. Si un text surt més d'un cop i el primer no reacciona al clic, prova el següent. Tot el que ha hagut de rescatar surt als avisos de l'informe.
@@ -126,10 +138,15 @@ final
 - Contrasenyes de la pràctica: si l'enunciat en dona una (p. ex. JVjv2027), es pot escriure amb `escriu`. Si no, `pregunta CONTRASENYA` abans. La contrasenya no surt mai als textos del document.
 - `su - usuari`: `executa "su - usuari" 1`, `escriu` la contrasenya i, quan s'acaben les comandes d'aquell usuari, `executa "exit" 1`.
 - Captures netes: abans de les comandes que es capturen, `executa "clear" 1`, i després `captura_vm` quan la sortida ja és a la pantalla.
-- Temps d'espera: comandes ràpides 1-2 s; comandes de xarxa o instal·lacions, una estimació generosa. Si la durada és imprevisible (nmap -p-, -T0, apt install, actualitzacions), `executa` amb 1 s i després `manual "Espera que acabi la comanda"` abans de la captura.
+- Temps d'espera: els segons d'`executa` són un màxim, no una espera fixa. Comandes ràpides, 2 s; xarxa i instal·lacions, un màxim generós (60-300 s). Només si pot trigar més de 10 minuts (nmap -p-, -T0, actualitzacions senceres) posa `executa` amb 600 i després `manual "Espera que acabi la comanda"` abans de la captura.
+- Editors i paginadors (`nano`, `vi`, `more`, `less`, `man`, `top`): s'obren amb `executa` i el que s'hi escriu va amb `tecleja` i `tecla` (a nano: `tecla "ctrl+o"`, `tecla "Return"`, `tecla "ctrl+x"`; a vi: `tecla "i"`, `tecleja "text"`, `tecla "Escape"`, `tecleja ":wq"`, `tecla "Return"`). A Ubuntu `vim` no ve instal·lat: fes servir `vi` o `nano`, o instal·la'l abans. Si el programa no s'obre, l'aplicació no escriu res del que anava a dins.
+- Preguntes que potser no surten (`rm -i`, «¿Desea continuar? [S/n]», «Overwrite?»): posa igualment l'`escriu` amb la resposta a la línia següent; si la comanda acaba sense preguntar, l'aplicació se'l salta sola.
+- Errors que es busquen a propòsit (demostrar que un usuari no pot llegir un fitxer, que un ping no respon amb el tallafocs activat): digues-ho al `text` d'abans («ha de donar error de permís»). L'aplicació ho anota com a avís igualment, i si l'alumne té activada la revisió amb IA, així sap que no és cap fallada.
+- Servidors sense escriptori (Ubuntu Server, Metasploitable): la pantalla ja és la terminal. No hi posis `obre` ni dreceres; només `vm`, un `manual` perquè l'alumne hi iniciï sessió, i `executa`.
+- El teclat de cada màquina el detecta l'aplicació sola a la primera comanda; no cal avisar de res.
 - Comandes que no s'acaben soles: millor opcions que acabin (ping -c 4, netdiscover -P). Si no hi ha alternativa, `executa` amb uns segons d'espera i després `tecla "ctrl+c"`.
 - Passos gràfics, per ordre de preferència:
-  1. Si es pot fer amb una comanda a la terminal de la VM, fes-ho amb `executa` (és el més segur). A Windows moltes eines s'obren des del cmd o PowerShell: `lusrmgr.msc`, `ncpa.cpl`, `compmgmt.msc`, `services.msc`, `control`.
+  1. Si es pot fer amb una comanda a la terminal de la VM, fes-ho amb `executa` (és el més segur, amb molta diferència: l'aplicació comprova que s'ha escrit bé i que ha acabat). A Windows moltes eines s'obren des del cmd o PowerShell: `lusrmgr.msc`, `ncpa.cpl`, `compmgmt.msc`, `services.msc`, `control`.
   2. Per teclat amb dreceres conegudes: `tecla "super"` + `tecleja "nom del programa"` + `tecla "Return"` per obrir un programa; `tecla "super+r"` + `tecleja "ordre"` + `tecla "Return"` a Windows; `tecla "ctrl+alt+t"` per a la terminal a Ubuntu; `tecla "Tab"` per passar de camp; `tecla "alt+F4"` per tancar.
   3. Amb clics sobre text: `clic_text` amb el text EXACTE que es veu al botó, menú o enllaç, en l'idioma de la VM. Fes servir textos curts i que només surtin un cop a la pantalla (millor `clic_text "Agregar usuario"` que `clic_text "Agregar"`). Per omplir un camp: `clic_text` sobre l'etiqueta o el camp, i després `tecleja`.
   4. Només el que no es pot fer de cap d'aquestes maneres (icones sense text, arrossegar, coses que es fan fora de la VM com la configuració de VirtualBox): `manual` amb una acció concreta per línia.
@@ -139,7 +156,7 @@ final
 - Clics per coordenades: l'aplicació té `clic`, `doble_clic`, `clic_dret` i `mou` amb percentatges de la pantalla, però tu no pots saber les coordenades: no els escriguis mai.
 - Noms de tecles: `Return`, `Tab`, `Escape`, `space`, `BackSpace`, `Delete`, `Up`, `Down`, `Left`, `Right`, `F1`...`F12`, `super`, i combinacions amb `+` (`ctrl+c`, `alt+F4`, `ctrl+alt+t`, `shift+Tab`). Cap altre format.
 - VMs Windows: `executa` també funciona en una finestra de PowerShell o cmd oberta a la VM.
-- Res s'executa al portàtil: totes les comandes van a la VM amb `executa`.
+- Res s'executa al portàtil: totes les comandes van a la VM amb `executa`. L'única excepció és la consola dels aparats de Packet Tracer, després d'un `pc`.
 - Pràctiques amb diverses màquines (Kali + Metasploitable, Kali + Windows Server, client + servidor...): al principi, un `manual` perquè l'alumne les engegui totes i obri una terminal a cadascuna. Després, `vm "id" "Nom"` cada vegada que es canvia de màquina, sempre abans de l'`executa` o la `captura_vm`. Fes servir sempre el mateix id i nom per a la mateixa màquina dins l'script.
 - Títols: només els de l'enunciat, amb la seva numeració.
 - Cap títol buit: cada apartat porta el seu propi contingut just a sota. Mai ajuntar dos apartats en una sola captura (p. ex. 2.d i 2.e van separats).
@@ -161,6 +178,8 @@ final
 - Cap text de botó inventat.
 - Els clics i les esperes importants tenen pla B (`|` o `si_falla`).
 - Hi ha un `manual` per obrir la terminal de la VM (o de cada VM) abans del primer `executa`.
+- A Packet Tracer: la topologia és `manual`, cada aparat té un `manual` per obrir-ne la finestra abans del seu `pc`, i els noms dels aparats són els mateixos al `manual` i al `pc`.
+- Les IP de les màquines de la pràctica es prenen amb `ip_de`, no amb `pregunta`.
 - Si hi ha més d'una màquina, cada canvi de màquina va precedit de `vm` i cap comanda va a la màquina equivocada.
 - Cap `titol` seguit directament d'un altre `titol` del mateix nivell o inferior sense contingut entremig (un títol pare seguit dels seus subapartats sí que és correcte).
 - No es tornen a preguntar ALUMNE, COGNOM, INICIALS ni USUARI.

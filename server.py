@@ -30,7 +30,7 @@ OUT = Path(os.environ.get("SCRIPTS_ASIX_OUT", Path.home() / "practiques"))
 DOCS = DATA / "practiques"
 TOKEN = secrets.token_urlsafe(24)
 
-FUNCS = ("titol", "text", "pregunta", "manual", "vm", "executa", "escriu", "tecleja", "tecla", "clic", "doble_clic",
+FUNCS = ("titol", "text", "pregunta", "ip_de", "manual", "vm", "pc", "executa", "escriu", "tecleja", "tecla", "clic", "doble_clic",
          "clic_dret", "mou", "espera", "clic_text", "doble_clic_text", "clic_dret_text", "espera_text", "clic_icona",
          "doble_clic_icona", "clic_dret_icona",
          "obre", "omple", "marca", "desmarca", "roda",
@@ -79,6 +79,14 @@ def check_body(body):
             else:
                 defined.add(var)
                 stats["preguntes"].append(var)
+        elif fn == "ip_de":
+            var = words[1] if len(words) > 1 else ""
+            if not re.fullmatch(r"[A-Z][A-Z0-9_]*", var) or var in RESERVED:
+                errors.append(f"Línia {n}: nom de variable no vàlid o reservat a ip_de: {var!r}")
+            elif len(words) not in (3, 4) or not re.fullmatch(r"[A-Za-z0-9_]+", words[2]):
+                errors.append(f"Línia {n}: ip_de porta la variable, l'id de la màquina i, opcionalment, el nom visible")
+            else:
+                defined.add(var)
         elif fn == "final" and len(words) != 1:
             errors.append(f"Línia {n}: final no porta arguments")
         elif fn == "captura_vm":
@@ -97,7 +105,7 @@ def check_body(body):
         if fn in TEXTCLICK + ("espera_text",) and not (
                 len(words) == 2 or (len(words) == 3 and re.fullmatch(r"\d+(\.\d+)?", words[2]))):
             errors.append(f"Línia {n}: {fn} porta el text entre cometes i, opcionalment, un número")
-        if fn in ("text", "manual", "escriu", "tecla", "tecleja") and len(words) != 2:
+        if fn in ("text", "manual", "escriu", "tecla", "tecleja", "pc") and len(words) != 2:
             errors.append(f"Línia {n}: {fn} porta exactament un argument entre cometes")
         if fn == "executa" and not (len(words) == 2 or (len(words) == 3 and re.fullmatch(r"\d+(\.\d+)?", words[2]))):
             errors.append(f"Línia {n}: executa porta la comanda entre cometes i, opcionalment, els segons")
@@ -168,14 +176,15 @@ def scan_line(line):
 
 # ---------------------------------------------------------------- del editor al script
 
-ARITY = {"titol": 2, "text": 1, "pregunta": 2, "manual": 1, "vm": 2, "executa": 2, "escriu": 1,
+ARITY = {"titol": 2, "text": 1, "pregunta": 2, "ip_de": 3, "pc": 1, "manual": 1, "vm": 2, "executa": 2, "escriu": 1,
          "tecla": 1, "captura_vm": 2, "captura": 2, "tecleja": 1, "clic": 3, "doble_clic": 3, "clic_dret": 3,
          "mou": 2, "espera": 1, "clic_text": 2, "doble_clic_text": 2, "clic_dret_text": 2, "espera_text": 2, "clic_icona": 2, "doble_clic_icona": 2, "clic_dret_icona": 2,
          "obre": 1, "omple": 2, "marca": 1, "desmarca": 1, "roda": 2}
-OPTIONAL = {("vm", 1), ("executa", 1), ("clic", 2), ("doble_clic", 2), ("clic_dret", 2), ("clic_text", 1),
+OPTIONAL = {("vm", 1), ("ip_de", 2), ("executa", 1), ("clic", 2), ("doble_clic", 2), ("clic_dret", 2), ("clic_text", 1),
             ("doble_clic_text", 1), ("clic_dret_text", 1), ("espera_text", 1), ("roda", 1),
             ("clic_icona", 1), ("doble_clic_icona", 1), ("clic_dret_icona", 1)}
 NAMES = {"titol": ("el número", "el título"), "text": ("el texto",), "pregunta": ("la variable", "qué se pregunta"),
+         "ip_de": ("la variable", "el id de la máquina", "el nombre"), "pc": ("el título de la ventana",),
          "manual": ("la acción",), "vm": ("el id", "el nombre"), "executa": ("la comanda", "los segundos"),
          "escriu": ("el texto",), "tecla": ("la tecla",), "captura_vm": ("qué se ve", "el texto explicativo"),
          "captura": ("qué tiene que salir", "el texto explicativo"), "tecleja": ("el texto",),
@@ -232,6 +241,15 @@ def build_doc(doc):
                 errors.append({"step": i, "msg": "La variable va en mayúsculas, sin espacios (p. ej. IP_KALI), y no puede ser una de las reservadas."})
                 a[0] = "X"
             line = f"pregunta {a[0] or 'X'} {quote(a[1], known)}"
+            known.add(a[0])
+        elif fn == "ip_de":
+            if a[0] and (not re.fullmatch(r"[A-Z][A-Z0-9_]*", a[0]) or a[0] in RESERVED):
+                errors.append({"step": i, "msg": "La variable va en mayúsculas, sin espacios (p. ej. IP_META), y no puede ser una de las reservadas."})
+                a[0] = "X"
+            if a[1] and not re.fullmatch(r"[A-Za-z0-9_]+", a[1]):
+                errors.append({"step": i, "msg": "El id de la máquina es una palabra corta sin espacios (p. ej. meta)."})
+                a[1] = "vm"
+            line = f"ip_de {a[0] or 'X'} {a[1] or 'vm'}" + (f" {quote(a[2], known)}" if a[2] else "")
             known.add(a[0])
         elif fn == "vm":
             if a[0] and not re.fullmatch(r"[A-Za-z0-9_]+", a[0]):
@@ -450,7 +468,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send(200, {"docs": list_docs(), "vms": vmlib.running_vms(), "out": str(OUT),
                                        "student": engine.load_student(), "layout": load_settings().get("layout", "es"),
                                        "onfail": load_settings().get("onfail", "ask"),
-                                       "ia": ai.status() if load_settings().get("onfail") == "ia" else None,
+                                       "verify": bool(load_settings().get("verify")),
+                                       "ia": ai.status() if load_settings().get("onfail") == "ia" or load_settings().get("verify") else None,
                                        "eye": eyes.installed()})
             if u.path == "/api/run":
                 LAST_PING = time.time()
@@ -492,11 +511,14 @@ class Handler(BaseHTTPRequestHandler):
                 subprocess.Popen(["xdg-open", str(ai.ensure_conf())], start_new_session=True,
                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                 return self.send(200, {"ok": True})
+            if path == "/api/iatest":      # una pregunta de prueba a cada IA activada (dos casos de ejemplo, nada del alumno)
+                return self.send(200, {"ia": ai.selftest()})
             if path == "/api/settings":
                 engine.save_student(d.get("student") or {})
                 layout = d.get("layout") if d.get("layout") in vmlib.LAYOUTS else "es"
                 onfail = d.get("onfail") if d.get("onfail") in ("auto", "ia") else "ask"
-                (DATA / "settings.json").write_text(json.dumps({"layout": layout, "onfail": onfail}), encoding="utf-8")
+                (DATA / "settings.json").write_text(json.dumps({"layout": layout, "onfail": onfail, "verify": bool(d.get("verify"))}),
+                                                    encoding="utf-8")
                 return self.send(200, {"ok": True})
             if path == "/api/run/answer":
                 if RUN and RUN.status == "waiting":
@@ -517,7 +539,8 @@ class Handler(BaseHTTPRequestHandler):
                     if build_doc(doc)[0]:
                         return self.send(400, {"error": "La práctica tiene errores. Corrígelos antes de ejecutarla."})
                     start = max(0, min(int(d.get("from") or 0), len(doc["steps"])))
-                    RUN = engine.Run(doc, load_settings().get("layout", "es"), start, OUT, load_settings().get("onfail", "ask"))
+                    conf = load_settings()
+                    RUN = engine.Run(doc, conf.get("layout", "es"), start, OUT, conf.get("onfail", "ask"), bool(conf.get("verify")))
                 return self.send(200, {"ok": True})
         except (ValueError, FileNotFoundError, KeyError, TypeError):
             return self.send(400, {"error": "petición no válida"})

@@ -30,6 +30,46 @@ python3 -m venv --system-site-packages .venv
 Se abre una ventana en `http://127.0.0.1:8765/`. Se pega el código que da la skill, se pulsa
 «Preparar práctica» y luego «Ejecutar». El resultado queda en `~/practiques/<PRACTICA>/`.
 
+## Cómo escribe una orden para que no falle
+
+Teclear a ciegas es lo que más prácticas rompía: una tecla que no entra, el teclado de la máquina en otro idioma, el Bloq Mayús puesto, una ventana que roba el foco. Ahora cada `executa` sigue el mismo guion que usan las pruebas automáticas de los sistemas operativos (openQA): **escribir → comprobar que ha salido bien escrito → Enter → esperar a que la terminal vuelva a pedir órdenes**.
+
+- Antes de pulsar Enter lee el renglón recién escrito. Si no coincide con la orden, lo borra y lo vuelve a escribir más despacio; nunca ejecuta una orden a medias.
+- Si las letras salen como en otro teclado, cambia el teclado **solo de esa máquina**, lo avisa y lo recuerda (`teclados.json` en la memoria de la app). Si salen en mayúsculas, quita el Bloq Mayús.
+- Los segundos de `executa` son un **máximo**: en cuanto vuelve el indicador (`$`, `#`, `C:\>`, `PS>`, `Router#`) sigue. Si la orden pide una contraseña, se para y se la pide al alumno.
+- No teclea dentro de un programa que no llegó a abrirse (`vim` sin instalar), ni contesta una pregunta que no se ha hecho (`rm -i` de un archivo que no existe), ni pulsa `q` en un paginador que ya había terminado.
+- Los errores conocidos que salen en la salida de esa orden (no los de órdenes anteriores) quedan como avisos.
+
+Medido el 17-12-2026: tanda de 48 pasos en Ubuntu (carpetas, `ping`, `more`, `nano`, `vi`, `rm -i`, un `nvim` que no existe a propósito) sin ningún fallo que no fuera el buscado, a unos 5 s por orden; tanda de 22 pasos en Windows 10 (cmd y PowerShell) sin fallos; y con el teclado mal elegido a propósito, lo detecta y lo corrige en la primera orden.
+
+`ip_de VAR id "Nombre"` guarda en una variable la IP de una máquina preguntándosela a VirtualBox (sin entrar en ella); si VirtualBox no la sabe, se la pide al alumno.
+
+## La pantalla de este ordenador (Packet Tracer)
+
+Las prácticas de Cisco Packet Tracer no van dentro de una máquina virtual: el programa está en el ordenador del alumno. El paso `pc "Título de la ventana"` hace que los pasos siguientes (`executa`, `clic_text`, `tecla`, `captura_vm`…) vayan a esa ventana en vez de a una VM.
+
+- Solo sirve para ventanas de **Packet Tracer** (lista cerrada en `host.py`). Las capturas son el recorte de esa ventana, nunca el escritorio entero.
+- Antes de cada tecla y de cada clic comprueba que esa ventana es la que está delante; si otra se pone delante a media frase, se para en vez de seguir escribiendo. No pulsa combinaciones del sistema (Super, Alt+Tab, Alt+F4 ni ningún Alt+tecla de función), no abre programas en el ordenador y pide permiso al alumno una vez por ejecución (y otra vez si se deja de compartir la pantalla).
+- El título tiene que ser el del aparato tal cual: `pc "R1"` no vale para una ventana «R10».
+- La captura es el trozo de pantalla que ocupa la ventana: si justo entonces el sistema pinta encima el aviso de un mensaje, saldría. Conviene activar «No molestar» (la app lo recuerda al pedir permiso).
+- Con la pantalla ampliada (escala distinta del 100 %) y posiciones que no cuadran, la app no toca nada y lo dice.
+- Hace falta el escritorio GNOME (el de Ubuntu): usa su vía oficial para ver la pantalla y manejar ratón y teclado, sin instalar nada. Mientras trabaja, GNOME enseña su aviso de «pantalla compartida». En otros escritorios el paso se deja al alumno con un mensaje claro.
+- Probado el 17-12-2026 con Packet Tracer 9: colocar un router, abrir su ventana, contestar el diálogo inicial, `enable`, configurar una interfaz, `show ip interface brief`, guardar la configuración y tres capturas con su Word. Montar la topología (arrastrar y cablear), abrir la pestaña CLI de cada aparato y configurar la IP de los PC siguen siendo cosa del alumno (`manual`): eso no está probado con la app.
+
+## Revisión con IA (opcional)
+
+Con la casilla «Que una IA gratuita revise cada paso» (en «Tus datos y teclado»), una IA mira el texto que ha salido después de cada orden y de cada captura y pone una etiqueta: **bien**, **fallo** (con el motivo) o **duda**. Se ve en cada paso («IA ✓», «IA ✗ …») y en el resumen final.
+
+- **No gasta nada de nadie más**: usa la clave de cada uno, en `~/.config/scripts-asix-ia.json`. La de Gemini es gratis en `https://aistudio.google.com/apikey` (cuenta de Google, sin tarjeta). Vale cualquier servicio con el formato de «chat completions» (Gemini, Groq, OpenRouter, Cerebras, Mistral…) o un modelo en el propio ordenador con Ollama.
+- Con `"model": ""` elige solo el modelo gratuito vigente (los nombres de Gemini cambian cada pocos meses). Si un modelo deja de existir o agota su cupo, prueba el siguiente; si no queda ninguno, **se apaga con un aviso y la práctica sigue igual**.
+- Solo opina: no toca la máquina. En modo «parar y preguntarme», si ve un fallo se para a contárselo al alumno; en los modos sin parar lo deja en los avisos.
+- Para no gastar el cupo gratuito manda los pasos en tandas (unas 8 preguntas por minuto como mucho; una práctica de 100 órdenes son unas 50 preguntas).
+- Qué se envía: las órdenes del guion, el texto leído en la pantalla de la máquina de prácticas y los títulos del apartado. Lo que la práctica contesta con `escriu` (las contraseñas de `passwd`, `su`…) y los datos del alumno con nombre de contraseña se tachan antes de enviar. Una contraseña escrita dentro de una orden (`net user nombre contraseña /add`) sí se envía: es parte de la orden. Las de `sudo` y de inicio de sesión las escribe el alumno y no se ven en pantalla. Con la versión gratuita de Gemini, Google puede usar ese texto para mejorar sus productos.
+- En el modo «que lo resuelva la IA» (aparte del revisor), cuando un paso falla en una máquina virtual se envía además la captura de su pantalla. De la pantalla de este ordenador (Packet Tracer) solo sale texto, y solo si el revisor está encendido: ninguna IA decide teclas ni clics aquí.
+- «Probar la IA» manda dos casos de ejemplo y dice si contesta y acierta. `bench_ia.py` mide cualquier IA con 37 casos reales (Linux, Windows, Cisco, capturas) y cuenta aciertos, falsas alarmas y fallos que se le escapan.
+
+Probado el 17-12-2026 con un servicio de mentira que habla el mismo formato (protocolo, tandas, cupo agotado, modelo retirado, marcas en la ventana) en Ubuntu y en Windows. **No se ha medido todavía con una IA de verdad**: hace falta la clave de cada uno; para medirla, `bench_ia.py`.
+
 ## Qué hace cuando un paso no encuentra lo que busca
 
 Antes, si `clic_text "Guardar como..."` no veía ese texto, el paso fallaba y ya está. Ahora prueba por su cuenta, de lo más inocente a lo más atrevido, y cada prueba se comprueba sola (¿se ve ya el texto?); si no sirve, la deshace:
@@ -103,7 +143,13 @@ Por eso el modelo nunca decide solo cuando hay rótulo: propone y el sistema con
 .venv/bin/python -m unittest tests -v
 ```
 
-Comprueban el validador, la lectura de pantalla, los iconos, el rescate (con una máquina virtual de mentira) y las respuestas de la IA, sin necesitar ninguna VM.
+Comprueban el validador, la lectura de pantalla, los iconos, el rescate (con una máquina virtual de mentira), la escritura de órdenes (con una terminal de mentira), los límites de la pantalla del PC y el revisor (con un servicio de IA de mentira), sin necesitar ninguna VM ni ninguna clave.
+
+```bash
+.venv/bin/python bench_ia.py
+```
+
+Mide cuánto acierta la IA que tengas activada (gasta unas 8 preguntas de tu cupo).
 
 ## Archivos
 
@@ -115,15 +161,20 @@ Comprueban el validador, la lectura de pantalla, los iconos, el rescate (con una
 | `icons.py` | Encontrar iconos sin texto: nombres, sinónimos, zonas y candidatos |
 | `rescue.py` | Qué probar cuando un paso no encuentra su texto: equivalencias, menús y listas |
 | `eyes.py` | El modelo local: señala dónde está un icono y traduce nombres de botones (opcional) |
-| `ai.py` | IA de apoyo opcional (solo actúa cuando un paso falla) |
+| `host.py` | La ventana de Packet Tracer de este ordenador: verla y manejarla, con límites estrictos |
+| `ai.py` | IA opcional con la clave de cada uno: desatascar un paso que falla y revisar cada paso |
+| `bench_ia.py` | Mide cuánto acierta el revisor con la IA que tengas puesta |
 | `tests.py` | Pruebas automáticas |
 | `web/` | La ventana de la aplicación |
 | `skill/` | La skill de Claude que genera el código de cada práctica |
 
 ## Seguridad
 
-- Las claves de las APIs van en `~/.config/scripts-asix-ia.json`, fuera de esta carpeta. No se suben.
+- Las claves de las APIs van en `~/.config/scripts-asix-ia.json`, fuera de esta carpeta. No se suben. Solo viajan por https y nunca se reenvían si el servicio redirige a otra dirección.
+- Si el archivo de claves dice un modelo, la app usa ese y ningún otro. Solo elige modelo por su cuenta donde no puede costar dinero: en el propio ordenador, entre los «flash» de Gemini y entre los «:free» de OpenRouter.
 - La aplicación nunca escribe la contraseña de `sudo` ni la de inicio de sesión: eso lo hace el alumno.
-- La IA solo puede elegir entre acciones cortas (clic, tecla, esperar, saltar); no escribe comandas.
+- La IA solo puede elegir entre acciones cortas (clic, tecla, esperar, saltar); no escribe comandas. El revisor solo pone etiquetas (bien, fallo, duda): lo que conteste de más se descarta.
+- La clave de la IA viaja solo en la cabecera de la petición; no se guarda en registros ni la enseña la ventana.
+- En el ordenador del alumno la app solo ve y toca la ventana de Packet Tracer, y solo si está delante (ver arriba).
 - El rescate tampoco decide botones que borran, apagan o desinstalan: un nombre así solo vale si es la traducción exacta de lo que pedía el paso.
 - Si la máquina está pidiendo una contraseña (la ventana de autenticación de Ubuntu, `sudo` en la terminal), el rescate no pulsa Escape ni ninguna otra cosa.

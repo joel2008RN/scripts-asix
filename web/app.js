@@ -10,7 +10,9 @@ const DEF = {
   text: ["Texto", [["Párrafo sin captura (respuesta teórica)", "t"]]],
   manual: ["Acción manual", [["Qué tiene que hacer la persona", "l"]]],
   pregunta: ["Pregunta", [["VARIABLE", "v", "IP_KALI"], ["Qué dato hay que escribir", "l"]]],
+  ip_de: ["IP de una máquina", [["VARIABLE", "v", "IP_META"], ["id", "s", "meta"], ["Nombre visible", "l", "Metasploitable 2"]]],
   vm: ["Cambiar de VM", [["id", "s", "kali"], ["Nombre visible", "l", "Kali Linux"]]],
+  pc: ["Ventana de este PC", [["Título de la ventana de Packet Tracer: R1, PC0, Cisco Packet Tracer…", "l"]]],
   executa: ["Comanda", [["Comanda que se escribe en la VM (con Enter)", "l"], ["seg", "n", "2"]]],
   escriu: ["Respuesta", [["Texto + Enter (contraseña, s/n…)", "l"]]],
   tecleja: ["Escribir sin Enter", [["Texto que se escribe en la VM", "l"]]],
@@ -92,6 +94,7 @@ async function refreshList(fillSettings) {
     for (const k of BASEVARS) $("s_" + k).value = s.student[k] || "";
     $("s_layout").value = s.layout;
     $("s_onfail").value = s.onfail;
+    $("s_verify").checked = !!s.verify;
     renderIa(s.ia);
     if (!s.student.ALUMNE) $("settings").open = true;
   }
@@ -105,7 +108,7 @@ async function refreshList(fillSettings) {
 $("s_save").onclick = async () => {
   const student = {};
   for (const k of BASEVARS) student[k] = $("s_" + k).value;
-  await api("/api/settings", { student, layout: $("s_layout").value, onfail: $("s_onfail").value });
+  await api("/api/settings", { student, layout: $("s_layout").value, onfail: $("s_onfail").value, verify: $("s_verify").checked });
   await refreshList(true);
   $("s_save").textContent = "Guardado ✓";
   setTimeout(() => { $("s_save").textContent = "Guardar datos"; }, 1500);
@@ -125,7 +128,7 @@ function load(d) {
 async function openDoc(id) { load(await api("/api/doc?id=" + id)); }
 
 function renderVars() {
-  const names = [...BASEVARS, ...doc.steps.filter((s) => s.fn === "pregunta" && s.a[0]).map((s) => s.a[0])];
+  const names = [...BASEVARS, ...doc.steps.filter((s) => (s.fn === "pregunta" || s.fn === "ip_de") && s.a[0]).map((s) => s.a[0])];
   $("varlist").replaceChildren(...[...new Set(names)].map((n) => el("code", "", "$" + n)));
 }
 
@@ -179,7 +182,7 @@ function renderSteps(focus) {
       inp.title = ph;
       inp.value = st.a[k] || "";
       inp.readOnly = !editing;
-      inp.oninput = () => { st.a[k] = inp.value; if (st.fn === "pregunta" && k === 0) renderVars(); schedule(); };
+      inp.oninput = () => { st.a[k] = inp.value; if ((st.fn === "pregunta" || st.fn === "ip_de") && k === 0) renderVars(); schedule(); };
       inp.onfocus = () => select(i);
       ins.append(inp);
     });
@@ -195,7 +198,7 @@ function renderSteps(focus) {
     tool("↓", "Bajar", () => move(i, 1));
     tool("⧉", "Duplicar", () => { doc.steps.splice(i + 1, 0, { ...st, a: [...st.a] }); sel = i + 1; changed(sel); });
     tool("✕", "Borrar", () => { doc.steps.splice(i, 1); sel = Math.min(sel, doc.steps.length - 1); changed(); });
-    row.append(tools, el("div", "err"));
+    row.append(tools, el("div", "err"), el("div", "aimark"));
     box.append(row);
   });
   renderVars();
@@ -301,6 +304,10 @@ function markRun() {
     const i = Number(r.dataset.i);
     r.classList.toggle("cur", mine && busy() && run.i === i);
     r.classList.toggle("ok", mine && (run.done || []).includes(i));
+    const v = mine && run.ai ? run.ai[i] : null;      // lo que ha dicho la IA de este paso
+    const m = r.querySelector(".aimark");
+    m.className = "aimark" + (v ? " v-" + v[0].toLowerCase() : "");
+    m.textContent = !v ? "" : v[0] === "OK" ? "IA ✓ bien" : (v[0] === "FALLO" ? "IA ✗ " : "IA ? ") + (v[1] || (v[0] === "FALLO" ? "no ha salido bien" : "no lo tiene claro"));
   });
   if (mine && busy()) {
     const cur = $("steps").querySelector(".step.cur");
@@ -332,6 +339,7 @@ function renderPrompt() {
       f.forEach((x) => box.append(el("div", "sub", `Paso ${x.i + 1}: ${x.msg}`)));
       if (f.length) box.append(el("div", "sub", "Revisa esos pasos en la VM y las capturas del documento."));
       const notes = run.notes || [];
+      if (run.ai_summary) box.append(el("div", "sub aisum", run.ai_summary));
       if (notes.length) box.append(el("div", "sub", `Avisos para repasar (${notes.length}):`));
       notes.slice(0, 12).forEach((x) => box.append(el("div", "sub", `· Paso ${x.i + 1}: ${x.msg}`)));
       const b = el("button", "primary", "Abrir la carpeta del documento");
@@ -551,13 +559,32 @@ pollScreen();
 function renderIa(list) {
   const box = $("s_ia");
   box.textContent = "";
-  if ($("s_onfail").value !== "ia") return;
+  if ($("s_onfail").value !== "ia" && !$("s_verify").checked) return;
   if (!list) { box.append(el("div", "sub", "Pulsa «Guardar datos» para comprobar qué IA hay disponible.")); }
   else if (!list.length) box.append(el("div", "sub", "No hay ninguna IA activada."));
   else list.forEach((x) => box.append(el("div", "sub", (x.ok ? "✅ " : "⚠ ") + x.name + (x.ok ? (x.vision ? " (ve imágenes)" : " (solo texto)") : ": " + x.why))));
+  if ($("s_verify").checked) {
+    box.append(el("div", "sub hint", "Para revisar se envía a esa IA lo que se lee en la pantalla de la máquina de prácticas y las órdenes del guion. Las contraseñas que la práctica contesta con «escriu» se tachan antes de enviar; una que vaya dentro de una orden (por ejemplo, al crear un usuario) sí se envía. La clave de Gemini es gratis en aistudio.google.com/apikey; con la versión gratuita, Google puede usar ese texto para mejorar sus productos."));
+  }
   const b = el("button", "wide", "Abrir el archivo de claves");
   b.type = "button";
   b.onclick = () => api("/api/iaconf", {});
-  box.append(b);
+  const t = el("button", "wide", "Probar la IA");
+  t.type = "button";
+  const out = el("div", "iatest");
+  t.onclick = async () => {
+    t.disabled = true; t.textContent = "Probando… (puede tardar un poco)";
+    out.replaceChildren();
+    try {
+      const r = await api("/api/iatest", {});
+      if (!r.ia.length) out.append(el("div", "sub", "No hay ninguna IA activada en el archivo de claves."));
+      r.ia.forEach((x) => out.append(el("div", "sub " + (x.ok ? "good" : "bad"), x.ok
+        ? `✅ ${x.name}: contesta y acierta (${x.secs} s${x.model ? ", " + x.model : ""})`
+        : `⚠ ${x.name}: ${x.why}`)));
+    } catch (e) { out.append(el("div", "sub bad", "No se ha podido probar: " + e.message)); }
+    t.disabled = false; t.textContent = "Probar la IA";
+  };
+  box.append(b, t, out);
 }
 $("s_onfail").addEventListener("change", () => renderIa(null));
+$("s_verify").addEventListener("change", () => renderIa(null));

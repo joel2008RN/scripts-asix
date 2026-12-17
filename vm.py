@@ -7,6 +7,7 @@ Todos los métodos se llaman desde un mismo hilo.
 import io
 import re
 import subprocess
+import threading
 import time
 import unicodedata
 
@@ -23,7 +24,7 @@ KEYS = {
     "menu": [0xE0, 0x5D], "print": [0xE0, 0x37],
     "ctrl": CTRL, "control": CTRL, "shift": SHIFT, "alt": ALT, "altgr": ALTGR,
     "super": SUPER, "win": SUPER, "windows": SUPER, "meta": SUPER,
-    "f11": [0x57], "f12": [0x58],
+    "f11": [0x57], "f12": [0x58], "capslock": [0x3A], "bloqmayus": [0x3A],
 }
 KEYS.update({f"f{i}": [0x3A + i] for i in range(1, 11)})
 LETTERS = dict(zip("qwertyuiop", range(0x10, 0x1A)))
@@ -259,10 +260,24 @@ class VM:
     def enter(self):
         self._send([0x1C, 0x9C])
 
+    def backspace(self, n):
+        """Borra n caracteres hacia atrás. Vale en cualquier sitio donde se pueda escribir, sin efectos raros."""
+        for _ in range(0, n, 10):
+            self._send([0x0E, 0x8E] * 10)
+            time.sleep(0.05)
+
+    def release_keys(self):
+        """Suelta cualquier tecla que se hubiera quedado «pulsada» (un Ctrl o un Alt a medias estropea lo siguiente)."""
+        try:
+            self.console.keyboard.releaseKeys()
+        except Exception:  # noqa: BLE001
+            pass
+
 
 # ---------------------------------------------------------------- leer el texto de la pantalla
 
 _ocr = None
+_ocr_lock = threading.Lock()      # el lector de pantalla se usa de uno en uno (también lo llama el revisor, desde otro hilo)
 
 
 def norm(s):
@@ -287,10 +302,20 @@ def is_blank(png):
 
 def same_screen(a, b):
     """Dos pantallas iguales salvo detalles mínimos (el cursor que parpadea, el reloj)."""
+    import numpy as np
     ga, gb = gray(a), gray(b)
     if ga.shape != gb.shape:
         return False
-    return int((abs(ga - gb) > 30).sum()) < 60
+    mask = abs(ga - gb) > 30
+    n = int(mask.sum())
+    if n < 60:
+        return True
+    if n > 2500:
+        return False
+    # el cursor de una terminal es un bloque que parpadea: un cambio así de pequeño y en un solo sitio no cuenta
+    ys, xs = np.where(mask.any(axis=1))[0], np.where(mask.any(axis=0))[0]
+    h, w = ga.shape
+    return int(xs[-1] - xs[0]) <= w / 40 and int(ys[-1] - ys[0]) <= h / 18
 
 
 def quiet_spot(png):
@@ -309,6 +334,143 @@ def quiet_spot(png):
     return where
 
 
+def as_typed(text, have, real):
+    """Cómo queda `text` en pantalla si se teclea creyendo que el teclado es `have` y la máquina lo tiene en `real`."""
+    back = {}
+    for ch, (scan, shift, altgr, _dead) in LAYOUTS[real].items():
+        back.setdefault((scan, shift, altgr), ch)
+    return "".join(back.get(LAYOUTS[have][ch][:3], "") if ch in LAYOUTS[have] else "" for ch in text)
+
+
+_LOOK = str.maketrans({"0": "o", "1": "l", "i": "l", "|": "l", "5": "s", "'": "", '"': "", "`": "", "´": "", "¨": ""})
+
+
+def _fold(s):
+    """El texto tal como lo confunde el lector de pantalla: sin espacios ni mayúsculas, 0=o, 1=l=i=|, 5=s, sin comillas."""
+    return re.sub(r"\s+", "", s).lower().translate(_LOOK)
+
+
+def main_change(mask):
+    """De dónde a dónde (filas) va el cambio principal de la pantalla. Los cambios sueltos y pequeños lejos de él (el
+    reloj que pasa de minuto, un aviso) no cuentan."""
+    import numpy as np
+    per_row = mask.sum(axis=1)
+    ys = np.where(per_row > 0)[0]
+    groups, start = [], int(ys[0])
+    for a, b in zip(ys, ys[1:]):
+        if b - a > 40:
+            groups.append((start, int(a)))
+            start = int(b)
+    groups.append((start, int(ys[-1])))
+    size = [int(per_row[a:b + 1].sum()) for a, b in groups]
+    keep = [g for g, n in zip(groups, size) if n >= max(size) * 0.25]
+    return keep[0][0], keep[-1][1]
+
+
+def typed_rows(before, after, wide=False):
+    """Lo que ha cambiado en la pantalla al teclear, leído por renglones de arriba abajo: [{"text", "x", "y"}].
+    None si no ha cambiado nada: lo tecleado no ha salido en ningún sitio. Lee solo la franja que ha cambiado (es
+    rápido); con `wide` lee la pantalla entera, que es la segunda opinión cuando la franja no convence."""
+    import numpy as np
+    from PIL import Image
+    a, b = gray(before), gray(after)
+    if a.shape != b.shape:
+        return None
+    mask = abs(a - b) > 30
+    if int(mask.sum()) < 12:
+        return None
+    h, w = a.shape
+    lo, hi = main_change(mask)
+    top, bottom = (0, h) if wide else (max(0, lo - 30), min(h, hi + 30))
+    buf = io.BytesIO()
+    Image.open(io.BytesIO(after)).convert("RGB").crop((0, top, w, bottom)).save(buf, "PNG")
+    out = []
+    for its in _row_groups(read_screen(buf.getvalue())):
+        y0, y1 = int(min(i["y"] for i in its)) + top, int(max(i["y"] + i["h"] for i in its)) + top
+        cols = np.where(mask[max(0, y0 - 3):min(h, max(y1, y0 + 1) + 3)].any(axis=0))[0]
+        if not len(cols):
+            continue
+        # lo que queda a la derecha de lo último que ha cambiado no es lo tecleado (otra ventana, un aviso…)
+        its = [i for i in its if i["x"] <= int(cols[-1]) + 8]
+        if its:
+            main = next((i for i in its if len(i["text"].strip()) >= 6), its[0])
+            out.append({"text": " ".join(i["text"] for i in its), "x": main["x"], "y": y0})
+    return out
+
+
+def typed_verdict(rows, cmd, layout):
+    """Compara lo leído en pantalla con lo que se quería teclear. Devuelve (veredicto, parecido de 0 a 1, renglón, lo
+    que hay escrito delante en ese renglón): "ok" está bien escrito · "otro" sale como si la máquina tuviera el otro
+    teclado · "mayus" sale con las mayúsculas cambiadas (Bloq Mayús) · "duda" se parece, pero no del todo · "no" no se
+    parece."""
+    import difflib
+    texts = [r["text"] for r in rows]
+    cands = ([(t, n) for n, t in enumerate(texts)] + [(a + b, n) for n, (a, b) in enumerate(zip(texts, texts[1:]))]
+             + [(a + b + c, n) for n, (a, b, c) in enumerate(zip(texts, texts[1:], texts[2:]))])
+
+    seen = {}
+
+    def score(target, fold=_fold):
+        q, best, where, front = fold(target), 0.0, None, ""
+        for c, n in cands:
+            t = fold(c)
+            for extra in (0, 1, 2, -1):
+                size = len(q) + extra
+                tail = t[-size:] if size > 0 else ""
+                r = difflib.SequenceMatcher(None, q, tail, autojunk=False).ratio() if tail else 0.0
+                if r > best:
+                    best, where, front = r, n, t[:-size]
+                    seen[target] = tail
+        return best, where, front
+
+    if not _fold(cmd):
+        return "ok", 1.0, None, ""
+    ok, where, front = score(cmd)
+    found = seen.get(cmd)      # (lo que se ha leído en el sitio de la orden)
+    row = rows[where] if where is not None else None
+    other = score(as_typed(cmd, layout, "us" if layout == "es" else "es"))[0]
+    if ok >= 0.9 and ok >= other - 0.02:
+        exact = lambda s: re.sub(r"\s+", "", s)  # noqa: E731
+        if sum(ch.isalpha() for ch in cmd) >= 4 and cmd.swapcase() != cmd:
+            plain, swapped = score(cmd, exact)[0], score(cmd.swapcase(), exact)[0]
+            if swapped >= 0.8 and swapped > plain + 0.15:
+                return "mayus", swapped, row, front
+        q = _fold(cmd)
+        if len(q) >= 4 and found == q[1:]:
+            # todo perfecto menos la primera letra, que no está: no es cosa de la lectura, es que se la ha tragado algo
+            # (un paginador que seguía abierto, un «pulse una tecla»). No vale: se borra y se escribe otra vez
+            return "duda", ok, row, front
+        return "ok", ok, row, front
+    if other >= 0.8 and other > ok + 0.05:
+        return "otro", other, row, front
+    return ("duda" if ok >= 0.6 else "no"), ok, row, front
+
+
+def guest_ip(name):
+    """La dirección IP de una máquina, sacada de VirtualBox sin entrar en ella: la que dicen las Guest Additions o, si no,
+    la que le ha dado el servidor de direcciones de su red de VirtualBox. None si no se puede saber."""
+    def run(*args):
+        try:
+            return subprocess.run(["VBoxManage", *args], capture_output=True, text=True, timeout=15).stdout
+        except (OSError, subprocess.SubprocessError):
+            return ""
+    ip = re.search(r"Value:\s*(\d+\.\d+\.\d+\.\d+)", run("guestproperty", "get", name, "/VirtualBox/GuestInfo/Net/0/V4/IP"))
+    if ip and "Up" in run("guestproperty", "get", name, "/VirtualBox/GuestInfo/Net/0/Status"):
+        return ip.group(1)
+    info = dict(line.split("=", 1) for line in run("showvminfo", name, "--machinereadable").splitlines() if "=" in line)
+    val = lambda k: info.get(k, "").strip().strip('"')
+    for n in range(1, 5):
+        net = {"natnetwork": val(f"nat-network{n}"), "intnet": val(f"intnet{n}"),
+               "hostonly": "HostInterfaceNetworking-" + val(f"hostonlyadapter{n}")}.get(val(f"nic{n}"))
+        if not net or not val(f"macaddress{n}"):
+            continue
+        out = run("dhcpserver", "findlease", f"--network={net}", f"--mac-address={val(f'macaddress{n}')}")
+        ip = re.search(r"IP Address:\s*(\d+\.\d+\.\d+\.\d+)", out)
+        if ip and re.search(r"State:\s*acked", out):
+            return ip.group(1)
+    return None
+
+
 def changed_share(a, b):
     """Qué parte de la pantalla es distinta entre dos capturas, de 0 a 1 (1 si no tienen el mismo tamaño)."""
     ga, gb = gray(a), gray(b)
@@ -322,14 +484,16 @@ def read_screen(png, scale=None):
     global _ocr
     import numpy as np
     from PIL import Image
-    if _ocr is None:
-        from rapidocr_onnxruntime import RapidOCR
-        _ocr = RapidOCR()
+    with _ocr_lock:
+        if _ocr is None:
+            from rapidocr_onnxruntime import RapidOCR
+            _ocr = RapidOCR()
     img = Image.open(io.BytesIO(png)).convert("RGB")
     scale = scale or (2 if img.width < 3000 else 1)   # las letras pequeñas se leen mejor ampliadas
     if scale > 1:
         img = img.resize((int(img.width * scale), int(img.height * scale)), Image.LANCZOS)
-    result, _ = _ocr(np.array(img))
+    with _ocr_lock:
+        result, _ = _ocr(np.array(img))
     items = []
     for box, text, _score in result or []:
         xs, ys = [p[0] for p in box], [p[1] for p in box]
@@ -421,19 +585,23 @@ def count_text(items, query):
 
 
 PASSWORD_RE = re.compile(r"(\[sudo\]|password|contrasena|contrasenya|passphrase)")
-ERROR_TEXTS = ("command not found", "orden no encontrada", "no se encontro la orden", "permission denied",
+ERROR_TEXTS = ("command not found", "orden no encontrada", "no se encontro la orden", "no se ha encontrado la orden",
+               "not found, but can be installed", "not found, did you mean", "does not exist", "no existe o la entrada", "permission denied",
                "permiso denegado", "no such file or directory", "no existe el archivo o el directorio", "no existe el archivo o directorio", "no existeix el fitxer",
                "is not recognized as", "no se reconoce como", "commandnotfoundexception", "fullyqualifiederrorid", "unable to locate package",
                "no se ha podido localizar el paquete", "sorry, try again", "lo siento, pruebe otra vez",
                "authentication failure", "fallo de autenticacion", "syntax error", "error de sintaxis",
                "access is denied", "acceso denegado", "connection refused", "conexion rehusada",
                "name or service not known", "temporary failure in name resolution", "is not in the sudoers file",
-               "no esta en el archivo sudoers")
+               "no esta en el archivo sudoers",
+               # la consola de los aparatos Cisco (Packet Tracer)
+               "invalid input detected", "incomplete command", "ambiguous command", "unknown command or computer name",
+               "bad mask", "overlaps with")
 
 
 def asks_password(items, height):
     """True si lo último escrito en pantalla es una petición de contraseña."""
-    body = [it for it in items if it["y"] + it["h"] < height * 0.94]   # sin la barra de tareas
+    body = [it for it in items if it["y"] + it["h"] <= height]   # `height`: hasta dónde llega la parte útil de la pantalla
     for it in body:
         t = norm(it["text"])
         if not (PASSWORD_RE.search(t) and t.rstrip().endswith(":")):
@@ -445,16 +613,178 @@ def asks_password(items, height):
     return False
 
 
-def prompt_back(items, height):
-    """True si la última línea de texto de la pantalla es un indicador de terminal esperando (… $, … #, C:\\…>)."""
-    body = [it for it in items if it["y"] + it["h"] < height * 0.94 and it["text"].strip()]
-    if not body:
+def is_prompt(last, cmd=None):
+    """True si el texto es un indicador de terminal esperando una orden (… $, … #, C:\\…>, Router#, mysql>).
+    El renglón donde está escrita la propia orden no cuenta, aunque acabe en algo que lo parezca."""
+    last = last.strip()
+    if cmd and _fold(cmd) and _fold(last).endswith(_fold(cmd)[-12:]):
         return False
-    low = max(it["y"] for it in body)
-    last = min((it for it in body if it["y"] >= low - 6), key=lambda it: it["x"])["text"].strip()
     if re.search(r"[$#>]\s*$", last):
         return True
-    return ("@" in last and last[-1] in "sS5") or bool(re.match(r"^(PS )?[A-Za-z]:\\.*[>)]$", last))
+    return bool(re.fullmatch(r"\S+@\S+:\S*[sS5]", last)) or bool(re.match(r"^(PS )?[A-Za-z]:\\[^>]*[>)]$", last))
+
+
+def _row_groups(items):
+    """Los textos repartidos por renglones (de arriba abajo, y cada renglón de izquierda a derecha)."""
+    rows = []
+    for it in sorted(items, key=lambda i: i["y"] + i["h"] / 2):
+        cy = it["y"] + it["h"] / 2
+        if rows and abs(rows[-1][0] - cy) < max(it["h"], 8) * 0.6:
+            rows[-1][1].append(it)
+        else:
+            rows.append([cy, [it]])
+    return [sorted(its, key=lambda i: i["x"]) for _, its in rows]
+
+
+def text_rows(items):
+    """Los textos agrupados por renglones, de arriba abajo: [{"text", "x", "y", "h"}]. La `x` es donde empieza el
+    renglón de verdad: un simbolito suelto leído a su izquierda (un icono de la barra lateral) no cuenta."""
+    out = []
+    for its in _row_groups(items):
+        y0 = min(i["y"] for i in its)
+        main = next((i for i in its if len(i["text"].strip()) >= 6), its[0])
+        out.append({"text": " ".join(i["text"] for i in its), "x": main["x"], "y": y0,
+                    "h": max(i["y"] + i["h"] for i in its) - y0})
+    return out
+
+
+def last_line(items, height, left=None):
+    """El último renglón de la terminal: con `left` (dónde empieza el renglón de la orden que se tecleó), el más bajo
+    que empieza en esa columna; sin él, el más bajo de la pantalla. "" si no hay ninguno. `height` es hasta dónde
+    llega la parte útil de la pantalla (en Windows, sin la barra de tareas)."""
+    # los avisos que un router Cisco suelta por su cuenta (%LINK-5-CHANGED: …) salen después del indicador: no cuentan
+    body = [it for it in items if it["y"] + it["h"] <= height and it["text"].strip()
+            and not re.match(r"^\S{0,2}[A-Z][A-Z0-9_]{1,14}-\d-[A-Z0-9_ ]{2,24}:", it["text"].strip(), re.I)]
+    if not body:
+        return ""
+    if left is not None:
+        col = [it for it in body if abs(it["x"] - left) <= 14]
+        if col:
+            low = max(col, key=lambda it: it["y"])
+            cy = low["y"] + low["h"] / 2
+            line = [it for it in body if it["x"] >= low["x"] and abs(it["y"] + it["h"] / 2 - cy) < max(low["h"], 8) * 0.6]
+            return " ".join(it["text"] for it in sorted(line, key=lambda it: it["x"])).strip()
+    return text_rows(body)[-1]["text"].strip()
+
+
+def read_changed_tail(before, after, tall=150):
+    """Lee solo la parte de abajo de lo que ha cambiado entre dos capturas (ahí están el final de la salida de una orden
+    y el indicador de la terminal). Es varias veces más rápido que leer una pantalla llena. None si no ha cambiado nada.
+    Con `tall=None` se lee toda la franja que ha cambiado (la orden entera con su salida)."""
+    import numpy as np
+    from PIL import Image
+    a, b = gray(before), gray(after)
+    if a.shape != b.shape:
+        return None
+    ys = np.where((abs(a - b) > 30).sum(axis=1) >= 2)[0]
+    if not len(ys):
+        return None
+    h, w = a.shape
+    top, bottom = max(0, int(ys[0]) - 26, int(ys[-1]) - (tall or h)), min(h, int(ys[-1]) + 14)
+    buf = io.BytesIO()
+    Image.open(io.BytesIO(after)).convert("RGB").crop((0, top, w, bottom)).save(buf, "PNG")
+    return [{**it, "y": it["y"] + top} for it in read_screen(buf.getvalue())]
+
+
+def changed_height(before, after):
+    """Cuántos píxeles de alto ocupa lo que ha cambiado entre dos capturas (None si no se pueden comparar)."""
+    import numpy as np
+    a, b = gray(before), gray(after)
+    if a.shape != b.shape:
+        return None
+    ys = np.where((abs(a - b) > 30).sum(axis=1) >= 2)[0]
+    return int(ys[-1] - ys[0]) if len(ys) else 0
+
+
+def output_rows(items, cmd, prompt=""):
+    """(renglones de la pantalla, número del primero que ya es salida de la última orden). El renglón de la orden se
+    reconoce porque acaba con ella o porque empieza con el indicador de la terminal (`prompt`) y lleva algo detrás;
+    si ya no se ve, todo lo que se ve es salida suya."""
+    import difflib
+    rows, q, start = text_rows(items), _fold(cmd)[-12:], 0
+    tpl = re.sub(r"^[^a-z0-9]+", "", _fold(prompt))[:8]
+    for n, r in enumerate(rows):
+        t = _fold(r["text"])
+        ends = bool(q) and difflib.SequenceMatcher(None, q, t[-len(q):], autojunk=False).ratio() >= 0.8
+        begins = len(tpl) >= 5 and tpl in t[:len(tpl) + 6] and n < len(rows) - 1 and not is_prompt(r["text"])
+        if ends or begins:
+            start = n + 1
+    return rows, start
+
+
+def output_errors(items, cmd, prompt=""):
+    """Los mensajes de error conocidos que salen en la salida de la última orden (por debajo de donde está escrita)."""
+    rows, start = output_rows(items, cmd, prompt)
+    text = " \n ".join(norm(r["text"]) for r in rows[start:])
+    return [e for e in ERROR_TEXTS if e in text]
+
+
+def output_text(items, cmd, prompt=""):
+    """El renglón de la última orden y todo lo que ha salido debajo, como texto: lo que se le enseña al revisor."""
+    rows, start = output_rows(items, cmd, prompt)
+    return "\n".join(r["text"] for r in rows[max(0, start - 1):])
+
+
+def prompt_back(items, height, left=None, cmd=None):
+    """True si la terminal vuelve a esperar una orden (mira su último renglón)."""
+    return is_prompt(last_line(items, height, left), cmd)
+
+
+def is_more(last):
+    """True si el último renglón es el «--More--» de una salida que sigue en otra página (router Cisco, more)."""
+    return bool(re.search(r"-\s*(more|m[aá]s)\s*-", last, re.I))
+
+
+def same_prompt(before, now):
+    """True si el indicador de ahora es el de la misma terminal de antes (y no el de un programa que se ha quedado
+    abierto, como mysql> o >>>): empieza igual, aunque la carpeta haya cambiado."""
+    import difflib
+    a, b = _fold(before), _fold(now)
+    if not a or not b:
+        return False
+    return a[:6] == b[:6] or difflib.SequenceMatcher(None, a, b, autojunk=False).ratio() >= 0.7
+
+
+def like_prompt(known, front):
+    """True si lo que hay escrito delante de la orden es el indicador que esa terminal tenía antes, aunque la lectura
+    haya confundido algún signo («Routert» por «Router#»). Si hay bastante más texto, es que quedaba algo escrito."""
+    a, b = re.sub(r"\s+", "", known or ""), re.sub(r"\s+", "", front or "")
+    if not a or len(a) != len(b):
+        return False      # una letra de más ya es algo escrito de antes
+    return sum(x != y for x, y in zip(_fold(a), _fold(b))) <= max(1, len(a) // 6)
+
+
+def is_pager(cmd):
+    """True si la orden enseña algo página a página (more, less, man) y se sale con q."""
+    w = cmd.split("|")[-1].split()
+    while w and w[0] == "sudo":
+        w = w[1:]
+    return bool(w) and w[0] in ("more", "less", "man")
+
+
+# órdenes que no «vuelven»: abren algo que se queda esperando teclas (un editor, un paginador, otra sesión)
+_STAYS = {"nano", "vi", "vim", "nvim", "less", "more", "man", "top", "htop", "watch", "telnet", "ftp", "sftp", "ssh", "su",
+          "netdiscover", "msfconsole", "visudo", "cfdisk", "wireshark", "tcpdump", "adduser", "passwd", "screen", "tmux"}
+_SHELLS = {"mysql", "mariadb", "psql", "python", "python3", "bash", "sh", "zsh", "powershell", "pwsh", "cmd", "nslookup",
+           "fdisk", "parted", "bc", "ftp", "diskpart"}
+
+
+def stays_open(cmd):
+    """True si, después de esta orden, la terminal no vuelve a su indicador de siempre (editor, paginador, otra sesión…)."""
+    last = cmd.split("|")[-1].split()
+    if "|" in cmd and last and last[0] in ("more", "less"):
+        return True
+    w = cmd.split()
+    while w and (w[0] in ("sudo", "time", "nohup", "env") or (w[0].startswith("-") and len(w) > 1) or re.fullmatch(r"\w+=\S*", w[0])):
+        w = w[1:]
+    if not w:
+        return cmd.split()[:2] in (["sudo", "-i"], ["sudo", "-s"]) or cmd.strip() in ("sudo su", "sudo -i", "sudo -s")
+    first = w[0].split("/")[-1].lower().removesuffix(".exe")
+    if first in _STAYS:
+        return not (first == "netdiscover" and "-P" in w) and not (first == "top" and "-b" in w)
+    if first in ("tail", "journalctl") and ("-f" in w or "--follow" in w):
+        return True
+    return first in _SHELLS and len(w) == 1
 
 
 def is_locked(items):

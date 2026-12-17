@@ -40,6 +40,7 @@ TRANSLATE = ("You translate names of desktop icons, buttons and tooltips (Catala
 _proc = None
 _lock = threading.Lock()
 _failed_at = 0.0
+_stuck = False      # el modelo se ha quedado colgado sin poder cerrarlo (tarjeta gráfica que no responde): no se reintenta
 
 
 def binary():
@@ -74,7 +75,7 @@ def up(timeout=1.5):
 def start(wait=90):
     """Pone el modelo en marcha si no lo está. Tarda unos 20 s la primera vez; después contesta en décimas."""
     global _proc, _failed_at
-    if MODE == "off":
+    if MODE == "off" or _stuck:
         return False
     if up():
         return True
@@ -108,19 +109,26 @@ def start(wait=90):
 
 
 def stop():
-    global _proc
+    global _proc, _stuck
     if _proc and _proc.poll() is None:
         _proc.terminate()
         try:
             _proc.wait(8)
         except subprocess.TimeoutExpired:
             _proc.kill()
+            try:
+                _proc.wait(3)
+            except subprocess.TimeoutExpired:
+                _stuck = True      # ni a la fuerza: está atascado dentro del controlador de la gráfica. Arrancar otro
+                # dejaría otro proceso igual de colgado, así que en esta sesión ya no se intenta más.
     _proc = None
 
 
 def status():
     if MODE == "off":
         return {"ok": False, "why": "apagado"}
+    if _stuck:
+        return {"ok": False, "why": "la tarjeta gráfica no responde: reinicia el ordenador"}
     if not installed():
         return {"ok": False, "why": "no está instalado"}
     f = files()
