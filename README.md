@@ -17,9 +17,10 @@ aplicación solo lo ejecuta. Opcionalmente, cuando un paso falla, puede pedir ay
 ## Instalación
 
 ```bash
-python3 -m venv --system-site-packages .venv
-.venv/bin/pip install -r requirements.txt
+bash instalar.sh
 ```
+
+Instala los paquetes del sistema que falten, comprueba VirtualBox, descarga las piezas de Python, pasa las pruebas y deja «Scripts ASIX» en el menú de aplicaciones. Se puede repetir sin problema.
 
 ## Uso
 
