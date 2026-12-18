@@ -1290,6 +1290,52 @@ class RevisorIA(unittest.TestCase):
         self.assertFalse(run.review_pause())                      # en modo sin parar no se pregunta nada
         self.assertEqual(run.asked, [])
 
+    def test_la_captura_de_una_maquina_se_manda_con_su_imagen_y_la_del_pc_no(self):
+        seen = []
+
+        def judge(items, hide=(), image=None):
+            seen.append(image)
+            return {it["n"]: ("OK", "") for it in items}, "Gemini", ""
+        run, v = self.revisor(judge)
+        v.add(2, "orden", "ls", screen="total 0")
+        v.add(3, "captura", "La llista", screen="total 0", png=b"PNG-vm")
+        v.flush(5)
+        v.add(4, "captura", "El router", screen="Router#", png=None)      # la de este ordenador: sin imagen
+        v.flush(5)
+        self.assertEqual(seen, [(4, b"PNG-vm"), None])
+
+    def test_una_accion_se_revisa_con_la_pantalla_que_ha_dejado(self):
+        got = []
+
+        def judge(items, hide=(), image=None):
+            got.extend((it["kind"], it["what"], it["screen"]) for it in items)
+            return {it["n"]: ("DUDA", "no se ve") for it in items}, "Gemini", ""
+        run, v = self.revisor(judge)
+        old = (engine.vmlib.read_screen, engine.vmlib.text_rows)
+        engine.vmlib.read_screen = lambda png: [{"text": "Ejecutar"}]
+        engine.vmlib.text_rows = lambda items: items
+        self.addCleanup(lambda: (setattr(engine.vmlib, "read_screen", old[0]), setattr(engine.vmlib, "text_rows", old[1])))
+        before = len(run.log)
+        v.add(1, "accion", engine.Run.ACTIONS["obre"].format("cmd"), png=b"x", os="Windows")
+        v.flush(5)
+        self.assertEqual(got, [("accion", "Abrir el programa «cmd»", "Ejecutar")])
+        self.assertEqual(v.count["DUDA"], 1)
+        self.assertFalse([e for e in run.log[before:] if "no lo tiene claro" in e["msg"]])      # la duda de un clic no se cuenta al alumno
+
+    def test_la_imagen_solo_va_a_un_servicio_que_ve(self):
+        fake = FakeAI(["1 OK", "1 OK"])
+        try:
+            with fake_services({"name": "Ciega", "url": fake.url, "model": "modelo-a", "vision": False}, local=True):
+                ai.judge([{"n": 1, "kind": "captura", "what": "x", "screen": "y"}], (), (1, b"\x89PNG"))
+            with fake_services({"name": "Ve", "url": fake.url, "model": "modelo-a", "vision": True}, local=True):
+                ai.judge([{"n": 1, "kind": "captura", "what": "x", "screen": "y"}], (), (1, b"\x89PNG"))
+        finally:
+            fake.close()
+        first, second = (s["body"]["messages"][-1]["content"] for s in fake.seen)
+        self.assertIsInstance(first, str)
+        self.assertEqual(second[1]["type"], "image_url")
+        self.assertIn("punto [1]", second[0]["text"])
+
     def test_en_modo_preguntar_se_para_a_contarlo(self):
         run, v = self.revisor(lambda items, hide=(): ({items[0]["n"]: ("FALLO", "permiso denegado")}, "Gemini", ""), onfail="ask")
         v.add(1, "orden", "cat /etc/shadow", screen="Permiso denegado")

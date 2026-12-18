@@ -99,6 +99,8 @@ class Verifier:
 
     def _read(self, it):
         """El texto de la pantalla de un paso: la orden y lo que ha salido debajo."""
+        if it["screen"] is None and it.get("png") and not it["shots"]:      # una acción: todo lo que se lee en la pantalla
+            return "\n".join(r["text"] for r in vmlib.text_rows(vmlib.read_screen(it.pop("png"))))
         if it["screen"] is not None or not it["shots"]:
             return it["screen"] or ""
         before, after = it.pop("shots")
@@ -129,7 +131,11 @@ class Verifier:
                         del batch[k:]
                         self.wake.set()
                         break
-                verdicts, who, problem = ai.judge(batch, self.run.secrets())
+                image = next(((it["n"], it["png"]) for it in reversed(batch) if it["kind"] == "captura" and it.get("png")), None)
+                verdicts, who, problem = (ai.judge(batch, self.run.secrets(), image) if image
+                                          else ai.judge(batch, self.run.secrets()))
+                for it in batch:
+                    it.pop("png", None)
             except Exception as e:  # noqa: BLE001  (el revisor nunca tumba la práctica)
                 verdicts, who, problem = {}, None, f"error al revisar ({type(e).__name__})"
             self._report(batch, verdicts, who, problem)
@@ -145,6 +151,8 @@ class Verifier:
             self.count[verdict] += 1
             self.marks[str(it["i"])] = [verdict, why]
             what = ("la captura «" if it["kind"] == "captura" else "«") + it["what"][:60] + "»"
+            if verdict == "DUDA" and it["kind"] == "accion":
+                continue      # en un clic o al abrir un programa, «no lo sé» no aporta nada al alumno: solo se cuenta
             if verdict == "OK":
                 good.append(it["n"])
             elif verdict == "FALLO":
@@ -310,13 +318,37 @@ class Run:
             self.verifier.add(self.i, "orden", cmd, shots=(sent, png), os=kind, ctx=self.context(), prompt=prompt,
                               seen=", ".join(new), items=items)
 
+    ACTIONS = {"obre": "Abrir el programa «{0}»", "clic_text": "Hacer clic en «{0}»",
+               "doble_clic_text": "Hacer doble clic en «{0}»", "clic_dret_text": "Hacer clic derecho en «{0}»",
+               "clic_icona": "Hacer clic en el icono «{0}»", "doble_clic_icona": "Hacer doble clic en el icono «{0}»",
+               "clic_dret_icona": "Hacer clic derecho en el icono «{0}»", "omple": "Rellenar el campo «{0}»",
+               "marca": "Marcar la casilla «{0}»", "desmarca": "Desmarcar la casilla «{0}»",
+               "tecleja": "Escribir dentro del programa abierto: «{0}»"}
+
+    def review_action(self, fn, a):
+        """Después de abrir un programa, hacer clic, rellenar o teclear: el revisor mira cómo ha quedado la pantalla."""
+        if not self.verifier or self.verifier.off or fn not in self.ACTIONS:
+            return
+        try:
+            m = self.machine()
+            png = self.settle(3)      # la pantalla ya quieta, para no juzgar una ventana a medio abrir
+            kind = ("una ventana de Cisco Packet Tracer" if getattr(m, "host", False)
+                    else "Windows" if m.os_kind() == "windows" else "Linux")
+            self.verifier.add(self.i, "accion", self.ACTIONS[fn].format(a[0][:200]), png=png, os=kind, ctx=self.context())
+        except Stopped:
+            raise
+        except Exception:  # noqa: BLE001  (revisar es un extra: si no se puede mirar, el paso ya está hecho)
+            pass
+
     def review_capture(self, png, caption):
         """Antes de guardar una captura, que el revisor la mire (y, de paso, lo que tuviera pendiente). Devuelve True
         si el alumno ha tenido que intervenir: entonces la pantalla ha podido cambiar y hay que volver a capturar."""
         if not self.verifier or self.verifier.off:
             return False
         text = "\n".join(r["text"] for r in vmlib.text_rows(vmlib.read_screen(png)))
-        self.verifier.add(self.i, "captura", caption, screen=text, ctx=self.context())
+        # la imagen solo se manda si es de una máquina virtual: la de este ordenador no sale de aquí
+        own = getattr(self.machine(), "host", False)
+        self.verifier.add(self.i, "captura", caption, screen=text, ctx=self.context(), png=None if own else png)
         self.verifier.flush(15)
         return self.review_pause()
 
@@ -999,6 +1031,7 @@ class Run:
             ans = self.ask("captura", a[0]) or {}
             png = base64.b64decode(ans["image"]) if isinstance(ans, dict) and ans.get("image") else self.machine().screenshot()
             self.shot(png, a[1])
+        self.review_action(fn, a)
 
     def line(self, st):
         return st["fn"] + "".join(f' "{x}"' for x in st["a"] if x)

@@ -564,7 +564,7 @@ function renderIa(list) {
   else if (!list.length) box.append(el("div", "sub", "No hay ninguna IA activada."));
   else list.forEach((x) => box.append(el("div", "sub", (x.ok ? "✅ " : "⚠ ") + x.name + (x.ok ? (x.vision ? " (ve imágenes)" : " (solo texto)") : ": " + x.why))));
   if ($("s_verify").checked) {
-    box.append(el("div", "sub hint", "Para revisar se envía a esa IA lo que se lee en la pantalla de la máquina de prácticas y las órdenes del guion. Las contraseñas que la práctica contesta con «escriu» se tachan antes de enviar; una que vaya dentro de una orden (por ejemplo, al crear un usuario) sí se envía. La clave de Gemini es gratis en aistudio.google.com/apikey; con la versión gratuita, Google puede usar ese texto para mejorar sus productos."));
+    box.append(el("div", "sub hint", "Para revisar se envía a esa IA lo que se lee en la pantalla de la máquina de prácticas, las órdenes del guion y la imagen de cada captura de la máquina (las de este ordenador, como Packet Tracer, no: de esas solo el texto). Las contraseñas que la práctica contesta con «escriu» se tachan antes de enviar; una que vaya dentro de una orden (por ejemplo, al crear un usuario) sí se envía. La clave de Gemini es gratis en aistudio.google.com/apikey; con la versión gratuita, Google puede usar ese texto para mejorar sus productos."));
   }
   const b = el("button", "wide", "Abrir el archivo de claves");
   b.type = "button";

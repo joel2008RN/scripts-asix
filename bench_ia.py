@@ -62,6 +62,16 @@ def cases():
     return [{"n": n + 1, "kind": k, "os": o, "what": w, "screen": s, "ctx": c} for n, (k, o, w, s, c, _) in enumerate(CASES)]
 
 
+CASES += [
+    # ------------------------------------------------------------------ acciones (abrir, clic, rellenar)
+    ("accion", "Linux", "Abrir el programa «terminal»", "Actividades  17 de dic 10:02\nalumne@ubuntu: ~\nalumne@ubuntu:~$", "", "OK"),
+    ("accion", "Windows", "Abrir el programa «lusrmgr.msc»", "Ejecutar\nWindows no encuentra 'lusrmgr.msc'. Asegúrese de que el nombre está escrito correctamente e inténtelo de nuevo.\nAceptar", "", "FALLO"),
+    ("accion", "Windows", "Hacer clic en «Usuarios»", "lusrmgr - [Usuarios y grupos locales (local)\\Usuarios]\nArchivo Acción Ver Ayuda\nNombre  Nombre completo  Descripción\nAdministrador\nalumne\nInvitado", "", "OK"),
+    ("accion", "Linux", "Abrir el programa «wireshark»", "Actividades  17 de dic 10:05\nBuscar\nNo se han encontrado resultados", "", "FALLO"),
+    ("accion", "Windows", "Rellenar el campo «Nombre de usuario»", "Usuario nuevo\nNombre de usuario: alumne1\nNombre completo:\nDescripción:\nContraseña:\nCrear  Cerrar", "", "OK"),
+]
+
+
 def measure(service, size=6):
     """Pasa todos los casos por un servicio, en tandas. Devuelve (aciertos, falsas alarmas, escapados, dudas, sin
     respuesta, segundos por tanda, detalle de lo que no ha acertado)."""
