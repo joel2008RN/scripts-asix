@@ -1541,6 +1541,7 @@ class Run:
                         continue
                     if isinstance(e, NoRetry) and self.onfail in ("ia", "auto"):
                         self.say(f"{e} Sigo sin este paso.", "error")
+                        self.keep_fail(i)
                         self.failed.append({"i": i, "msg": str(e)})
                         prev_failed, tries, tried, i = True, 0, [], i + 1
                         continue
@@ -1557,6 +1558,7 @@ class Run:
                         if tries <= 4 and self.ai_help(i, str(e), tried):
                             continue
                         self.say(f"{e} Sigo sin este paso.", "error")
+                        self.keep_fail(i)
                         self.failed.append({"i": i, "msg": str(e)})
                         prev_failed, tries, tried, i = True, 0, [], i + 1
                         continue
@@ -1567,6 +1569,7 @@ class Run:
                             self.sleep(3)
                             continue
                         self.say(f"{e} Sigo sin este paso.", "error")
+                        self.keep_fail(i)
                         self.failed.append({"i": i, "msg": str(e)})
                         prev_failed, tries, tried, i = True, 0, [], i + 1
                         continue
@@ -1608,9 +1611,38 @@ class Run:
             self.prompt = None
             if self.verifier:
                 self.verifier.close()
+            self.write_record()
             for m in self.vms.values():
                 m.close()
             host.stop()      # deja de compartir la pantalla de este ordenador (y GNOME quita su indicador)
+
+    def keep_fail(self, i):
+        """Guarda cómo estaba la pantalla de la máquina cuando un paso se dio por perdido (para poder ver qué pasó)."""
+        try:
+            if self.on_pc():
+                return      # la pantalla de este ordenador no se guarda
+            self.outdir.mkdir(parents=True, exist_ok=True)
+            (self.outdir / f"fallo-paso-{i + 1}.png").write_bytes(self.machine().screenshot())
+        except Exception:  # noqa: BLE001
+            pass
+
+    def write_record(self):
+        """Deja en la carpeta de la práctica un registro de lo que ha pasado, paso a paso, con las contraseñas tachadas.
+        Sirve para averiguar por qué algo ha fallado sin tener que copiar los avisos a mano."""
+        try:
+            rows = [f"Scripts ASIX · registro del {time.strftime('%d-%m-%Y %H:%M')} · estado: {self.status} · "
+                    f"si falla: {self.onfail} · revisor: {'sí' if self.verifier else 'no'}", ""]
+            last = None
+            for e in self.log:
+                if e["i"] != last and 0 <= e["i"] < len(self.steps):
+                    last = e["i"]
+                    rows.append(f"[{last + 1}] {self.line(self.steps[last])}")
+                rows.append(f"      {e['kind']}: {e['msg']}")
+            rows += ["", "PASOS FALLIDOS: " + (", ".join(str(f["i"] + 1) for f in self.failed) or "ninguno")]
+            self.outdir.mkdir(parents=True, exist_ok=True)
+            (self.outdir / "registro.txt").write_text(ai.mask("\n".join(rows), self.secrets()), encoding="utf-8")
+        except Exception:  # noqa: BLE001  (el registro es un extra)
+            pass
 
     def write_docx(self):
         from docx import Document
