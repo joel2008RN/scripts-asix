@@ -308,7 +308,9 @@ class Run:
         title = next((self.subst(s["a"][-1]) for s in reversed(before) if s["fn"] == "titol"), "")
         text = next((self.subst(s["a"][0]) for s in reversed(before[-3:]) if s["fn"] == "text"), "")
         caption = next((self.subst(s["a"][-1]) for s in self.steps[self.i + 1:self.i + 5] if s["fn"] == "captura_vm"), "")
-        return " · ".join(x[:150] for x in (title, text, caption and f"después se captura: «{caption}»") if x)
+        cmds = [self.subst(s["a"][0])[:80] for s in before[-8:] if s["fn"] == "executa"][-3:]
+        return " · ".join(x[:150] for x in (title, text, caption and f"después se captura: «{caption}»",
+                                            cmds and "órdenes anteriores: " + " ; ".join(cmds)) if x)
 
     def review_command(self, cmd, sent, png, prompt, new, items=None):
         if self.verifier:
@@ -1449,6 +1451,34 @@ class Run:
                              'tecla "Escape"')
         return False
 
+    def story(self, i):
+        """Lo que la IA necesita saber para decidir: de qué va la práctica, en qué máquina estamos y qué se ha hecho
+        en los pasos anteriores (con lo que salió mal en cada uno)."""
+        m = self.machine()
+        kind = "Windows" if m.os_kind() == "windows" else "Linux"
+        doc = getattr(self, "doc", None) or {}
+        rows = [f"Práctica: {doc.get('titol') or doc.get('practica') or '(sin título)'}",
+                f"Máquina: {self.vm_names.get(self.cur, self.cur)} ({kind})" if hasattr(self, "vm_names") else f"Máquina: {kind}"]
+        old, self.i = self.i, i
+        try:
+            ctx = self.context()
+        finally:
+            self.i = old
+        if ctx:
+            rows.append("Apartado: " + ctx)
+        said = {}
+        for e in self.log:
+            if e["kind"] in ("warn", "error") and i - 10 <= e["i"] < i:
+                said.setdefault(e["i"], []).append(e["msg"])
+        done = []
+        for k in range(max(0, i - 10), i):
+            if self.steps[k]["fn"] in ("titol", "text"):
+                continue
+            done.append(f"{k + 1}. {self.line(self.steps[k])[:140]} → " + ("; ".join(said[k])[:200] if k in said else "hecho"))
+        if done:
+            rows.append("Pasos anteriores y cómo han salido:\n" + "\n".join(done))
+        return "\n".join(rows)
+
     def try_unstick(self, i, tried):
         if self.on_pc():
             return False      # en este ordenador no se prueban atajos ni se cambia de ventana: se pregunta al alumno
@@ -1473,9 +1503,12 @@ class Run:
         except Exception:  # noqa: BLE001
             return False
         self.say("Pregunto a la IA qué hacer…")
-        nxt = [self.line(s) for s in self.steps[i + 1:i + 4]]
+        nxt = [self.line(s) for s in self.steps[i + 1:i + 6]]
         fn, arg, who = ai.advise(self.line(self.steps[i]), error, nxt, texts,
-                                 [t for t in tried if not t.startswith("(")], image, len(boxes), self.secrets())
+                                 [t for t in tried if not t.startswith("(")], image, len(boxes), self.secrets(),
+                                 context=self.story(i))
+        if ai.thought:
+            self.say(f"La IA piensa: {ai.thought}", "ia")
         if not fn:
             self.say(f"La IA no ha ayudado: {who}.", "warn")
             return False

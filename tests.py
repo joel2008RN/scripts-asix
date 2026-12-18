@@ -433,6 +433,9 @@ class RespuestasIA(unittest.TestCase):
         self.assertEqual(ai.parse('<think>mmm</think>\nsalta', self.T), ("salta", ""))
         self.assertEqual(ai.parse('espera "500"', self.T), ("espera", "60"))
         self.assertEqual(ai.parse('clic_marca "3"', self.T, 5), ("clic_marca", "3"))
+        thinking = 'Pienso: hay un aviso encima.\nPienso: lo cierro.\ntecla "Escape"'
+        self.assertEqual(ai.parse(thinking, self.T), ("tecla", "Escape"))      # la acción es la última línea
+        self.assertEqual(ai._thought(thinking), "hay un aviso encima. lo cierro.")
 
     def test_acciones_rechazadas(self):
         for bad in ('executa "rm -rf /"', 'escriu "contrasenya"', 'tecla "rm -rf"', 'clic_text "Boton inventado"',

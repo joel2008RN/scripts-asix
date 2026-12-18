@@ -71,6 +71,8 @@ Con la casilla «Que una IA gratuita revise cada paso» (en «Tus datos y teclad
 
 Probado el 17-12-2026 con un servicio de mentira que habla el mismo formato (protocolo, tandas, cupo agotado, modelo retirado, marcas en la ventana) en Ubuntu y en Windows. El revisor mira cada orden (`executa`), cada acción (abrir un programa, clics en textos e iconos, campos y casillas, lo tecleado dentro de un programa) y cada captura. De las capturas de una máquina virtual manda también la imagen, si el modelo ve; de las de este ordenador (Packet Tracer), solo el texto. Solo opina: para que además se intenten arreglar los fallos hay que elegir «que lo resuelva la IA gratuita» en «Si un paso falla».
 
+Cuando un paso falla y está elegido «que lo resuelva la IA», a la IA se le cuenta de qué va la práctica, el apartado, los diez pasos anteriores y cómo salieron, lo ya probado, los pasos siguientes y la pantalla (texto e imagen). Se le pide que razone antes de decidir, y lo que piensa se enseña en la app («La IA piensa: …») y queda en `registro.txt`. Para decidir se intenta primero el modelo más capaz, con 15 s de margen; si está saturado se usa el rápido.
+
 Medido con Gemini de verdad el 17-12-2026 (clave gratuita, modelo `gemini-3.5-flash-lite`): **42 de 42 casos acertados** (37 órdenes y capturas y 5 acciones), sin falsas alarmas ni fallos escapados, a 2,2 s por tanda de 6. Los modelos «flash» grandes estaban saturados ese día (errores 503 o más de 45 s), por eso la app usa primero el «lite» y salta los saturados. Para guardar la clave sin que se vea: `.venv/bin/python poner_clave.py`.
 
 ## Qué hace cuando un paso no encuentra lo que busca
