@@ -471,6 +471,80 @@ def guest_ip(name):
     return None
 
 
+def _vbox(*args):
+    """Una orden a VirtualBox. Devuelve (ha ido bien, lo que ha dicho)."""
+    try:
+        r = subprocess.run(["VBoxManage", *args], capture_output=True, text=True, timeout=40)
+        return r.returncode == 0, (r.stdout + r.stderr).strip()
+    except (OSError, subprocess.SubprocessError) as e:
+        return False, str(e)
+
+
+def nat_networks():
+    """Las redes NAT que hay en VirtualBox: {nombre: {"network": "22.22.22.0/24", "dhcp": True}}."""
+    out, name = {}, None
+    for line in _vbox("list", "natnetworks")[1].splitlines():
+        k, _, v = line.partition(":")
+        k, v = k.strip(), v.strip()
+        if k in ("Name", "NetworkName"):
+            name = v
+            out[name] = {"network": "", "dhcp": False}
+        elif name and k == "Network":
+            out[name]["network"] = v
+        elif name and k in ("DHCP Server", "DHCP Enabled"):
+            out[name]["dhcp"] = v.lower() in ("yes", "true")
+    return out
+
+
+def nat_network(name, cidr):
+    """Deja creada en VirtualBox la red NAT `name` con esa dirección y el reparto de direcciones (DHCP) activado.
+    Devuelve una frase que cuenta lo que ha hecho. No cambia una red que ya existe con otra dirección."""
+    import ipaddress
+    try:
+        net = ipaddress.ip_network(cidr.strip(), strict=True)
+        if net.version != 4 or not 8 <= net.prefixlen <= 30:
+            raise ValueError
+    except ValueError:
+        raise VMError(f"«{cidr}» no es una dirección de red válida (por ejemplo 22.22.22.0/24).") from None
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9 _.-]{0,40}", name):
+        raise VMError(f"«{name}» no vale como nombre de red: solo letras, números, espacios, guiones y puntos.")
+    have = nat_networks().get(name)
+    if have:
+        if have["network"] != str(net):
+            raise VMError(f"En VirtualBox ya hay una red NAT «{name}» pero con la dirección {have['network']}, no {net}. "
+                          "No la cambio: bórrala o cámbiala tú en VirtualBox (Archivo → Herramientas → Red).")
+        if not have["dhcp"]:
+            ok, said = _vbox("natnetwork", "modify", "--netname", name, "--dhcp", "on")
+            if not ok:
+                raise VMError(f"La red «{name}» existe pero no he podido activarle el DHCP: {said[:200]}")
+            return f"La red NAT «{name}» ({net}) ya existía; le he activado el DHCP."
+        return f"La red NAT «{name}» ({net}, con DHCP) ya existía."
+    ok, said = _vbox("natnetwork", "add", "--netname", name, "--network", str(net), "--enable", "--dhcp", "on")
+    if not ok:
+        raise VMError(f"VirtualBox no ha dejado crear la red NAT «{name}»: {said[:200]}")
+    return f"He creado en VirtualBox la red NAT «{name}» ({net}) con DHCP."
+
+
+def attach_nat(vm_name, net, adapter=1):
+    """Conecta el adaptador de red de una máquina a la red NAT `net`. Devuelve una frase con lo hecho y cómo estaba."""
+    if net not in nat_networks():
+        raise VMError(f"En VirtualBox no hay ninguna red NAT «{net}»: créala antes (paso xarxa_nat).")
+    info = dict(line.split("=", 1) for line in _vbox("showvminfo", vm_name, "--machinereadable")[1].splitlines() if "=" in line)
+    val = lambda k: info.get(k, "").strip().strip('"')  # noqa: E731
+    kind, was = val(f"nic{adapter}"), val(f"nat-network{adapter}")
+    if kind == "natnetwork" and was == net:
+        return f"«{vm_name}» ya estaba en la red NAT «{net}»."
+    before = {"natnetwork": f"la red NAT «{was}»", "nat": "NAT", "bridged": "adaptador puente", "intnet": "red interna",
+              "hostonly": "solo anfitrión", "none": "sin red"}.get(kind, kind or "sin red")
+    if val("VMState") in ("running", "paused"):
+        ok, said = _vbox("controlvm", vm_name, f"nic{adapter}", "natnetwork", net)
+    else:
+        ok, said = _vbox("modifyvm", vm_name, f"--nic{adapter}", "natnetwork", f"--nat-network{adapter}", net)
+    if not ok:
+        raise VMError(f"No he podido conectar «{vm_name}» a la red «{net}»: {said[:200]}")
+    return f"He conectado «{vm_name}» a la red NAT «{net}» (antes estaba en {before})."
+
+
 def changed_share(a, b):
     """Qué parte de la pantalla es distinta entre dos capturas, de 0 a 1 (1 si no tienen el mismo tamaño)."""
     ga, gb = gray(a), gray(b)

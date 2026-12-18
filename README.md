@@ -45,6 +45,15 @@ Medido el 17-12-2026: tanda de 48 pasos en Ubuntu (carpetas, `ping`, `more`, `na
 
 `ip_de VAR id "Nombre"` guarda en una variable la IP de una máquina preguntándosela a VirtualBox (sin entrar en ella); si VirtualBox no la sabe, se la pide al alumno.
 
+## La red de VirtualBox
+
+Dos pasos montan la red sin tocar la ventana de VirtualBox (la app se lo pide directamente a VirtualBox):
+
+- `xarxa_nat "ISO1" "22.22.22.0/24"` crea la red NAT con DHCP. Si ya existe igual no hace nada; si existe con otra dirección, no la toca y avisa.
+- `connecta_xarxa "ISO1"` conecta a esa red la máquina del último `vm`, aunque esté encendida, y deja apuntado dónde estaba antes.
+
+Probado de verdad creando y borrando una red de prueba. Conectar una máquina está probado solo con VirtualBox de mentira.
+
 ## La pantalla de este ordenador (Packet Tracer)
 
 Las prácticas de Cisco Packet Tracer no van dentro de una máquina virtual: el programa está en el ordenador del alumno. El paso `pc "Título de la ventana"` hace que los pasos siguientes (`executa`, `clic_text`, `tecla`, `captura_vm`…) vayan a esa ventana en vez de a una VM.

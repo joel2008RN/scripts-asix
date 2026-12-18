@@ -848,7 +848,7 @@ class Run:
             if (fn == "escriu" and self._ended) or (fn == "tecla" and self._ended == "pager" and key in ("q", "space", "espacio", "return", "enter")):
                 self.say("No hace falta: la orden anterior ya había terminado sin preguntar nada.")
                 return
-        elif fn not in ("titol", "text", "espera", "captura_vm", "captura", "espera_text", "pregunta", "ip_de", "pc"):
+        elif fn not in ("titol", "text", "espera", "captura_vm", "captura", "espera_text", "pregunta", "ip_de", "pc", "xarxa_nat", "connecta_xarxa"):
             self._dead = self._ended = None
         if fn == "tecleja":
             self._ended = None
@@ -873,6 +873,21 @@ class Run:
                 ip = str(self.ask("pregunta", f"No he podido saber sola la IP de {label}. Míralo en esa máquina (ip a, ipconfig) "
                                               "y escríbela aquí.", var=var) or "").strip()
             self.vars[var] = ip
+        elif fn == "xarxa_nat":
+            try:
+                self.say(vmlib.nat_network(a[0].strip(), a[1]))
+            except vmlib.VMError as e:
+                raise NoRetry(str(e)) from None
+        elif fn == "connecta_xarxa":
+            if self.on_pc():
+                raise NoRetry("connecta_xarxa va después de un paso «vm»: conecta una máquina virtual, no este ordenador.")
+            try:
+                done = vmlib.attach_nat(self.machine().name, a[0].strip())
+            except vmlib.VMError as e:
+                raise NoRetry(str(e)) from None
+            (self.say if "ya estaba" in done else self.note)(done)
+            if "ya estaba" not in done:
+                self.sleep(10)      # la máquina tarda unos segundos en pedir dirección en la red nueva
         elif fn == "pc":
             self.cur = "pc:" + a[0]
             self.last_point = None

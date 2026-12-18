@@ -11,6 +11,8 @@ const DEF = {
   manual: ["Acción manual", [["Qué tiene que hacer la persona", "l"]]],
   pregunta: ["Pregunta", [["VARIABLE", "v", "IP_KALI"], ["Qué dato hay que escribir", "l"]]],
   ip_de: ["IP de una máquina", [["VARIABLE", "v", "IP_META"], ["id", "s", "meta"], ["Nombre visible", "l", "Metasploitable 2"]]],
+  xarxa_nat: ["Crear red NAT en VirtualBox", [["Nombre", "l", "ISO1"], ["Dirección de red", "l", "22.22.22.0/24"]]],
+  connecta_xarxa: ["Conectar esta VM a una red NAT", [["Nombre de la red", "l", "ISO1"]]],
   vm: ["Cambiar de VM", [["id", "s", "kali"], ["Nombre visible", "l", "Kali Linux"]]],
   pc: ["Ventana de este PC", [["Título de la ventana de Packet Tracer: R1, PC0, Cisco Packet Tracer…", "l"]]],
   executa: ["Comanda", [["Comanda que se escribe en la VM (con Enter)", "l"], ["seg", "n", "2"]]],

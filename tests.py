@@ -1121,6 +1121,41 @@ class RevisorIA(unittest.TestCase):
         self.assertEqual((got, who), ({5: ("OK", "")}, "Mía"))
         self.assertEqual([s["model"] for s in fake.seen], ["modelo-viejo", "modelo-nuevo"])
 
+    def test_red_nat_de_virtualbox(self):
+        import vm as vmlib
+        calls, state = [], {"nets": "Name:         Viladoms\nNetwork:      10.0.10.0/24\nDHCP Server:  Yes\n",
+                            "info": 'nic1="nat"\nVMState="running"\n'}
+
+        def vbox(*a):
+            calls.append(a)
+            if a[:2] == ("list", "natnetworks"):
+                return True, state["nets"]
+            if a[0] == "showvminfo":
+                return True, state["info"]
+            if a[:2] == ("natnetwork", "add"):
+                state["nets"] += f"\nName:         {a[3]}\nNetwork:      {a[5]}\nDHCP Server:  Yes\n"
+            return True, ""
+        old, vmlib._vbox = vmlib._vbox, vbox
+        self.addCleanup(lambda: setattr(vmlib, "_vbox", old))
+        self.assertIn("He creado", vmlib.nat_network("ISO1", "22.22.22.0/24"))
+        self.assertIn(("natnetwork", "add", "--netname", "ISO1", "--network", "22.22.22.0/24", "--enable", "--dhcp", "on"), calls)
+        self.assertIn("ya existía", vmlib.nat_network("ISO1", "22.22.22.0/24"))            # repetir no hace nada
+        with self.assertRaises(vmlib.VMError):
+            vmlib.nat_network("Viladoms", "22.22.22.0/24")                                 # existe con otra dirección: no se toca
+        for bad in ("22.22.22.5/24", "hola", "22.22.22.0/33"):
+            with self.assertRaises(vmlib.VMError):
+                vmlib.nat_network("X", bad)
+        with self.assertRaises(vmlib.VMError):
+            vmlib.nat_network("a; rm -rf", "22.22.22.0/24")
+        self.assertIn("antes estaba en NAT", vmlib.attach_nat("Ubuntu", "ISO1"))
+        self.assertEqual(calls[-1], ("controlvm", "Ubuntu", "nic1", "natnetwork", "ISO1"))  # encendida: en caliente
+        state["info"] = 'nic1="natnetwork"\nnat-network1="ISO1"\nVMState="poweroff"\n'
+        self.assertIn("ya estaba", vmlib.attach_nat("Ubuntu", "ISO1"))
+        with self.assertRaises(vmlib.VMError):
+            vmlib.attach_nat("Ubuntu", "NoExiste")
+        doc, problems = server.import_script('PRACTICA="T"\nTITOL="t"\nxarxa_nat "ISO1" "22.22.22.0/24"\nvm w "Windows"\nconnecta_xarxa "ISO1"\nfinal')
+        self.assertEqual((problems, [s["fn"] for s in doc["steps"]][:3]), ([], ["xarxa_nat", "vm", "connecta_xarxa"]))
+
     def test_un_modelo_saturado_se_salta_como_uno_sin_cupo(self):
         fake = FakeAI([503, "5 OK"], models=("lento", "rapido"))
         try:

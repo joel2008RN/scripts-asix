@@ -30,7 +30,7 @@ OUT = Path(os.environ.get("SCRIPTS_ASIX_OUT", Path.home() / "practiques"))
 DOCS = DATA / "practiques"
 TOKEN = secrets.token_urlsafe(24)
 
-FUNCS = ("titol", "text", "pregunta", "ip_de", "manual", "vm", "pc", "executa", "escriu", "tecleja", "tecla", "clic", "doble_clic",
+FUNCS = ("titol", "text", "pregunta", "ip_de", "xarxa_nat", "connecta_xarxa", "manual", "vm", "pc", "executa", "escriu", "tecleja", "tecla", "clic", "doble_clic",
          "clic_dret", "mou", "espera", "clic_text", "doble_clic_text", "clic_dret_text", "espera_text", "clic_icona",
          "doble_clic_icona", "clic_dret_icona",
          "obre", "omple", "marca", "desmarca", "roda",
@@ -176,7 +176,7 @@ def scan_line(line):
 
 # ---------------------------------------------------------------- del editor al script
 
-ARITY = {"titol": 2, "text": 1, "pregunta": 2, "ip_de": 3, "pc": 1, "manual": 1, "vm": 2, "executa": 2, "escriu": 1,
+ARITY = {"titol": 2, "text": 1, "pregunta": 2, "ip_de": 3, "xarxa_nat": 2, "connecta_xarxa": 1, "pc": 1, "manual": 1, "vm": 2, "executa": 2, "escriu": 1,
          "tecla": 1, "captura_vm": 2, "captura": 2, "tecleja": 1, "clic": 3, "doble_clic": 3, "clic_dret": 3,
          "mou": 2, "espera": 1, "clic_text": 2, "doble_clic_text": 2, "clic_dret_text": 2, "espera_text": 2, "clic_icona": 2, "doble_clic_icona": 2, "clic_dret_icona": 2,
          "obre": 1, "omple": 2, "marca": 1, "desmarca": 1, "roda": 2}
@@ -185,6 +185,7 @@ OPTIONAL = {("vm", 1), ("ip_de", 2), ("executa", 1), ("clic", 2), ("doble_clic",
             ("clic_icona", 1), ("doble_clic_icona", 1), ("clic_dret_icona", 1)}
 NAMES = {"titol": ("el número", "el título"), "text": ("el texto",), "pregunta": ("la variable", "qué se pregunta"),
          "ip_de": ("la variable", "el id de la máquina", "el nombre"), "pc": ("el título de la ventana",),
+         "xarxa_nat": ("el nombre de la red", "la dirección de red"), "connecta_xarxa": ("el nombre de la red",),
          "manual": ("la acción",), "vm": ("el id", "el nombre"), "executa": ("la comanda", "los segundos"),
          "escriu": ("el texto",), "tecla": ("la tecla",), "captura_vm": ("qué se ve", "el texto explicativo"),
          "captura": ("qué tiene que salir", "el texto explicativo"), "tecleja": ("el texto",),
