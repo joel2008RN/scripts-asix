@@ -1148,7 +1148,10 @@ class RevisorIA(unittest.TestCase):
         with self.assertRaises(vmlib.VMError):
             vmlib.nat_network("a; rm -rf", "22.22.22.0/24")
         self.assertIn("antes estaba en NAT", vmlib.attach_nat("Ubuntu", "ISO1"))
-        self.assertEqual(calls[-1], ("controlvm", "Ubuntu", "nic1", "natnetwork", "ISO1"))  # encendida: en caliente
+        self.assertIn(("controlvm", "Ubuntu", "nic1", "natnetwork", "ISO1"), calls)          # encendida: en caliente
+        self.assertEqual(calls[-1], ("controlvm", "Ubuntu", "setlinkstate1", "on"))          # y se «reenchufa» el cable
+        kali = [{"text": t} for t in ("kali Friday, December18 04:39", "kali", "Switch User Cancel Unlock", "ALI")]
+        self.assertTrue(vmlib.is_locked(kali))                                                # el bloqueo de Kali
         state["info"] = 'nic1="natnetwork"\nnat-network1="ISO1"\nVMState="poweroff"\n'
         self.assertIn("ya estaba", vmlib.attach_nat("Ubuntu", "ISO1"))
         with self.assertRaises(vmlib.VMError):

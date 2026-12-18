@@ -522,7 +522,17 @@ def nat_network(name, cidr):
     ok, said = _vbox("natnetwork", "add", "--netname", name, "--network", str(net), "--enable", "--dhcp", "on")
     if not ok:
         raise VMError(f"VirtualBox no ha dejado crear la red NAT «{name}»: {said[:200]}")
-    return f"He creado en VirtualBox la red NAT «{name}» ({net}) con DHCP."
+    # VirtualBox reparte desde la .3, que es una dirección suya (su servidor de nombres): Windows la rechaza por
+    # «dirección en uso». Se reparte de la .100 a la .200 y quedan libres las bajas para las IP fijas de la práctica.
+    base, size = int(net.network_address), net.num_addresses
+    low, high = (base + 100, base + 200) if size >= 256 else (base + 4, base + size - 2)
+    if size >= 16:
+        _vbox("dhcpserver", "modify", f"--network={name}", f"--lower-ip={ipaddress.ip_address(low)}",
+              f"--upper-ip={ipaddress.ip_address(high)}")
+        _vbox("natnetwork", "stop", "--netname", name)
+        _vbox("natnetwork", "start", "--netname", name)
+    return (f"He creado en VirtualBox la red NAT «{name}» ({net}) con DHCP, que reparte de la "
+            f"{ipaddress.ip_address(low)} a la {ipaddress.ip_address(high)}.")
 
 
 def attach_nat(vm_name, net, adapter=1):
@@ -542,7 +552,20 @@ def attach_nat(vm_name, net, adapter=1):
         ok, said = _vbox("modifyvm", vm_name, f"--nic{adapter}", "natnetwork", f"--nat-network{adapter}", net)
     if not ok:
         raise VMError(f"No he podido conectar «{vm_name}» a la red «{net}»: {said[:200]}")
+    if val("VMState") == "running":      # desenchufar y enchufar el cable: así la máquina pide dirección ya, sin esperar
+        _vbox("controlvm", vm_name, f"setlinkstate{adapter}", "off")
+        time.sleep(2)
+        _vbox("controlvm", vm_name, f"setlinkstate{adapter}", "on")
     return f"He conectado «{vm_name}» a la red NAT «{net}» (antes estaba en {before})."
+
+
+def has_lease(vm_name, net, adapter=1):
+    """La dirección que el DHCP de esa red de VirtualBox le ha dado a la máquina, o None si aún no tiene."""
+    info = dict(line.split("=", 1) for line in _vbox("showvminfo", vm_name, "--machinereadable")[1].splitlines() if "=" in line)
+    mac = info.get(f"macaddress{adapter}", "").strip().strip('"')
+    out = _vbox("dhcpserver", "findlease", f"--network={net}", f"--mac-address={mac}")[1] if mac else ""
+    ip = re.search(r"IP Address:\s*(\d+\.\d+\.\d+\.\d+)", out)
+    return ip.group(1) if ip and re.search(r"State:\s*acked", out) else None
 
 
 def changed_share(a, b):
@@ -866,6 +889,10 @@ def is_locked(items):
     texts = [norm(it["text"]).strip(" :") for it in items]
     if len(texts) <= 10 and any(t in ("contrasena", "password", "contrasenya", "pin", "nombre de usuario", "username",
                                       "nom d'usuari", "iniciar sesion", "sign in", "inicia la sessio") for t in texts):
+        return True
+    # el bloqueo de Kali (XFCE): el nombre del usuario, la hora y los botones «Switch User · Cancel · Unlock»
+    if len(texts) <= 10 and any(re.search(r"\b(unlock|desbloquear|desbloqueja)\b", t) and
+                                re.search(r"switch user|cambiar de usuario|canvia d'usuari|cancel", t) for t in texts):
         return True
     # la lista de usuarios de Ubuntu antes de elegir uno: aún no hay campo de contraseña, pero es el inicio de sesión
     if len(texts) <= 10 and any(re.search(r"no esta en la lista|not listed|no (sou|ets|es) a la llista", t) for t in texts):

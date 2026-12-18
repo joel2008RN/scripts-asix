@@ -887,7 +887,15 @@ class Run:
                 raise NoRetry(str(e)) from None
             (self.say if "ya estaba" in done else self.note)(done)
             if "ya estaba" not in done:
-                self.sleep(10)      # la máquina tarda unos segundos en pedir dirección en la red nueva
+                end, ip = time.time() + 60, None      # se espera a que la red le dé dirección (si la máquina la pide)
+                while time.time() < end and not ip:
+                    self.sleep(3)
+                    ip = vmlib.has_lease(self.machine().name, a[0].strip())
+                if ip:
+                    self.say(f"La red «{a[0].strip()}» le ha dado la dirección {ip}.")
+                    self.sleep(6)      # y unos segundos para que el sistema termine de configurarla
+                else:
+                    self.say("La máquina no ha pedido dirección en un minuto (normal si tiene una IP fija puesta). Sigo.")
         elif fn == "pc":
             self.cur = "pc:" + a[0]
             self.last_point = None
@@ -973,6 +981,9 @@ class Run:
                 spans = vmlib.find_all(short, a[0]) or vmlib.find_all(items, a[0])
                 if fn == "omple":     # de todas las apariciones, la que tiene un campo a su derecha
                     spans = [s for s in spans if vmlib.field_right_of(self.screen, s[3], s[1], s[4])] or spans
+                    if len(spans) > 1 and self.last_point:      # la misma etiqueta sale en otra ventana (p. ej. en la
+                        px, py = self.last_point                 # salida de ipconfig): vale la más cercana al último clic
+                        spans = sorted(spans, key=lambda s: (s[0] - px) ** 2 + (s[1] - py) ** 2)
                 span = spans[0] if spans else None
                 if not span and fn == "omple":
                     span = vmlib.closest_label(self.screen, items, a[0])
@@ -1001,10 +1012,26 @@ class Run:
             else:
                 spot = vmlib.field_right_of(self.screen, right, cy, h) or (right + max(60, h * 4), cy)
                 m.click(spot[0], spot[1])
+                self.last_point = spot
                 self.sleep(0.4)
-                m.key("ctrl+a")
-                self.sleep(0.2)
-                self.type(a[1])
+                if m.os_kind() == "windows" and re.fullmatch(r"\d{1,3}(\.\d{1,3}){3}", a[1].strip()):
+                    # campo de dirección IP de Windows: son cuatro casillas. Se va al final de la última, se borra
+                    # todo hacia atrás (el retroceso salta de casilla en casilla) y se escribe desde la primera
+                    for _ in range(16):
+                        m.key("Right")
+                    for _ in range(20):
+                        m.key("BackSpace")
+                    self.sleep(0.2)
+                    parts = a[1].strip().split(".")
+                    for k, part in enumerate(parts):
+                        self.type(part)
+                        if k < 3 and len(part) < 3:      # con tres cifras Windows ya salta solo a la casilla siguiente
+                            self.type(".")
+                        self.sleep(0.15)
+                else:
+                    m.key("ctrl+a")
+                    self.sleep(0.2)
+                    self.type(a[1])
             self.sleep(0.5)
         elif fn == "roda":
             m = self.machine()
