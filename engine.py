@@ -1028,7 +1028,12 @@ class Run:
             self.shot(png, a[1])
         elif fn == "captura":
             self.machine()
-            ans = self.ask("captura", a[0]) or {}
+            if self.onfail == "ia":      # sin preguntas: se captura lo que hay y se deja apuntado para repasarlo
+                self.settle(6)
+                ans = None
+                self.note(f"Captura hecha sin preguntarte («{a[0][:80]}»): comprueba en el documento que enseña lo que toca.")
+            else:
+                ans = self.ask("captura", a[0]) or {}
             png = base64.b64decode(ans["image"]) if isinstance(ans, dict) and ans.get("image") else self.machine().screenshot()
             self.shot(png, a[1])
         self.review_action(fn, a)

@@ -380,7 +380,8 @@ def load_settings():
     try:
         return json.loads((DATA / "settings.json").read_text(encoding="utf-8"))
     except (OSError, ValueError):
-        return {}
+        # quien todavía no ha elegido nada y ya tiene una IA puesta con su clave: que la IA resuelva y revise, sin preguntar
+        return {"onfail": "ia", "verify": True} if ai.ready() else {}
 
 
 def save_doc(d):
