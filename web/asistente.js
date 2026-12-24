@@ -38,8 +38,86 @@
   const decimal = (n) => (Number(n) || 0).toFixed(1).replace(".", ",");
   const plural = (n, uno, varios) => `${n} ${n === 1 ? uno : varios}`;
   const recorta = (t, n) => (t && t.length > n ? t.slice(0, n - 1) + "…" : t || "");
-  const NOMBRE = { nvidia: "NVIDIA", gemini: "Gemini" };
-  const NOMBRE_LARGO = { nvidia: "NVIDIA (Nemotron)", gemini: "Google (Gemini)" };
+  const NOMBRE = { nvidia: "NVIDIA", gemini: "Gemini", local: "IA integrada" };
+  const NOMBRE_LARGO = { nvidia: "NVIDIA (Nemotron)", gemini: "Google (Gemini)", local: "la IA integrada" };
+
+  // >>> IA integrada: qué se ve en cada estado
+  // Funciones puras (ni página ni red): reciben el estado de /api/asistente/ia_local (`il`), el servicio «local» de
+  // /api/asistente/estado (`serv`) y lo que pasa en la página (`ui`: pidiendo, probando, armado, aviso) y dicen qué textos y
+  // botones van. Así la tarjeta de Ajustes y la del primer uso salen de la misma pieza y no pueden decir cosas distintas;
+  // tests_web_asistente las prueba solas con node. Los textos de cada fase los manda el servidor: aquí no se inventan.
+  const FRASE_LOCAL = "Una IA que vive en tu PC: sin clave, sin cuenta y sin que nada salga de él.";
+  const PROBANDO_LOCAL = "Probando… la primera vez puede tardar un par de minutos";
+  const FINALES_LOCAL = ["nada", "lista", "error"];
+  const DONDE_LOCAL = { grafica: "en la gráfica", procesador: "en el procesador" };
+  // ¿sigue la instalación (o el quitar)? Solo «nada», «lista» y «error» paran el sondeo: una fase que la página no conozca
+  // cuenta como «en marcha» (mejor preguntar de más que dejar la barra quieta)
+  const enCursoLocal = (il) => !!(il && il.fase && !FINALES_LOCAL.includes(il.fase));
+  // megas → «5,6» (GB de 1.000 MB, como los cuenta ia_local.py); nadie escribe un tamaño a mano en la página
+  const gbLocal = (mb) => (Math.round((Number(mb) || 0) / 100) / 10).toFixed(1).replace(".", ",");
+  // lo que dice «Probar» al acabar
+  const resultadoProbarLocal = (r) => (r && r.ok ? `✓ Funciona · ${Math.max(1, Math.round(Number(r.segundos) || 0))} s`
+    : "⚠ " + ((r && r.por_que) || "No contesta."));
+  // la insignia de cada respuesta la pone el servidor; si la de la IA integrada llegara con el nombre interno del modelo,
+  // dice «IA integrada» igual
+  function etiquetaMotor(motor, servicio) {
+    const m = String(motor || "");
+    if (/^IA integrada/.test(m)) return m;
+    return servicio === "local" || /nemotron-3\.5-bolt/i.test(m) ? "IA integrada · Nemotron 3.5 Bolt" : m;
+  }
+  function vistaLocal(il, serv, ui) {
+    const s = serv || {};
+    const u = ui || {};
+    const plan = (il && il.plan) || {};
+    const v = { caso: "", estado: "", tono: "", frase: false, equipo: "", texto: "", textoMal: false, nota: "", barra: null,
+      instalar: null, cancelar: null, usar: null, probar: null, quitar: null, sondear: false };
+    if (!il || !il.fase) return v;          // servidor sin IA integrada: la tarjeta no se pinta
+    const apta = plan.apto === true;
+    const ocupa = `Ocupará unos ${gbLocal(plan.ocupa_mb)} GB en el disco.`;
+    if (enCursoLocal(il)) {
+      const fase = il.fase;
+      v.caso = fase === "quitando" ? "quitando" : "instalando";
+      v.estado = fase === "quitando" ? "Quitando…" : fase === "cancelando" ? "Cancelando…" : "Instalando…";
+      v.texto = il.texto || "";
+      const total = Number(il.total_mb) || 0;          // sin total (preparando, arrancando): barra sin porcentaje
+      v.barra = total > 0 ? { valor: Math.min(Math.max(Number(il.hecho_mb) || 0, 0), total), max: total } : { valor: null, max: 0 };
+      if (fase !== "quitando" && fase !== "cancelando") v.cancelar = { activo: !u.pidiendo };
+      v.sondear = true;
+    } else if (il.instalada) {
+      v.caso = "instalada";
+      v.estado = `Instalada · ${il.modelo || "Nemotron 3.5 Bolt"} · ${DONDE_LOCAL[il.donde] || DONDE_LOCAL.procesador}`;
+      v.tono = s.usar && s.listo ? "bien" : s.usar && s.por_que ? "mal" : "";
+      if (il.fase === "error" && il.error) { v.texto = il.error; v.textoMal = true; }
+      else if (s.usar && !s.listo && s.por_que) v.texto = s.por_que;
+      v.usar = { marcado: !!s.usar, activo: !u.pidiendo };
+      v.probar = { texto: "Probar", activo: !u.probando && !u.pidiendo };
+      v.quitar = { texto: u.armado ? "¿Seguro? Pulsa otra vez" : `Quitar (libera ${gbLocal(il.ocupa_mb)} GB)`, armado: !!u.armado,
+        activo: !u.pidiendo && !u.probando };
+    } else if (il.fase === "error") {
+      v.caso = "error";
+      v.estado = "Sin instalar";
+      v.tono = "mal";
+      v.frase = true;
+      v.texto = il.error || il.texto || "No se ha podido instalar.";
+      v.textoMal = true;
+      v.instalar = { texto: "Instalar", activo: apta && !u.pidiendo };
+      if (apta) v.nota = ocupa;
+    } else {
+      const medias = !!il.texto;          // «Instalación a medias: pulsa Instalar para seguir.»
+      v.caso = !apta ? "no_apta" : medias ? "a_medias" : "sin_instalar";
+      v.estado = !apta ? "No se puede en este PC" : medias ? "A medias" : "Sin instalar";
+      v.tono = apta ? "" : "mal";
+      v.frase = true;
+      v.equipo = apta ? plan.aviso || "" : plan.motivo || "";
+      v.texto = il.texto || "";
+      v.instalar = { texto: medias ? "Seguir instalando" : `Instalar (baja ${gbLocal(plan.baja_mb)} GB)`, activo: apta && !u.pidiendo };
+      if (apta) v.nota = ocupa;
+    }
+    // la frase de un fallo al pedir (409: «frase llana») se enseña tal cual mientras la fase siga siendo la misma
+    if (u.aviso && u.aviso.texto && u.aviso.fase === il.fase) { v.texto = u.aviso.texto; v.textoMal = true; }
+    return v;
+  }
+  // <<< IA integrada
 
   async function pedir(ruta, cuerpo) {
     const opt = { headers: { "X-Token": TOKEN } };
@@ -110,6 +188,10 @@
     objetivos: new Map(),  // tarea → su objetivo, apuntado la primera vez que se sabe (para la tira «Sigues con:»)
     finEn: 0,              // cuándo acabó el último turno visto (performance.now()): un estado pedido antes ya no vale
   };
+  // la IA integrada: lo que pasa en la página mientras llega el servidor (botones que no se pulsan dos veces, «Quitar» en
+  // dos clics, la frase de un fallo al pedir) y la tarjeta del primer uso, si está pintada
+  const L = { pidiendo: false, probando: false, armado: null, aviso: null };
+  let piezasPrimerUso = null;
 
   // ------------------------------------------------------------------ pestañas y teclado
 
@@ -216,6 +298,7 @@
       "Cada tarea dice al final cuántas ha gastado.";
     const roto = archivoRoto(e);
     pintarSinClaves(!!roto || !Object.values(e.servicios || {}).some((s) => s.puesta), roto);
+    pintarLocales();
     if ($("ajustes").open) rellenarAjustes(false);
     pintarLista();
   }
@@ -241,18 +324,26 @@
 
   function pintarSinClaves(ver, roto) {
     const box = $("a-sinclaves");
-    if (!ver) { box.hidden = true; box.replaceChildren(); delete box.dataset.tipo; actualizarVacio(); return; }
-    const tipo = roto ? "roto" : "guia";
+    if (!ver) { box.hidden = true; box.replaceChildren(); delete box.dataset.tipo; piezasPrimerUso = null; actualizarVacio(); return; }
+    // con un servidor que trae la IA integrada, la primera tarjeta es la suya (sin clave)
+    const conLocal = !roto && !!(S.estado && S.estado.ia_local && S.estado.ia_local.fase);
+    const tipo = roto ? "roto" : conLocal ? "guia-local" : "guia";
     // ya está: no se borra lo que el alumno esté pegando (sí si cambia de «sin claves» a «archivo estropeado» o al revés)
     if (!box.hidden && box.childElementCount && box.dataset.tipo === tipo && (!roto || box.dataset.motivo === roto)) return;
     box.hidden = false;
     box.dataset.tipo = tipo;
+    piezasPrimerUso = null;
     if (roto) { pintarArchivoRoto(box, roto); return; }
     delete box.dataset.motivo;
     box.replaceChildren(
-      nodo("h2", "", "Para hablar conmigo necesitas una clave gratuita"),
-      nodo("p", "a-sub", "Sirve la de Google (Gemini), la de NVIDIA (Nemotron) o las dos. Son gratis y sin tarjeta."));
+      nodo("h2", "", conLocal ? "Para hablar conmigo necesitas un motor de IA" : "Para hablar conmigo necesitas una clave gratuita"),
+      nodo("p", "a-sub", conLocal ? "Instala la IA integrada, sin clave, o pon una clave gratuita de Google (Gemini) o de NVIDIA (Nemotron). "
+        + "Las claves son gratis y sin tarjeta." : "Sirve la de Google (Gemini), la de NVIDIA (Nemotron) o las dos. Son gratis y sin tarjeta."));
     const cols = nodo("div", "a-sk-cols");
+    if (conLocal) {
+      piezasPrimerUso = tarjetaLocalPrimerUso();
+      cols.append(piezasPrimerUso.raiz);
+    }
     const pasos = {
       gemini: ["Abrir la página de Google", "Entra con tu cuenta de Google y crea una clave nueva.", "Cópiala y pégala aquí:"],
       nvidia: ["Abrir la página de NVIDIA", "Entra o crea una cuenta gratis y pide una clave para la API.",
@@ -314,8 +405,10 @@
       const e = await leerEstado();
       if (e && !Object.values(e.servicios || {}).some((s) => s.puesta)) listo.textContent = "Aún no hay ninguna clave guardada";
     });
-    box.append(cols, nodo("p", "a-sk-pie",
-      "La clave se guarda solo en este PC. Lo que escribas se enviará a Google o a NVIDIA con tu clave."), listo);
+    box.append(cols, nodo("p", "a-sk-pie", conLocal
+      ? "La clave se guarda solo en este PC. Con la IA integrada, nada sale de él. Con una clave, lo que escribas se enviará a Google o a NVIDIA."
+      : "La clave se guarda solo en este PC. Lo que escribas se enviará a Google o a NVIDIA con tu clave."), listo);
+    if (piezasPrimerUso) pintarLocales();
     actualizarVacio();
   }
 
@@ -764,7 +857,7 @@
     m.querySelector(".a-md").append(pintarMd(ev.texto || ""));
     const pie = m.querySelector(".a-pie");
     if (ev.cortada) pie.append(nodo("span", "a-cortada", "La respuesta se ha cortado."));
-    if (ev.motor) pie.append(nodo("span", "a-motor", ev.motor));
+    if (ev.motor) pie.append(nodo("span", "a-motor", etiquetaMotor(ev.motor, ev.servicio)));
     // lo copiado lleva lo mismo que se ve: sin los caracteres invisibles o de dirección que quitan los bloques de código
     const cp = boton("Copiar respuesta", "a-mini", () => copiar(MD.sinInvisibles(ev.texto || ""), cp, "Copiar respuesta"));   // eslint-disable-line no-undef
     pie.append(cp);
@@ -923,6 +1016,7 @@
       titulo.textContent = "Listo para empezar";
       sub.push({ modelo_rapido: "Lo ha escrito un motor pequeño: revísalo y pulsa Empezar.",
         editado: "Has abierto el código en la pestaña Código: pulsa Empezar cuando lo tengas listo.",
+        ia_integrada: "La ha escrito la IA integrada: échale un vistazo antes de empezar.",
         ajuste: "Pulsa Empezar cuando quieras." }[ev.por_que_clic] || "Pulsa Empezar cuando quieras.");
     } else {
       // la cuenta la lleva el servidor; aquí solo se enseña, contando desde la hora del evento
@@ -1257,7 +1351,9 @@
   // ¿lo escrito es, tal cual, una de las opciones de esa pregunta? (sin contar mayúsculas, acentos, espacios ni signos)
   const comparable = (s) => String(s || "").normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase()
     .replace(/[\s.,;:¡!¿?"'«»()]+/g, " ").trim();
+  // (D1) un texto con signos de pregunta («¿eth0?») es una pregunta, no la respuesta a la tarea (como en pareceTarea)
   function esOpcionPendiente(t) {
+    if (/[?¿]/.test(String(t || ""))) return false;
     const p = preguntaPendiente();
     const c = comparable(t);
     return !!p && !!c && (p.opciones || []).some((o) => comparable(o) === c);
@@ -2144,6 +2240,209 @@
   $("aj-arranque").addEventListener("change", guardarArranque);
   $("aj-segundos").addEventListener("change", guardarArranque);
   $("aj-tema").addEventListener("change", () => { guardar("sa-tema", $("aj-tema").value); aplicarTema($("aj-tema").value); });
+
+  // ------------------------------------------------------------------ IA integrada (Ajustes y primer uso)
+  // Dos tarjetas (la de Ajustes, fija en index.html, y la del primer uso, que se crea al pintar la guía) con las mismas
+  // piezas: las pinta pintarLocal() a partir de vistaLocal() y las mueven los mismos oyentes. Un solo sondeo para las dos.
+
+  const RUTAS_LOCAL = { instalar: "/api/asistente/ia_local/instalar", cancelar: "/api/asistente/ia_local/cancelar",
+    quitar: "/api/asistente/ia_local/quitar" };
+  const secLocal = document.querySelector('#ajustes .aj-servicio[data-servicio="local"]');
+  const PIEZAS_AJ = { raiz: secLocal, claseEstado: "aj-estado", estado: $("aj-local-estado"), frase: secLocal.querySelector(".aj-local-frase"),
+    equipo: $("aj-local-equipo"), barra: $("aj-local-barra"), texto: $("aj-local-texto"), nota: secLocal.querySelector(".aj-local-nota"),
+    instalar: $("aj-local-instalar"), cancelar: $("aj-local-cancelar"), usar: $("aj-local-usar"),
+    usarFila: secLocal.querySelector(".aj-local-usar"), probar: $("aj-local-probar"), quitar: $("aj-local-quitar"),
+    res: secLocal.querySelector(".aj-res") };
+
+  // la tarjeta del primer uso: las mismas piezas (sin ids, para no repetir los de Ajustes) y sin lo de «ya instalada»
+  function tarjetaLocalPrimerUso() {
+    const raiz = nodo("section", "a-sk-serv a-sk-local");
+    raiz.setAttribute("aria-label", "IA integrada");
+    const cab = nodo("div", "a-sk-local-cab");
+    const estado = nodo("span", "a-sk-estado");
+    cab.append(nodo("h3", "", "Sin clave: IA integrada en este PC"), estado);
+    const barra = nodo("progress", "a-sk-local-barra");
+    barra.max = 100;
+    barra.setAttribute("aria-label", "Progreso de la instalación de la IA integrada");
+    const texto = nodo("p", "a-sk-local-texto");
+    texto.setAttribute("aria-live", "polite");
+    const instalar = boton("Instalar", "primary");
+    const cancelar = boton("Cancelar", "");
+    const acciones = nodo("div", "a-sk-acciones");
+    acciones.append(instalar, cancelar);
+    const p = { raiz, claseEstado: "a-sk-estado", estado, frase: nodo("p", "a-sk-local-frase", FRASE_LOCAL),
+      equipo: nodo("p", "a-sk-local-equipo"), barra, texto, nota: nodo("p", "a-sk-local-nota"), instalar, cancelar,
+      usar: null, usarFila: null, probar: null, quitar: null, res: null };
+    raiz.append(cab, p.frase, p.equipo, barra, texto, acciones, p.nota);
+    conectarLocal(p);
+    return p;
+  }
+
+  function ponerTexto(el, t) { el.textContent = t || ""; el.hidden = !t; }
+  function ponerBoton(b, d) {
+    if (!b) return;
+    b.hidden = !d;
+    if (!d) return;
+    if (d.texto !== undefined) b.textContent = d.texto;
+    b.disabled = !d.activo;
+  }
+
+  // pinta una tarjeta con lo que dice vistaLocal(); si el botón que tenía el foco desaparece (Instalar → Cancelar), el foco
+  // pasa al botón que queda, para que con el teclado no se pierda
+  function pintarLocal(p, v) {
+    if (!p) return;
+    const foco = p.raiz.contains(document.activeElement) ? document.activeElement : null;
+    p.raiz.hidden = !v.caso;
+    if (!v.caso) return;
+    p.estado.textContent = v.estado;
+    p.estado.className = p.claseEstado + (v.tono ? " " + v.tono : "");
+    p.frase.hidden = !v.frase;
+    ponerTexto(p.equipo, v.equipo);
+    p.texto.textContent = v.texto;          // (sin `hidden`: es la zona que se anuncia sola y tiene que seguir ahí)
+    p.texto.classList.toggle("mal", v.textoMal);
+    ponerTexto(p.nota, v.nota);
+    p.barra.hidden = !v.barra;
+    if (v.barra && v.barra.max > 0) {
+      p.barra.max = v.barra.max;
+      p.barra.value = v.barra.valor;
+      p.barra.setAttribute("aria-valuetext", `${miles(v.barra.valor)} de ${miles(v.barra.max)} MB`);
+    } else if (v.barra) {
+      p.barra.removeAttribute("value");          // sin total: barra sin porcentaje (solo esperar)
+      p.barra.removeAttribute("aria-valuetext");
+    }
+    ponerBoton(p.instalar, v.instalar);
+    ponerBoton(p.cancelar, v.cancelar);
+    if (p.usar) {
+      p.usarFila.hidden = !v.usar;
+      if (v.usar) { p.usar.checked = v.usar.marcado; p.usar.disabled = !v.usar.activo; }
+    }
+    ponerBoton(p.probar, v.probar);
+    ponerBoton(p.quitar, v.quitar);
+    if (p.quitar) p.quitar.classList.toggle("armado", !!(v.quitar && v.quitar.armado));
+    // (si ahora no queda ningún botón, como al cancelar, se da el foco al primero que vuelva a salir)
+    const perdido = !!foco && (foco.hidden || foco.disabled || !foco.isConnected || (foco === p.usar && p.usarFila.hidden));
+    const activo = document.activeElement;
+    const suelto = !activo || activo === document.body || activo.tagName === "DIALOG";
+    if (perdido || (p.focoPendiente && suelto)) {
+      const otro = [p.cancelar, p.instalar, p.probar, p.usar].find((b) => b && !b.hidden && !b.disabled &&
+        (b !== p.usar || !p.usarFila.hidden));
+      if (otro) otro.focus();
+      p.focoPendiente = !otro;
+    }
+  }
+
+  // repinta las dos tarjetas y la opción del selector con el último estado conocido; si la instalación sigue, sondea
+  function pintarLocales() {
+    const e = S.estado;
+    const il = e ? e.ia_local : null;
+    const serv = e && e.servicios ? e.servicios.local : null;
+    const v = vistaLocal(il, serv, { pidiendo: L.pidiendo, probando: L.probando, armado: !!L.armado, aviso: L.aviso });
+    pintarLocal(PIEZAS_AJ, v);
+    if (piezasPrimerUso && piezasPrimerUso.raiz.isConnected) pintarLocal(piezasPrimerUso, v);
+    const op = document.querySelector('#aj-preferido option[value="local"]');
+    if (op) op.disabled = !(il && il.instalada);
+    if (v.sondear) sondearLocal();
+  }
+
+  // el sondeo de /api/asistente/ia_local: cada segundo mientras la fase no sea «nada», «lista» ni «error». Nunca dos a la
+  // vez (el temporizador sigue puesto mientras se espera la respuesta). Arranca solo al pintar un estado a medio instalar:
+  // así sobrevive a recargar la página y a cerrar y abrir Ajustes
+  let sondeoLocal = null;
+  function sondearLocal() {
+    if (sondeoLocal) return;
+    sondeoLocal = setTimeout(async () => {
+      let il = null;
+      try { il = await pedir("/api/asistente/ia_local"); } catch (e) { il = null; }
+      if (il && il.fase) { sondeoLocal = null; ponerLocal(il); return; }
+      // la app no contesta: se vuelve a mirar dentro de un rato (pintarLocales decide si aún hace falta)
+      sondeoLocal = setTimeout(() => { sondeoLocal = null; pintarLocales(); }, 3000);
+    }, 1000);
+  }
+
+  // un estado nuevo de la IA integrada (del sondeo o de un botón)
+  function ponerLocal(il) {
+    if (!S.estado) return;
+    const antes = S.estado.ia_local;
+    S.estado = { ...S.estado, ia_local: il };
+    pintarLocales();
+    if (enCursoLocal(antes) && !enCursoLocal(il)) terminoLocal(il);
+  }
+
+  // se ha acabado de instalar (o de quitar): cambian también el motor en uso, el selector y la pantalla de primer uso.
+  // Si se ha instalado y no hay ningún otro motor, se enciende sola (para eso se pulsó Instalar) y se puede escribir ya
+  async function terminoLocal(il) {
+    const primerUso = !$("a-sinclaves").hidden;
+    const e = await leerEstado();
+    const local = e && e.servicios ? e.servicios.local : null;
+    if (il.instalada && e && !e.hay_motor && local && local.puesta && !local.usar) {
+      try { nuevoEstado(await pedir("/api/asistente/claves", { servicio: "local", usar: true })); }
+      catch (err) { /* se queda como estaba: el interruptor sigue en Ajustes */ }
+    }
+    if (primerUso && $("a-sinclaves").hidden && !document.querySelector("dialog[open]")) $("a-texto").focus();
+  }
+
+  async function accionLocal(que) {
+    if (L.pidiendo) return;
+    L.pidiendo = true;
+    L.aviso = null;
+    if (que === "quitar" && PIEZAS_AJ.res) ponerResLocal(PIEZAS_AJ, "", "");
+    pintarLocales();
+    let r = null;
+    try { r = await pedir(RUTAS_LOCAL[que], {}); }
+    catch (e) { L.aviso = { fase: ((S.estado && S.estado.ia_local) || {}).fase, texto: e.message }; }
+    L.pidiendo = false;
+    if (r && r.estado && r.estado.fase) ponerLocal(r.estado);
+    else pintarLocales();
+  }
+
+  function ponerResLocal(p, t, tono) { if (p.res) { p.res.textContent = t; p.res.className = "aj-res" + (tono ? " " + tono : ""); } }
+
+  async function probarLocal(p) {
+    if (L.probando || L.pidiendo) return;
+    L.probando = true;
+    pintarLocales();
+    ponerResLocal(p, PROBANDO_LOCAL, "");
+    let t = "";
+    let tono = "mal";
+    try {
+      const r = await pedir("/api/asistente/probar", { servicio: "local" });
+      t = resultadoProbarLocal(r);
+      tono = r.ok ? "bien" : "mal";
+    } catch (e) { t = "⚠ " + e.message; }
+    L.probando = false;
+    ponerResLocal(p, t, tono);
+    pintarLocales();
+    leerEstado();
+  }
+
+  async function usarLocal(p) {
+    p.usar.disabled = true;          // (hasta que conteste: no se cambia dos veces)
+    try { nuevoEstado(await pedir("/api/asistente/claves", { servicio: "local", usar: p.usar.checked })); }
+    catch (e) { p.usar.checked = !p.usar.checked; ponerResLocal(p, "⚠ " + e.message, "mal"); }
+    pintarLocales();
+  }
+
+  // «Quitar» pide dos clics: luego habría que volver a bajarlo todo
+  function quitarLocal() {
+    if (L.pidiendo) return;
+    if (!L.armado) {
+      L.armado = setTimeout(() => { L.armado = null; pintarLocales(); }, 4000);
+      pintarLocales();
+      return;
+    }
+    clearTimeout(L.armado);
+    L.armado = null;
+    accionLocal("quitar");
+  }
+
+  function conectarLocal(p) {
+    p.instalar.addEventListener("click", () => accionLocal("instalar"));
+    p.cancelar.addEventListener("click", () => accionLocal("cancelar"));
+    if (p.usar) p.usar.addEventListener("change", () => usarLocal(p));
+    if (p.probar) p.probar.addEventListener("click", () => probarLocal(p));
+    if (p.quitar) p.quitar.addEventListener("click", quitarLocal);
+  }
+  conectarLocal(PIEZAS_AJ);
 
   // ------------------------------------------------------------------ cerrar la ventana
 

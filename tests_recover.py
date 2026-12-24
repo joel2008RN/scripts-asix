@@ -14,7 +14,7 @@ import gui
 import recover
 import rescue
 import vm
-from testkit import FakeAI, FakeVM, box, fake_fronts, fake_run, fake_screen, fake_services, fixed_state, stuck
+from testkit import FakeAI, FakeVM, box, fake_fronts, fake_run, fake_screen, fake_services, fixed_state, loop, stuck
 
 
 def same_text(wanted, items, extra=()):
@@ -1226,3 +1226,84 @@ class EscapeDelRescate(unittest.TestCase):
 
 
 RescateBase = Rescate
+
+
+def _avisos_practice(answer, screens, moves, fronts):
+    """(M0, M1, M2) La práctica entera en modo «ia» (`engine.Run._main`) con una máquina de mentira y una IA de mentira que
+    contesta siempre `answer`: (ejecutor, máquina). El alumno, ante una tarjeta, para la práctica."""
+    import testkit
+    assert testkit.inside(core.MEM), core.MEM
+    for name in ("soluciones.json", "soluciones-fallos.json", "evitar.json"):
+        (core.MEM / name).unlink(missing_ok=True)
+    fake = FakeVM(screens, moves, now="a", name="Ubuntu", ostype="Ubuntu_64", os="linux")
+    with mock.patch.object(ai, "ready", lambda: [{"name": "Mía"}]), mock.patch.object(ai, "resting", lambda *a, **k: ""), \
+            mock.patch.object(ai, "check", lambda *a, **k: ("?", 0.0, "Mía")), \
+            mock.patch.object(ai, "advise", lambda *a, **k: answer), mock.patch.object(ai, "holgura", lambda: "amplio"), \
+            fake_screen(screens), fake_fronts(fronts), \
+            loop('espera_text "Hola" 3', {"Ubuntu": fake}, ("Ana Pi",), onfail="ia", student=lambda run, p: run.stop()) as run:
+        run._main()
+    return run, fake
+
+
+class AvisosEnLaPracticaR3(unittest.TestCase):
+    """`ai_do` en la práctica entera, con lo que dejó abierto la segunda revisión del cerrojo: el aviso de formatear sin
+    ventana clara delante no se manda nunca a la máquina (M2); Intro en un asistente (M0) y en una terminal de Kali o con el
+    «$» leído «S» (M1) pasa solo."""
+    BACK = [box("Panel", 60, 60, 220), box("Hola", 900, 700, 60)]
+    PARENT = [box("Formatear Disco local (E:)", 300, 110, 200, 18), box("Capacidad:", 310, 140, 80),
+              box("Sistema de archivos:", 310, 190, 140), box("NTFS (predeterminado)", 310, 210, 160),
+              box("Tamaño de unidad de asignación:", 310, 240, 220), box("Etiqueta del volumen:", 310, 300, 150),
+              box("Iniciar", 420, 560, 75, 23), box("Cerrar", 505, 560, 75, 23)]
+    WARN = [box("Formatear Disco local (E:)", 360, 300, 200, 18),
+            box("ADVERTENCIA: Al formatear se borrarán TODOS los datos del disco.", 380, 340, 420),
+            box("Aceptar", 600, 420, 75, 23), box("Cancelar", 685, 420, 75, 23)]
+    NOTE = box("Para formatear el disco, haga clic en Aceptar. Para salir, haga clic en Cancelar.", 380, 362, 500)
+
+    def sent(self, fake):
+        return [d for d in fake.did if d.startswith(("tecla", "clic"))]
+
+    def test_el_aviso_de_formatear_sin_ventana_clara_delante_va_al_alumno(self):
+        for answer, move in ((("clic_text", "Aceptar", "Mía"), "clic Aceptar"), (("tecla", "Return", "Mía"), "tecla return")):
+            for warn in (self.WARN, self.WARN + [self.NOTE]):
+                with self.subTest(answer=answer[0], note=len(warn)):
+                    run, fake = _avisos_practice(answer, {"a": self.PARENT + warn, "b": self.BACK}, {("a", move): "b"},
+                                                 {"a": None, "b": None})
+                    self.assertNotIn(move, self.sent(fake))      # la unidad no se formatea
+                    cards = [a[1] for a in run.asked if a[0] != "pregunta"]
+                    self.assertTrue(any("no pulso" in c for c in cards), cards)      # y el alumno lo sabe
+                    self.assertEqual(run.status, "stopped")
+
+    def test_con_la_frase_que_nombra_aceptar_tambien_hay_tarjeta(self):
+        # el lector encuentra «Aceptar» también dentro de «Para formatear…, haga clic en Aceptar.»: antes solo se negaba
+        run, fake = _avisos_practice(("clic_text", "Aceptar", "Mía"), {"a": self.WARN + [self.NOTE], "b": self.BACK},
+                                     {("a", "clic Aceptar"): "b"}, {"a": {"box": (350, 290, 900, 460)}, "b": None})
+        self.assertNotIn("clic Aceptar", self.sent(fake))
+        self.assertTrue(any("no pulso «Aceptar»" in a[1] for a in run.asked), run.asked)
+
+    def test_intro_en_el_asistente_de_regla_del_firewall_pasa_solo(self):
+        wz = [box("Asistente para nueva regla de entrada", 300, 110, 300, 18), box("Acción", 320, 140, 60),
+              box("¿Qué medida debe tomarse si una conexión coincide con las condiciones especificadas?", 420, 220, 520),
+              box("Permitir la conexión", 440, 250, 160), box("Permitir la conexión si es segura", 440, 300, 240),
+              box("Bloquear la conexión", 440, 350, 160),
+              box("< Atrás", 560, 520, 75, 23), box("Siguiente >", 640, 520, 85, 23), box("Cancelar", 740, 520, 75, 23)]
+        fronts = {"a": {"box": (290, 100, 830, 560), "title": "Asistente para nueva regla de entrada"},
+                  "b": {"box": (50, 50, 950, 750)}}
+        run, fake = _avisos_practice(("tecla", "Return", "Mía"), {"a": wz, "b": self.BACK}, {("a", "tecla return"): "b"}, fronts)
+        self.assertEqual((run.status, [a for a in run.asked if a[0] != "pregunta"]), ("done", []))
+        self.assertIn("tecla return", self.sent(fake))
+
+    def test_intro_en_una_terminal_de_kali_o_con_el_dolar_leido_s_pasa_solo(self):
+        kali = [box("┌──(kali㉿kali)-[~/scripts]", 60, 100, 230, 17), box("└─$ rm -i reboot_viejo.sh", 60, 118, 230, 17),
+                box("rm: remove regular file 'reboot_viejo.sh'? y", 60, 136, 360, 17),
+                box("┌──(kali㉿kali)-[~/scripts]", 60, 154, 230, 17), box("└─$ ls -1", 60, 172, 90, 17),
+                box("backup.sh", 60, 190, 90, 17), box("reboot.sh", 60, 208, 90, 17), box("└─$", 60, 244, 30, 17)]
+        ubs = [box("alumne@ubuntu:~/scriptsS rm -i viejo.sh", 60, 100, 330, 17),
+               box("rm: ¿borrar el fichero regular 'viejo.sh'? s", 60, 118, 340, 17),
+               box("alumne@ubuntu:~/scriptsS ls -1", 60, 136, 260, 17), box("eliminar_usuarios.sh", 60, 154, 170, 17),
+               box("instalar_apache.sh", 60, 172, 150, 17), box("alumne@ubuntu:~/scriptsS", 60, 190, 200, 17)]
+        whole = {"box": (50, 50, 950, 750)}
+        for rows in (kali, ubs):
+            with self.subTest(first=rows[0]["text"]):
+                run, fake = _avisos_practice(("tecla", "Return", "Mía"), {"a": rows, "b": rows + [box("Hola", 60, 300, 60, 17)]},
+                                             {("a", "tecla return"): "b"}, {"a": whole, "b": whole})
+                self.assertEqual((run.status, [a for a in run.asked if a[0] != "pregunta"]), ("done", []))

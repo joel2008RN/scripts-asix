@@ -1148,6 +1148,10 @@ class Recovery:
             if (fn.endswith("_n") and not el) or (fn != "roda_n" and _banned((el or {}).get("text") if el else arg)):
                 return False      # (girar la rueda no pulsa nada: no pasa por `risky`)
             hits = [h for h in ocr.find_all(now["items"], arg) if h["rank"] < 5] if not el else []
+            if fn != "roda_n" and not el and ai.risky_accept(arg, items, fbox):      # (M2) el «Aceptar» que pide la IA, de un
+                # aviso de riesgo: tarjeta al alumno, aunque el lector lo encuentre también dentro de una frase del aviso
+                # («Para formatear el disco, haga clic en Aceptar…», que por sí sola solo se negaría, sin decir nada)
+                return self._ai_student(i, f"no pulso «{arg}»: tienes que decidirlo tú", lk)
             if any(_banned(h["text"]) for h in hits):
                 return False      # el texto que se pulsaría de verdad, en la pantalla de ahora, es de riesgo
             label = (el or {}).get("text") or (hits[0]["text"] if hits else arg)

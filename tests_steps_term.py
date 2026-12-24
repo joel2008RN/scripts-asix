@@ -2025,6 +2025,66 @@ class LargaEnVentana(unittest.TestCase):
                 cons, errors, times = self.long_run(cmd)
                 self.assertEqual((errors, cons.ran, times), ([], [cmd], 1))
 
+    # (T1, revisión 2 de R13) la tilde perdida en la «Í» Y el lector de pantalla lee esa «I» como «l», su gemela
+    INDICE = "cat /home/alumne/Índice.txt && " + Ordenes.REAL
+
+    @staticmethod
+    def reads_l(mine):
+        """El lector de pantalla de verdad, pero leyendo «Indice» como «lndice» (la «I» y la «l» son gemelas)."""
+        def seen(self, *a, **k):
+            return mine(self, *a, **k).replace("Indice", "lndice")
+        return mock.patch.object(steps_term.TermSteps, "_wrapped_seen", seen)
+
+    def test_r13_indice_tecleado_indice_y_leido_lndice_sin_exacto_no_se_ejecuta(self):
+        # antes se ejecutaba: `_misread` no junta «Í» con «l», la «l» acababa entre las letras leídas como otra, que se
+        # perdonan en una orden larga, y la tilde perdida no contaba. Ahora es una letra que nadie ha podido ver bien
+        for name, cmd in (("orden larga, 1.er renglón", self.INDICE), ("orden corta", "cat /home/alumne/Índice.txt")):
+            with self.subTest(name):
+                forget_letters()
+                typing = lambda t: t.replace("Índice", "Indice")  # noqa: E731
+                with self.reads_l(steps_term.TermSteps._wrapped_seen):
+                    cons, errors, times = self.long_run(cmd, typing, opinion=self.no_grid)
+                self.assertEqual((cons.ran, times, cons.line), ([], 3, ""))
+                self.assertEqual(len(errors), 1)
+                self.assertIsInstance(errors[0], core.NoRetry)
+                self.assertIn("No puedo comprobar", str(errors[0]))
+                self.assertNotIn("no sale igual", str(errors[0]))
+        # y lo bien escrito sigue a la primera, con el mismo lector (el de verdad, sin rejilla)
+        for cmd in (self.REAL, self.SCR):
+            with self.subTest(cmd[:20]):
+                forget_letters()
+                with self.reads_l(steps_term.TermSteps._wrapped_seen):
+                    cons, errors, times = self.long_run(cmd, opinion=self.no_grid)
+                self.assertEqual((errors, cons.ran, times), ([], [cmd], 1))
+
+    def test_r13_tilde_perdida_leida_como_gemela_nunca_vale_y_se_dice_que_no_se_puede_comprobar(self):
+        # (T1) la letra con tilde o Mayús que el teclado deja sin ella Y que el lector lee como la gemela de la que queda
+        # (`_slip` sí, `_misread` no): «Í»→«I» leída «l», «1» o «i»; «í»→«i» leída «l» o «|»; «ó»/«ò»→«o» leída «0». Sin
+        # el exacto no vale nunca (antes, las leídas «l» valían), y lo que falla es que nadie la ha visto (antes, las
+        # otras decían «no sale igual»): «No puedo comprobar». Lo bien leído sigue valiendo
+        r = " && journalctl -b -1 --no-pager -o short --since 06:42:10 | grep -v 'dbus-daemon' | tail -16"
+        cases = [("cat /home/alumne/Índice.txt" + r, "Índice", "lndice"),
+                 ("cat /home/alumne/Índice.txt" + r, "Índice", "1ndice"),
+                 ("cat /home/alumne/Índice.txt" + r, "Índice", "indice"),
+                 ("cat /home/alumne/línia.txt" + r, "línia", "llnia"),
+                 ("cat /home/alumne/línia.txt" + r, "línia", "l|nia"),
+                 ("cat /etc/hosts" + r + " | tee /home/alumne/Configuración.txt", "Configuración", "Configuraci0n"),
+                 ("ls /home/alumne/Còpia/" + r, "Còpia", "C0pia"),
+                 ('sudo cat "/home/alumne/Mis Fotografías/lista.txt"' + r, "Fotografías", "Fotograflas"),
+                 ("cd /home/alumne && cat Índice.txt" + r, "Índice", "lndice"),
+                 ("Get-Content C:\\Users\\alumne\\Documents\\Índice.txt | Select-Object -First 20 | Out-File C:\\temp\\x.txt",
+                  "Índice", "lndice"),
+                 ("cat /home/alumne/Índice.txt", "Índice", "lndice")]
+
+        def rows(s):
+            return s[:80].rstrip() + "\n" + s[80:].lstrip() if len(s) > 80 else s
+        for cmd, good, read in cases:
+            with self.subTest(f"{good} leída {read} en «{cmd[:24]}…»"):
+                seen = rows(cmd.replace(good, read))
+                self.assertFalse(steps_term._alike(seen, cmd, None))
+                self.assertTrue(steps_term._alike(seen, cmd, None, blind_ok=True))      # (solo falla que nadie la ve)
+                self.assertTrue(steps_term._alike(rows(cmd), cmd, None))
+
 
 class LlegeixDudoso(unittest.TestCase):
     """`llegeix` con un dato leído solo por el lector de pantalla y con letras que se confunden."""

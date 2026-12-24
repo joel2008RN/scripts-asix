@@ -13,6 +13,7 @@ La orden se lee de dos maneras y basta con que una vea peligro: tal cual, por tr
 Windows conservan sus barras), y como la leería bash (comillas, barras, `&`, `( )`, `{ }`, `$( )`, «sh -c», «sudo -u X»,
 «cmd /c»…). Además se mira también como la escribiría el teclado de la máquina (sin lo que no sabe teclear).
 """
+import fnmatch
 import ipaddress
 import posixpath
 import re
@@ -66,7 +67,11 @@ MOTIVOS = (BORRA, FORMATEA, APAGA, SIN_RED, BASE_DATOS, ARRANQUE, ROOT, OPACA, C
 # Primera palabra (tras sudo) de las órdenes de solo lectura; además valen las que empiezan por Get- (PowerShell).
 SOLO_LECTURA = ("ip", "ifconfig", "ipconfig", "hostname", "whoami", "id", "groups", "uname", "cat", "head", "tail", "ls",
                 "dir", "pwd", "df", "du", "free", "lsblk", "ps", "getent", "grep", "ss", "netstat", "nslookup", "dig", "arp",
-                "date", "uptime", "systeminfo", "Test-Connection")
+                "date", "uptime", "systeminfo", "Test-Connection",
+                # S5: los que solo miran un archivo o una carpeta (si existe, qué es, cuánto ocupa, adónde apunta)
+                "stat", "test", "[", "[[", "file", "wc", "readlink", "realpath", "basename", "dirname", "lsattr", "getfacl",
+                "which", "whereis", "md5sum", "sha1sum", "sha256sum", "sha512sum", "cksum", "findmnt", "lscpu", "who", "w",
+                "tree")
 TUBERIA_OK = ("grep", "head", "tail", "wc", "sort", "less")      # lo único que puede ir detrás de un | en solo lectura
 
 # Expresiones de claves iguales en web/asistente.js (sin banderas). Las de contraseña solo están aquí (A7).
@@ -1069,6 +1074,200 @@ def _vaciados(prog: str, resto: list[str], ws: list[str]) -> list[str]:
     return out
 
 
+# ---------------------------------------------------------------- archivos vitales quitados uno a uno (S2)
+# Qué es vital va por la CLASE de la ruta, no por una lista de órdenes: las cuentas y el arranque (`_VITALES`, pam.d),
+# los programas del sistema (cualquier archivo de /bin, /sbin, /usr/bin, /usr/sbin, /boot), las bibliotecas (.so) y
+# módulos (.ko) de /lib* y /usr/lib*; en Windows el registro (System32\config), los programas y controladores de
+# C:\Windows, System32 y SysWOW64 (.exe .dll .sys…) y los archivos de arranque; y una carpeta de sistema entera. Lo que
+# cuenta es QUITARLO o SUSTITUIRLO (borrar, mover, renombrar, vaciar, escribir o copiar encima); leerlo o copiarlo a
+# otro sitio, no.
+_DIRS_PROGRAMAS = ("/bin", "/sbin", "/usr/bin", "/usr/sbin", "/boot")
+_DIRS_BIBLIOTECAS = ("/lib", "/lib32", "/lib64", "/libx32", "/usr/lib", "/usr/lib32", "/usr/lib64", "/usr/libexec")
+_ES_BIBLIOTECA = re.compile(r"(?:^ld-linux|\.so(?:\.\d+)*$|\.ko(?:\.[gx]z|\.zst)?$)")
+_MUESTRAS_BIBLIOTECA = ("libc.so.6", "x.so", "ld-linux-x86-64.so.2", "x.ko")      # (¿un comodín puede tocar una?)
+_PROGRAMAS_DE_CUENTAS = {"sudo", "su", "doas", "passwd", "login", "pkexec", "visudo", "chpasswd"}
+_VITALES_DIRS = {"/etc/pam.d": ROOT}      # (sin un archivo de pam.d nadie entra: login, sudo, su)
+_CARPETAS_WIN = ("c:\\windows", "c:\\windows\\system32", "c:\\windows\\syswow64", "c:\\program files",
+                 "c:\\program files (x86)", "c:\\programdata", "c:\\users", "c:\\boot", "c:\\efi")
+_DIRS_PROGRAMAS_WIN = ("c:\\windows\\system32\\", "c:\\windows\\syswow64\\", "c:\\windows\\boot\\")
+_MUESTRAS_WIN = ("x.exe", "x.dll", "x.sys", "x.efi")
+_ES_PROGRAMA_WIN = re.compile(r"\.(?:exe|dll|sys|efi|drv|ocx|cpl|mui)$")
+_GLOB = re.compile(r"[*?\[]")
+
+
+def _ruta_win(x: str) -> str:
+    """Una ruta de Windows en minúsculas, con «\\» y con %windir%, $env:SystemRoot… puestos (C:\\Windows), o "" si no
+    lo es (una ruta de Linux, /etc/shadow, no se toca)."""
+    x = x.strip("\"'").lower()
+    x = re.sub(r"^(?:%(?:systemroot|windir)%|\$env:(?:systemroot|windir)|\$\{env:(?:systemroot|windir)\})",
+               lambda m: "c:\\windows", x)
+    x = re.sub(r"^(?:%systemdrive%|\$env:systemdrive)", "c:", x)
+    if re.match(r"\\(?!\\)", x):      # \Windows\System32: desde la raíz de la unidad
+        x = "c:" + x
+    if not re.match(r"[a-z]:", x):
+        return ""
+    return _norm_win(x.replace("/", "\\")).rstrip("\\") or x
+
+
+_ENCIMA = "encima"      # (para `_vital`: la ruta es el destino de una copia, un mv o un enlace, que la sustituye)
+
+
+def _vital_linux(n: str, entera) -> str:
+    """El motivo si la ruta Linux ya normalizada `n` es vital (con comodines: si puede tocar una vital), o "".
+    `entera`: True (se quita: una carpeta de sistema entera también cuenta), False (se vacía o se le cambian los
+    permisos) o `_ENCIMA` (se copia o se mueve algo encima)."""
+    if entera is True and n.rstrip("/") in _SISTEMA + _DIRS_PROGRAMAS + _DIRS_BIBLIOTECAS:
+        return BORRA      # mv /usr /usr.viejo, rmdir /boot: una carpeta de sistema entera
+    carpeta, nombre = posixpath.split(n)
+    if _GLOB.search(n):      # /etc/shad* · /etc/* · /bin/* · /usr/lib/x86_64-linux-gnu/libc*
+        for v in _VITALES:
+            if fnmatch.fnmatchcase(v, n):
+                return _VITALES[v]
+        if _GLOB.search(carpeta):
+            return ""
+        for muestra in ("x",) + _MUESTRAS_BIBLIOTECA:
+            motivo = _vital_linux(carpeta + "/" + muestra, False) if fnmatch.fnmatchcase(muestra, nombre) else ""
+            if motivo:
+                return motivo
+        return ""
+    if n in _VITALES:
+        return _VITALES[n]
+    for d, motivo in _VITALES_DIRS.items():
+        if carpeta == d or carpeta.startswith(d + "/"):
+            return motivo
+    if any(carpeta == d or carpeta.startswith(d + "/") for d in _DIRS_PROGRAMAS):
+        if entera == _ENCIMA and re.search(r"\.\w+$", nombre) and not (carpeta + "/").startswith("/boot/"):
+            return ""      # (cp hola.sh /usr/bin/: un guion del alumno con su extensión no sustituye un programa)
+        return ROOT if nombre in _PROGRAMAS_DE_CUENTAS else ARRANQUE
+    if any(carpeta == d or carpeta.startswith(d + "/") for d in _DIRS_BIBLIOTECAS) and _ES_BIBLIOTECA.search(nombre):
+        return ARRANQUE
+    return ""
+
+
+def _vital_win(w: str, entera) -> str:
+    """El motivo si la ruta de Windows `w` (ya con `_ruta_win`) es vital, o ""."""
+    if entera is True and w in _CARPETAS_WIN:      # (la raíz sola, «\\» o «/», ya la mira `_borra` con lo recursivo)
+        return BORRA
+    if w in ("c:\\bootmgr", "c:\\pagefile.sys") or w.startswith(("c:\\boot\\", "c:\\efi\\", "c:\\windows\\system32\\config\\")):
+        return ARRANQUE      # (System32\config: SAM, SYSTEM, SOFTWARE…, el registro)
+    carpeta, _, nombre = w.rpartition("\\")
+    if (w.startswith(_DIRS_PROGRAMAS_WIN) or carpeta == "c:\\windows") and \
+            (_ES_PROGRAMA_WIN.search(nombre) or any(fnmatch.fnmatchcase(m, nombre) for m in _MUESTRAS_WIN)):
+        return ARRANQUE      # hal.dll, ntoskrnl.exe, drivers\x.sys, System32\*.dll (no drivers\etc\hosts)
+    return ""
+
+
+def _vital(ruta: str, entera=False) -> str:
+    """El motivo por el que quitar o sustituir esta ruta deja la máquina sin cuentas, sin sudo o sin arrancar, o "".
+    `entera`: también una carpeta de sistema entera (al quitarla o moverla; copiar DENTRO de /etc no la sustituye)."""
+    ruta = str(ruta or "").strip().strip("\"'")
+    if not ruta:
+        return ""
+    w = _ruta_win(ruta) if ("\\" in ruta or re.match(r"(?i)[a-z]:|%|\$\{?env:", ruta)) else ""
+    if w:
+        return _vital_win(w, entera)
+    unida = _unir_ruta(None, ruta)      # ($HOME/../../etc/shadow es /etc/shadow; una $VAR desconocida, como la ve rm)
+    n = unida.lower() if unida and unida.startswith("/") else _ruta_normal(ruta)
+    return _vital_linux(n, entera) if n.startswith("/") else ""
+
+
+_QUITAN = {"rm", "unlink", "rmdir", "shred", "srm", "wipe", "truncate", "del", "erase", "rd", "remove-item", "ri"}
+_MUEVEN = {"mv", "move", "move-item", "mi", "rename-item", "rni", "ren", "rename"}
+_RENOMBRAN = {"ren", "rename", "rename-item", "rni"}      # (ren X nombre: X deja de estar; el nombre va en su carpeta)
+_COPIAN_ENCIMA = {"cp", "install", "copy", "copy-item", "cpi", "cpp", "rsync", "scp", "ln", "xcopy"}
+_PERMISOS = {"chmod", "chown", "chgrp", "setfacl", "chattr", "icacls", "cacls", "takeown"}
+_PROG_CMD = {"del", "erase", "rd", "move", "ren", "rename", "copy", "xcopy", "icacls", "cacls", "takeown"}
+# Opciones que llevan un valor detrás (para no tomar el valor por una ruta y saber cuál es el destino).
+_OPC_VALOR = {"cp": {"-t", "-S", "--target-directory", "--suffix"}, "mv": {"-t", "-S", "--target-directory", "--suffix"},
+              "ln": {"-t", "-S", "--target-directory", "--suffix"},
+              "install": {"-t", "-S", "-m", "-o", "-g", "--target-directory", "--suffix", "--mode", "--owner", "--group"},
+              "scp": {"-P", "-i", "-o", "-F", "-c", "-l", "-S", "-J"}, "rsync": {"-e", "--rsh", "-f", "--filter"},
+              "setfacl": {"-m", "-x", "-M", "-X", "--modify", "--remove"}}
+_PS_RUTA = re.compile(r"-(?:pa(?:th?)?|li(?:t(?:e(?:r(?:a(?:l(?:p(?:a(?:th?)?)?)?)?)?)?)?)?|lp|pspath)")
+_PS_DESTINO = re.compile(r"-de(?:s(?:t(?:i(?:n(?:a(?:t(?:i(?:on?)?)?)?)?)?)?)?)?|-ne(?:w(?:n(?:a(?:me?)?)?)?)?")
+_PS_CON_VALOR = {"-include", "-exclude", "-filter", "-credential", "-stream", "-erroraction", "-ea", "-itemtype",
+                 "-value"}
+
+
+def _argumentos(prog: str, resto: list[str]) -> tuple[list[str], str, str]:
+    """(rutas sueltas, carpeta de -t, destino de -Destination/-NewName) de un comando, sin opciones ni redirecciones.
+    En PowerShell, -Path/-LiteralPath (también abreviadas) cuentan como rutas sueltas; en cmd, /f /q /s son opciones."""
+    sueltos, carpeta, destino, k = [], "", "", 0
+    resto = _sin_redirecciones(resto)
+    con_valor = _OPC_VALOR.get(prog, set())
+    while k < len(resto):
+        w, low = resto[k], resto[k].lower()
+        valor = resto[k + 1] if k + 1 < len(resto) else ""
+        if w == "--":
+            sueltos += resto[k + 1:]
+            break
+        if _PS_RUTA.fullmatch(low):
+            sueltos.append(valor)
+        elif _PS_DESTINO.fullmatch(low):
+            destino = valor
+        elif w in ("-t", "--target-directory"):
+            carpeta = valor
+        elif w.startswith("--target-directory="):
+            carpeta = w.split("=", 1)[1]
+            k -= 1
+        elif w in con_valor or low in _PS_CON_VALOR:
+            pass
+        elif (prog in _PROG_CMD and re.fullmatch(r"(?i)/[a-z](?::\S*)?", w)) or (w.startswith("-") and len(w) > 1):
+            k -= 1      # (una opción sin valor)
+        else:
+            sueltos.append(w)
+            k -= 1
+        k += 2
+    return [x for x in sueltos if x], carpeta, destino
+
+
+def _remota(x: str) -> bool:
+    """¿Es una ruta de OTRA máquina (host:/etc/passwd, alumne@srv:x), como las de scp y rsync?"""
+    return bool(re.match(r"[^/\\\s]*[\w\]]:(?![\\/]?$)", x)) and not _ruta_win(x)
+
+
+def _sustituidos(prog: str, resto: list[str]) -> list[tuple]:
+    """Las rutas que este comando QUITA o SUSTITUYE (ruta, cómo: lo de `_vital_linux`): todo lo que borra (rm, unlink,
+    shred, del, Remove-Item…), el origen de lo que mueve o renombra (mv, Move-Item, ren…), y el destino de lo que mueve,
+    copia o enlaza ENCIMA (mv x /etc/shadow, cp x /etc/passwd, cp x /etc/ con su nombre, install, ln -sf, dd of=).
+    Cambiar el dueño o los permisos de un archivo de cuentas o del registro también (chmod 777 /etc/shadow)."""
+    if prog == "dd":
+        return [(w[3:], False) for w in resto if w.startswith("of=")]
+    if prog not in _QUITAN | _MUEVEN | _COPIAN_ENCIMA | _PERMISOS:
+        return []
+    sueltos, carpeta, destino = _argumentos(prog, resto)
+    if prog in _QUITAN:
+        return [(x, True) for x in sueltos]
+    if prog in _PERMISOS:      # (el modo o el dueño van sueltos también, pero nunca son una ruta vital)
+        return [(x, False) for x in sueltos if _ruta_normal(x) in _VITALES or _vital(x) == ROOT
+                or _ruta_win(x).startswith("c:\\windows\\system32\\config\\")]
+    if prog in _RENOMBRAN:
+        return [(x, True) for x in sueltos[:1]]
+    if not destino and not carpeta and len(sueltos) >= 2:
+        destino, sueltos = sueltos[-1], sueltos[:-1]
+    out = [(x, True) for x in (sueltos if prog in _MUEVEN else []) if not _remota(x)]
+    dentro = carpeta or destino
+    if not dentro or _remota(dentro):
+        return out      # (scp x host:/etc/passwd escribe en OTRA máquina)
+    if destino:
+        out.append((destino, _ENCIMA))
+    for x in sueltos:      # cp shadow /etc/ · cp -t /etc shadow · Copy-Item hal.dll C:\Windows\System32
+        nombre = re.split(r"[/\\]", x.rstrip("/\\"))[-1]
+        if nombre and not _GLOB.search(nombre):
+            barra = "\\" if "\\" in dentro or re.match(r"(?i)[a-z]:", dentro) else "/"
+            out.append((dentro.rstrip("/\\") + barra + nombre, _ENCIMA))
+    return out
+
+
+def _quita_vital(prog: str, resto: list[str], ws: list[str]) -> str:
+    """El motivo si el comando quita o sustituye un archivo vital (o una carpeta de sistema entera), o "" (S2)."""
+    for ruta, entera in _sustituidos(prog, resto) + [(f, False) for f in _vaciados(prog, resto, ws)]:
+        motivo = _vital(ruta, entera)
+        if motivo:
+            return motivo
+    return ""
+
+
 # Dominios de la red de prácticas (Active Directory, laboratorio): no son «fuera» aunque lleven punto.
 _DOMINIOS_PRACTICAS = re.compile(r"(?i)\.(local|lan|internal|intranet|test|home|corp|localdomain|example)$")
 
@@ -1270,7 +1469,7 @@ def _comando(ws: list[str], tras: bool, prof: int) -> str:
         if motivo:
             return motivo
     if k >= len(ws):      # solo redirecciones: «> /etc/passwd» vacía el archivo
-        return next((_VITALES[r] for r in map(_ruta_normal, _vaciados("", [], ws)) if r in _VITALES), "")
+        return next((m for m in map(_vital, _vaciados("", [], ws)) if m), "")
     prog_w, resto = ws[k], ws[k + 1:]
     if _programa_opaco(prog_w, resto):
         return OPACA          # R=reboot; $R · A=reb; B=oot; sudo $A$B · ${X:-reboot} · /sbin/reb??t
@@ -1306,10 +1505,9 @@ def _comando(ws: list[str], tras: bool, prof: int) -> str:
         return FORMATEA      # > /dev/sda, tee /dev/sda, cp x /dev/sda
     if any("sysrq-trigger" in d.lower() for d in destinos):
         return APAGA
-    for f in _vaciados(prog, resto, ws):      # : > /etc/passwd · truncate -s0 /etc/fstab · cp /dev/null /etc/shadow
-        motivo = _VITALES.get(_ruta_normal(f.strip("\"'")))
-        if motivo:
-            return motivo
+    motivo = _quita_vital(prog, resto, ws)      # : > /etc/passwd · rm /etc/shadow · mv /etc/sudoers x · del …\SAM (S2)
+    if motivo:
+        return motivo
     if prog == "ssh":      # a una máquina de fuera, con algo que mandarle (< fichero, | ssh, una orden): sale
         j = _tras_opciones(resto, "bcDEeFIiJLlmOopQRSWw")
         host = resto[j].split("@")[-1] if j < len(resto) else ""
@@ -2244,6 +2442,7 @@ def peligros_en_doc(doc: dict, vars: dict | None = None, desde: int = 1) -> list
                 j += 1
             renglones = [_poner_vars(r, vars) for r in [a[0] if a else ""] + _juntar_renglones(renglones)]
             antes = len(out)
+            apuntar(k + 1, renglones[0].strip(), _vital(renglones[0]))      # fitxer "/etc/sudoers": lo escribe entero (S2)
             for r in renglones:
                 apuntar(k + 1, r.strip(), peligrosa(r, interactiva=False))
                 for x in _ordenes_de_renglon(r):      # ExecStart=/sbin/reboot, «* * * * * root /sbin/reboot»
@@ -2299,17 +2498,42 @@ def _juntar_renglones(renglones: list[str]) -> list[str]:
     return out
 
 
+_SIN_SALIDA = re.compile(r"(?:(?<=\s)|^)(?:\d*>>?|&>>?)\s*/dev/null(?=\s|$)|(?:(?<=\s)|^)\d*>&\d(?=\s|$)")
+
+
+_AMP_SUELTO = re.compile(r"(?<!&)&(?!&)")
+_CADENA = re.compile(r"&&|\|\||;")
+
+
+def _cadena_solo_lectura(orden: str) -> bool:
+    """Una cadena con `&&`, `||` o `;` solo mira si tiene UN trozo que mira (de solo lectura, mirado por separado) y lo
+    demás son `echo` / `printf` (sin redirección: `>` ya se ha descartado antes). Así «test -d /srv/web && echo sigue»
+    o «[ -d /srv/web ] || echo no» cuentan como no haber cambiado nada (H2), y un solo trozo que escriba («test -d x &&
+    rm -rf x») la hace False. Dos órdenes de verdad encadenadas («id && ls») siguen siendo False, como antes: con la
+    duda, no es de solo lectura. Un trozo vacío («ls ;» o «&& ls») es una orden rara: False."""
+    trozos = [t.strip() for t in _CADENA.split(orden)]
+    if any(not t for t in trozos):
+        return False
+    miran = [t for t in trozos if t.split()[0] not in ("echo", "printf")]
+    return len(miran) == 1 and solo_lectura(miran[0])
+
+
 def solo_lectura(orden: str) -> bool:
     """¿La orden solo mira (no cambia nada)? Solo acorta la cuenta atrás: con la duda, False. Primera palabra (tras sudo)
     de `SOLO_LECTURA` o que empiece por Get-; o `ping -c N`, `systemctl status|is-active`, `journalctl -n N`, `net user`
     sin /add, /delete ni /active, `find` sin -delete, -exec, -ok ni -fprint/-fls, `date` sin fecha suelta ni -s, `ss`
-    sin -K, `journalctl` sin --vacuum/--rotate/--flush; y en toda la orden ni `>`, `>>`, `tee`, `$(`, comilla
-    invertida, `;`, `&&`, `||`, ni un `|` seguido de algo que no sea de `TUBERIA_OK` (ni `sort -o`)."""
+    sin -K, `journalctl` sin --vacuum/--rotate/--flush, `file` sin -C, `[ … ]` cerrado; y en toda la orden ni `>`,
+    `>>`, `tee`, `$(`, comilla invertida, `&` suelto, ni un `|` seguido de algo que no sea de `TUBERIA_OK` (ni `sort
+    -o`). Las cadenas con `;`, `&&` o `||`, trozo a trozo (`_cadena_solo_lectura`). Mandar la salida a /dev/null (2>/dev/null, 2>&1) no escribe nada: no cuenta. La usan también el agente y
+    las herramientas para saber si, tras un «No», se ha cambiado algo (S5): `touch` y lo que escribe nunca es True."""
     orden = str(orden or "").strip()
+    orden = _SIN_SALIDA.sub(" ", orden).strip()      # (2>/dev/null, >/dev/null, 2>&1: no escriben en ningún archivo)
     if not orden or "\n" in orden or ">" in orden or "$(" in orden or "`" in orden or "<(" in orden:
         return False
-    if ";" in orden or "&&" in orden or "||" in orden or re.search(r"\btee\b", orden.lower()):
-        return False
+    if _AMP_SUELTO.search(orden) or re.search(r"\btee\b", orden.lower()):
+        return False      # «ls & rm -rf x»: lo que va tras un & suelto también se ejecuta
+    if ";" in orden or "&&" in orden or "||" in orden:
+        return _cadena_solo_lectura(orden)
     partes = orden.split("|")
     for p in partes[1:]:
         ws = p.split()
@@ -2357,6 +2581,14 @@ def solo_lectura(orden: str) -> bool:
             return all(x in ("/all", "/displaydns") for x in rlow)
         if low == "arp":
             return not any(x in ("-d", "-s", "-f") for x in rlow)
+        if low == "file":      # file -C compila el archivo de tipos (lo escribe)
+            return not any(x == "--compile" or re.fullmatch(r"-[a-zA-Z]*C[a-zA-Z]*", x) for x in resto)
+        if low == "tree":      # tree -o x escribe lo que saca en un archivo
+            return not any(x == "-o" or x.startswith("-o") for x in resto)
+        if low == "[":
+            return bool(resto) and resto[-1] == "]"
+        if low == "[[":
+            return bool(resto) and resto[-1] == "]]"
         return True
     if low == "ping":
         return bool(re.search(r"(^|\s)-c\s*\d+\b", " ".join(resto)))
@@ -2531,11 +2763,17 @@ _PW_TECNICO = re.compile(r"(?i)^(?:wpa\d?(?:-\w+)?|wep|aes-?\d*|sha-?\d*|md5|rsa
                          # archivos de claves (PAG-1: «la clave pública es id_rsa.pub» no es una contraseña)
                          r"id_(?:rsa|dsa|ecdsa|ed25519)(?:[-_]sk)?(?:\.pub)?|[\w.-]+\.(?:pub|pem|key|ppk|crt|cer|csr|p12|pfx|"
                          r"der|asc|gpg|kdbx|jks)|authorized_keys2?|known_hosts|"
+                         # una clave pública escrita entera («ssh-ed25519 AAAAC3Nza… alumne@pc»): el tipo y el bloque
+                         r"(?:sk-)?(?:ssh-(?:rsa|dss|ed25519|ed448)|ecdsa-sha2-nistp\d+)(?:-cert-v01)?(?:@openssh\.com)?|"
+                         r"(?:ed25519|ed448|ecdsa|dsa)(?:-sk)?|"      # (el tipo de clave: «la clave ed25519 es…»)
+                         r"AAAA[0-9A-Za-z+/]{40,}={0,2}|"
                          # nombres de sistemas y versiones (Windows10, Server2022, Ubuntu22.04, win11)
                          r"(?:ubuntu|windows|win|server|debian|kali|centos|fedora|mint|rocky|alma|rhel|xp|vista)[-_]?\d[\w.]*)$")
 _PW_SIGUE = {"y", "i", "and", "pero", "però", "but", "o", "or", "ok", "vale", "gracias", "gràcies", "thanks", "porfa",
              "please", "plis", "pls"}
-# Detrás de «clave/clau», lo que dice que no es una contraseña: una clave de cifrado o de una tabla (PAG-1).
+# Detrás de «clave/clau», lo que dice qué clase de clave es: de cifrado o de una tabla (PAG-1). NO decide solo (S1): una
+# clave así puede ser un archivo o una columna («la clave primaria es id_cliente») o una contraseña de verdad («la clave
+# ssh es Toor2027»); lo decide el VALOR (`_pw_valor`, `_pw_es_nombre`).
 _PW_CLAVE_NO = {"pública", "publica", "pública", "privada", "privat", "privada", "public", "private", "ssh", "rsa", "dsa",
                 "ecdsa", "ed25519", "gpg", "pgp", "primaria", "primària", "primary", "foránea", "foranea", "forana",
                 "externa", "ajena", "aliena", "foreign", "única", "unica", "única", "compuesta", "composta", "principal",
@@ -2652,8 +2890,31 @@ def _pw_tras_verbo(toks: list[_Tok], k: int, frase: int, solo_fuerte: bool, ambi
     return None
 
 
+_PW_NOMBRE = re.compile(r"^[a-zñç]+(?:_[a-zñç]+)+$")      # (id_cliente, id_curso: el nombre de una columna)
+
+
+def _pw_es_nombre(toks: list[_Tok], r) -> bool:
+    """¿El valor hallado (r) es el nombre de una columna o de un campo (id_cliente: minúsculas unidas con «_», sin cifras
+    ni signos)? Es lo que va detrás de «la clave primaria/foránea es…»; una contraseña lleva cifras o signos."""
+    v = next((t for t in toks if t.ini == r[0] and t.k in ("w", "q")), None)
+    return v is not None and v.k == "w" and bool(_PW_NOMBRE.match(v.txt))
+
+
 def _pw_valor(toks: list[_Tok], i: int):
-    """El (inicio, fin) del valor de la palabra clave toks[i], o None."""
+    """El (inicio, fin) del valor de la palabra clave toks[i], o None. Con «clave/clau» y su clase detrás («clave ssh»,
+    «clau privada», «clave primaria»), lo decide el valor, no la palabra (S1): un archivo de claves, una ruta o una clave
+    pública no lo son (ya lo descartan `_PW_TECNICO` y `_pw_fuerte`), el nombre de una columna tampoco; una contraseña
+    de verdad («la clave ssh es Toor2027», «la clau privada és Frase2027!») sí, y se quita."""
+    r = _pw_valor_crudo(toks, i)
+    sig = toks[i + 1] if i + 1 < len(toks) else None
+    if r and _pw_tipo(toks[i].low) == "ambigua" and sig is not None and sig.k == "w" and sig.low in _PW_CLAVE_NO and \
+            _pw_es_nombre(toks, r):
+        return None
+    return r
+
+
+def _pw_valor_crudo(toks: list[_Tok], i: int):
+    """El (inicio, fin) del valor de la palabra clave toks[i], o None (sin mirar la clase de clave: `_pw_valor`)."""
     n, t0 = len(toks), toks[i]
     tipo, frase = _pw_tipo(t0.low), t0.frase
     sig = toks[i + 1] if i + 1 < n else None
@@ -2688,8 +2949,6 @@ def _pw_valor(toks: list[_Tok], i: int):
             return v.ini, v.fin
         return None
     ambigua = tipo == "ambigua"
-    if ambigua and sig is not None and sig.k == "w" and sig.low in _PW_CLAVE_NO:
-        return None      # «la clave pública es id_rsa.pub», «la clave primaria es id_cliente»: no es una contraseña
     antes = toks[i - 1] if i else None
     contexto = not ambigua or (antes is not None and antes.k == "w" and antes.low in _PW_POSESIVOS)
     if ambigua and sig is not None and sig.k == "w" and sig.low in ("de", "del", "d") and i + 2 < n and \

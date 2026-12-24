@@ -507,6 +507,14 @@ def shell(text):
     return any(rx.match(t) for rx in _PROMPTS[:7])
 
 
+def indicador(text):
+    """¿El renglón es el indicador de una terminal, también el primer renglón del de Kali («┌──(kali㉿kali)-[~]», que
+    `shell` no cuenta porque no lleva el «$»)? Es la única fuente de verdad para quien tenga que distinguir un renglón de
+    la terminal de un aviso con botones (`ai._terminal`, M1): la misma regla con la que el motor teclea."""
+    t = unicodedata.normalize("NFKC", _bare(text)).strip()
+    return shell(t) or bool(_KALI_HEAD.match(t))
+
+
 def _clean_rest(rest):
     """Lo que hay detrás del indicador, sin el cursor ni un aviso pegado."""
     if noise(rest) or _empty(rest):

@@ -182,6 +182,12 @@ def _align(seen, text, how, at=0, spaced=False, trace=None):
         elif t == " ":
             gone.add(i)
             i += 1
+        elif how == "lector" and t != " " and s not in " \n" and _slip(t, s):
+            # (T1) La tilde o la Mayús perdidas Y el lector lee esa letra como su gemela: «Í» tecleada «I», leída «l».
+            # `_misread` no las junta (ni «Í»/«l» ni «í»/«1» son gemelas), y sin esto acabarían en `swaps`, que se
+            # perdonan con `_budget`: se ejecutaría la orden mal tecleada. Es lo mismo que una tilde perdida: un slip.
+            slips[i], tr["slip_at"][i] = s, j
+            i, j = i + 1, j + 1
         elif how == "lector" and t == "m" and seen.startswith("rn", j):
             swaps[i] = "rn"
             i, j = i + 1, j + 2

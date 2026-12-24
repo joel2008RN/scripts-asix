@@ -103,6 +103,21 @@ class TestIndicador(unittest.TestCase):
         self.assertIsNone(term.prompt_row(["anna@anna:~$ ls", "a.txt b.txt"]))
 
 
+class TestIndicadorPublico(unittest.TestCase):
+    """`term.indicador` (lo usa `ai._terminal`, M1): el indicador de un intérprete de órdenes, también el renglón de
+    arriba del de Kali, que `shell` no cuenta; nunca el de otro programa ni el texto de un aviso."""
+
+    def test_indicador(self):
+        for t in ("alumne@ubuntu:~$", "alumne@ubuntu:~S", "bash-5.2$", "[root@srv ~]#", "└─$", "C:\\Users\\Ana>",
+                  "PS C:\\>", "┌──(kali㉿kali)-[~]", "—(kali kali) - [~]"):
+            with self.subTest(t=t):
+                self.assertTrue(term.indicador(t))
+        self.assertFalse(term.shell("┌──(kali㉿kali)-[~]"))
+        for t in ("mysql>", ">>>", "ftp>", "¿Desea continuar?", "Aceptar", "Cancelar", "", "hola que tal"):
+            with self.subTest(no=t):
+                self.assertFalse(term.indicador(t))
+
+
 class TestQueEspera(unittest.TestCase):
     def test_cada_caso(self):
         cases = {

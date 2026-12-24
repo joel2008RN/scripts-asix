@@ -31,6 +31,7 @@ import ai
 import conversaciones
 import engine
 import eyes
+import ia_local
 import motores
 import peligro
 import report
@@ -115,6 +116,10 @@ ESPERA_ALUMNO = 900
 ADIOS = False            # la última petición de la página fue el adiós
 VENTANA_MUDA = 1800
 ESPERA_PARADA = 4.0      # al apagar, lo que se espera a que lo parado acabe de pararse (la ventana espera 5 s antes de cortarlo)
+ESPERA_IA_LOCAL = 5.0    # al salir, lo que se espera como mucho a que la IA integrada se pare (si no acaba, el sistema la para al morir el servidor)
+OCUPADO_QUITAR_TXT = "Ahora mismo el Asistente está trabajando. Espera a que termine para quitarla."
+SIN_CLAVE_LOCAL_TXT = "La IA integrada no lleva clave."
+NO_EMPIEZA_TXT = "No se ha podido empezar la instalación de la IA integrada. Prueba otra vez en un momento."
 
 
 def doc_path(did):
@@ -144,7 +149,7 @@ def load_settings():
     except (OSError, ValueError):
         # quien todavía no ha elegido nada y ya tiene una IA puesta con su clave: que la IA resuelva y revise, sin preguntar.
         # (la de este ordenador no cuenta: viene activada de serie aunque no esté instalada)
-        return {"onfail": "ia", "verify": True} if any(s.get("key") for s in ai.ready()) else {}
+        return {"onfail": "ia", "verify": True} if ai.hay_clave() else {}
 
 
 def run_settings(conf=None):
@@ -278,13 +283,47 @@ PUESTO = Puesto()
 
 
 def ocupado_ahora():
-    """"tarea" si el Asistente trabaja, "práctica" si hay una práctica en marcha (de la pestaña Código), "" si nada."""
+    """"tarea" si el Asistente trabaja, "práctica" si hay una práctica en marcha (de la pestaña Código), "instalación" si se
+    está instalando (o quitando) la IA integrada, "" si nada. Con la instalación en marcha el vigilante no apaga la aplicación
+    a mitad de la descarga y la ventana pregunta antes de cerrar. Lo que trabaja el alumno manda sobre la instalación."""
     try:
         if agente.ocupado().get("conv"):
             return "tarea"
     except Exception:  # noqa: BLE001  (sin este dato se mira solo la práctica)
         pass
-    return "práctica" if RUN and RUN.status in ("running", "waiting") else ""
+    if RUN and RUN.status in ("running", "waiting"):
+        return "práctica"
+    try:
+        return "instalación" if ia_local.instalando() else ""
+    except Exception:  # noqa: BLE001  (si la IA integrada no contesta, no cuenta como ocupado)
+        return ""
+
+
+def ocupados_ahora():
+    """(C1) TODO lo que está en marcha a la vez, por orden: "tarea", "práctica" (solo la de la pestaña Código: la que lanzó
+    el Asistente es parte de su tarea) e "instalación". `ocupado_ahora()` da solo una; la ventana necesita saber si hay
+    dos, para no prometer que la aplicación se cerrará cuando aún seguirá la otra."""
+    out, oc = [], _turno()
+    if oc.get("conv"):
+        out.append("tarea")
+    if RUN and RUN.status in ("running", "waiting") and not oc.get("practica"):
+        out.append("práctica")
+    try:
+        if ia_local.instalando():
+            out.append("instalación")
+    except Exception:  # noqa: BLE001
+        pass
+    return out
+
+
+def que_manda(cosas):
+    """(C1) De lo que está en marcha (`ocupados_ahora`), aquello de lo que hay que avisar al alumno: lo que le espera a él
+    (una práctica de Código parada en una pregunta mientras una charla trabaja: es la práctica la que espera) y, si nada
+    le espera o le esperan las dos, lo primero."""
+    if "práctica" in cosas and "tarea" in cosas and RUN is not None and RUN.status == "waiting" \
+            and not _turno_espera(_turno()):
+        return "práctica"
+    return cosas[0] if cosas else ""
 
 
 def esperando_ahora():
@@ -419,6 +458,71 @@ def _servicio(d):
     if s not in motores.SERVICIOS:
         raise ValueError(NO_VALE)
     return s
+
+
+# ---------------------------------------------------------------- la IA integrada (instalar, cancelar, quitar)
+
+def _estado_ia():
+    """Lo que la página enseña de la IA integrada: su estado tal cual (rápido, la página lo pide cada segundo)."""
+    return {"ok": True, "estado": ia_local.estado()}
+
+
+def ia_instalar():
+    """(código, respuesta) de «Instalar». Pulsarlo con una instalación en marcha no hace nada raro: contesta lo mismo.
+    Con un PC que no vale, 409 con el motivo llano del plan (el que ya dice la tarjeta de Ajustes)."""
+    if ia_local.instalar() or ia_local.instalando():
+        return 200, _estado_ia()
+    pl = ia_local.plan()
+    if not pl.get("apto", True):
+        return 409, {"error": str(pl.get("motivo") or NO_EMPIEZA_TXT)}
+    est = ia_local.estado()
+    if est.get("fase") == "error" and est.get("error"):
+        return 409, {"error": str(est["error"])}
+    if est.get("instalada") and est.get("fase") == "lista":      # acabó justo entre una cosa y otra: ya está
+        return 200, {"ok": True, "estado": est}
+    return 409, {"error": NO_EMPIEZA_TXT}
+
+
+def ia_cancelar():
+    """(código, respuesta) de «Cancelar»: para la instalación (los trozos bajados se quedan para seguir luego)."""
+    ia_local.cancelar()
+    return 200, _estado_ia()
+
+
+def ia_quitar():
+    """(código, respuesta) de «Quitar». Con una tarea del Asistente en marcha no se quita: podría estar usándola."""
+    if agente.ocupado().get("conv"):
+        raise Ocupado(OCUPADO_QUITAR_TXT)
+    ia_local.quitar()
+    return 200, _estado_ia()
+
+
+def cerrar_ia_local(plazo=None):
+    """Al salir: corta la instalación en curso y para el proceso de la IA integrada. Con plazo corto (la ventana espera
+    solo unos segundos antes de cortar el servidor) y sin que un fallo aquí impida cerrar: si no acaba a tiempo, el proceso
+    muere con el servidor (lo pide al sistema al nacer)."""
+    def cierre():
+        for paso in (ia_local.cancelar, ia_local.parar):
+            try:
+                paso()
+            except Exception:  # noqa: BLE001
+                traceback.print_exc()
+    hilo = threading.Thread(target=cierre, daemon=True, name="cerrar-ia-local")
+    hilo.start()
+    hilo.join(ESPERA_IA_LOCAL if plazo is None else plazo)
+
+
+def limpiar_huerfanos_ia_local():
+    """Al arrancar: si una copia anterior dejó su proceso de la IA integrada vivo (se cortó de golpe), se para. En otro hilo:
+    no retrasa el arranque, y un fallo ahí no lo impide."""
+    def limpiar():
+        try:
+            ia_local.limpiar_huerfanos()
+        except Exception:  # noqa: BLE001
+            traceback.print_exc()
+    hilo = threading.Thread(target=limpiar, daemon=True, name="ia-local-huerfanos")
+    hilo.start()
+    return hilo
 
 
 # ---------------------------------------------------------------- servidor web
@@ -598,13 +702,20 @@ class Handler(BaseHTTPRequestHandler):
                 # le espera ahora; «espera_alumno» (segundos): lo que el vigilante le espera con la ventana cerrada antes
                 # de pararlo; «vigila_tarea»: el vigilante también ve lo que espera el Asistente («Empezar», el permiso,
                 # su práctica), no solo la práctica de «Código»: el tope vale también para una tarea que pida algo luego
+                # (C1) con dos cosas a la vez, «que» es la que espera al alumno (o la primera) y «tambien», las demás
                 que = ocupado_ahora()
+                cosas = ocupados_ahora() if que else []
+                if cosas:
+                    que = que_manda(cosas)
+                tambien = [c for c in cosas if c != que]
                 return self.send(200, {"ocupado": bool(que), "que": que, "huella": HUELLA,
                                        "esperando": bool(que) and esperando_ahora(), "espera_alumno": ESPERA_ALUMNO,
-                                       "vigila_tarea": True})
+                                       "vigila_tarea": True, **({"tambien": tambien} if tambien else {})})
             if path == "/api/asistente/estado":
                 return self.send(200, {**motores.estado(), "ajustes": conversaciones.ajustes(), "ocupado": agente.ocupado(),
                                        "pdf": conversaciones.hay_pdf()})
+            if path == "/api/asistente/ia_local":      # la página lo pide cada segundo mientras instala: nada lento aquí
+                return self.send(200, ia_local.estado())
             if path == "/api/asistente/conversaciones":
                 return self.send(200, conversaciones.lista())
             if path == "/api/asistente/conversacion":
@@ -742,6 +853,12 @@ class Handler(BaseHTTPRequestHandler):
             return 200, {k: meta.get(k) for k in ("id", "nombre", "clase", "chars", "aviso", "clave_quitada")}
         if path == "/api/asistente/claves":
             return self.claves(d)
+        if path == "/api/asistente/ia_local/instalar":
+            return ia_instalar()
+        if path == "/api/asistente/ia_local/cancelar":
+            return ia_cancelar()
+        if path == "/api/asistente/ia_local/quitar":
+            return ia_quitar()
         if path == "/api/asistente/probar":
             return 200, motores.probar(_servicio(d))
         if path == "/api/asistente/ajustes":
@@ -794,7 +911,13 @@ class Handler(BaseHTTPRequestHandler):
         """Guardar, usar o quitar una clave de motor. La clave entra y no vuelve: ni en la respuesta ni en un error."""
         s = _servicio(d)
         clave, aviso, hecho = d.get("clave"), "", True
-        if "clave" in d:
+        if s == "local":      # la IA integrada no lleva clave: solo se enciende o se apaga
+            if "clave" in d or d.get("quitar"):
+                raise ValueError(SIN_CLAVE_LOCAL_TXT)
+            if not isinstance(d.get("usar"), bool):
+                raise ValueError(NO_VALE)
+            motores.usar(s, d["usar"])
+        elif "clave" in d:
             if not isinstance(clave, str):
                 raise ValueError(NO_VALE)
             r = motores.guardar_clave(s, clave)
@@ -930,9 +1053,16 @@ def _apagar_cuando_pare(server):
     acabado de pararse, como mucho ESPERA_PARADA s."""
     time.sleep(0.3)
     try:
+        try:
+            ia_local.cancelar()      # una instalación en curso se corta ya: así no hace esperar al cierre
+        except Exception:  # noqa: BLE001
+            traceback.print_exc()
         esperar_a_que_pare()
     finally:
-        server.shutdown()
+        try:
+            cerrar_ia_local(ESPERA_IA_LOCAL / 2)
+        finally:
+            server.shutdown()
 
 
 def main():
@@ -945,6 +1075,7 @@ def main():
             sys.exit(0)
         print(f"No he podido abrir el puerto {PORT}: {e}", file=sys.stderr)
         sys.exit(1)
+    limpiar_huerfanos_ia_local()      # (con el puerto ya nuestro: ninguna otra copia está usando su proceso)
     agente.iniciar(PUESTO)
     try:
         conversaciones.limpiar_vacias(menos={agente.ocupado().get("conv")} - {None})      # (PAG-9)
@@ -960,7 +1091,10 @@ def main():
             if not ocupado_ahora():
                 esperar_a_que_pare()      # lo que se acaba de parar termina de escribir su Word a medias antes de salir
         finally:
-            eyes.stop()
+            try:
+                cerrar_ia_local()
+            finally:
+                eyes.stop()
 
 
 if __name__ == "__main__":

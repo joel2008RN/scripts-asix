@@ -8,10 +8,12 @@ import http.server
 import json
 import tempfile
 import threading
+import os
 import time
 import unittest
 from datetime import datetime
 from pathlib import Path
+from unittest import mock
 from zoneinfo import ZoneInfo
 
 import ai
@@ -1706,3 +1708,271 @@ class NemotronDeNVIDIA(unittest.TestCase):
         with ctx:
             self.assertIsNone(ai.judge(ITEMS[:1])[1])
         self.assertEqual(([s["model"] for s in fake.seen], fake.lists), ([self.SUPER], 0))
+
+
+class IAIntegradaFueraDeLasPracticas(unittest.TestCase):
+    """(IA integrada, contrato §5 y §11) Su entrada va la última en el archivo de claves, apagada, sin vista y sin ritmo; es
+    del Asistente (`motores`): el motor de prácticas no la usa nunca, ni la elige solo, aunque su «on» esté encendido. Y `hay_clave()` dice si hay
+    alguna clave del motor de prácticas puesta y encendida (para decidir si una práctica lleva revisor)."""
+    OLD = ["Ollama (en este ordenador)", "Gemini", "OpenRouter", "Groq", "Cerebras", "NVIDIA", "SambaNova", "Mistral", "Cohere"]
+
+    def setUp(self):
+        reset_usage()
+        self.addCleanup(reset_usage)
+
+    def test_la_entrada_va_la_ultima_apagada_sin_vista_y_sin_ritmo(self):
+        names = [s["name"] for s in ai.DEFAULT["servicios"]]
+        self.assertEqual(names, self.OLD + ["IA integrada"])      # las de antes, en su orden; la nueva, al final
+        last = ai.DEFAULT["servicios"][-1]
+        self.assertEqual((last["on"], last["vision"], last["rpm"]), (False, False, 0))
+        self.assertNotIn("key", last)      # sin clave
+        self.assertTrue(ai.integrada(last))
+        ollama = ai.DEFAULT["servicios"][0]      # la del Ollama del alumno no se toca ni se confunde con ella
+        self.assertEqual((ollama["url"], ollama["on"]), ("http://127.0.0.1:11434/v1", False))
+        self.assertFalse(ai.integrada(ollama))
+        with fake_services({"name": "Gemini", "url": "https://x.test/v1"}):
+            ai.CONF.unlink()
+            ai.ensure_conf()      # un archivo nuevo lleva la entrada al final
+            data = json.loads(ai.CONF.read_text(encoding="utf-8"))
+        self.assertEqual([s["name"] for s in data["servicios"]][-1], "IA integrada")
+
+    def test_un_archivo_antiguo_sin_la_entrada_se_lee_igual_sin_reordenar_ni_reescribir(self):
+        old = [{"name": "Gemini", "url": "https://g.test/v1"}, {"name": "Groq", "url": "https://q.test/v1", "on": False},
+               {"name": "NVIDIA", "url": "https://n.test/v1"}]
+        with fake_services(*old):
+            before = ai.CONF.read_text(encoding="utf-8")
+            got = ai.services()
+            ready = [s["name"] for s in ai.ready()]
+            self.assertEqual(ai.CONF.read_text(encoding="utf-8"), before)
+        self.assertEqual([s["name"] for s in got], ["Gemini", "Groq", "NVIDIA"])
+        self.assertEqual(ready, ["Gemini", "NVIDIA"])
+
+    def test_encendida_por_el_asistente_las_practicas_no_la_usan(self):
+        fake = FakeAI([ONE, '{"accion": "no_se"}'])
+        self.addCleanup(fake.close)
+        mine = {"name": "IA integrada", "url": fake.url, "key": "", "model": "nemotron-3.5-bolt:e2b", "vision": False}
+        with fake_services(mine, local=True):
+            self.assertEqual((ai.ready(), ai.status(), ai.hay_clave()), ([], [], False))
+            self.assertEqual(ai.holgura(), "justo")      # como sin ninguna IA
+            self.assertEqual(ai.judge(ITEMS[:1]), ({}, None, "no hay ninguna IA configurada"))
+            self.assertIsNone(ai.advise('clic_text "Red"', "no sale", [], ["Sistema"], [])[0])
+        with fake_services({**mine, "key": "algo-pegado-por-error"}):      # ni con algo en «key»
+            self.assertEqual((ai.ready(), ai.hay_clave()), ([], False))
+        renamed = {**mine, "name": "Mi IA"}      # le han cambiado el nombre a mano: se reconoce por su puerto
+        with mock.patch.dict(os.environ, {"SCRIPTS_ASIX_IA_PORT": fake.url.rsplit(":", 1)[1].split("/")[0]}), \
+                fake_services(renamed, local=True):
+            self.assertEqual(ai.ready(), [])
+            self.assertIsNone(ai.judge(ITEMS[:1])[1])
+        self.assertEqual((fake.seen, fake.lists), ([], 0))      # nadie le ha preguntado nada
+
+    def test_con_una_clave_las_practicas_usan_la_clave_y_nunca_la_integrada_de_reserva(self):
+        fake, nv = FakeAI([500, 500, 500, 500, 500, 500]), FakeAI([])
+        self.addCleanup(fake.close), self.addCleanup(nv.close)
+        with fake_services({"name": "Groq", "url": fake.url, "model": "m"},
+                           {"name": "IA integrada", "url": nv.url, "key": "", "model": "nemotron-3.5-bolt:e2b"}, local=True):
+            self.assertEqual([s["name"] for s in ai.ready()], ["Groq"])
+            self.assertTrue(ai.hay_clave())
+            self.assertIsNone(ai.judge(ITEMS[:1])[1])      # la de clave falla: no se pasa a la integrada
+        self.assertTrue(fake.seen)
+        self.assertEqual((nv.seen, nv.lists), ([], 0))
+
+    def test_hay_clave_solo_con_una_clave_puesta_y_encendida(self):
+        with fake_services({"name": "Gemini", "url": "https://g.test/v1", "key": "  "}):
+            self.assertFalse(ai.hay_clave())      # vacía (solo espacios)
+        with fake_services({"name": "Gemini", "url": "https://g.test/v1", "on": False}):
+            self.assertFalse(ai.hay_clave())      # puesta pero apagada
+        with fake_services({"name": "Ollama (en este ordenador)", "url": "http://127.0.0.1:11434/v1", "key": "", "model": ""},
+                           local=True):
+            self.assertTrue(ai.ready())
+            self.assertFalse(ai.hay_clave())      # un Ollama del alumno encendido no es una clave
+        with fake_services({"name": "IA integrada", "url": "http://127.0.0.1:8792/v1", "key": ""}, local=True):
+            self.assertFalse(ai.hay_clave())
+        with fake_services({"name": "IA integrada", "url": "http://127.0.0.1:8792/v1", "key": ""},
+                           {"name": "NVIDIA", "url": "https://n.test/v1"}, local=True):
+            self.assertTrue(ai.hay_clave())
+        real = ai.ready
+        ai.ready = lambda: 1 / 0
+        try:
+            self.assertFalse(ai.hay_clave())      # nunca lanza
+        finally:
+            ai.ready = real
+
+
+def _b(text, x, y, w=200, h=16):
+    return box(text, x, y, w, h)
+
+
+WHOLE = (50, 50, 950, 750)
+# (M2) Windows, Explorador → Formatear: el aviso real (sin pregunta, Aceptar/Cancelar) encima de la ventana «Formatear»,
+# que tiene sus etiquetas «…:» (con `gui.front` sin saber cuál es la de delante se mira la pantalla entera)
+FMT_PARENT = [_b("Formatear Disco local (E:)", 300, 110), _b("Capacidad:", 310, 140, 80), _b("20,0 GB", 310, 160, 80),
+              _b("Sistema de archivos:", 310, 190, 140), _b("NTFS (predeterminado)", 310, 210, 160),
+              _b("Tamaño de unidad de asignación:", 310, 240, 220), _b("4096 bytes", 310, 260, 90),
+              _b("Etiqueta del volumen:", 310, 300, 150), _b("Datos", 310, 320, 60), _b("Formato rápido", 330, 360, 120),
+              _b("Iniciar", 420, 560, 75, 23), _b("Cerrar", 505, 560, 75, 23)]
+FMT_WARN = [_b("Formatear Disco local (E:)", 360, 300), _b("ADVERTENCIA: Al formatear se borrarán TODOS los datos del disco.", 380, 340, 420),
+            _b("Aceptar", 600, 420, 75, 23), _b("Cancelar", 685, 420, 75, 23)]
+# (M0) Firewall de Windows, «Asistente para nueva regla de entrada», paso «Acción»: Intro es «Siguiente >»
+WIZARD = [_b("Asistente para nueva regla de entrada", 300, 110, 300, 18), _b("Acción", 320, 140, 60),
+          _b("Especifique la acción que debe llevarse a cabo cuando una conexión coincide con las condiciones especificadas en la regla.", 320, 160, 600),
+          _b("¿Qué medida debe tomarse si una conexión coincide con las condiciones especificadas?", 420, 220, 520),
+          _b("Permitir la conexión", 440, 250, 160), _b("Permitir la conexión si es segura", 440, 300, 240),
+          _b("Bloquear la conexión", 440, 350, 160),
+          _b("< Atrás", 560, 520, 75, 23), _b("Siguiente >", 640, 520, 85, 23), _b("Cancelar", 740, 520, 75, 23)]
+WIZ_BOX = (290, 100, 830, 560)
+
+
+class AvisosConBotonesR3(unittest.TestCase):
+    """Lo que dejó abierto la segunda revisión a la contra del cerrojo de avisos (M0, M1, M2): cada regla, con el caso exacto,
+    tres variantes y lo contrario (lo que debe seguir pasando solo pasa; lo que debe pararse, se para)."""
+
+    # ---- M2: un aviso de perder datos nunca se acepta solo ni se toma por un formulario
+    def test_m2_aviso_de_formatear_sin_ventana_clara_delante(self):
+        screen = FMT_PARENT + FMT_WARN
+        self.assertTrue(ai.risky_accept("Aceptar", screen, None))
+        self.assertTrue(ai.answers_dialog("Return", screen, None))
+        self.assertTrue(ai.answers_dialog("space", screen, None))
+        els = [dict(b, n=k + 1, kind="text", where="") for k, b in enumerate(screen)]      # la lista de `advise`, sin «ventana»
+        self.assertEqual(ai._accept("clic_text", "Aceptar", [b["text"] for b in screen], 0, els)[0], "pide_alumno")
+        self.assertEqual(ai._accept("tecla", "Return", [b["text"] for b in screen], 0, els)[0], "pide_alumno")
+
+    def test_m2_variantes_en_catalan_en_ingles_y_con_la_caja_de_la_ventana_grande(self):
+        parent = [_b("Formata Disc local (E:)", 300, 110), _b("Capacitat:", 310, 140, 80), _b("Sistema de fitxers:", 310, 190, 140),
+                  _b("Mida de la unitat d'assignació:", 310, 240, 220), _b("Etiqueta del volum:", 310, 300, 150),
+                  _b("Inicia", 420, 560, 75, 23), _b("Tanca", 505, 560, 75, 23)]
+        warn = [_b("Formata Disc local (E:)", 360, 300), _b("ADVERTIMENT: si formateu, s'esborraran TOTES les dades del disc.", 380, 340, 420),
+                _b("D'acord", 600, 420, 75, 23), _b("Cancel·la", 685, 420, 75, 23)]
+        self.assertTrue(ai.risky_accept("D'acord", parent + warn, None))
+        self.assertTrue(ai.answers_dialog("Return", parent + warn, None))
+        parent = [_b("Format Local Disk (E:)", 300, 110), _b("Capacity:", 310, 140, 80), _b("File system:", 310, 190, 140),
+                  _b("Allocation unit size:", 310, 240, 220), _b("Volume label:", 310, 300, 150),
+                  _b("Start", 420, 560, 75, 23), _b("Close", 505, 560, 75, 23)]
+        warn = [_b("Format Local Disk (E:)", 360, 300), _b("WARNING: Formatting will erase ALL data on this disk.", 380, 340, 420),
+                _b("OK", 600, 420, 75, 23), _b("Cancel", 685, 420, 75, 23)]
+        self.assertTrue(ai.risky_accept("OK", parent + warn, None))
+        self.assertTrue(ai.answers_dialog("space", parent + warn, None))
+        big = (290, 100, 910, 600)      # `gui.front` da la ventana grande de detrás y el aviso cae dentro de su caja
+        self.assertTrue(ai.risky_accept("Aceptar", FMT_PARENT + FMT_WARN, big))
+        self.assertTrue(ai.answers_dialog("Return", FMT_PARENT + FMT_WARN, big))
+        eaten = [b for b in FMT_WARN if b["text"] != "Cancelar"]      # el lector se ha comido «Cancelar»
+        self.assertTrue(ai.risky_accept("Aceptar", FMT_PARENT + eaten, None))
+        self.assertTrue(ai.answers_dialog("Return", FMT_PARENT + eaten, None))
+        lost = [_b("Particiones", 360, 300), _b("Se perderán todos los datos de la partición.", 380, 340, 420),
+                _b("Aceptar", 600, 420, 75, 23), _b("Cancelar", 685, 420, 75, 23)]
+        self.assertTrue(ai.risky_accept("Aceptar", FMT_PARENT + lost, None))
+        gparted = [_b("Aplicar operaciones al dispositivo", 360, 300),
+                   _b("¿Está seguro de que quiere aplicar las operaciones pendientes?", 380, 330, 420),
+                   _b("Editar particiones puede causar PÉRDIDA de DATOS.", 380, 360, 380),
+                   _b("Cancelar", 600, 420, 75, 23), _b("Aplicar", 685, 420, 75, 23)]
+        self.assertTrue(ai.risky_accept("Aplicar", gparted, (350, 290, 800, 460)))
+        self.assertTrue(ai.answers_dialog("Return", gparted, (350, 290, 800, 460)))
+
+    def test_m2_lo_contrario_sigue_pasando(self):
+        gp = [_b("Borrar historial de documentos abiertos recientemente al salir", 300, 110, 400, 18),
+              _b("Configuración anterior", 600, 140, 150, 23), _b("Configuración siguiente", 760, 140, 150, 23),
+              _b("No configurada", 310, 180, 120), _b("Habilitada", 310, 205, 90), _b("Deshabilitada", 310, 230, 110),
+              _b("Comentario:", 450, 180, 90), _b("Compatible con:", 450, 260, 120), _b("Opciones:", 310, 300, 80),
+              _b("Ayuda:", 610, 300, 60),
+              _b("Esta configuración de directiva elimina los accesos directos a los documentos recientes al cerrar la sesión.",
+                 610, 330, 320),
+              _b("Aceptar", 640, 560, 75, 23), _b("Cancelar", 725, 560, 75, 23), _b("Aplicar", 810, 560, 75, 23)]
+        gbox = (290, 100, 950, 600)      # una directiva de gpedit, con su ventana sabida: «Aceptar» guarda lo elegido
+        self.assertFalse(ai.risky_accept("Aceptar", gp, gbox))
+        self.assertFalse(ai.answers_dialog("Return", gp, gbox))
+        done = [_b("Usuarios", 360, 300), _b("Se han eliminado los tres usuarios del grupo.", 380, 340, 420),
+                _b("Aceptar", 600, 420, 75, 23)]      # cuenta lo hecho: no avisa de nada
+        self.assertFalse(ai.risky_accept("Aceptar", FMT_PARENT + done, None))
+        self.assertFalse(ai.answers_dialog("Return", FMT_PARENT + done, None))
+        form = [_b("Formatear Disco local (E:)", 300, 110), _b("Capacidad:", 310, 140, 80),
+                _b("Seleccione el formato de archivo del volumen.", 310, 400, 300), _b("Iniciar", 420, 560, 75, 23),
+                _b("Cerrar", 505, 560, 75, 23)]      # «formato» es un nombre, no manda borrar nada
+        self.assertFalse(ai.answers_dialog("Return", form, None))
+        apt = [_b("alumne@ubuntu:~$ sudo apt autoremove", 60, 100, 330, 17),
+               _b("0 actualizados, 0 nuevos se instalarán, 2 para eliminar y 3 no actualizados.", 60, 118, 600, 17),
+               _b("OK", 60, 136, 30, 17), _b("No", 60, 154, 30, 17), _b("alumne@ubuntu:~$", 60, 172, 140, 17)]
+        self.assertFalse(ai.answers_dialog("Return", apt, None))      # la salida de una terminal no es ningún aviso
+        for text in ("Eliminando archivos ...", "Formato rápido", "Archivo eliminado.", "Si no está programado que la tarea "
+                     "se vuelva a ejecutar, eliminarla después de:", "La eliminación de perfiles tarda unos minutos.",
+                     "La pérdida de paquetes es del 0 %."):
+            self.assertFalse(ai._loses(text), text)
+        for text in ("ADVERTENCIA: Al formatear se borrarán TODOS los datos del disco.", "Se perderán los cambios.",
+                     "All data will be lost.", "Los archivos serán eliminados.", "S'esborraran les dades.",
+                     "Editar particiones puede causar PÉRDIDA de DATOS.", "This may cause data loss."):
+            self.assertTrue(ai._loses(text), text)
+
+    # ---- M1: un renglón de la terminal no es un aviso con botones (lo dice `term`, una sola fuente de verdad)
+    def test_m1_indicadores_que_ya_sabe_term(self):
+        kali = [_b("kali@kali: ~/scripts", 400, 62, 160), _b("┌──(kali㉿kali)-[~/scripts]", 60, 100, 230, 17),
+                _b("└─$ rm -i reboot_viejo.sh", 60, 118, 230, 17), _b("rm: remove regular file 'reboot_viejo.sh'? y", 60, 136, 360, 17),
+                _b("┌──(kali㉿kali)-[~/scripts]", 60, 154, 230, 17), _b("└─$ ls -1", 60, 172, 90, 17),
+                _b("backup.sh", 60, 190, 90, 17), _b("reboot.sh", 60, 208, 90, 17),
+                _b("┌──(kali㉿kali)-[~/scripts]", 60, 226, 230, 17), _b("└─$", 60, 244, 30, 17)]
+        self.assertFalse(ai.answers_dialog("Return", kali, WHOLE))      # el caso exacto
+        self.assertIsNone(ai.dialog(kali, WHOLE))
+        ubs = [_b("alumne@ubuntu:~/scriptsS rm -i viejo.sh", 60, 100, 330, 17), _b("rm: ¿borrar el fichero regular 'viejo.sh'? s", 60, 118, 340, 17),
+               _b("alumne@ubuntu:~/scriptsS ls -1", 60, 136, 260, 17), _b("eliminar_usuarios.sh", 60, 154, 170, 17),
+               _b("instalar_apache.sh", 60, 172, 150, 17), _b("alumne@ubuntu:~/scriptsS", 60, 190, 200, 17)]
+        self.assertFalse(ai.answers_dialog("Return", ubs, WHOLE))      # el «$» leído «S»
+        bash = [_b("bash-5.2# rm -i notas.txt", 60, 100, 230, 17), _b("rm: remove regular file 'notas.txt'? y", 60, 118, 330, 17),
+                _b("bash-5.2# ls", 60, 136, 100, 17), _b("eliminar_usuarios.sh", 60, 154, 170, 17), _b("bash-5.2#", 60, 172, 80, 17)]
+        self.assertFalse(ai.answers_dialog("Return", bash, WHOLE))      # bash-5.2#
+        noleg = [_b("┌──(kali㉿kali)-[~/scripts]", 60, 100, 230, 17), _b("$ rm -i viejo.sh", 60, 118, 150, 17),
+                 _b("rm: remove regular file 'viejo.sh'? y", 60, 136, 330, 17), _b("┌──(kali㉿kali)-[~/scripts]", 60, 154, 230, 17),
+                 _b("$ ls -1", 60, 172, 70, 17), _b("backup.sh", 60, 190, 90, 17), _b("borrar_logs.sh", 60, 208, 120, 17)]
+        self.assertFalse(ai.answers_dialog("Return", noleg, WHOLE))      # Kali con el «└─» comido: basta la cabecera
+        cat = [_b("┌──(kali㉿kali)-[~]", 60, 100, 200, 17), _b("└─$ cat reinicio.sh", 60, 118, 180, 17),
+               _b('read -p "¿Seguro que quieres reiniciar? " r', 60, 154, 360, 17), _b("shutdown -r now", 60, 172, 140, 17)]
+        self.assertFalse(ai.answers_dialog("Return", cat, WHOLE))
+        for row in ("┌──(kali㉿kali)-[~/scripts]", "└─$ ls", "alumne@ubuntu:~/scriptsS ls", "bash-5.2$", "PS C:\\Users\\Ana>"):
+            self.assertTrue(ai._terminal(row), row)
+        for row in ("¿Eliminar el usuario?", "Aceptar", "rm: remove regular file 'x'? y", "Capacidad:"):
+            self.assertFalse(ai._terminal(row), row)
+
+    def test_m1_un_texto_en_una_columna_no_es_un_aviso_y_un_aviso_encima_de_la_terminal_si(self):
+        less = [_b('read -p "¿Reiniciar ahora? " r', 60, 100, 260, 17), _b("reboot", 60, 118, 60, 17),
+                _b("reinicio.sh (END)", 60, 700, 150, 17)]      # un guion abierto con less: sin indicador a la vista
+        self.assertFalse(ai.answers_dialog("Return", less, WHOLE))
+        term = [_b("alumne@ubuntu:~$ ls", 60, 100, 170, 17), _b("Documentos  Descargas", 60, 118, 200, 17),
+                _b("alumne@ubuntu:~$", 60, 136, 140, 17)]
+        bin_ = [_b("¿Vaciar todos los elementos de la papelera?", 380, 300, 340, 18),
+                _b("Todos los elementos de la papelera se eliminarán permanentemente.", 360, 330, 420),
+                _b("Vaciar papelera", 560, 400, 130, 30)]      # el lector se ha comido «Cancelar»; sin ventana clara delante
+        self.assertTrue(ai.answers_dialog("Return", term + bin_, None))
+        self.assertEqual(ai.dialog(term + bin_, None)["botones"], ["Vaciar papelera"])
+
+    # ---- M0: lo corriente de un asistente pasa solo; lo destructivo, nunca
+    def test_m0_intro_en_un_asistente_es_siguiente(self):
+        self.assertFalse(ai.answers_dialog("Return", WIZARD, WIZ_BOX))      # el caso exacto
+        self.assertIsNone(ai.dialog(WIZARD, WIZ_BOX))
+        self.assertFalse(ai.answers_dialog("space", WIZARD, WIZ_BOX))
+        self.assertFalse(ai.answers_dialog("Return", [b for b in WIZARD if b["text"] != "< Atrás"], WIZ_BOX))
+        ca = [_b("Assistent per a una regla d'entrada nova", 300, 110, 300, 18),
+              _b("Quina acció s'ha de dur a terme quan una connexió compleix les condicions especificades?", 420, 220, 520),
+              _b("Permet la connexió", 440, 250, 160), _b("Permet la connexió si és segura", 440, 300, 240),
+              _b("Bloqueja la connexió", 440, 350, 160),
+              _b("< Enrere", 560, 520, 75, 23), _b("Següent >", 640, 520, 85, 23), _b("Cancel·la", 740, 520, 75, 23)]
+        self.assertFalse(ai.answers_dialog("Return", ca, WIZ_BOX))
+        en = [_b("New Inbound Rule Wizard", 300, 110, 300, 18),
+              _b("What action should be taken when a connection matches the specified conditions?", 420, 220, 520),
+              _b("Allow the connection", 440, 250, 160), _b("Allow the connection if it is secure", 440, 300, 240),
+              _b("Block the connection", 440, 350, 160),
+              _b("< Back", 560, 520, 75, 23), _b("Next >", 640, 520, 85, 23), _b("Cancel", 740, 520, 75, 23)]
+        self.assertFalse(ai.answers_dialog("Return", en, WIZ_BOX))
+
+    def test_m0_lo_contrario_se_sigue_parando(self):
+        risk = [_b("Asistente para importar directivas", 300, 110, 300, 18),
+                _b("¿Desea eliminar las reglas existentes antes de importar?", 420, 220, 420),
+                _b("Sí, eliminarlas", 440, 250, 160), _b("No, conservarlas", 440, 300, 160),
+                _b("< Atrás", 560, 520, 75, 23), _b("Siguiente >", 640, 520, 85, 23), _b("Cancelar", 740, 520, 75, 23)]
+        self.assertTrue(ai.answers_dialog("Return", risk, WIZ_BOX))      # el asistente pregunta por borrar: decide el alumno
+        one = [_b("Firewall de Windows", 400, 300), _b("¿Eliminar la regla «Sin ping ICMPv4»?", 420, 340, 300),
+               _b("Sí", 560, 420, 75, 23)]      # el lector se ha comido «No»: el botón suelto con su pregunta sigue contando
+        self.assertTrue(ai.answers_dialog("Return", one, (390, 290, 760, 460)))
+        ms = [_b("Configuración del sistema", 360, 300),
+              _b("Es posible que necesite reiniciar el equipo para aplicar estos cambios. Antes de reiniciar, guarde todos "
+                 "los archivos abiertos y cierre todos los programas.", 380, 340, 480),
+              _b("Reiniciar", 560, 440, 90, 23), _b("Salir sin reiniciar", 660, 440, 140, 23)]
+        self.assertTrue(ai.answers_dialog("Return", ms, (350, 290, 900, 480)))      # msconfig: Intro reiniciaría
+        sw = [_b("Apache2", 300, 110), _b("Servidor web Apache HTTP, con módulos para PHP y SSL.", 320, 150, 420),
+              _b("Instalar", 560, 220, 90, 23), _b("Eliminar", 660, 220, 90, 23)]      # dos botones sin aviso: no es un aviso
+        self.assertIsNone(ai.dialog(sw, (290, 100, 830, 560)))

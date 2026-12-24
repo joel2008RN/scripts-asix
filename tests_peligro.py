@@ -853,5 +853,189 @@ class Reparacion2(unittest.TestCase):
                          peligro.huella_peligro("Remove-Item C:\\Users\\alumne\\web -Recurse -Force"))
 
 
+
+class Reparacion3(unittest.TestCase):
+    """Flecos de la segunda revisión a la contra (B2-r2): la contraseña detrás de «clave ssh/privada» se decide por el
+    VALOR (S1), quitar o sustituir uno a uno un archivo vital saca tarjeta (S2) y `solo_lectura` reconoce lo que solo
+    mira (S5)."""
+
+    # S1: «clave/clau» + su clase («ssh», «privada», «rsa», «gpg»…) con una contraseña de verdad detrás: se quita
+    S1_QUITA = [
+        # el caso exacto del revisor
+        ("la clave ssh es Toor2027", "la clave ssh es (contraseña quitada)"),
+        ("la clave privada es Frase2027!", "la clave privada es (contraseña quitada)"),
+        ("la clau ssh és Toor2027", "la clau ssh és (contraseña quitada)"),
+        # variantes
+        ("mi clave ssh es Toor2027", "mi clave ssh es (contraseña quitada)"),
+        ("clave ssh: Toor2027", "clave ssh: (contraseña quitada)"),
+        ("La clave SSH es Toor2027.", "La clave SSH es (contraseña quitada)."),
+        ("la clave rsa es Secreta99", "la clave rsa es (contraseña quitada)"),
+        ("la clave gpg del servidor es Secreta99", "la clave gpg del servidor es (contraseña quitada)"),
+        ("la passphrase de la clave privada es Frase2027", "la passphrase de la clave privada es (contraseña quitada)"),
+        ("la clau privada és Frase2027!", "la clau privada és (contraseña quitada)"),
+        ("clau gpg = Secreta99", "clau gpg = (contraseña quitada)"),
+        ("la clave privada: «Hola Mundo 7»", "la clave privada: «(contraseña quitada)»"),
+        ("la clave ed25519 es Toor_2027", "la clave ed25519 es (contraseña quitada)"),
+        ("la clave primaria es Secreta99", "la clave primaria es (contraseña quitada)"),
+    ]
+    # …y lo que no es una contraseña sigue intacto: un archivo de claves, una ruta, una clave pública, una columna
+    S1_NO_QUITA = [
+        "la clave pública es id_rsa.pub", "la clave es authorized_keys", "La clave es entender el DHCP",
+        "la clau privada és id_ecdsa", "la clave privada es /etc/ssh/ssh_host_ed25519_key",
+        "la clave pública es ssh_host_ed25519_key.pub", "la clave ssh es ~/.ssh/id_ed25519", "la clave ssh es id_rsa",
+        "la clave pública es ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIGq7xQ2bZtV4mKp8LwNs3yRfH6dJ0cUeTgA9vB1oPiMn alumne@pc",
+        "la clave privada es C:\\Users\\alumne\\.ssh\\id_rsa", "copia la clave pública (id_rsa.pub) al servidor",
+        "the public key is id_rsa.pub", "la clave rsa es de 4096 bits", "la clave privada es la que no se comparte",
+        "la clave primaria es dni", "la clave compuesta es (id_alumno, id_curso)", "la clau ssh és authorized_keys2",
+        "la clave privada es mykey.pem", "la clave primaria es id_cliente", "la clave foránea es id_curso",
+    ]
+
+    def test_s1_la_contrasena_tras_clave_ssh_o_privada_se_quita(self):
+        for frase, limpia in self.S1_QUITA:
+            with self.subTest(frase=frase):
+                self.assertTrue(peligro.contrasena_en_texto(frase))
+                self.assertEqual(peligro.quitar_contrasenas(frase), limpia)
+                self.assertEqual(peligro.quitar_contrasenas(limpia), limpia)
+
+    def test_s1_un_archivo_de_claves_una_ruta_o_una_columna_no_es_contrasena(self):
+        for frase in self.S1_NO_QUITA:
+            with self.subTest(frase=frase):
+                self.assertFalse(peligro.contrasena_en_texto(frase))
+                self.assertEqual(peligro.quitar_contrasenas(frase), frase)
+
+    # S2: quitar o sustituir UNO A UNO un archivo vital (o una carpeta de sistema entera)
+    S2 = [
+        # el caso exacto del revisor
+        ("sudo rm -f /etc/shadow", ROOT), ("sudo rm /etc/passwd", ROOT), ("sudo mv /etc/sudoers /etc/sudoers.bak", ROOT),
+        ("sudo rm -f /usr/bin/sudo", ROOT), ("sudo rm /bin/bash", ARRANQUE),
+        ("sudo rm /lib/x86_64-linux-gnu/libc.so.6", ARRANQUE),
+        ("Remove-Item C:\\Windows\\System32\\config\\SAM -Force", ARRANQUE),
+        # variantes: otra orden, comillas, sin sudo, mayúsculas, rutas relativas tras un cd, comodines y llaves
+        ("sudo unlink /etc/shadow", ROOT), ("rm -- /etc/group", ROOT), ("sudo rm '/etc/gshadow'", ROOT),
+        ('sudo rm "/etc/sudoers"', ROOT), ("sudo rm -f /etc/fstab", ARRANQUE), ("SUDO RM /ETC/SHADOW", ROOT),
+        ("cd /etc && sudo rm shadow", ROOT), ("cd /etc; sudo rm -f ./passwd", ROOT), ("cd /usr/bin && sudo rm sudo", ROOT),
+        ("pushd /etc/ && rm sudoers; popd", ROOT), ("sudo rm $HOME/../../etc/shadow", ROOT), ("sudo rm /etc//shadow", ROOT),
+        ("sudo rm /etc/shad*", ROOT), ("sudo rm /etc/*", ROOT), ("sudo rm /etc/{passwd,shadow}", ROOT),
+        ("sudo rm /bin/*", ARRANQUE), ("sudo rm /usr/lib/x86_64-linux-gnu/libc*", ARRANQUE),
+        ("sudo rm -f /usr/sbin/sshd /usr/bin/ls", ARRANQUE), ("sudo rm /boot/vmlinuz-6.8.0-31-generic", ARRANQUE),
+        ("sudo rm /etc/pam.d/common-auth", ROOT), ("sudo truncate -s 0 /etc/passwd", ROOT),
+        # mover, sustituir (copiar, instalar o enlazar encima), escribir encima
+        ("sudo mv /etc/shadow /tmp/", ROOT), ("sudo mv -f /etc/passwd ~/passwd.viejo", ROOT),
+        ("sudo mv /usr/bin/sudo /usr/bin/sudo.old", ROOT), ("sudo cp mi_passwd /etc/passwd", ROOT),
+        ("sudo install -m 440 misudoers /etc/sudoers", ROOT), ("sudo cp shadow /etc/", ROOT),
+        ("sudo cp -t /etc shadow", ROOT), ("sudo ln -sf /dev/null /etc/passwd", ROOT),
+        ("sudo dd if=/tmp/x of=/etc/shadow", ROOT), ("rsync -a mi_shadow /etc/shadow", ROOT),
+        ("scp alumne@srv:/tmp/shadow /etc/shadow", ROOT), ("sudo sh -c 'rm /etc/shadow'", ROOT),
+        ("sudo cp mibash /bin/bash", ARRANQUE), ("sudo cp x /usr/bin/sudo", ROOT),
+        ('sudo bash -c "mv /etc/passwd /root/"', ROOT),
+        # cambiar dueño o permisos de un archivo de cuentas
+        ("sudo chmod 777 /etc/shadow", ROOT), ("sudo chown alumne /etc/sudoers", ROOT), ("sudo chmod 000 /etc/passwd", ROOT),
+        # una carpeta de sistema entera, movida
+        ("sudo mv /etc /etc.viejo", BORRA), ("sudo mv /usr/bin /tmp/b", BORRA),
+        # Windows: cmd y PowerShell, con variables, alias, parámetros con nombre, abreviados y tras un cd
+        ("Remove-Item -Path C:\\Windows\\System32\\config\\SAM", ARRANQUE),
+        ("del /f /q C:\\Windows\\System32\\hal.dll", ARRANQUE), ("del C:\\Windows\\System32\\config\\SYSTEM", ARRANQUE),
+        ("Remove-Item $env:windir\\System32\\ntoskrnl.exe -Force", ARRANQUE),
+        ("erase %SystemRoot%\\System32\\drivers\\disk.sys", ARRANQUE),
+        ("Move-Item C:\\Windows\\System32\\config\\SAM C:\\temp\\SAM", ARRANQUE),
+        ("ren C:\\Windows\\System32\\hal.dll hal.old", ARRANQUE),
+        ("Rename-Item -Path C:\\Windows\\System32\\winload.exe -NewName x.exe", ARRANQUE),
+        ("Copy-Item .\\x.dll C:\\Windows\\System32\\hal.dll -Force", ARRANQUE), ("Remove-Item C:\\bootmgr -Force", ARRANQUE),
+        ("rm C:\\Windows\\System32\\*.dll", ARRANQUE), ("cd C:\\Windows\\System32; Remove-Item hal.dll", ARRANQUE),
+        ("ri -fo C:/Windows/System32/config/SAM", ARRANQUE),
+        ("Remove-Item -LiteralPath 'C:\\Windows\\System32\\config\\SAM'", ARRANQUE),
+        ("move C:\\Windows\\explorer.exe C:\\temp\\", ARRANQUE), ("Move-Item -Path C:\\Windows -Destination D:\\viejo", BORRA),
+    ]
+    # …leerlos, copiarlos a otro sitio o tocar archivos corrientes de /etc, no
+    S2_NO = [
+        "cat /etc/shadow", "sudo cat /etc/shadow", "cp /etc/passwd /tmp/", "sudo cp /etc/sudoers /root/sudoers.bak",
+        "sudo cp /etc/shadow /etc/shadow.bak", "ls -l /bin/bash", "stat /etc/shadow", "rsync -a /etc/passwd copia/",
+        "tar czf etc.tgz /etc", "sudo grep alumne /etc/shadow", "sudo rm /etc/nginx/sites-enabled/default",
+        "sudo rm /etc/apache2/sites-enabled/000-default.conf", "sudo rm /usr/local/bin/miscript.sh",
+        "sudo rm /usr/lib/cgi-bin/prueba.cgi", "sudo rm /usr/lib/cgi-bin/*.cgi",
+        "echo '/dev/sdb1 /mnt ext4 defaults 0 0' | sudo tee -a /etc/fstab", "sudo rm /etc/sudoers.d/alumne",
+        "sudo mv /tmp/x /etc/", "sudo cp index.html /var/www/html/", "rm ~/shadow", "rm shadow", "cd /tmp && rm passwd",
+        "sudo chmod 640 /etc/ssh/sshd_config", "sudo chown www-data /var/www/html", "scp /etc/passwd alumne@srv:/tmp/",
+        "scp mi_shadow alumne@srv:/etc/shadow", "sudo ln -s /etc/nginx/sites-available/web /etc/nginx/sites-enabled/",
+        "sudo cp /bin/bash /tmp/bash", "sudo cp /usr/bin/sudo ~/copia", "sudo rm /lib/systemd/system/mio.service",
+        "sudo rm /tmp/libc.so.6", "rm ./bin/bash", "find /tmp -name x -exec rm {} \\;",
+        "sudo cp hola.sh /usr/bin/", "sudo install -m 755 web.py /usr/local/bin/web",
+        "Copy-Item C:\\Windows\\System32\\drivers\\etc\\hosts C:\\temp\\hosts",
+        "Add-Content C:\\Windows\\System32\\drivers\\etc\\hosts '192.168.1.10 srv'", "del /q C:\\Windows\\Temp\\*",
+        "Remove-Item C:\\Users\\alumne\\Desktop\\x.txt", "Copy-Item C:\\Windows\\System32\\notepad.exe C:\\temp\\",
+        "Remove-Item C:\\temp\\hal.dll", "Move-Item C:\\temp\\x.txt C:\\Users\\alumne\\Documents",
+    ]
+
+    def test_s2_quitar_o_sustituir_un_archivo_vital_saca_tarjeta(self):
+        for orden, motivo in self.S2:
+            with self.subTest(orden=orden):
+                self.assertEqual(peligro.peligrosa(orden), motivo)
+
+    def test_s2_leer_o_copiar_a_otro_sitio_no(self):
+        for orden in self.S2_NO:
+            with self.subTest(orden=orden):
+                self.assertEqual(peligro.peligrosa(orden), "")
+
+    def test_s2_en_la_practica_tambien_el_fitxer_que_lo_escribe_entero(self):
+        def doc(codigo):
+            return dsl.import_script('PRACTICA="P"\nTITOL="t"\nvm m "S" ubuntu-server\nterminal\n' + codigo + "\nfinal")[0]
+        hay = peligro.peligros_en_doc(doc('fitxer "/etc/sudoers"\nlinia "alumne ALL=(ALL) NOPASSWD:ALL"\nfi_fitxer'))
+        self.assertEqual([(x["paso"], x["motivo"]) for x in hay], [(3, ROOT)])
+        hay = peligro.peligros_en_doc(doc('executa "cd /etc && sudo rm -f shadow"'))
+        self.assertEqual([x["motivo"] for x in hay], [ROOT])
+        self.assertEqual(peligro.peligros_en_doc(doc('fitxer "/etc/nginx/sites-available/web"\nlinia "server {}"\n'
+                                                     'fi_fitxer')), [])
+
+    # S5: lo que solo mira cuenta como solo lectura (el agente lo usa tras un «No»); lo que escribe, nunca
+    S5_SI = ["stat /srv/web", "sudo stat /etc/shadow", "test -d /srv/web", "test -e /etc/x", "test -f ~/a.txt",
+             "[ -d /srv/web ]", "[[ -e /srv/web ]]", "ls -la /srv/web", "file /usr/bin/sudo", "du -sh /var/log",
+             "wc -l /etc/passwd", "readlink -f /bin/sh", "realpath ../x", "id alumne", "getent group sudo",
+             "cat /etc/hostname", "head -n 5 /etc/passwd", "tail -n 20 /var/log/syslog", "ls /srv/web 2>/dev/null",
+             "stat /srv/web 2>&1", "test -d /srv/web >/dev/null 2>&1", "sha256sum /etc/passwd", "which apache2",
+             "lsattr /etc/shadow", "stat -c %U /srv/web | grep root", "tree -L 2 /srv/web"]
+    S5_NO = ["touch /srv/web/.keep", "touch x", "stat /srv/web > salida.txt", "ls >> lista", "ls | tee x",
+             "find / -name x -delete", "find /srv -exec rm {} ;", "test -d /srv/web && rm -rf /srv/web",
+             "[ -d /srv/web ] || mkdir /srv/web", "file -C -m magia", "wc -l x > y", "cat a > /dev/null2",
+             "ls 2>/tmp/err", "cat /dev/null > /etc/passwd", "[ -d /srv", "readlink x; rm x", "stat $(rm -rf /srv)",
+             "mv /srv/web /tmp/x", "rm /srv/web", "mkdir /srv/web", "sudo -u alumne stat x", "chmod 755 /srv",
+             "ls &>/tmp/x", "du -sh / | sort -o /etc/hosts", "tree -o /etc/hosts /srv"]
+
+    def test_s5_lo_que_solo_mira_es_de_solo_lectura(self):
+        for orden in self.S5_SI:
+            with self.subTest(orden=orden):
+                self.assertTrue(peligro.solo_lectura(orden))
+
+    def test_s5_lo_que_escribe_nunca(self):
+        for orden in self.S5_NO:
+            with self.subTest(orden=orden):
+                self.assertFalse(peligro.solo_lectura(orden))
+
+
+class CadenasDeSoloMirar(unittest.TestCase):
+    """Integración Z6A/Z7: una cadena con `&&`, `||` o `;` hecha de UN trozo que solo mira y `echo`/`printf` sin
+    redirección no cambia nada; un solo trozo que escriba la hace False, y dos órdenes de verdad encadenadas siguen
+    en False (con la duda, no). Y un `&` suelto ejecuta lo que va detrás: «ls & rm -rf /srv/web» no es de solo
+    lectura (antes daba True y, tras un «No», se colaba como «solo mira»)."""
+
+    SI = ["test -d /srv/web && echo sigue", "[ -d /srv/web ] || echo no", "test -e /etc/x && echo si || echo no",
+          "stat /srv/web 2>/dev/null || echo no existe", "cat /etc/hostname; printf '%s' fin", "ls 2>&1 && echo ok",
+          "sudo test -f /etc/shadow && echo hay", "cat a | grep b; echo fin"]
+    NO = ["ls & rm -rf /srv/web", "ls -l /etc/passwd &", "cat a | grep b & rm c", "test -d x && rm -rf x",
+          "ls -la /srv; df -h", "id alumne && getent group sudo",
+          "[ -d /srv/web ] || mkdir /srv/web", "ls; touch a", "echo a; echo b", "echo hola && echo adios", "ls ;",
+          "&& ls", "ls && printf x > f", "test -d /srv && echo x | tee y", "stat x || sudo rm x",
+          "test -d /srv/web && echo $(rm -rf /srv/web)"]
+
+    def test_cadena_de_solo_mirar(self):
+        for orden in self.SI:
+            with self.subTest(orden=orden):
+                self.assertTrue(peligro.solo_lectura(orden))
+
+    def test_un_trozo_que_escribe_o_un_amp_suelto(self):
+        for orden in self.NO:
+            with self.subTest(orden=orden):
+                self.assertFalse(peligro.solo_lectura(orden))
+
+
 if __name__ == "__main__":
     unittest.main()

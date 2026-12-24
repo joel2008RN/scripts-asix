@@ -33,11 +33,11 @@ Antes de algo peligroso (borrar muchas cosas, formatear, apagar la máquina, dej
 
 ### Qué necesita: una clave gratuita
 
-El Asistente piensa con una IA de internet, y para usarla hace falta una **clave gratuita**. Vale la de Google (Gemini), la de NVIDIA (Nemotron) o las dos. Son gratis y no piden tarjeta. Cada compañero usa la suya, así que no gastas el cupo de nadie.
+El Asistente necesita una IA y tienes **dos salidas**: una **clave gratuita** (la de Google, Gemini, la de NVIDIA, Nemotron, o las dos) o **instalar la IA integrada**, que no pide clave (mira «La IA integrada (sin clave)», más abajo). Las claves son gratis y no piden tarjeta. Cada compañero usa la suya, así que no gastas el cupo de nadie.
 
 Si tienes las dos, la aplicación usa NVIDIA y, si se le acaba el cupo, sigue con Gemini (y te lo dice una vez). Lo puedes cambiar en Ajustes.
 
-Sin ninguna clave, la pestaña Asistente te explica en tres pasos cómo sacar una. La pestaña «Código» funciona igual sin clave.
+Sin ninguna clave ni IA integrada, la pestaña Asistente te explica en tres pasos cómo sacar una clave, o te deja instalar la IA integrada. La pestaña «Código» funciona igual sin clave.
 
 **Clave de Google (Gemini):**
 
@@ -55,9 +55,34 @@ Sin ninguna clave, la pestaña Asistente te explica en tres pasos cómo sacar un
 
 También se puede poner desde una terminal, en la carpeta de la aplicación: `.venv/bin/python poner_clave.py` (Gemini) o `.venv/bin/python poner_clave.py NVIDIA`.
 
+### La IA integrada (sin clave)
+
+Es la tercera salida del Asistente: una IA que vive **dentro de tu PC**. Es Nemotron 3.5 Bolt, una IA de NVIDIA de pesos abiertos (licencia OpenMDW, que permite usarla y redistribuirla). Funciona con Ollama, un programa libre. La aplicación lo instala **en su carpeta de datos** (`~/.local/share/scripts-asix`), sin tocar el sistema y sin pedirte la contraseña de administrador.
+
+**Cómo se instala.** En Scripts ASIX: **Ajustes → IA integrada → Instalar**. El botón dice cuánto baja. Se baja una sola vez: **5,6 GB** (el programa, 1,7 GB, y la IA, 3,9 GB). Puedes cancelar y seguir luego, y se continúa donde se quedó. Mientras se instala, si cierras la ventana la aplicación te pregunta antes. `instalar.sh` no la descarga: lo haces tú desde la aplicación.
+
+**Cuánto ocupa.** Ya instalada, **6,7 GB** en un PC con gráfica NVIDIA y **4,0 GB** en uno sin ella. Funcionando usa unos 1,8 GB de la memoria de la gráfica, o de 4,3 a 4,6 GB de memoria del PC si trabaja con el procesador.
+
+**Qué ganas.** No hace falta clave ni cuenta, no gasta cupo y **nada de lo que escribes sale de tu PC**.
+
+**Qué PC hace falta.** Con gráfica NVIDIA va rápida. Sin ella funciona, pero más lenta. Con menos de 8 GB de memoria, la aplicación no te la ofrece. Si tu gráfica da problemas, o quieres probar el camino lento, arranca con `SCRIPTS_ASIX_IA_DONDE=procesador ./abrir.sh` y la aplicación ignora la gráfica.
+
+**Cuánto tarda.** Son medidas de **un solo portátil** (gráfica NVIDIA RTX 5060 de 8 GB y procesador Ryzen 7), con una conexión rápida de fibra; en el tuyo puede salir distinto:
+- Instalarla entera: 2 minutos y 48 segundos. La primera vez, ponerla a punto lleva más de un minuto (unos 94 segundos); después, de cerrada a lista tarda unos 6 segundos.
+- En una prueba de tres tareas del Asistente: 2, 6 y 9 segundos con la gráfica; 10, 13 y 113 segundos solo con el procesador.
+
+**Sus límites.** Es una IA pequeña y más sencilla que las de clave, y se nota:
+- A veces se equivoca en una explicación o arrastra cosas de un ejemplo. **Revisa lo que escribe.**
+- Por eso las prácticas que escribe ella **no arrancan solas**: esperan a que las revises y pulses «Empezar».
+- No ve imágenes.
+- Está pensada sobre todo para inglés y castellano. En catalán, no está confirmado que lo haga bien.
+- **El revisor de las prácticas** (el de la pestaña «Código») sigue necesitando una clave.
+
+**Cómo quitarla.** **Ajustes → IA integrada → Quitar.** Se libera el disco. Puedes volver a instalarla cuando quieras.
+
 ### Privacidad: qué sale de tu PC y qué no
 
-- **Sale de tu PC**: lo que escribes, los adjuntos y el texto que el Asistente lee en tus máquinas (lo que sale en la terminal, lo que se lee en la pantalla). Va al servicio que estés usando (Google o NVIDIA), con tu propia clave.
+- **Sale de tu PC**: lo que escribes, los adjuntos y el texto que el Asistente lee en tus máquinas (lo que sale en la terminal, lo que se lee en la pantalla). Va al servicio que estés usando (Google o NVIDIA), con tu propia clave. **Con la IA integrada, nada de esto sale de tu PC.**
 - **No sale de tu PC**: las conversaciones (se guardan solo en `~/.local/share/scripts-asix/asistente`) y tus claves. Al Asistente le llega el texto leído en la pantalla de las máquinas, no la imagen.
 - **Una excepción**: cuando el Asistente ejecuta una práctica, la IA que revisa cada paso (la misma de la pestaña «Código») puede recibir alguna captura de la pantalla de la **máquina virtual**, si el modelo sabe mirar imágenes. Nunca de tu ordenador.
 - **Las claves** se guardan solo en `~/.config/scripts-asix-ia.json`, fuera de esta carpeta. La aplicación nunca las enseña enteras: solo «…» y las 4 últimas letras.
@@ -66,7 +91,7 @@ También se puede poner desde una terminal, en la carpeta de la aplicación: `.v
 
 ### Cuántas consultas gasta
 
-Cada vez que el Asistente pregunta algo a la IA gasta una consulta. La aplicación cuenta como mucho 1.500 al día, entre el Asistente y la IA que ayuda en la pestaña «Código». Arriba se ve cuántas llevas hoy, y cada tarea dice al final cuántas ha gastado. Está hecho para que una pregunta normal gaste 1 y mirar la IP de una máquina, 2 (así sale en las pruebas con IA de mentira; con los modelos de verdad, sin medir). Una práctica gasta más, y cada tarea tiene un tope para no comerse el cupo del día.
+Cada vez que el Asistente pregunta algo a una IA de clave gasta una consulta (la IA integrada no gasta ninguna). La aplicación cuenta como mucho 1.500 al día, entre el Asistente y la IA que ayuda en la pestaña «Código». Arriba se ve cuántas llevas hoy, y cada tarea dice al final cuántas ha gastado. Está hecho para que una pregunta normal gaste 1 y mirar la IP de una máquina, 2 (así sale en las pruebas con IA de mentira; con los modelos de verdad, sin medir). Una práctica gasta más, y cada tarea tiene un tope para no comerse el cupo del día.
 
 ### Lo que está probado y lo que no
 
@@ -74,7 +99,7 @@ Dicho con honradez:
 
 - **Todo el Asistente se ha probado con servicios de IA y máquinas de mentira**, en las pruebas automáticas (`.venv/bin/python -m unittest tests`). Eso comprueba que el programa hace lo que debe, pero no lo bien que contesta cada IA.
 - **NVIDIA está sin probar con una clave real.** Está hecho según su documentación y probado con un servicio de mentira. Si falla, la aplicación lo dice con un mensaje claro y sigue con Gemini si tienes clave.
-- **Qué modelo va mejor: sin medir.** No hay ninguna cifra publicada de ningún modelo (ni de Gemini ni de NVIDIA): ni de cuántas veces contesta bien a la primera ni de qué tal escribe el código. Esas medidas se hacen con `bench_asistente.py` (gasta consultas de tu cupo) y todavía no se han hecho. Lo que sí se ha visto usándola: los modelos pequeños se equivocan más. Cuando el código lo escribe uno pequeño, la aplicación te avisa y espera a que lo revises y pulses «Empezar».
+- **Qué modelo va mejor: sin medir.** No hay ninguna cifra publicada de ningún modelo de clave (ni de Gemini ni de NVIDIA): ni de cuántas veces contesta bien a la primera ni de qué tal escribe el código. Esas medidas se hacen con `bench_asistente.py` (gasta consultas de tu cupo) y todavía no se han hecho. Lo que sí se ha visto usándola: los modelos pequeños se equivocan más. Cuando el código lo escribe uno pequeño, la aplicación te avisa y espera a que lo revises y pulses «Empezar».
 - **La ventana propia** usa GTK y WebKit, que traen Ubuntu 22.04 y 24.04. Si en tu PC no se puede abrir, la aplicación se abre en Google Chrome o en tu navegador, y funciona igual.
 
 ### Lo que no hace
@@ -91,7 +116,7 @@ Dicho con honradez:
 - Ubuntu (o Debian) con VirtualBox 7 y su pieza de Python (`vboxapi`). Esa pieza la trae el instalador de virtualbox.org, no el de la tienda de Ubuntu. Funciona en Wayland.
 - Python 3.10, 3.11 o 3.12 (lo traen Ubuntu 22.04 y 24.04). Con Python 3.13 o más nuevo no se instala la pieza que lee la pantalla, y el instalador lo avisa.
 - En cada máquina virtual: Configuración → Sistema → Dispositivo apuntador → «Tableta USB».
-- Para el Asistente: una clave gratuita de Gemini o de NVIDIA (ver arriba).
+- Para el Asistente: una clave gratuita de Gemini o de NVIDIA, o instalar la IA integrada, que no pide clave (ver arriba).
 - Opcional: la app de Claude, si quieres seguir escribiendo el código con la skill (ver «La skill en Claude»).
 
 ## Instalar desde cero
@@ -229,7 +254,7 @@ Para volver atrás nunca pulsa «Aceptar», «Sí», «No», «Guardar», «Apli
 
 ## La IA en la pestaña «Código» (opcional)
 
-Las mismas claves del Asistente sirven aquí. Con una clave, una IA puede hacer dos cosas: **revisar** cada paso (pone «bien», «fallo» o «duda») y **ayudar** cuando un paso falla en el modo «que lo resuelva la IA gratuita». Solo puede elegir una acción corta (un clic, una tecla, esperar, pedirte algo). No escribe órdenes ni contraseñas.
+Las mismas claves del Asistente sirven aquí (la IA integrada no: este revisor necesita una clave). Con una clave, una IA puede hacer dos cosas: **revisar** cada paso (pone «bien», «fallo» o «duda») y **ayudar** cuando un paso falla en el modo «que lo resuelva la IA gratuita». Solo puede elegir una acción corta (un clic, una tecla, esperar, pedirte algo). No escribe órdenes ni contraseñas.
 
 Para activarla:
 
@@ -279,7 +304,7 @@ Requisitos: el escritorio GNOME (el de Ubuntu). Si la pantalla está ampliada y 
 - **Quiero saber cuándo ha mandado algo a la máquina.** Con la aplicación cerrada, ábrela con `SCRIPTS_ASIX_TRACE=/tmp/traza.txt ./abrir.sh`. Ese archivo apunta la hora, cuántas teclas manda y dónde hace clic. Nunca apunta qué escribe, así que tus contraseñas no salen.
 - **Las pruebas rápidas fallan al instalar.** Mira `/tmp/scripts-asix-pruebas.log`. La aplicación puede funcionar igualmente. Si dice que «tardan demasiado», no es un fallo: tu ordenador va más despacio y las ha cortado.
 
-- **El Asistente dice que necesita una clave, o que no tiene motor.** Abre «Ajustes»: mira si tu clave está guardada y pulsa «Probar». Si dice «sin cupo», se ha acabado el gratuito del día: vuelve mañana, o pon la clave del otro servicio.
+- **El Asistente dice que necesita una clave, o que no tiene motor.** Abre «Ajustes»: mira si tu clave está guardada y pulsa «Probar». Si dice «sin cupo», se ha acabado el gratuito del día: vuelve mañana, pon la clave del otro servicio o instala la IA integrada, que no usa cupo.
 - **El Asistente se para y dice «Espero 40 s».** El servicio gratuito pide una pausa. Espera, o pulsa «Parar».
 - **La aplicación se abre en el navegador y no en su ventana.** A tu PC le falta la pieza de la ventana (WebKit). Vuelve a ejecutar `bash instalar.sh`: la instala si puede.
 - **Sale «Scripts ASIX ya está abierto».** Ya hay una ventana abierta. Si no se ha puesto delante sola, búscala en la barra de tareas o con la tecla Super.

@@ -17,7 +17,7 @@ PYMIN=${PYV#*.}
 ok "Ubuntu y Python $(python3 -c 'import platform; print(platform.python_version())')"
 
 echo "2/5 · Paquetes del sistema (te pedirá tu contraseña de administrador)"
-PKGS="python3-venv curl wmctrl x11-utils x11-xserver-utils python3-gi gir1.2-gstreamer-1.0 gstreamer1.0-pipewire"
+PKGS="python3-venv curl wmctrl x11-utils x11-xserver-utils python3-gi gir1.2-gstreamer-1.0 gstreamer1.0-pipewire zstd"
 MISSING=""
 for p in $PKGS; do dpkg -s "$p" >/dev/null 2>&1 || MISSING="$MISSING $p"; done
 if [ -n "$MISSING" ]; then
@@ -105,8 +105,9 @@ esac
 echo
 echo "Listo. Para abrirla: búscala en el menú como «Scripts ASIX», o ejecuta  ./abrir.sh"
 echo "Después:"
-echo "  · Para hablar con el Asistente: en la aplicación, «Ajustes» → pega tu clave gratuita de Gemini o de NVIDIA."
-echo "    Si no tienes ninguna, la aplicación te explica en tres pasos cómo sacarla."
+echo "  · Para hablar con el Asistente tienes dos salidas, en la aplicación, «Ajustes»:"
+echo "      - pega tu clave gratuita de Gemini o de NVIDIA (si no tienes ninguna, te explica en tres pasos cómo sacarla), o"
+echo "      - instala la IA integrada desde Ajustes, sin clave (se baja una vez, desde la propia aplicación; no la baja este instalador)."
 echo "  · En «Código» → «Tus datos y teclado», pon tu nombre y el usuario de la máquina virtual."
 echo "  · En cada máquina de VirtualBox: Configuración → Sistema → Dispositivo apuntador → «Tableta USB»."
 echo "  · Para actualizar más adelante: cierra la aplicación,  git pull  y vuelve a ejecutar  bash instalar.sh"

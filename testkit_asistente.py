@@ -7,7 +7,9 @@ Se importa DESPUÉS de `testkit` (que manda datos y claves a una carpeta tempora
 
 - `FakeMotor`: un servidor HTTP de mentira en 127.0.0.1 que habla como NVIDIA (/chat/completions con SSE) y como Gemini
   nativa (streamGenerateContent?alt=sse). Sirve para probar el código de red de verdad de `motores.py`.
-- `servicios_falsos`: un archivo de claves temporal con claves «clave-de-prueba-…».
+  También hace de IA integrada (un Ollama: /api/chat en NDJSON) con su plan `local`.
+- `servicios_falsos`: un archivo de claves temporal con claves «clave-de-prueba-…» (y, con `local=True`, la IA
+  integrada «instalada» de mentira, sin procesos ni descargas).
 - `conversar_por_guion`: cambia `motores.conversar` por un guion (para probar el agente sin red).
 - `RunFalso` y `PuestoFalso`: imitan lo que el agente lee de `engine.Run` y de `server.Puesto`.
 
@@ -68,11 +70,17 @@ class FakeMotor:
         {"pausa": 0.2, ...}                  tiempo entre trozos (por defecto 0,01 s: llegan poco a poco)
 
     `seen` apunta cada petición: {"servicio", "ruta", "cabeceras", "cuerpo"}. Si una petición pide stream o no, lo dice
-    ella: sin "stream": true (NVIDIA, imagen) o por :generateContent (Gemini), contesta JSON entero."""
+    ella: sin "stream": true (NVIDIA, imagen) o por :generateContent (Gemini), contesta JSON entero.
 
-    def __init__(self, nvidia=None, gemini=None):
+    `local` es la IA integrada (un Ollama): `POST /api/chat` contesta en NDJSON (`message.content`, y al final `done`,
+    `done_reason`, `prompt_eval_count`, `eval_count`) con las mismas entradas; además {"partir": True} parte cada renglón
+    en dos trozos de HTTP, "pensamiento" va en `message.thinking`, un 404 dice «model … not found» y "stream": false da
+    un solo JSON. `GET /api/version`, `/api/tags` y `/api/ps` contestan como un Ollama con el modelo instalado. Su
+    dirección base es `url_local` (http://127.0.0.1:<puerto>, sin «/v1»)."""
+
+    def __init__(self, nvidia=None, gemini=None, local=None):
         fake = self
-        self.planes = {"nvidia": list(nvidia or []), "gemini": list(gemini or [])}
+        self.planes = {"nvidia": list(nvidia or []), "gemini": list(gemini or []), "local": list(local or [])}
         self.seen = []
         self._parar = threading.Event()
         self._lock = threading.Lock()
@@ -110,6 +118,10 @@ class FakeMotor:
                 self.wfile.flush()
 
             def do_GET(self):
+                if self.path == "/api/version":
+                    return self._json(200, {"version": "0.40.25"})
+                if self.path in ("/api/tags", "/api/ps"):
+                    return self._json(200, {"models": [{"name": _modelo_local(), "model": _modelo_local()}]})
                 self._json(404, {"error": {"message": "no existe"}})
 
             def do_POST(self):
@@ -124,6 +136,8 @@ class FakeMotor:
                     cuerpo = json.loads(raw.decode("utf-8") or "{}")
                 except ValueError:
                     cuerpo = {"_crudo": raw.decode("utf-8", "replace")}
+                if self.path.startswith("/api/"):
+                    return self._local(cuerpo)
                 servicio = "gemini" if self.path.startswith("/v1beta/") else "nvidia"
                 nativa = servicio == "gemini" and "/models/" in self.path and ":" in self.path
                 stream = ":streamGenerateContent" in self.path if nativa else cuerpo.get("stream") is True
@@ -154,6 +168,75 @@ class FakeMotor:
                 if paso.get("sin_sse") or not stream:
                     return self._json(200, self._entero(nativa, "".join(trozos), paso, cuerpo))
                 self._sse(nativa, trozos, paso)
+
+            # ---- la IA integrada (Ollama nativo)
+            def _local(self, cuerpo):
+                if self.path != "/api/chat":
+                    return self._json(404, {"error": "no existe"})
+                with fake._lock:
+                    fake.seen.append({"servicio": "local", "ruta": self.path, "cabeceras": dict(self.headers.items()),
+                                      "cuerpo": cuerpo})
+                    plan = fake.planes["local"]
+                    paso = plan.pop(0) if plan else None
+                if paso is None:
+                    return self._json(500, {"error": "plan agotado"})
+                if not isinstance(paso, dict):
+                    paso = {"texto": str(paso)}
+                if paso.get("espera") and fake._parar.wait(float(paso["espera"])):
+                    return
+                if "campo_malo" in paso:
+                    return self._json(400, {"error": f'"{cuerpo.get("model")}" does not support {paso["campo_malo"]}'})
+                status = int(paso.get("status") or 200)
+                if status == 404:
+                    return self._json(404, paso.get("cuerpo") or {
+                        "error": f'model "{cuerpo.get("model")}" not found, try pulling it first'})
+                if status == 503:
+                    return self._json(503, paso.get("cuerpo") or {
+                        "error": "server busy, please try again.  maximum pending requests exceeded"})
+                if status != 200:
+                    return self._json(status, paso.get("cuerpo") or {"error": f"error {status}"})
+                trozos = list(paso["trozos"]) if "trozos" in paso else _trocear(paso.get("texto", ""))
+                uso = paso.get("uso") or {}
+                final = {"model": cuerpo.get("model"), "created_at": "2026-12-24T00:00:00Z",
+                         "message": {"role": "assistant", "content": ""}, "done": True,
+                         "done_reason": "length" if paso.get("cortada") else "stop",
+                         "prompt_eval_count": uso.get("entrada", 12), "eval_count": uso.get("salida", len(trozos))}
+                if cuerpo.get("stream") is False:
+                    final["message"]["content"] = "".join(trozos)
+                    return self._json(200, final)
+                self.send_response(200)
+                self.send_header("Content-Type", "application/x-ndjson")
+                self.send_header("Transfer-Encoding", "chunked")
+                self.end_headers()
+                lineas = []
+                if paso.get("pensamiento"):
+                    lineas.append({"model": cuerpo.get("model"), "message": {"role": "assistant", "content": "",
+                                                                             "thinking": paso["pensamiento"]}, "done": False})
+                lineas += [{"model": cuerpo.get("model"), "message": {"role": "assistant", "content": t}, "done": False}
+                           for t in trozos]
+                pausa, cortar = float(paso.get("pausa", 0.01)), paso.get("cortar_tras")
+                for n, linea in enumerate(lineas):
+                    if cortar is not None and n >= cortar:
+                        break
+                    if n and fake._parar.wait(pausa):
+                        return
+                    texto = json.dumps(linea, ensure_ascii=False) + "\n"
+                    if paso.get("partir") and len(texto) > 2:      # un renglón en dos trozos de HTTP
+                        mitad = len(texto) // 2
+                        self._trozo(texto[:mitad])
+                        if fake._parar.wait(pausa):
+                            return
+                        self._trozo(texto[mitad:])
+                    else:
+                        self._trozo(texto)
+                if cortar is not None:      # se va sin el renglón «done»
+                    self.close_connection = True
+                    with contextlib.suppress(OSError):
+                        self.connection.shutdown(2)
+                    return
+                self._trozo(json.dumps(final) + "\n")
+                self.wfile.write(b"0\r\n\r\n")
+                self.wfile.flush()
 
             def _entero(self, nativa, texto, paso, cuerpo):
                 uso = paso.get("uso")
@@ -220,6 +303,7 @@ class FakeMotor:
         puerto = self.httpd.server_address[1]
         self.url_nvidia = f"http://127.0.0.1:{puerto}/v1"
         self.url_gemini = f"http://127.0.0.1:{puerto}/v1beta/openai"
+        self.url_local = f"http://127.0.0.1:{puerto}"
         threading.Thread(target=self.httpd.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
 
     def quedan(self, servicio):
@@ -242,14 +326,69 @@ class FakeMotor:
         self.close()
 
 
+def _modelo_local():
+    import ia_local
+    return ia_local.MODELO
+
+
+# Lo que hace de IA integrada instalada (sin procesos ni descargas), según dónde «va»: así lo dirían opciones(),
+# mantener() y estado()["donde"] de ia_local en un PC con gráfica NVIDIA o sin ella.
+LOCAL_DONDE = {"grafica": ({"num_ctx": 24576}, "5m"),
+               "procesador": ({"num_ctx": 16384, "num_gpu": 0, "num_thread": 4}, "2m")}
+
+
+def ia_local_falsa(base="http://127.0.0.1:9", donde="grafica"):
+    """Los cambios que dejan `ia_local` como una IA integrada instalada y lista en `base`, sin procesos ni descargas:
+    [(nombre, función)] para `instalada`, `asegurar`, `direccion`, `opciones`, `mantener` y `estado`. `asegurar` apunta
+    cada llamada en `ia_local_falsa.llamadas` (una lista nueva en cada uso) y respeta `cancelar` como la de verdad."""
+    import ia_local
+    opciones, mantener = LOCAL_DONDE[donde]
+    llamadas = []
+
+    def asegurar(cancelar=None, plazo=300):
+        llamadas.append({"plazo": plazo})
+        if cancelar is not None and cancelar():
+            raise ia_local.Cancelado()
+        return base
+
+    def estado():
+        plan = {"apto": True, "motivo": "", "donde": donde, "hilos": 0 if donde == "grafica" else 4,
+                "contexto": opciones["num_ctx"], "lenta": donde != "grafica", "aviso": "", "baja_mb": 5600,
+                "ocupa_mb": 6700 if donde == "grafica" else 4000}
+        return {"fase": "lista", "instalada": True, "paso": 0, "hecho_mb": 0, "total_mb": 0, "texto": "Lista", "error": "",
+                "modelo": ia_local.NOMBRE_MODELO, "version": ia_local.VERSION, "ocupa_mb": plan["ocupa_mb"],
+                "en_marcha": True, "donde": donde, "plan": plan}
+    ia_local_falsa.llamadas = llamadas
+    return [("instalada", lambda: True), ("asegurar", asegurar), ("direccion", lambda: base),
+            ("opciones", lambda: dict(opciones)), ("mantener", lambda: mantener), ("estado", estado)]
+
+
+@contextlib.contextmanager
+def _cambiar_ia_local(cambios):
+    """Pone esos cambios en `ia_local` mientras dura y lo deja como estaba al salir (aunque la prueba falle)."""
+    import ia_local
+    antes = [(n, getattr(ia_local, n)) for n, _ in cambios]
+    for n, f in cambios:
+        setattr(ia_local, n, f)
+    try:
+        yield
+    finally:
+        for n, f in reversed(antes):
+            setattr(ia_local, n, f)
+
+
 # ---------------------------------------------------------------- un archivo de claves de mentira
 
 @contextlib.contextmanager
-def servicios_falsos(gemini=None, nvidia=None, preferido="nvidia", fake=None):
+def servicios_falsos(gemini=None, nvidia=None, preferido="nvidia", fake=None, local=False):
     """Mientras dura, el archivo de claves (`ai.CONF`) es uno temporal (0600) con estas claves: un texto es la clave tal
     cual (que empiece por «clave-de-prueba»), True pone «clave-de-prueba-<servicio>» y None deja el servicio sin clave ni
     encendido. Con `fake`, las direcciones son las del servidor de mentira y se permite http:// a 127.0.0.1. Sin ritmo
-    por minuto (rpm 0), para que las pruebas no esperen. Al salir, todo como estaba (también lo que `motores` recuerda)."""
+    por minuto (rpm 0), para que las pruebas no esperen. Al salir, todo como estaba (también lo que `motores` recuerda).
+
+    `local`: False (por defecto) no toca la IA integrada (en la carpeta temporal de las pruebas no está instalada);
+    True, "grafica" o "procesador" la deja «instalada» de mentira (`ia_local_falsa`: sin procesos ni descargas) y, con
+    `fake`, contestando en el servidor de mentira (su plan `local`). Al salir, `ia_local` queda como estaba."""
     import ai
     import motores
     testkit.isolate()
@@ -275,8 +414,13 @@ def servicios_falsos(gemini=None, nvidia=None, preferido="nvidia", fake=None):
     ai.CONF = ruta
     motores.PERMITIR_HTTP_LOCAL = bool(fake) or antes[1]
     motores._olvidar(disco=testkit.inside(motores._datos()))
+    cambios = []
+    if local:
+        cambios = ia_local_falsa(fake.url_local if fake else "http://127.0.0.1:9",
+                                 local if local in LOCAL_DONDE else "grafica")
     try:
-        yield ruta
+        with _cambiar_ia_local(cambios):
+            yield ruta
     finally:
         ai.CONF = antes[0]
         motores.PERMITIR_HTTP_LOCAL = antes[1]
@@ -340,8 +484,9 @@ def conversar_por_guion(respuestas):
         if cortado():
             raise motores.Cancelado()
         servicio = paso.get("servicio", "gemini")
-        modelo = paso.get("modelo") or ("gemini-3.8-flash" if servicio == "gemini" else "nvidia/nemotron-3.5-super-vl-120b-a12b")
-        consultas = int(paso.get("consultas", 1))
+        modelo = paso.get("modelo") or ("gemini-3.8-flash" if servicio == "gemini" else _modelo_local() if servicio == "local"
+                                        else "nvidia/nemotron-3.5-super-vl-120b-a12b")
+        consultas = int(paso.get("consultas", 0 if servicio == "local" else 1))      # (la IA integrada no gasta)
         for _ in range(consultas):
             ai._count(modelo)
         return motores.Respuesta(

@@ -153,7 +153,23 @@
   <div class="aj-cab"><h2 id="aj-titulo">Ajustes</h2><button type="button" id="aj-cerrar" aria-label="Cerrar">✕</button></div>
   <div class="aj-cuerpo">
     <h3>Motores de IA</h3>
-    <p class="aj-nota">Basta con una clave gratuita. Con las dos, si a una se le acaba el cupo, sigo con la otra.</p>
+    <p class="aj-nota">Basta con un motor: la IA integrada o una clave gratuita. Con varios, si a uno se le acaba el cupo, sigo con otro.</p>
+    <section class="aj-servicio aj-local" data-servicio="local" hidden>
+      <div class="aj-serv-cab"><b>IA integrada (sin clave)</b><span id="aj-local-estado" class="aj-estado"></span></div>
+      <p class="aj-local-frase">Una IA que vive en tu PC: sin clave, sin cuenta y sin que nada salga de él.</p>
+      <p id="aj-local-equipo" class="aj-local-equipo"></p>
+      <progress id="aj-local-barra" class="aj-local-barra" max="100" aria-label="Progreso de la instalación de la IA integrada" hidden></progress>
+      <p id="aj-local-texto" class="aj-local-texto" aria-live="polite"></p>
+      <div class="aj-fila">
+        <button type="button" id="aj-local-instalar" class="primary">Instalar</button>
+        <button type="button" id="aj-local-cancelar" hidden>Cancelar</button>
+        <label class="aj-check aj-local-usar"><input type="checkbox" id="aj-local-usar"> Usar este motor</label>
+        <button type="button" id="aj-local-probar">Probar</button>
+        <button type="button" id="aj-local-quitar" class="aj-quitar">Quitar</button>
+      </div>
+      <p class="aj-local-nota"></p>
+      <div class="aj-res" role="status"></div>
+    </section>
     <section class="aj-servicio" data-servicio="nvidia">
       <div class="aj-serv-cab"><b>NVIDIA (Nemotron)</b><span id="aj-nvidia-estado" class="aj-estado"></span></div>
       <div class="aj-fila"><input id="aj-nvidia-clave" type="password" autocomplete="off" spellcheck="false" placeholder="Pega aquí tu clave (nvapi-…)" aria-label="Clave de NVIDIA"><button type="button" id="aj-nvidia-guardar">Guardar</button></div>
@@ -177,7 +193,7 @@
       <div class="aj-res" role="status"></div>
     </section>
     <label class="aj-campo">Motor principal
-      <select id="aj-preferido"><option value="nvidia">NVIDIA (Nemotron)</option><option value="gemini">Gemini (Google)</option></select>
+      <select id="aj-preferido"><option value="nvidia">NVIDIA (Nemotron)</option><option value="gemini">Gemini (Google)</option><option value="local" disabled>IA integrada (este PC)</option></select>
     </label>
 
     <h3>Antes de tocar las máquinas</h3>
@@ -196,7 +212,7 @@
 
     <h3>Uso y privacidad</h3>
     <p id="aj-uso" class="aj-nota"></p>
-    <p id="aj-privacidad" class="aj-nota">Lo que escribes, los adjuntos y lo que el asistente lee en tus máquinas se envían al motor elegido (Google o NVIDIA) con tu propia clave. Las conversaciones se guardan solo en este PC, en ~/.local/share/scripts-asix/asistente. Con las claves gratuitas, Google puede usar lo que envías para mejorar sus productos, y NVIDIA las da para pruebas y prototipos. Al ejecutar una práctica, el motor de prácticas también puede enviar alguna captura de la máquina virtual para comprobar o desatascar un paso, igual que en la pestaña Código.</p>
+    <p id="aj-privacidad" class="aj-nota">Lo que escribes, los adjuntos y lo que el asistente lee en tus máquinas se envían al motor elegido (Google o NVIDIA) con tu propia clave. Las conversaciones se guardan solo en este PC, en ~/.local/share/scripts-asix/asistente. Con las claves gratuitas, Google puede usar lo que envías para mejorar sus productos, y NVIDIA las da para pruebas y prototipos. Al ejecutar una práctica, el motor de prácticas también puede enviar alguna captura de la máquina virtual para comprobar o desatascar un paso, igual que en la pestaña Código. Con la IA integrada, nada sale de este PC.</p>
     <p id="aj-medidos" class="aj-nota">Aún sin medir en este PC: no hay cifras de qué tal trabaja cada modelo gratuito con el Asistente. NVIDIA tampoco se ha probado todavía con una clave real. Los modelos pequeños se equivocan más: revisa el código antes de empezar.</p>
   </div>
 </dialog>

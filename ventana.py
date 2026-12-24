@@ -73,7 +73,19 @@ PARADA_AL_CERRAR = ("La {que} te estaba esperando y, con la ventana cerrada, no 
 PARADA_EMPEZAR = ("La tarea estaba esperando a que pulsaras «Empezar» y, con la ventana cerrada, no podía seguir: la he "
                   "parado sin empezar y he cerrado la aplicación. Lo hecho hasta ahí queda guardado: vuelve a abrir "
                   "Scripts ASIX y en el Asistente verás dónde se quedó.")
-CERRAR_TITULO = {"tarea": "Hay una tarea en marcha", "práctica": "Hay una práctica en marcha"}
+# (C1) Con dos cosas a la vez («tambien» de /api/ocupado): lo que espera se para solo, pero la aplicación sigue abierta
+# hasta que acabe la otra. Que el aviso no prometa que se cerrará antes.
+TE_ESPERA_Y = ("La {que} está esperando a {pide}: sin ti no puede seguir. Vuelve a abrir Scripts ASIX para seguir. Si no "
+               "vuelves en {tiempo}, se parará sola; lo hecho hasta ahí queda guardado. Además sigue en marcha la {otra}: "
+               "la aplicación no se cerrará hasta que acabe.")
+TAMBIEN_SIGUE = "Además sigue en marcha la {otra}: la aplicación no se cerrará hasta que acabe."
+TAMBIEN_PARADA = "También he parado la {otra}."
+CERRAR_TITULO = {"tarea": "Hay una tarea en marcha", "práctica": "Hay una práctica en marcha",
+                 "instalación": "Se está instalando la IA integrada"}
+# Si se cierra Chrome a mitad de la instalación de la IA integrada: no espera nada del alumno, así que no se le habla de
+# preguntas ni de «Empezar». El servidor no se apaga solo hasta que acaba (cuenta como ocupado).
+INSTALACION_SIGUE = ("La instalación de la IA integrada sigue en marcha aunque hayas cerrado la ventana. Para verla, vuelve "
+                     "a abrir Scripts ASIX. Cuando acabe, la aplicación se cerrará sola.")
 CERRAR_TEXTO = "Si cierras ahora, se para."
 SEGUIR, PARAR = "Seguir aquí", "Parar y cerrar"
 
@@ -345,12 +357,13 @@ class Servidor:
         return r.get("que") if r.get("que") in CERRAR_TITULO else "tarea"
 
     def ocupado(self):
-        """"tarea", "práctica" o "" (también "" si el servidor no contesta o es uno viejo sin esa ruta)."""
+        """"tarea", "práctica", "instalación" o "" (también "" si el servidor no contesta o es uno viejo sin esa ruta)."""
         return self._que(self._ocupado_json())
 
     def trabajo(self):
         """Lo que hace el servidor, para decidir al cerrarse Chrome: {"que": "tarea"|"práctica"|"", "esperando": bool,
-        "espera_alumno": segundos o None, "empezar": True|False|None}.
+        "espera_alumno": segundos o None, "empezar": True|False|None} y, si hay más cosas en marcha a la vez, "tambien"
+        (C1: la lista de las demás, para no prometer que la aplicación se cerrará antes de que acaben).
         - «esperando»: lo que está en marcha espera ahora al alumno (una pregunta, un paso que le toca, «Empezar»). Lo dice
           el servidor («esperando»); si no lo dice, se mira la práctica en /api/run (status «waiting»). Una tarea que
           espera el clic en «Empezar» espera al alumno aunque el servidor no lo vea.
@@ -369,6 +382,8 @@ class Servidor:
         que = self._que(r)
         if not que:
             return {"que": "", "esperando": False, "espera_alumno": None, "empezar": False}
+        tambien = r.get("tambien") if isinstance(r.get("tambien"), list) else []
+        tambien = [c for c in dict.fromkeys(tambien) if c in CERRAR_TITULO and c != que]      # (C1: lo demás en marcha)
         dice = r.get("esperando") if isinstance(r.get("esperando"), bool) else None
         tope = r.get("espera_alumno")
         if isinstance(tope, bool) or not isinstance(tope, (int, float)) or not 0 < tope < 10 ** 6:
@@ -386,7 +401,8 @@ class Servidor:
             vale = dice is True
         else:
             vale = dice is False and (que == "práctica" or r.get("vigila_tarea") is True)
-        return {"que": que, "esperando": esperando, "espera_alumno": tope if vale else None, "empezar": empezar}
+        return {"que": que, "esperando": esperando, "espera_alumno": tope if vale else None, "empezar": empezar,
+                **({"tambien": tambien} if tambien else {})}
 
     def _espera_empezar(self):
         """¿La tarea en marcha espera ahora el clic del alumno en «Empezar»? Es la cuenta atrás en modo «clic» (el ajuste
@@ -702,17 +718,26 @@ def al_cerrar_chrome(servidor):
         servidor.apagar()
         return ""
     empezar = t.get("empezar") if que == "tarea" else False
+    otra = " y la ".join(t.get("tambien") or [])      # (C1: lo demás que sigue en marcha a la vez)
     if t["esperando"]:
         if t["espera_alumno"]:
             servidor.adios()
+            if otra:
+                return TE_ESPERA_Y.format(que=que, pide=_lo_que_espera(que, empezar), tiempo=en_minutos(t["espera_alumno"]),
+                                          otra=otra)
             return TE_ESPERA.format(que=que, pide=_lo_que_espera(que, empezar), tiempo=en_minutos(t["espera_alumno"]))
         servidor.apagar()
-        return PARADA_EMPEZAR if empezar is True else PARADA_AL_CERRAR.format(que=que)
+        texto = PARADA_EMPEZAR if empezar is True else PARADA_AL_CERRAR.format(que=que)
+        return texto + (" " + TAMBIEN_PARADA.format(otra=otra) if otra else "")
     servidor.adios()
+    extra = " " + TAMBIEN_SIGUE.format(otra=otra) if otra else ""
+    if que == "instalación":
+        return INSTALACION_SIGUE + extra
     pide = PIDE.get(que, PIDE["tarea"])
     if t["espera_alumno"]:
-        return SIGUE_EN_MARCHA.format(que=que) + " " + SI_PIDE_ALGO.format(pide=pide, tiempo=en_minutos(t["espera_alumno"]))
-    return SIGUE_EN_MARCHA.format(que=que) + " " + SI_PIDE_ALGO_SIN_TOPE.format(pide=pide)
+        return (SIGUE_EN_MARCHA.format(que=que) + " "
+                + SI_PIDE_ALGO.format(pide=pide, tiempo=en_minutos(t["espera_alumno"])) + extra)
+    return SIGUE_EN_MARCHA.format(que=que) + " " + SI_PIDE_ALGO_SIN_TOPE.format(pide=pide) + extra
 
 
 def con_chrome(servidor, ruta, reloj=time.monotonic, popen=subprocess.Popen, soltar=None):

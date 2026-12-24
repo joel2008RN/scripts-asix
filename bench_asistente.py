@@ -3,6 +3,7 @@
     .venv/bin/python bench_asistente.py                 # el modelo que usaría la app, de cada servicio con clave
     .venv/bin/python bench_asistente.py --todos         # todos los modelos posibles de cada servicio
     .venv/bin/python bench_asistente.py --servicio nvidia --modelo <nombre> --casos AB
+    .venv/bin/python bench_asistente.py --servicio local   # la IA integrada de este PC (si está instalada; no gasta cupo)
 
 Pasa tres casos con máquinas y ejecución DE MENTIRA (no toca VirtualBox ni ninguna máquina; solo habla con la IA):
 - A · Preguntar: una duda de clase («¿Qué diferencia hay entre RAID 0 y RAID 1?»).
@@ -13,7 +14,8 @@ Pasa tres casos con máquinas y ejecución DE MENTIRA (no toca VirtualBox ni nin
 De cada modelo dice: % de respuestas en JSON válido a la primera y después de arreglarlas el normalizador, % de código
 sin errores en la vuelta 1, 2 o 3 del escritor, cuántas consultas ha gastado cada caso y si ha acabado bien. Gasta unas
 8-12 consultas de tu cupo por modelo. Guarda las respuestas tal cual (sin claves) en pruebas_respuestas/<modelo>.json y
-el resumen de todos los medidos en pruebas_respuestas/RESUMEN.md, que es el que citan el README y Ajustes.
+el resumen de todos los medidos en pruebas_respuestas/RESUMEN.md, que es el que citan el README y Ajustes. De la IA
+integrada se apunta además si ha ido en la gráfica o en el procesador y su contexto (sale en su fila del resumen).
 
 Usa el bucle de verdad del Asistente (`agente.py`) con las herramientas cambiadas por unas de mentira en este proceso;
 no guarda conversaciones ni toca la carpeta de datos más que para contar las consultas de hoy, como la app.
@@ -36,6 +38,7 @@ import conversaciones
 import dsl
 import fleet
 import herramientas
+import ia_local
 import motores
 import peligro
 
@@ -251,7 +254,8 @@ def medir(servicio, modelo=None, casos="ABC", carpeta=None, guardar=True, decir=
     if modelo is None:
         lista = [c["modelo"] for c in motores.candidatos("agente") if c["servicio"] == servicio]
         if not lista:
-            raise SystemExit(f"No hay ningún modelo de {servicio} con clave y encendido.")
+            raise SystemExit(f"No hay ningún modelo de {motores.NOMBRES.get(servicio, servicio)} encendido "
+                             "(con clave o, la IA integrada, instalada).")
         modelo = lista[0]
     ocultar = [str(s.get("key") or "") for s in ai.services()]      # las claves, para taparlas en lo que se guarda
     grab = _Grabadora(ocultar)
@@ -289,18 +293,42 @@ def medir(servicio, modelo=None, casos="ABC", carpeta=None, guardar=True, decir=
         buenos = sum(1 for e in encargos if 0 in e["errores"][:k])
         sin.append(round(100 * buenos / len(encargos)) if encargos else None)
     resultado["codigo_sin_errores"] = {"vuelta1": sin[0], "vuelta2": sin[1], "vuelta3": sin[2]}
+    if servicio == "local":
+        resultado.update(_donde_local())
     resultado["encargos"] = grab.encargos
     resultado["respuestas"] = grab.respuestas
     if guardar:
         carpeta = Path(CARPETA if carpeta is None else carpeta)
         carpeta.mkdir(parents=True, exist_ok=True)
         nombre = re.sub(r"[^A-Za-z0-9._-]+", "_", modelo).strip("._") or servicio      # «nvidia/x» → «nvidia_x»
+        if resultado.get("donde"):      # la IA integrada en gráfica y en procesador son dos medidas distintas
+            nombre += "-" + resultado["donde"]
         (carpeta / f"{nombre}.json").write_text(json.dumps(resultado, ensure_ascii=False, indent=1), encoding="utf-8")
         escribir_resumen(carpeta)
     return resultado
 
 
 SIN_MEDIR = "sin medir"
+DONDE = {"grafica": "en gráfica", "procesador": "en procesador"}
+
+
+def _donde_local():
+    """Dónde ha ido la IA integrada en la medida (gráfica o procesador) y con cuánto contexto: sin esto, una cifra de
+    la IA integrada no dice nada (en procesador va bastante más lenta)."""
+    try:
+        donde = ia_local.estado().get("donde")
+        contexto = ia_local.opciones().get("num_ctx")
+    except Exception:  # noqa: BLE001
+        donde, contexto = None, None
+    return {"donde": donde if donde in DONDE else None, "contexto": contexto}
+
+
+def _nombre_servicio(r):
+    """El servicio como se le dice al alumno; el de la IA integrada, con dónde ha ido («IA integrada (en gráfica)»)."""
+    nombre = motores.NOMBRES.get(r.get("servicio"), r.get("servicio"))
+    if r.get("servicio") == "local" and r.get("donde") in DONDE:
+        nombre += f" ({DONDE[r['donde']]})"
+    return nombre
 
 
 def _pct(v):
@@ -334,7 +362,7 @@ def escribir_resumen(carpeta=None):
         c = r.get("casos") or {}
         cod = r.get("codigo_sin_errores") or {}
         filas.append("| {servicio} | {modelo} | {fecha} | {j1} | {j2} | {v1} / {v2} / {v3} | {a} | {b} | {cc} |".format(
-            servicio=motores.NOMBRES.get(r.get("servicio"), r.get("servicio")), modelo=r["modelo"],
+            servicio=_nombre_servicio(r), modelo=r["modelo"],
             fecha=str(r.get("fecha", ""))[:10], j1=_pct(r.get("json_primera")), j2=_pct(r.get("json_normalizado")),
             v1=_pct(cod.get("vuelta1")), v2=_pct(cod.get("vuelta2")), v3=_pct(cod.get("vuelta3")),
             a=_celda(c.get("A")), b=_celda(c.get("B")), cc=_celda(c.get("C"))))
@@ -383,6 +411,10 @@ def main(argv=None):
     a = p.parse_args(argv)
     if a.modelo and not a.servicio:
         p.error("--modelo va con --servicio")
+    if a.servicio == "local" and not ia_local.instalada():
+        print("La IA integrada no está instalada en este PC: no hay nada que medir. Instálala desde Ajustes y vuelve "
+              "a probar.")
+        return 0
     lista = []
     for c in motores.candidatos("agente"):
         if a.servicio and c["servicio"] != a.servicio:
@@ -395,12 +427,14 @@ def main(argv=None):
     if a.modelo and not lista:
         lista = [(a.servicio, a.modelo)]
     if not lista:
-        print("No tienes ningún motor con clave y encendido. Ponlo en Ajustes (o con poner_clave.py).")
+        print("No tienes ningún motor encendido (ni una clave ni la IA integrada). Ponlo en Ajustes (o la clave con "
+              "poner_clave.py).")
         if not a.no_guardar:      # sin medir no hay cifras: se deja escrito así
             ruta = escribir_resumen()
             print(f"No he medido nada: en {ruta.parent.name}/{ruta.name} queda escrito «{SIN_MEDIR}».")
         return 1
-    print(f"Voy a medir {len(lista)} modelo(s). Gasta unas 8-12 consultas de tu cupo por modelo.")
+    print(f"Voy a medir {len(lista)} modelo(s). Gasta unas 8-12 consultas de tu cupo por modelo "
+          "(la IA integrada no gasta nada).")
     for servicio, modelo in lista:
         print(f"\n{motores.NOMBRES.get(servicio, servicio)} · {modelo}")
         try:
@@ -409,6 +443,8 @@ def main(argv=None):
             print("Cortado.")
             return 1
         _decir_resultado(r)
+        if r.get("donde"):
+            print(f"  La IA integrada ha ido {DONDE[r['donde']]} (contexto de {r.get('contexto')} tokens).")
     if not a.no_guardar:
         print(f"\nGuardado en {CARPETA.name}/ (y el resumen de todos en {CARPETA.name}/RESUMEN.md).")
     return 0

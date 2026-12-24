@@ -144,6 +144,26 @@ class Bloqueo(unittest.TestCase):
         st = screen.state(PLAIN, items, size=(2560, 1481))
         self.assertEqual((st["kind"], st["detail"]["user"]), ("lock", "kali"))
 
+    def test_una_ventana_de_propiedades_no_es_la_pantalla_de_bloqueo(self):
+        """(E1-r2) «Propiedades de Bloquear ping ICMPv4» (una regla del cortafuegos de Windows) con Aceptar y Cancelar
+        se parece a «Desbloquear» y a XFCE (Unlock + Cancel). La pantalla de bloqueo de verdad no lleva título de
+        «Propiedades…» ni Aceptar/OK/Aplicar: es el escritorio, y la práctica sigue."""
+        fw = [box("Propiedades de Bloquear ping ICMPv4", 300, 110, 300, 18), box("General", 310, 140, 60),
+              box("Nombre:", 330, 180, 70), box("Bloquear ping ICMPv4", 330, 200, 200), box("Descripción:", 330, 230, 90),
+              box("Habilitado", 330, 280, 90), box("Acción", 330, 310, 60), box("Permitir la conexión", 350, 335, 160),
+              box("Bloquear la conexión", 350, 385, 160), box("Aceptar", 420, 520, 75, 23), box("Cancelar", 505, 520, 75, 23)]
+        for extra in ([], [box("Aplicar", 590, 520, 75, 23)]):
+            with self.subTest(aplicar=bool(extra)):
+                self.assertEqual(kind(fw + extra), "desktop")
+        # sin el título, con un botón que dice OK: tampoco
+        self.assertEqual(kind([box("Desbloquear el puerto 22", 330, 200, 200), box("OK", 420, 520, 75, 23),
+                               box("Cancel", 505, 520, 75, 23)]), "desktop")
+        # en inglés, «… Properties»
+        self.assertEqual(kind([box("Unlock rule Properties", 300, 110, 300, 18), box("Cancel", 505, 520, 75, 23)]), "desktop")
+        # y el bloqueo de XFCE de verdad (Unlock, Switch User, Cancel) sigue siendo bloqueo
+        self.assertEqual(kind([box("alumne", 519, 338, 42, 26), box("Switch User", 438, 432, 83, 21),
+                               box("Cancel", 569, 433, 51, 19), box("Unlock", 683, 431, 54, 22)]), "lock")
+
     def test_windows_bloqueado_pide_la_contrasena(self):
         items = [box("Anna", 600, 390, 81, 44), box("Contrasenia", 502, 478, 78, 17), box("Opciones de inicio de sesion", 560, 600, 200)]
         st = screen.state(PLAIN, items)

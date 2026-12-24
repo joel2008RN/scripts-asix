@@ -701,9 +701,9 @@ class LanzarElServidor(unittest.TestCase):
 class ServidorApuntado:
     """Doble de Servidor para las maneras de abrir: apunta qué se le pide."""
 
-    def __init__(self, que="", esperando=False, tope=None, empezar=False):
+    def __init__(self, que="", esperando=False, tope=None, empezar=False, tambien=()):
         self.puerto, self.que, self.pedido = 8765, que, []
-        self.esperando, self.tope, self.empezar = esperando, tope, empezar
+        self.esperando, self.tope, self.empezar, self.tambien = esperando, tope, empezar, list(tambien)
 
     def ocupado(self):
         self.pedido.append("ocupado")
@@ -711,8 +711,11 @@ class ServidorApuntado:
 
     def trabajo(self):
         self.pedido.append("ocupado")
-        return {"que": self.que, "esperando": self.esperando if self.que else False,
-                "espera_alumno": self.tope if self.que else None, "empezar": self.empezar if self.que else False}
+        r = {"que": self.que, "esperando": self.esperando if self.que else False,
+             "espera_alumno": self.tope if self.que else None, "empezar": self.empezar if self.que else False}
+        if self.tambien:
+            r["tambien"] = list(self.tambien)
+        return r
 
     def apagar(self):
         self.pedido.append("apagar")
@@ -1040,6 +1043,66 @@ class Chrome(unittest.TestCase):
         self.assertEqual(aviso, ventana.PARADA_EMPEZAR)
 
 
+class InstalacionAlCerrarChrome(unittest.TestCase):
+    def test_el_servidor_dice_instalacion_y_se_reconoce(self):
+        falso = ServidorFalso(ocupado={"ocupado": True, "que": "instalación"})
+        self.addCleanup(falso.cerrar)
+        s = ventana.Servidor(falso.puerto)
+        self.assertEqual(s.arrancar(), "")
+        self.assertEqual(s.ocupado(), "instalación")
+
+    def test_cerrar_chrome_a_mitad_no_habla_de_preguntas_ni_de_empezar(self):
+        s = ServidorApuntado("instalación")
+        aviso = ventana.al_cerrar_chrome(s)
+        self.assertEqual(s.pedido, ["ocupado", "adios"], "no se apaga: la instalación sigue")
+        self.assertEqual(aviso, ventana.INSTALACION_SIGUE)
+        self.assertIn("IA integrada", aviso)
+        for no in ("Empezar", "pregunta", "se parará"):
+            self.assertNotIn(no, aviso)
+
+
+class DosCosasALaVez(unittest.TestCase):
+    """C1: con dos cosas en marcha a la vez (/api/ocupado «tambien»), el aviso al cerrar Chrome no promete que la
+    aplicación se cerrará cuando aún seguirá la otra, y dice las dos."""
+
+    def test_trabajo_lee_tambien(self):
+        falso = ServidorFalso(ocupado={"ocupado": True, "que": "práctica", "tambien": ["tarea", "rara", "práctica"],
+                                       "esperando": True, "espera_alumno": 900, "vigila_tarea": True})
+        self.addCleanup(falso.cerrar)
+        s = ventana.Servidor(falso.puerto)
+        self.assertEqual(s.arrancar(), "")
+        self.assertEqual(s.trabajo()["tambien"], ["tarea"])
+        falso.ocupado = {"ocupado": True, "que": "práctica", "esperando": False, "espera_alumno": 900}
+        self.assertNotIn("tambien", s.trabajo())      # un servidor sin «tambien»: como antes
+
+    def test_espera_y_la_otra_sigue(self):
+        s = ServidorApuntado("práctica", esperando=True, tope=900, tambien=["tarea"])
+        aviso = ventana.al_cerrar_chrome(s)
+        self.assertEqual(s.pedido, ["ocupado", "adios"])
+        self.assertEqual(aviso, ventana.TE_ESPERA_Y.format(que="práctica", pide=ventana.PIDE["práctica"],
+                                                           tiempo="15 minutos", otra="tarea"))
+        self.assertNotIn("se parará sola y la aplicación se cerrará", aviso)
+        self.assertIn("la aplicación no se cerrará hasta que acabe", aviso)
+
+    def test_trabaja_y_la_otra_tambien(self):
+        for que in ("tarea", "instalación"):
+            s = ServidorApuntado(que, esperando=False, tope=900, tambien=["práctica"])
+            aviso = ventana.al_cerrar_chrome(s)
+            self.assertTrue(aviso.endswith(" " + ventana.TAMBIEN_SIGUE.format(otra="práctica")), aviso)
+
+    def test_se_para_todo_y_lo_dice(self):
+        s = ServidorApuntado("tarea", esperando=True, tope=None, tambien=["práctica", "instalación"])
+        aviso = ventana.al_cerrar_chrome(s)
+        self.assertEqual(s.pedido, ["ocupado", "apagar"])
+        self.assertEqual(aviso, ventana.PARADA_AL_CERRAR.format(que="tarea") + " "
+                         + ventana.TAMBIEN_PARADA.format(otra="práctica y la instalación"))
+
+    def test_una_sola_como_antes(self):
+        s = ServidorApuntado("tarea", esperando=True, tope=900)
+        self.assertEqual(ventana.al_cerrar_chrome(s), ventana.TE_ESPERA.format(
+            que="tarea", pide=ventana._lo_que_espera("tarea", False), tiempo="15 minutos"))
+
+
 class Navegador(unittest.TestCase):
     def test_abre_la_pestana_y_no_apaga_nada(self):
         lanzado = []
@@ -1199,6 +1262,20 @@ class VentanaNativa(unittest.TestCase):
             self.v.al_cerrar_ventana(self.win, None)       # un segundo clic mientras se apaga no hace nada más
         self.assertEqual(self.servidor.pedido, ["ocupado", "apagar"])
         self.Gtk.main_quit.assert_called_once()
+
+    def test_cerrar_a_mitad_de_instalar_la_ia_integrada_pregunta_antes(self):
+        """Una instalación en curso (/api/ocupado dice «instalación») se trata como una práctica en marcha: se pregunta."""
+        self.assertEqual(ventana.CERRAR_TITULO["instalación"], "Se está instalando la IA integrada")
+        self.servidor.que = "instalación"
+        with mock.patch.object(self.v, "preguntar", return_value=False) as pregunta:
+            self.v.al_cerrar_ventana(self.win, None)
+        pregunta.assert_called_once_with("instalación")
+        self.assertEqual(self.servidor.pedido, ["ocupado"])
+        self.Gtk.main_quit.assert_not_called()
+        dialogo = self.Gtk.MessageDialog.return_value
+        dialogo.run.return_value = 1
+        self.assertFalse(self.v.preguntar("instalación"))
+        self.assertEqual(self.Gtk.MessageDialog.call_args.kwargs["text"], "Se está instalando la IA integrada")
 
     def test_el_dialogo(self):
         dialogo = self.Gtk.MessageDialog.return_value
@@ -1530,6 +1607,27 @@ class Instalador(unittest.TestCase):
         self.assertIn("5/5", r.stdout)
         self.assertTrue((casa / ".local/share/applications/scripts-asix.desktop").exists())
 
+    def test_zstd_esta_en_la_lista_y_se_pide_si_falta(self):
+        """zstd coloca el programa de la IA integrada; el instalador NO descarga la IA."""
+        texto = (RAIZ / "instalar.sh").read_text(encoding="utf-8")
+        lista = re.search(r'^PKGS="([^"]*)"', texto, re.M).group(1).split()
+        self.assertIn("zstd", lista)
+        r, _, _, notas = self._corre(faltan="zstd")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("sudo apt-get install -y zstd", notas)
+        for descarga in ("ollama", "nemotron"):
+            self.assertNotIn(descarga, texto.lower(), "el instalador no baja la IA")
+
+    def test_el_final_nombra_las_dos_salidas(self):
+        r, *_ = self._corre()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("clave gratuita de Gemini o de NVIDIA", r.stdout)
+        self.assertIn("instala la IA integrada desde Ajustes, sin clave", r.stdout)
+
+    def test_bash_n_pasa(self):
+        r = subprocess.run(["bash", "-n", str(RAIZ / "instalar.sh")], capture_output=True, text=True, timeout=30)
+        self.assertEqual(r.returncode, 0, r.stderr)
+
     def test_los_paquetes_de_siempre_siguen_aparte(self):
         r, _, _, notas = self._corre(faltan="wmctrl")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
@@ -1651,6 +1749,27 @@ class Readme(unittest.TestCase):
         self.assertIn("sin probar", readme.lower())
         for frase in ("ya se ve", "Python 3.10 o más nuevo", "Claude Cowork"):
             self.assertNotIn(frase, readme)
+
+    def test_la_ia_integrada_esta_contada_y_sin_promesas(self):
+        readme = (RAIZ / "README.md").read_text(encoding="utf-8")
+        self.assertIn("### La IA integrada (sin clave)", readme)
+        tramo = readme.split("### La IA integrada (sin clave)", 1)[1].split("\n### ", 1)[0]
+        for frase in ("Nemotron 3.5 Bolt", "Ollama", "Ajustes → IA integrada → Instalar", "5,6 GB", "6,7 GB", "4,0 GB",
+                      "No hace falta clave ni cuenta",
+                      "no gasta cupo", "nada de lo que escribes sale de tu PC", "gráfica NVIDIA", "menos de 8 GB",
+                      "2 minutos y 48 segundos", "un solo portátil", "no arrancan solas", "No ve imágenes",
+                      "sigue necesitando una clave", "Quitar", "SCRIPTS_ASIX_IA_DONDE=procesador"):
+            self.assertIn(frase, tramo)
+        for promesa in ("igual de buena", "perfecta", "sin errores", "como las de pago", "siempre acierta"):
+            self.assertNotIn(promesa, tramo.lower())
+        # solo cifras de GB/segundos que están en el contrato: nada de GB sueltos inventados
+        permitidas = {"5,6", "1,7", "3,9", "6,7", "4,0", "1,8", "4,3", "4,6", "8", "3.5"}
+        for n in re.findall(r"(\d+(?:,\d+)?) GB", tramo):
+            self.assertIn(n, permitidas, n)
+        # y los sitios que decían «clave sí o sí» cuentan las dos salidas
+        self.assertIn("instalar la IA integrada", readme.split("### Qué necesita", 1)[1].split("\n### ", 1)[0])
+        self.assertIn("o instalar la IA integrada", readme.split("## Qué necesitas", 1)[1])
+        self.assertNotIn("Para el Asistente: una clave gratuita de Gemini o de NVIDIA (ver arriba).", readme)
 
     def test_app7_actualizar_empieza_por_cerrar_la_aplicacion(self):
         readme = (RAIZ / "README.md").read_text(encoding="utf-8")

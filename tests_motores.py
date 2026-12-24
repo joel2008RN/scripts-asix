@@ -79,7 +79,9 @@ class SinClaves(Base):
                 motores.conversar(HOLA, "charla")
             self.assertTrue(cm.exception.sin_claves)
             self.assertEqual(cm.exception.motivo, "sin_claves")
-            self.assertEqual(cm.exception.texto, "No tienes ninguna clave puesta.")
+            # (cambiada con la IA integrada, contrato §4: el texto ofrece las dos salidas)
+            self.assertEqual(cm.exception.texto,
+                             "No tienes ningún motor de IA: instala la IA integrada o pon una clave gratuita en Ajustes.")
             e = motores.estado()
             self.assertFalse(e["hay_motor"])
             self.assertEqual(e["servicios"]["nvidia"]["por_que"], "Sin clave.")
@@ -1158,6 +1160,548 @@ class Arreglos(Base):
         self.assertIn("| Gemini | gemini-helium | — | sin medir |", resumen)
         self.assertIn("nvidia/nemotron-3.5-lightning-30b-a3b", resumen)
         self.assertNotRegex(resumen, r"\d %")                          # ni una cifra
+
+
+# ---------------------------------------------------------------- la IA integrada (servicio "local", contrato §4 y §11)
+
+import ia_local  # noqa: E402
+
+SIN_MEMORIA = ia_local.TXT_SIN_MEMORIA.format(n="1,2 GB")
+LOCAL_MODELO = ia_local.MODELO
+ESTADO_DE_VERDAD = ia_local.estado      # (el de verdad, antes de que ningún doble lo cambie)
+
+
+class IAIntegrada(Base):
+    def local(self, local=None, nvidia=None, gemini=None, claves=(), preferido="nvidia", donde=True):
+        """Servidor de mentira con su plan `local` y la IA integrada «instalada» de mentira (sin procesos)."""
+        fake = tka.FakeMotor(nvidia=nvidia, gemini=gemini, local=local)
+        self.addCleanup(fake.close)
+        cm = tka.servicios_falsos(gemini=GEMINI if "gemini" in claves else None,
+                                  nvidia=NVIDIA if "nvidia" in claves else None, preferido=preferido, fake=fake,
+                                  local=donde)
+        cm.__enter__()
+        self.addCleanup(cm.__exit__, None, None, None)
+        return fake
+
+    def cupos(self):
+        ruta = motores._datos() / "asistente" / "cupos.json"
+        return json.loads(ruta.read_text(encoding="utf-8")) if ruta.exists() else {}
+
+    # --- quién es candidata y en qué orden
+
+    def test_sin_instalar_no_es_candidata(self):
+        self.motor(gemini=["de Gemini"], claves=("gemini",))      # (sin local=True: en la carpeta de pruebas no está)
+        self.assertFalse(ia_local.instalada())
+        self.assertNotIn("local", [c["servicio"] for c in motores.candidatos("charla")])
+        self.assertEqual(motores.conversar(HOLA, "charla").servicio, "gemini")
+        e = motores.estado()["servicios"]["local"]
+        self.assertEqual(e, {"puesta": False, "final": "", "usar": True, "listo": False, "por_que": "Sin instalar."})
+        with tka.servicios_falsos():      # sin claves y sin la IA integrada: el texto ofrece las dos salidas
+            with self.assertRaises(motores.SinMotor) as cm:
+                motores.conversar(HOLA, "charla")
+            self.assertTrue(cm.exception.sin_claves)
+            self.assertIn("instala la IA integrada", cm.exception.texto)
+
+    def test_instalada_sin_claves_trabaja_sola(self):
+        fake = self.local(local=[{"trozos": ["Hola, ", "soy la ", "integrada"]}])
+        trozos = []
+        r = motores.conversar(HOLA, "charla", "Sistema", al_trozo=trozos.append)
+        self.assertEqual((r.texto, r.servicio, r.modelo), ("Hola, soy la integrada", "local", LOCAL_MODELO))
+        self.assertEqual(trozos, ["Hola, ", "soy la ", "integrada"])
+        self.assertEqual(r.etiqueta, "IA integrada · Nemotron 3.5 Bolt")
+        self.assertEqual((r.rapido, r.cortada, r.consultas), (False, False, 0))
+        self.assertEqual(r.tokens, {"entrada": 12, "salida": 3})
+        self.assertEqual(len(fake.de("local")), 1)
+        e = motores.estado()
+        self.assertTrue(e["hay_motor"])
+        self.assertEqual(e["en_uso"], "local")
+        # sin preferido guardado y sin claves, la preferida es ella (sin escribir nada en el archivo)
+        data = json.loads(Path(ai.CONF).read_text(encoding="utf-8"))
+        data.pop("preferido")
+        Path(ai.CONF).write_text(json.dumps(data), encoding="utf-8")
+        self.assertEqual(motores.estado()["preferido"], "local")
+        self.assertNotIn("preferido", json.loads(Path(ai.CONF).read_text(encoding="utf-8")))
+
+    def test_con_claves_es_la_ultima_reserva(self):
+        fake = self.local(local=["de la integrada"], nvidia=[{"status": 500}] * 2, gemini=[{"status": 500}] * 5,
+                          claves=("gemini", "nvidia"))
+        c = motores.candidatos("agente")
+        self.assertEqual(c[-1], {"servicio": "local", "modelo": LOCAL_MODELO, "rapido": False})
+        self.assertEqual([x["servicio"] for x in c].count("local"), 1)      # después incluso de los de último recurso
+        self.assertTrue(all(x["servicio"] != "local" for x in c[:-1]))
+        avisos = Avisos()
+        r = motores.conversar(HOLA, "charla", al_aviso=avisos)
+        self.assertEqual(r.servicio, "local")
+        self.assertEqual((len(fake.de("nvidia")), len(fake.de("gemini")), len(fake.de("local"))), (2, 5, 1))
+        self.assertIn(("NVIDIA (Nemotron) no contesta. Sigo con la IA integrada.", "cambio", 0), avisos)
+
+    def test_con_claves_que_contestan_no_se_la_llama(self):
+        fake = self.local(local=["no"], gemini=["de Gemini"], claves=("gemini",))
+        self.assertEqual(motores.conversar(HOLA, "charla").servicio, "gemini")
+        self.assertEqual(fake.de("local"), [])
+
+    def test_preferida_va_la_primera(self):
+        fake = self.local(local=["primero yo"], gemini=["no"], claves=("gemini",), preferido="local")
+        self.assertEqual(motores.candidatos("charla")[0]["servicio"], "local")
+        self.assertEqual(motores.conversar(HOLA, "charla").servicio, "local")
+        self.assertEqual(fake.de("gemini"), [])
+        motores.poner_preferido("gemini")
+        self.assertEqual(motores.candidatos("charla")[-1]["servicio"], "local")
+
+    # --- la petición y la lectura
+
+    def test_cuerpo_exacto_de_api_chat(self):
+        fake = self.local(local=["{}", "hola", "otra"])
+        motores.conversar(HOLA, "agente", "S", json=True)
+        p = fake.de("local")[0]
+        self.assertEqual(p["ruta"], "/api/chat")
+        self.assertEqual(p["cuerpo"], {
+            "model": LOCAL_MODELO, "messages": [{"role": "system", "content": "S"}, {"role": "user", "content": "hola"}],
+            "stream": True, "think": False, "keep_alive": "5m",
+            "options": {"num_ctx": 24576, "num_predict": 1500, "temperature": 0.3}, "format": "json"})
+        self.assertNotIn("Authorization", p["cabeceras"])
+        self.assertNotIn("authorization", {k.lower() for k in p["cabeceras"]})
+        self.assertEqual(p["cabeceras"].get("Accept"), "application/x-ndjson")
+        motores.conversar(HOLA, "charla")      # sin JSON: sin «format»; sin sistema: sin mensaje de sistema
+        c = fake.de("local")[1]["cuerpo"]
+        self.assertNotIn("format", c)
+        self.assertEqual(c["messages"], [{"role": "user", "content": "hola"}])
+        self.assertEqual(c["options"], {"num_ctx": 24576, "num_predict": 3000, "temperature": 0.7})
+
+    def test_cuerpo_en_procesador(self):
+        fake = self.local(local=["hola"], donde="procesador")
+        motores.conversar(HOLA, "charla")
+        c = fake.de("local")[0]["cuerpo"]
+        self.assertEqual(c["options"], {"num_ctx": 16384, "num_gpu": 0, "num_thread": 4, "num_predict": 3000,
+                                        "temperature": 0.7})
+        self.assertEqual(c["keep_alive"], "2m")
+
+    def test_400_que_nombra_think_se_repite_sin_el(self):
+        fake = self.local(local=[{"campo_malo": "thinking"}, "ahora sí"])
+        self.assertEqual(motores.conversar(HOLA, "charla").texto, "ahora sí")
+        self.assertIn("think", fake.de("local")[0]["cuerpo"])
+        self.assertNotIn("think", fake.de("local")[1]["cuerpo"])
+
+    def test_ndjson_partido_y_con_pensamiento(self):
+        self.local(local=[{"trozos": ["Uno ", "dos ", "tres"], "partir": True, "pensamiento": "esto no se enseña"}])
+        trozos = []
+        r = motores.conversar(HOLA, "charla", al_trozo=trozos.append)
+        self.assertEqual((r.texto, trozos), ("Uno dos tres", ["Uno ", "dos ", "tres"]))
+        self.assertNotIn("enseña", r.texto)
+
+    def test_lector_ndjson_crudo(self):
+        import io
+        import queue
+        cola = queue.Queue()
+        lector = motores._Lector("ollama", cola, "http://127.0.0.1:9/api/chat", "")
+        crudo = ('{"message":{"role":"assistant","content":"","thinking":"pienso"},"done":false}\n'
+                 '\n'
+                 '{"message":{"role":"assistant","content":"Ho"},"done":false}\n'
+                 'esto no es json\n'
+                 '{"message":{"role":"assistant","content":"la"},"done":false}\n'
+                 '{"message":{"role":"assistant","content":""},"done":true,"done_reason":"stop",'
+                 '"prompt_eval_count":30,"eval_count":2}\n'
+                 '{"message":{"role":"assistant","content":"después de done no"},"done":false}\n')
+        lector.ndjson(io.BytesIO(crudo.encode("utf-8")), None)
+        trozos = []
+        while not cola.empty():
+            trozos.append(cola.get()[1])
+        self.assertEqual(trozos, ["Ho", "la"])
+        self.assertEqual((lector.texto, lector.fin, lector.tokens), ("Hola", "stop", {"entrada": 30, "salida": 2}))
+        with self.assertRaises(motores._Corte) as cm:      # sin el renglón «done»: cortada
+            motores._Lector("ollama", queue.Queue(), "x", "").ndjson(io.BytesIO(
+                b'{"message":{"content":"a medias"},"done":false}\n'), None)
+        self.assertEqual(cm.exception.texto, "a medias")
+        lector = motores._Lector("ollama", queue.Queue(), "x", "")      # sin stream: un solo JSON
+        lector.entera(b'{"message":{"content":"entero"},"done":true,"done_reason":"length","eval_count":5}')
+        self.assertEqual((lector.texto, lector.fin), ("entero", "length"))
+
+    def test_corte_y_fin_por_tamano(self):
+        self.local(local=[{"trozos": ["uno ", "dos ", "tres"], "cortar_tras": 2}, {"cortada": True, "texto": "a medias"}])
+        r = motores.conversar(HOLA, "charla")
+        self.assertEqual((r.texto, r.cortada), ("uno dos ", True))
+        self.assertTrue(motores.conversar(HOLA, "charla").cortada)
+
+    # --- ponerla en marcha (asegurar) y sus plazos
+
+    def test_asegurar_va_antes_y_su_espera_no_rompe_el_primer_byte(self):
+        fake = self.local(local=["a tiempo", {"espera": 1.5, "texto": "tarde"}])
+        orden = []
+
+        def asegurar(cancelar=None, plazo=300):
+            orden.append(("asegurar", len(fake.de("local"))))
+            time.sleep(1.2)      # cargar el modelo tarda más que el primer byte…
+            return fake.url_local
+        with mock.patch.object(ia_local, "asegurar", asegurar), \
+                mock.patch.dict(motores.PRIMER_BYTE_LOCAL, {"grafica": 0.8}):
+            r = motores.conversar(HOLA, "charla")
+            self.assertEqual(r.texto, "a tiempo")      # …y no cuenta: la respuesta llega bien
+            self.assertEqual(orden, [("asegurar", 0)])      # antes de la petición
+            with self.assertRaises(motores.SinMotor) as cm:      # pero el primer byte sí manda en la respuesta
+                motores.conversar(HOLA, "charla")
+        self.assertIn("no contesta", cm.exception.texto)
+
+    def test_plazos_propios_segun_donde_va(self):
+        for donde, segundos in (("grafica", 120), ("procesador", 600)):
+            with tka.servicios_falsos(local=donde):
+                ctx = {"limite": time.time() + 10, "limite_local": time.time() + 30}
+                s = motores._preparar_local(motores._servicio("local"), "", HOLA, None, ctx)
+                self.assertEqual(s["_primer_byte"], segundos)
+                self.assertEqual(s["_base"], "http://127.0.0.1:9")
+        self.assertEqual(motores.PRIMER_BYTE_LOCAL, {"grafica": 120, "procesador": 600})
+
+    def test_tope_de_la_llamada_es_el_triple(self):
+        self.local(local=[{"trozos": ["a"] * 10, "pausa": 0.2}], nvidia=[{"trozos": ["n"] * 10, "pausa": 0.2}],
+                   claves=("nvidia",), preferido="local")
+        with mock.patch.dict(motores.PAPEL["charla"], {"tope": 1}):
+            r = motores.conversar(HOLA, "charla")      # ~2 s: más que el tope del papel, menos que el triple
+            self.assertEqual((r.servicio, r.texto, r.cortada), ("local", "a" * 10, False))
+            r = motores.conversar(HOLA, "charla", solo="nvidia")      # (NVIDIA sigue con el suyo)
+            self.assertTrue(r.cortada)
+
+    def test_cancelar_mientras_se_pone_en_marcha(self):
+        self.local(local=["no llega"])
+
+        def asegurar(cancelar=None, plazo=300):
+            while not cancelar():
+                time.sleep(0.05)
+            raise ia_local.Cancelado()
+        parar = threading.Event()
+        threading.Timer(0.3, parar.set).start()
+        t0 = time.time()
+        with mock.patch.object(ia_local, "asegurar", asegurar):
+            with self.assertRaises(motores.Cancelado):
+                motores.conversar(HOLA, "charla", cancelar=parar)
+        self.assertLess(time.time() - t0, 1.5)
+
+    # --- fallos
+
+    def test_sin_memoria_texto_tal_cual_y_sigue_con_otro(self):
+        fake = self.local(local=["no"], gemini=["de Gemini"], claves=("gemini",), preferido="local")
+
+        def asegurar(cancelar=None, plazo=300):
+            raise ia_local.SinMemoria(SIN_MEMORIA)
+        avisos = Avisos()
+        with mock.patch.object(ia_local, "asegurar", asegurar):
+            r = motores.conversar(HOLA, "charla", al_aviso=avisos)
+            self.assertEqual(r.servicio, "gemini")
+            self.assertEqual(avisos, [("La IA integrada no cabe ahora en la memoria de este PC. Sigo con Gemini.",
+                                       "cambio", 0)])
+            self.assertEqual(fake.de("local"), [])
+            motores.quitar_clave("gemini")      # si era lo único, el error es la causa de verdad, tal cual
+            with self.assertRaises(motores.SinMotor) as cm:
+                motores.conversar(HOLA, "charla")
+            self.assertEqual(cm.exception.texto, SIN_MEMORIA)
+            self.assertEqual(cm.exception.motivos["local"][0], "memoria")
+            self.assertEqual(motores.probar("local")["por_que"], SIN_MEMORIA)
+        self.assertEqual(self.cupos(), {})      # la memoria puede liberarse enseguida: no se aparta
+
+    def test_no_arranca_y_no_instalada(self):
+        self.local(local=["no"])
+        for error, motivo in ((ia_local.NoArranca(ia_local.TXT_NO_ARRANCA), "no_arranca"),
+                              (ia_local.NoInstalada(ia_local.TXT_NO_INSTALADA), "sin_instalar")):
+            def asegurar(cancelar=None, plazo=300, error=error):
+                raise error
+            with mock.patch.object(ia_local, "asegurar", asegurar):
+                with self.assertRaises(motores.SinMotor) as cm:
+                    motores.conversar(HOLA, "charla")
+            self.assertEqual(cm.exception.texto, error.texto)
+            self.assertEqual(cm.exception.motivos["local"][0], motivo)
+
+    def test_conexion_rehusada_reintenta_una_vez_y_aparta_un_minuto(self):
+        fake = self.local(local=["ya estoy"])
+        llamadas = []
+
+        def muerta(cancelar=None, plazo=300):
+            llamadas.append(1)
+            return "http://127.0.0.1:1"      # (ahí no escucha nadie: rehúsa)
+        with mock.patch.object(ia_local, "asegurar", muerta):
+            with self.assertRaises(motores.SinMotor) as cm:
+                motores.conversar(HOLA, "charla")
+        self.assertEqual(len(llamadas), 2)      # se pone en marcha otra vez y se repite UNA vez
+        self.assertEqual(cm.exception.texto, "La IA integrada no contesta: prueba otra vez en un momento.")
+        (k, v), = self.cupos().items()
+        self.assertEqual(v["motivo"], "red")
+        from datetime import datetime
+        self.assertAlmostEqual(datetime.fromisoformat(v["hasta"]).timestamp() - time.time(), 60, delta=5)
+        e = motores.estado()["servicios"]["local"]
+        self.assertEqual((e["listo"], e["por_que"]), (False, "No contesta: prueba otra vez en un momento."))
+        with mock.patch.object(ia_local, "asegurar", muerta):      # apartada: ni se intenta
+            with self.assertRaises(motores.SinMotor):
+                motores.conversar(HOLA, "charla")
+        self.assertEqual(len(llamadas), 2)
+        self.assertEqual(fake.de("local"), [])
+        self.assertTrue(motores.probar("local")["ok"])      # «Probar» bien la suelta
+        self.assertTrue(motores.estado()["servicios"]["local"]["listo"])
+
+    def test_conexion_rehusada_y_al_reintentar_contesta(self):
+        fake = self.local(local=["a la segunda"])
+        bases = ["http://127.0.0.1:1", fake.url_local]
+
+        def asegurar(cancelar=None, plazo=300):
+            return bases.pop(0)
+        with mock.patch.object(ia_local, "asegurar", asegurar):
+            self.assertEqual(motores.conversar(HOLA, "charla").texto, "a la segunda")
+        self.assertEqual(bases, [])
+        self.assertEqual(self.cupos(), {})
+
+    def test_404_y_503(self):
+        self.local(local=[{"status": 404}])
+        with self.assertRaises(motores.SinMotor) as cm:
+            motores.conversar(HOLA, "charla")
+        self.assertEqual(cm.exception.texto, ia_local.TXT_SIN_MODELO)
+        self.assertEqual(motores.estado()["servicios"]["local"]["por_que"], "No está instalada del todo: pulsa Instalar.")
+        (v,) = self.cupos().values()
+        from datetime import datetime
+        self.assertLessEqual(datetime.fromisoformat(v["hasta"]).timestamp() - time.time(), 61)
+        motores._olvidar(disco=True)
+        self.local(local=[{"status": 503}], gemini=["de Gemini"], claves=("gemini",), preferido="local")
+        avisos = Avisos()
+        r = motores.conversar(HOLA, "charla", al_aviso=avisos)
+        self.assertEqual(r.servicio, "gemini")
+        self.assertEqual(avisos.de("cambio")[0][0], "La IA integrada está ocupada con otra consulta. Sigo con Gemini.")
+        self.assertEqual(self.cupos(), {})
+
+    def test_demasiado_largo_se_salta(self):
+        fake = self.local(local=["cabe justo"], gemini=["de Gemini"], claves=("gemini",), preferido="local")
+        justo = "x" * (3 * (24576 - 1500) - 4)      # con «hola»: 23.076 tokens estimados, lo máximo que cabe
+        r = motores.conversar(HOLA, "charla", justo)
+        self.assertEqual(r.servicio, "local")
+        self.assertEqual(fake.de("local")[0]["cuerpo"]["options"]["num_predict"], 1500)      # lo que queda, no 3000
+        self.assertTrue(motores.cabe_en_ia_integrada(HOLA, justo))
+        self.assertFalse(motores.cabe_en_ia_integrada(HOLA, justo + "x"))
+        avisos = Avisos()
+        with mock.patch.object(ia_local, "asegurar", side_effect=AssertionError("no se arranca para nada")):
+            r = motores.conversar(HOLA, "charla", justo + "x", al_aviso=avisos)
+        self.assertEqual(r.servicio, "gemini")
+        self.assertEqual(len(fake.de("local")), 1)
+        self.assertEqual(avisos.de("cambio")[0][0], "Esto es demasiado largo para la IA integrada. Sigo con Gemini.")
+        motores.quitar_clave("gemini")
+        with self.assertRaises(motores.SinMotor) as cm:
+            motores.conversar(HOLA, "charla", justo + "x")
+        self.assertEqual(cm.exception.texto, "Es demasiado largo para la IA integrada.")
+
+    def test_largo_tras_ponerla_en_marcha_en_el_procesador(self):
+        # antes de cargar cabía (gráfica, 24.576); la guardia la ha mandado al procesador (16.384): ya no cabe
+        fake = self.local(local=["no"])
+        cargada = []
+
+        def asegurar(cancelar=None, plazo=300):
+            cargada.append(1)
+            return fake.url_local
+        with mock.patch.object(ia_local, "asegurar", asegurar), \
+                mock.patch.object(ia_local, "opciones", lambda: dict(tka.LOCAL_DONDE["procesador" if cargada else "grafica"][0])):
+            with self.assertRaises(motores.SinMotor) as cm:
+                motores.conversar(HOLA, "charla", "x" * 60000)
+        self.assertEqual(cm.exception.texto, "Es demasiado largo para la IA integrada.")
+        self.assertEqual(fake.de("local"), [])
+
+    def test_num_predict_no_pasa_del_contexto_en_procesador(self):
+        fake = self.local(local=["código"], donde="procesador")
+        motores.conversar(HOLA, "escritor", "y" * 18000)      # 6.002 tokens de entrada: quedan 10.382 (no 12.000)
+        self.assertEqual(fake.de("local")[0]["cuerpo"]["options"]["num_predict"], 16384 - 6002)
+
+    def test_con_imagen_se_salta(self):
+        fake = self.local(local=["no veo"], gemini=["veo un escritorio"], claves=("gemini",), preferido="local")
+        r = motores.conversar(HOLA, "charla", imagen=(tka.png_falso(), "image/png"))
+        self.assertEqual(r.servicio, "gemini")
+        self.assertEqual(fake.de("local"), [])
+        self.assertNotIn("local", [c["servicio"] for c in motores.candidatos("charla", imagen=True)])
+        motores.quitar_clave("gemini")
+        with self.assertRaises(motores.SinMotor) as cm:
+            motores.conversar(HOLA, "charla", imagen=(tka.png_falso(), "image/png"))
+        self.assertEqual(cm.exception.motivo, "imagen")
+
+    def test_no_gasta_contador_ni_cupo_ni_ritmo(self):
+        fake = self.local(local=["a", "b", "c", "d"])
+        motores.usar("local", True)      # (escribe su entrada en el archivo de claves)
+        poner_conf(**{"IA integrada": {"rpm": 1, "max_dia": 1}})
+        ai._use.clear()
+        ai._usage_file().write_text(json.dumps({"dia": ai._today(), "por_modelo": {"otro": 5000}, "total": 5000}),
+                                    encoding="utf-8")      # el contador de las claves, gastado de sobra
+        esperas = []
+        with mock.patch.object(motores, "_dormir", lambda s, c: esperas.append(s)):
+            for papel in ("charla", "agente", "escritor"):
+                self.assertEqual(motores.conversar(HOLA, papel).consultas, 0)
+        self.assertEqual(esperas, [0.0, 0.0, 0.0])      # sin ritmo por minuto
+        self.assertEqual(ai.usage()["total"], 5000)      # no ha sumado nada
+        self.assertEqual(len(fake.de("local")), 3)
+        lineas = (motores._datos() / "asistente" / "tokens.jsonl").read_text(encoding="utf-8").splitlines()
+        ultima = json.loads(lineas[-1])      # sí se apunta en el registro de uso (para ver tiempos)
+        self.assertEqual((ultima["servicio"], ultima["modelo"], ultima["papel"]), ("local", LOCAL_MODELO, "escritor"))
+        self.assertIn("segundos", ultima)
+
+    def test_nunca_por_un_proxy_y_solo_a_este_pc(self):
+        proxy = Crudo(nvidia=[Crudo.sse([{"choices": [{"index": 0, "delta": {"content": "por el proxy"},
+                                                        "finish_reason": "stop"}]}], done=True)])
+        self.addCleanup(proxy.close)
+        fake = self.local(local=["directa"])
+        px = f"http://127.0.0.1:{proxy.puerto}"
+        with mock.patch.dict(os.environ, {"http_proxy": px, "HTTP_PROXY": px, "no_proxy": "", "NO_PROXY": ""}), \
+                mock.patch.object(motores, "PERMITIR_HTTP_LOCAL", False):
+            self.assertEqual(motores.conversar(HOLA, "charla").texto, "directa")
+        self.assertEqual(proxy.seen, [])
+        for fuera in ("http://192.0.2.10:8792", "https://127.0.0.1:8792"):      # nunca fuera de este PC ni otra cosa
+            with mock.patch.object(ia_local, "asegurar", lambda cancelar=None, plazo=300, f=fuera: f):
+                with self.assertRaises(motores.SinMotor):
+                    motores.conversar(HOLA, "charla")
+        self.assertEqual(len(fake.de("local")), 1)
+
+    # --- Ajustes: probar, claves, usar, estado
+
+    def test_probar_local(self):
+        self.local(local=["listo"])
+        r = motores.probar("local")
+        self.assertEqual({k: r[k] for k in ("ok", "modelo", "por_que")}, {"ok": True, "modelo": "Nemotron 3.5 Bolt",
+                                                                          "por_que": ""})
+        self.assertIsInstance(r["segundos"], float)
+        plazo = tka.ia_local_falsa.llamadas[-1]["plazo"]
+        self.assertTrue(170 < plazo <= 180, plazo)      # tope de 180 s, ponerla en marcha incluido
+        motores.usar("local", False)
+        self.assertEqual(motores.probar("local")["por_que"], "Ha dado un error: prueba otra vez en un momento.")
+        with mock.patch.object(ia_local, "instalada", lambda: False):      # sin instalar
+            r = motores.probar("local")
+        self.assertEqual((r["ok"], r["modelo"], r["por_que"]), (False, "", "Sin instalar."))
+
+    def test_claves_y_usar(self):
+        with tka.servicios_falsos(gemini=GEMINI, local=True) as ruta:
+            for f, args in ((motores.guardar_clave, ("local", "clave-de-prueba-0000000000")),
+                            (motores.quitar_clave, ("local",))):
+                with self.assertRaises(ValueError) as cm:
+                    f(*args)
+                self.assertEqual(str(cm.exception), "La IA integrada no lleva clave.")
+            self.assertTrue(motores.estado()["servicios"]["local"]["usar"])      # encendida mientras no se apague
+            motores.usar("local", False)
+            data = json.loads(ruta.read_text(encoding="utf-8"))
+            (entrada,) = [e for e in data["servicios"] if e["name"] == "IA integrada"]
+            self.assertEqual((entrada["asistente"], entrada["on"], entrada["key"], entrada["vision"]), (False, False, "", False))
+            self.assertTrue(entrada["url"].startswith("http://127.0.0.1:") and entrada["url"].endswith("/v1"))
+            self.assertEqual([e["key"] for e in data["servicios"] if e["name"] == "Gemini"], [GEMINI])      # lo demás, igual
+            self.assertNotIn("local", [c["servicio"] for c in motores.candidatos("charla")])
+            e = motores.estado()["servicios"]["local"]
+            self.assertEqual((e["usar"], e["listo"], e["por_que"]), (False, False, "Apagada: pulsa «Usar este motor»."))
+            motores.usar("local", True)
+            self.assertIn("local", [c["servicio"] for c in motores.candidatos("charla")])
+            motores.poner_preferido("local")
+            self.assertEqual(json.loads(ruta.read_text(encoding="utf-8"))["preferido"], "local")
+
+    def test_apagada_y_sola(self):
+        self.local(local=["no"])
+        motores.usar("local", False)
+        with self.assertRaises(motores.SinMotor) as cm:
+            motores.conversar(HOLA, "charla")
+        self.assertFalse(cm.exception.sin_claves)
+        self.assertEqual(cm.exception.texto, "La IA integrada está apagada en Ajustes.")
+
+    def test_estado_forma_nueva(self):
+        self.local(local=[], gemini=[], claves=("gemini",))
+        e = motores.estado()
+        self.assertEqual(set(e), {"roto", "hay_motor", "preferido", "en_uso", "servicios", "uso", "ia_local"})
+        self.assertEqual(set(e["servicios"]), {"gemini", "nvidia", "local"})
+        self.assertEqual(e["servicios"]["local"], {"puesta": True, "final": "", "usar": True, "listo": True, "por_que": ""})
+        self.assertEqual(e["ia_local"]["fase"], "lista")
+        self.assertEqual(e["ia_local"]["donde"], "grafica")
+        self.assertEqual(e["en_uso"], "gemini")      # con clave, la integrada es la reserva
+        self.assertEqual(e["uso"]["tope"], 1500)
+        motores.quitar_clave("gemini")
+        with mock.patch.object(ia_local, "instalada", lambda: False), \
+                mock.patch.object(ia_local, "estado", ESTADO_DE_VERDAD):
+            # sin instalar: la clave «ia_local» sigue ahí (lo que enseña Ajustes)
+            e = motores.estado()
+            self.assertFalse(e["hay_motor"])
+            self.assertFalse(e["ia_local"]["instalada"])
+            self.assertIn(e["ia_local"]["fase"], ("nada", "error"))
+        self.assertEqual(motores.NOMBRES["local"], "IA integrada")
+        self.assertEqual(motores.etiqueta("local", LOCAL_MODELO), "IA integrada · Nemotron 3.5 Bolt")
+
+    def test_archivo_de_claves_viejo_sigue_valiendo(self):
+        fake = tka.FakeMotor(gemini=["de Gemini"], local=["de la integrada"])
+        self.addCleanup(fake.close)
+        with tka.servicios_falsos(fake=fake, local=True) as ruta:
+            viejo = {"_ayuda": "de antes", "servicios": [
+                {"name": "Ollama (en este ordenador)", "on": False, "url": "http://127.0.0.1:11434/v1", "key": "", "model": ""},
+                {"name": "Gemini", "on": True, "vision": True, "url": fake.url_gemini, "key": GEMINI, "model": "", "rpm": 0},
+                {"name": "NVIDIA", "on": False, "vision": True, "url": "https://integrate.api.nvidia.com/v1", "key": "",
+                 "model": "nvidia/nemotron-3.5-super-vl-120b-a12b"}]}      # sin «preferido» ni entrada de la integrada
+            ruta.write_text(json.dumps(viejo), encoding="utf-8")
+            e = motores.estado()
+            self.assertEqual((e["preferido"], e["en_uso"]), ("nvidia", "gemini"))
+            self.assertTrue(e["servicios"]["local"]["listo"])
+            self.assertEqual(motores.conversar(HOLA, "charla").servicio, "gemini")
+            motores.guardar_clave("nvidia", "nvapi-" + "c" * 30)      # escribir no añade nada que no se haya pedido
+            nombres = [s["name"] for s in json.loads(ruta.read_text(encoding="utf-8"))["servicios"]]
+            self.assertEqual(nombres, ["Ollama (en este ordenador)", "Gemini", "NVIDIA"])
+            # una entrada «IA integrada» como la del motor de prácticas (on: False, sin «asistente») no la apaga aquí
+            data = json.loads(ruta.read_text(encoding="utf-8"))
+            data["servicios"].append({"name": "IA integrada", "on": False, "vision": False,
+                                      "url": "http://127.0.0.1:8792/v1", "key": "", "model": "", "rpm": 0})
+            ruta.write_text(json.dumps(data), encoding="utf-8")
+            self.assertTrue(motores.estado()["servicios"]["local"]["usar"])
+            self.assertIn("local", [c["servicio"] for c in motores.candidatos("charla")])
+
+    def test_no_depende_de_la_entrada_del_motor_de_practicas(self):
+        sin = {**ai.DEFAULT, "servicios": [d for d in ai.DEFAULT["servicios"] if d["name"] != "IA integrada"]}
+        con = {**ai.DEFAULT, "servicios": sin["servicios"] + [
+            {"name": "IA integrada", "on": False, "vision": False, "url": "http://127.0.0.1:8792/v1", "key": "", "model": ""}]}
+        for fabrica in (sin, con):
+            with mock.patch.object(ai, "DEFAULT", fabrica), tka.servicios_falsos(local=True) as ruta:
+                self.assertTrue(motores.estado()["servicios"]["local"]["usar"])
+                motores.usar("local", False)
+                (entrada,) = [e for e in json.loads(ruta.read_text(encoding="utf-8"))["servicios"]
+                              if e["name"] == "IA integrada"]
+                self.assertIs(entrada["asistente"], False)
+                self.assertIs(entrada["on"], False)      # el motor de prácticas no la enciende nunca por esto
+                self.assertEqual(motores.modelos("local", "agente"), [LOCAL_MODELO])
+                self.assertEqual(motores.modelos("local", "agente", reserva=True), [])
+                self.assertEqual(motores.modelos("local", "charla", imagen=True), [])
+
+    # --- el banco con la IA integrada (siempre con dobles)
+
+    def test_banco_servicio_local_sin_instalar_lo_dice_y_sale_bien(self):
+        import tempfile
+        import bench_asistente as bench
+        carpeta = Path(tempfile.mkdtemp(dir=testkit.TMP)) / "pruebas_respuestas"
+        dicho = []
+        with tka.servicios_falsos(), mock.patch.object(bench, "CARPETA", carpeta), \
+                mock.patch("builtins.print", lambda *a, **k: dicho.append(" ".join(map(str, a)))):
+            self.assertEqual(bench.main(["--servicio", "local"]), 0)
+        self.assertIn("no está instalada", " ".join(dicho))
+        self.assertFalse(carpeta.exists())      # no ha medido ni escrito nada
+
+    def test_banco_fila_de_la_integrada_dice_donde(self):
+        import tempfile
+        import bench_asistente as bench
+        carpeta = Path(tempfile.mkdtemp(dir=testkit.TMP)) / "pruebas_respuestas"
+        carpeta.mkdir(parents=True)
+        for donde in ("grafica", "procesador"):
+            (carpeta / f"nemotron-3.5-bolt_e2b-{donde}.json").write_text(json.dumps({
+                "servicio": "local", "modelo": LOCAL_MODELO, "fecha": "2026-12-24T10:00:00", "donde": donde,
+                "contexto": 24576, "json_primera": None, "json_normalizado": None, "codigo_sin_errores": {},
+                "casos": {}}), encoding="utf-8")
+        with tka.servicios_falsos():
+            resumen = bench.escribir_resumen(carpeta).read_text(encoding="utf-8")
+        self.assertIn("| IA integrada (en gráfica) | nemotron-3.5-bolt:e2b | 2026-12-24 |", resumen)
+        self.assertIn("| IA integrada (en procesador) | nemotron-3.5-bolt:e2b | 2026-12-24 |", resumen)
+        with tka.servicios_falsos(local="procesador"):
+            self.assertEqual(bench._donde_local(), {"donde": "procesador", "contexto": 16384})
+
+    def test_banco_mide_la_integrada_con_dobles(self):
+        import tempfile
+        import bench_asistente as bench
+        carpeta = Path(tempfile.mkdtemp(dir=testkit.TMP)) / "pruebas_respuestas"
+        fake = self.local(local=["RAID 0 reparte los datos entre discos (más rápido, sin copia) y RAID 1 los copia "
+                                 "en espejo (si un disco falla, no se pierde nada)."])
+        import contextlib
+        import io
+        with mock.patch.object(bench, "CARPETA", carpeta), contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(bench.main(["--servicio", "local", "--casos", "A"]), 0)
+        (archivo,) = carpeta.glob("*.json")
+        r = json.loads(archivo.read_text(encoding="utf-8"))
+        self.assertEqual((r["servicio"], r["modelo"], r["donde"], r["contexto"]), ("local", LOCAL_MODELO, "grafica", 24576))
+        self.assertEqual(r["casos"]["A"]["estado"], "hecho")
+        self.assertEqual(archivo.name, "nemotron-3.5-bolt_e2b-grafica.json")
+        self.assertIn("| IA integrada (en gráfica) |", (carpeta / "RESUMEN.md").read_text(encoding="utf-8"))
+        self.assertEqual(len(fake.de("local")), 1)
 
 
 if __name__ == "__main__":

@@ -20,7 +20,10 @@ if not os.environ.get("SCRIPTS_ASIX_KEEP_TMP"):      # (para mirar a mano lo que
     atexit.register(shutil.rmtree, TMP, True)
 os.environ.update(SCRIPTS_ASIX_DATA=TMP, SCRIPTS_ASIX_OUT=TMP, SCRIPTS_ASIX_CONF=TMP + "/conf",
                   SCRIPTS_ASIX_IA=TMP + "/ia.json", SCRIPTS_ASIX_MEM=TMP + "/mem",
-                  SCRIPTS_ASIX_EYE="off", SCRIPTS_ASIX_MODELS=TMP + "/modelos")       # las pruebas no encienden el modelo
+                  SCRIPTS_ASIX_EYE="off", SCRIPTS_ASIX_MODELS=TMP + "/modelos",       # las pruebas no encienden el modelo
+                  # la IA integrada, también aparte: aunque alguien tenga puesta la variable en su entorno, ninguna prueba
+                  # toca (ni lee, ni arranca) la instalación de verdad del PC
+                  SCRIPTS_ASIX_IA_LOCAL=TMP + "/ia-local")
 
 
 def isolate():

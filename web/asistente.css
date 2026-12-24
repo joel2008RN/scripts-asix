@@ -408,6 +408,20 @@
 #tab-asistente .a-sk-res.mal { color: var(--err); }
 #tab-asistente .a-sk-pie { margin: 16px 0 10px; font-size: 13px; color: var(--soft); }
 #tab-asistente .a-sk-listo { background: transparent; }
+/* la primera tarjeta: la IA integrada, a lo ancho encima de las dos de clave */
+#tab-asistente .a-sk-local { grid-column: 1 / -1; }
+#tab-asistente .a-sk-local-cab { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 2px 12px; }
+#tab-asistente .a-sk-local-cab h3 { margin: 0 0 4px; }
+#tab-asistente .a-sk-estado { font-size: 13px; color: var(--soft); }
+#tab-asistente .a-sk-estado.bien { color: var(--ok); }
+#tab-asistente .a-sk-estado.mal { color: var(--err); }
+#tab-asistente .a-sk-local p { margin: 6px 0 0; font-size: 14px; line-height: 1.45; overflow-wrap: anywhere; }
+#tab-asistente .a-sk-local .a-sk-local-equipo { color: var(--soft); }
+#tab-asistente .a-sk-local .a-sk-local-texto:empty { margin: 0; }
+#tab-asistente .a-sk-local .a-sk-local-texto.mal { color: var(--err); }
+#tab-asistente .a-sk-local .a-sk-local-nota { font-size: 12.5px; color: var(--soft); }
+#tab-asistente .a-sk-local-barra { display: block; width: 100%; height: 10px; margin-top: 10px; accent-color: var(--acc); }
+#tab-asistente .a-sk-local .a-sk-acciones { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
 
 /* diálogo propio (borrar una conversación) */
 #tab-asistente .a-dialogo { width: min(420px, 92vw); padding: 20px 22px; border-radius: 16px; }
@@ -535,3 +549,10 @@
 #ajustes #aj-segundos { width: 72px; }
 #ajustes .aj-seg { font-size: 14px; color: var(--soft); }
 #ajustes :focus-visible { outline: 2px solid var(--acc); outline-offset: 2px; }
+/* la IA integrada: sin clave; frase, lo que dice el plan, barra de la instalación y el tamaño en pequeño */
+#ajustes .aj-local p { margin: 8px 0 0; font-size: 14px; line-height: 1.45; overflow-wrap: anywhere; }
+#ajustes .aj-local .aj-local-equipo { color: var(--soft); }
+#ajustes .aj-local .aj-local-texto:empty { margin: 0; }
+#ajustes .aj-local .aj-local-texto.mal { color: var(--err); }
+#ajustes .aj-local .aj-local-nota { margin-top: 6px; font-size: 12.5px; color: var(--soft); }
+#ajustes .aj-local-barra { display: block; width: 100%; height: 10px; margin-top: 10px; accent-color: var(--acc); }

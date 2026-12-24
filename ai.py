@@ -43,7 +43,9 @@ DEFAULT = {
               "NVIDIA (la IA Nemotron, que también mira imágenes) sirve de reserva cuando a Gemini se le acaba el cupo: "
               "su clave es gratis en https://build.nvidia.com (con una cuenta; cada alumno, la suya). Pégala en su 'key' "
               "y pon su 'on' a true. Si su modelo se retira o se queda sin cupo, se prueba otro Nemotron que mire "
-              "imágenes, nunca otra IA. Con Gemini la app está probada a fondo; con Nemotron todavía no.",
+              "imágenes, nunca otra IA. Con Gemini la app está probada a fondo; con Nemotron todavía no. "
+              "La entrada 'IA integrada' es la del Asistente (sin clave): se enciende desde Ajustes y las prácticas no "
+              "la usan.",
     "servicios": [
         {"name": "Ollama (en este ordenador)", "on": False, "url": "http://127.0.0.1:11434/v1", "key": "", "model": ""},
         {"name": "Gemini", "on": False, "vision": True, "url": "https://generativelanguage.googleapis.com/v1beta/openai", "key": "", "model": ""},
@@ -55,8 +57,18 @@ DEFAULT = {
         {"name": "SambaNova", "on": False, "url": "https://api.sambanova.ai/v1", "key": "", "model": "Meta-Llama-3.3-70B-Instruct"},
         {"name": "Mistral", "on": False, "url": "https://api.mistral.ai/v1", "key": "", "model": "mistral-small-latest"},
         {"name": "Cohere", "on": False, "url": "https://api.cohere.ai/compatibility/v1", "key": "", "model": "command-r-plus"},
+        # (IA integrada) la ÚLTIMA: el motor sin clave del Asistente (`ia_local`). El Asistente la enciende con su propio
+        # interruptor (`motores`); el motor de prácticas no la usa nunca, ni aunque alguien ponga su «on» a true
+        # (`services` la deja fuera, ver `integrada`)
+        {"name": "IA integrada", "on": False, "vision": False, "url": "http://127.0.0.1:8792/v1",
+         "model": "nemotron-3.5-bolt:e2b", "rpm": 0},
     ],
 }
+# (IA integrada) cómo se reconoce su entrada: por el nombre o, si el alumno se lo ha cambiado a mano, por la dirección
+# (este ordenador y el puerto de la IA integrada: `SCRIPTS_ASIX_IA_PORT` o el de fábrica de `ia_local`, que aquí no se
+# importa: ai.py no carga el módulo que descarga y arranca programas)
+INTEGRADA = "IA integrada"
+INTEGRADA_PUERTO = 8792
 
 VISION_RE = re.compile(r"(vl|vision|llava|gemma3|gemini|pixtral|minicpm|moondream|gpt-4o|ui-tars|omni|nemotron-3\.5-bolt|nemotron3)",
                        re.I)
@@ -108,11 +120,37 @@ def ensure_conf():
 
 
 def services():
+    """Los servicios del motor de prácticas, en el orden del archivo de claves (no se reordena ni se reescribe nada).
+    (IA integrada) Su entrada se queda FUERA aunque esté encendida: es del Asistente (`motores`, con su propio
+    interruptor), y el revisor y el rescate de las prácticas no la usan (no está medida para eso). Como todo lo de este archivo sale de aquí (`ready`,
+    `status`, `holgura`, `resting`, `advise`, `judge`…), el motor de prácticas no la elige nunca, ni sola ni de reserva."""
     try:
         data = json.loads(ensure_conf().read_text(encoding="utf-8"))
-        return [_fresh(s) for s in data.get("servicios", []) if isinstance(s, dict) and s.get("url")]
+        return [_fresh(s) for s in data.get("servicios", []) if isinstance(s, dict) and s.get("url") and not integrada(s)]
     except (OSError, ValueError):
         return []
+
+
+def integrada(s):
+    """(IA integrada) ¿Es la entrada de la IA integrada del Asistente? Por su nombre («IA integrada», también con otras
+    mayúsculas o espacios) o, si se lo han cambiado a mano, por su dirección: este ordenador y el puerto de la IA
+    integrada. La entrada «Ollama (en este ordenador)» (puerto 11434, un Ollama del propio alumno) no lo es."""
+    if " ".join(str(s.get("name") or "").split()).lower() == INTEGRADA.lower():
+        return True
+    try:
+        url = urllib.parse.urlsplit(str(s.get("url") or ""))
+        mine = int(os.environ.get("SCRIPTS_ASIX_IA_PORT") or INTEGRADA_PUERTO)
+        return url.hostname in ("127.0.0.1", "localhost", "::1") and url.port == mine
+    except ValueError:
+        return False
+
+
+@_never(lambda e: False)
+def hay_clave():
+    """¿Hay alguna clave del motor de prácticas puesta y encendida? Con eso se decide si una práctica lleva revisor y
+    rescate con IA (`herramientas`, `server`). Solo cuentan las entradas encendidas y con clave: la IA integrada nunca
+    (no tiene clave y `services` la deja fuera), ni un Ollama del alumno encendido a mano (no lleva clave). Nunca lanza."""
+    return any(str(s.get("key") or "").strip() for s in ready())
 
 
 def _fresh(s):
@@ -999,8 +1037,18 @@ _SHEET_F = frozenset(_fold(w) for w in ("propiedades", "properties", "propietats
 _VALUE = re.compile(r"^\d[\d.,:/ ]{0,19}$")      # el valor de un campo, suelto: «3», «30», «192.168.1.10»
 # una pregunta de la consola, no de un aviso: «¿Desea continuar? [S/n]», «(s/n)», «(el valor predeterminado es "S")»
 _CONSOLE_ASK = re.compile(r"[\[(]\s*\w{1,3}\s*/\s*\w{1,3}\s*[\])]|valor predeterminado|default is", re.I)
-# el indicador de una terminal: «alumne@ubuntu:~$», «[root@srv ~]#», «C:\Users\Ana>», «PS C:\>»
-_SHELL = re.compile(r"^(\S+@[\w.-]+(:\S*)?\s*[$#]|\[\S+@[^\]]+\]\s*[$#]|PS [A-Za-z]:\\|[A-Za-z]:\\[^<>|]*>)")
+# (M2) las palabras de perder datos (borrar, formatear, eliminar, sobrescribir, perder…), ya pasadas por `_fold` en
+# `_LOSS_F`: un aviso que las manda hacer no se acepta nunca solo ni se toma por un formulario. Solo los verbos: «formato»,
+# «extraíble» o «eliminación» no avisan de nada (lo decide `_acts`, como en `_warns`)
+_LOSS = ("elimin", "borra", "borre", "esborr", "suprim", "delet", "remove", "format", "wipe", "erase", "perder", "perdre",
+         "perdra", "pierd", "lose", "destru", "destro", "sobrescri", "sobreescri", "overwrit")
+_LOSS_F = tuple(_fold(w) for w in _LOSS)
+_LOSS_NOUNS = frozenset(_fold(w) for w in ("formato", "formatos", "borrador", "borradores"))
+_LOSS_DONE = frozenset(_fold(w) for w in ("lost", "perdut", "perduts", "perduda", "perdudes"))      # (con «ser»: avisan)
+# (la pérdida dicha con un nombre avisa solo junto a lo que se pierde: «puede causar PÉRDIDA de DATOS», «data loss»)
+_LOSS_NAMES = frozenset(_fold(w) for w in ("perdida", "perdidas", "loss", "perdua"))
+_LOSS_WHAT = frozenset(_fold(w) for w in ("datos", "dades", "data", "archivos", "arxius", "fitxers", "files", "informacion",
+                                          "informacio", "information"))
 
 
 def _risk_word(w):
@@ -1037,6 +1085,46 @@ def _warns(text):
         if _acts(x) or (x.endswith(_PARTICIPLE_ENDS) and k and w[k - 1] in _TO_BE):      # «serán eliminados»
             return True
     return False
+
+
+def _loses(text):
+    """(M2) ¿Esa frase avisa de que se van a PERDER datos? Como `_warns`, pero solo con las palabras de perder datos
+    (`_LOSS`): «Al formatear se borrarán TODOS los datos», «Se perderán los cambios», «All data will be lost», «S'esborraran
+    les dades». No avisan: la etiqueta de un campo («…, eliminarla después de:»), lo que dice cómo está o cómo se llama
+    («Archivo eliminado», «Formato rápido», «Eliminación de perfiles») ni lo que está pasando («Eliminando archivos …»).
+    La pérdida dicha con un nombre, solo junto a lo que se pierde («puede causar PÉRDIDA de DATOS», «data loss»)."""
+    t = str(text or "").strip()
+    if t.endswith(":"):
+        return False
+    w = _words(t)
+    for k, x in enumerate(w):
+        after_be = bool(k) and w[k - 1] in _TO_BE
+        if x in _LOSS_DONE and after_be:      # «will be lost»
+            return True
+        if x in _LOSS_NAMES and _LOSS_WHAT & set(w[max(0, k - 2):k + 3]):
+            return True
+        if not x.startswith(_LOSS_F) or x in _LOSS_NOUNS:
+            continue
+        if _acts(x) or (x.endswith(_PARTICIPLE_ENDS) and after_be):
+            return True
+    return False
+
+
+def _terminal(text):
+    """(M1) ¿El renglón es el indicador de una terminal? Lo decide `term`, la misma regla con la que el motor teclea (una
+    sola fuente de verdad): «alumne@ubuntu:~$», el «$» leído «S», «bash-5.2$», «[root@srv ~]#», «C:\\Users\\Ana>», «PS C:\\>»
+    y el de dos renglones de Kali («┌──(kali㉿kali)-[~]» y debajo «└─$», que cuentan cada uno por su lado: el lector puede
+    comerse el otro). Si `term` algún día da una función pública para todo eso (`indicador`), se usa esa. Se importa aquí
+    dentro: `term` trae el lector de pantalla y este archivo lo cargan también el Asistente y los Ajustes, que no lo usan."""
+    import term      # noqa: PLC0415
+    t = str(text or "").strip()
+    if not t:
+        return False
+    whole = getattr(term, "indicador", None)
+    if callable(whole):
+        return bool(whole(t))
+    head = getattr(term, "_KALI_HEAD", None)
+    return bool(term.shell(t) or (head is not None and head.match(term._bare(t))))
 
 
 def _form(spots):
@@ -1116,27 +1204,115 @@ def _above(say, btn):
     return 0 < up <= 12 * h and abs((say[0] + say[2] / 2) - (btn[0] + btn[2] / 2)) <= 500
 
 
+def _known(items, box=None):
+    """(M2) ¿Se sabe cuál es la ventana de delante? Con su caja (`gui.front`) y lo leído con su sitio, o con la lista de
+    `advise`, que dice de cada cosa si es de la «ventana …» de delante. Si no, `_spots` da la pantalla entera."""
+    dicts = [it for it in items or () if isinstance(it, dict)]
+    if box and any(all(k in it for k in ("x", "y", "w", "h")) for it in dicts):
+        return True
+    return any(str(it.get("where") or "").startswith("ventana") for it in dicts)
+
+
+def _short(text):
+    """(M0) ¿Puede ser un botón de una fila de abajo? De una a tres palabras, sin pregunta, sin dos puntos y sin ser una frase
+    («< Atrás», «Siguiente >», «Cancelar», «Finalizar»)."""
+    t = str(text or "").strip()
+    return 0 < len(_words(t)) <= 3 and not _asks(t) and not t.endswith(":") and not _statement(t)
+
+
+def _bars(spots):
+    """(M0) Las filas de botones de una ventana: un botón de responder (Cancelar, Aceptar, Cerrar…) con otro texto corto al
+    lado, en su misma fila («< Atrás» «Siguiente >» «Cancelar» de un asistente; «Aceptar» «Cancelar» «Aplicar»). Da el sitio
+    de cada uno de esos botones de responder (solo los que tienen sitio)."""
+    out = []
+    for k, (t, g) in enumerate(spots):
+        if g is None or _button(t) not in _ANSWER_F:
+            continue
+        if any(j != k and h is not None and _row(g, h) and _short(u) for j, (u, h) in enumerate(spots)):
+            out.append(g)
+    return out
+
+
+def _same_column(say, btn):
+    """(M1) ¿La pregunta y el «botón» empiezan en la misma columna? Entonces son dos renglones de un mismo texto (la salida
+    de una terminal, un guion abierto, un documento), no una pregunta con su botón: los botones de un aviso van a la
+    derecha o centrados, nunca justo debajo del principio de la frase. Sin sitio, no se sabe (no)."""
+    if say is None or btn is None:
+        return False
+    return abs(say[0] - btn[0]) <= max(4.0, 0.5 * min(say[3], btn[3]))
+
+
+def _in_terminal(say, shells):
+    """(M1) ¿La frase es un renglón de una terminal? `shells` = el sitio de los indicadores de terminal a la vista
+    (`_terminal`, el de `term`): con alguno y la frase en su misma columna; sin sitio, basta el indicador. Un aviso de
+    ventanas encima de una terminal (centrado, lejos de su margen) no lo es."""
+    return bool(shells) and (say is None or any(h is None or abs(h[0] - say[0]) <= max(6.0, h[3]) for h in shells))
+
+
+def _lost(spots, known):
+    """(M2) ¿Hay un aviso de perder datos con sus botones debajo? Una frase que avisa de borrar, formatear, eliminar o perder
+    datos (`_loses`), que no es un renglón de una terminal, con botones de responder (Aceptar, Cancelar…) en la fila que
+    tiene justo debajo (`_above`). Eso es un aviso y manda sobre lo demás, también sobre un formulario: si no se sabe cuál es
+    la ventana de delante (`gui.front` puede dar None y entonces se mira la pantalla entera, con las etiquetas de la ventana
+    de detrás), si la ventana es pequeña o si debajo de esa fila hay otra fila de botones (el aviso es una ventana encima de
+    otra: «Formatear Disco local (E:)» con su «Iniciar» y «Cerrar» detrás). Con la ventana de delante sabida, grande y con
+    una sola fila de botones (una directiva de gpedit con su texto de ayuda), decide el resto de `risky_accept`."""
+    answers = [g for t, g in spots if _button(t) in _ANSWER_F]
+    shells = [g for t, g in spots if _terminal(t)]
+    for t, g in spots:
+        if not (_statement(t) and _loses(t)) or _terminal(t) or _in_terminal(g, shells):
+            continue
+        under = [b for b in answers if _above(g, b)]
+        if not under:
+            continue
+        if not known or len(spots) <= DIALOG_TEXTS:
+            return True
+        near = min((b for b in under if b is not None), key=lambda b: b[1], default=None)
+        floor = max((b[1] + b[3] for b in under if b is not None and _row(near, b)), default=None) if near else None
+        if floor is not None and any(b is not None and b[1] > floor for b in answers):
+            return True
+    return False
+
+
 def dialog(items, box=None):
     """(MPR-1) El aviso que hay delante: {"botones": [...], "frases": [...]}, o None si no hay ninguno. Hace falta una fila
-    con dos botones distintos, al menos uno de responder (Sí + No, Aceptar + Cancelar, Más tarde + Instalar ahora…), o un
-    botón que decide (Sí, Eliminar…) con una pregunta justo encima (el lector se ha comido el otro): con forma de botón
-    (`_decider`), con una pregunta que no es de la consola y fuera de una terminal. Un renglón suelto «OK», «No» o «Si» de
-    una terminal no es ningún aviso, ni «Eliminando archivos ...» debajo de la pregunta de adduser. Solo lo de la ventana
-    de delante, si se sabe cuál es (`_spots`)."""
+    con dos botones distintos y, en ella, uno de responder (Sí + No, Aceptar + Cancelar, Más tarde + Instalar ahora…) o uno
+    que decide con un aviso de riesgo justo encima («Reiniciar» + «Salir sin reiniciar» bajo «…necesite reiniciar el
+    equipo…»); o un botón que decide (Sí, Eliminar…) con una pregunta justo encima (el lector se ha comido el otro): con
+    forma de botón (`_decider`) y con una pregunta que no es de la consola ni de una terminal. Un renglón suelto «OK», «No» o
+    «Si» de una terminal no es ningún aviso, ni «Eliminando archivos ...» debajo de la pregunta de adduser. Solo lo de la
+    ventana de delante, si se sabe cuál es (`_spots`)."""
     spots = _spots(items, box)
     btns = [(t, g) for t, g in spots if _buttonish(t)]
     says = [(t, g) for t, g in spots if _statement(t)]
+    shells = [g for t, g in spots if _terminal(t)]
+    in_term = functools.partial(_in_terminal, shells=shells)
     found = []      # (los botones de todas las filas que lo son: Intro pulsa el que tiene el foco, que puede ser cualquiera)
     for _t, g in btns:
-        row = [u for u, h in btns if _row(g, h)]
-        if len({_button(u) for u in row}) >= 2 and any(_button(u) in _ANSWER_F for u in row):
-            found += [u for u in row if u not in found]
-    # (R2 de NUEVO-E1-1) el botón suelto con su pregunta encima es de un aviso de ventanas, no de una terminal: con el
-    # indicador de una terminal a la vista no se busca, la pregunta no es de la consola («[S/n]») y el botón tiene forma de
-    # botón (`_decider`): «Eliminando archivos ...» debajo de «¿Es correcta la información? [S/n] s» no es ningún aviso
-    if not any(_SHELL.match(t.strip()) for t, _ in spots):
-        asks = [(s, sg) for s, sg in says if _asks(s) and not _CONSOLE_ASK.search(s)]
-        found += [t for t, g in btns if t not in found and _decider(t) and any(_above(sg, g) for _s, sg in asks)]
+        row = [(u, h) for u, h in btns if _row(g, h)]
+        if len({_button(u) for u, _ in row}) < 2:
+            continue
+        warned = any(_decider(u) for u, _ in row) and any(
+            (_warns(s) or (_asks(s) and risky(s))) and not in_term(sg) and any(_above(sg, h) for _u, h in row)
+            for s, sg in says)
+        if warned or any(_button(u) in _ANSWER_F for u, _ in row):
+            found += [u for u, _ in row if u not in found]
+    # (R2 de NUEVO-E1-1, M1, M0) el botón suelto con su pregunta encima es de un aviso de ventanas. No lo es: si la pregunta
+    # es de la consola («[S/n]») o un renglón de una terminal (`in_term`); si pregunta y «botón» empiezan en la misma columna
+    # (`_same_column`: dos renglones de un texto, como «rm: remove regular file…? y» y, debajo, «reboot.sh»); ni si es una
+    # opción del cuerpo de la ventana: debajo tiene una fila de botones (`_bars`: «< Atrás» «Siguiente >» «Cancelar») y la
+    # pregunta no habla de nada de riesgo («¿Qué medida debe tomarse…?» con «Permitir la conexión» y «Bloquear la conexión»)
+    asks = [(s, sg) for s, sg in says if _asks(s) and not _CONSOLE_ASK.search(s) and not in_term(sg)]
+    bars = _bars(spots)
+    for t, g in btns:
+        if t in found or not _decider(t):
+            continue
+        mine = [s for s, sg in asks if _above(sg, g) and not _same_column(sg, g)]
+        if not mine:
+            continue
+        if g is not None and any(b[1] > g[1] + g[3] for b in bars) and not any(risky(s) or _loses(s) for s in mine):
+            continue
+        found.append(t)
     return {"botones": found, "frases": [s for s, _ in says]} if found else None
 
 
@@ -1144,12 +1320,15 @@ def answers_dialog(key, items, box=None):
     """(MPR-1) True si esa tecla contestaría por el alumno el aviso que hay delante: es Intro o Espacio (pulsan el botón por
     defecto o el que tiene el foco, no se sabe cuál) y alguno de los botones del aviso no se dejaría pulsar (`risky`,
     `risky_accept`) o decide algo suyo («Instalar ahora», «Reemplazar»). Con Aceptar + Cancelar de un diálogo sin nada de
-    riesgo (las propiedades de IPv4) Intro es lo mismo que el clic en «Aceptar», que sí vale. `items` y `box`, como en
-    `_spots`."""
+    riesgo (las propiedades de IPv4) Intro es lo mismo que el clic en «Aceptar», que sí vale. (M2) Y siempre que haya un
+    aviso de perder datos con sus botones debajo (`_lost`), aunque el lector se haya comido uno de ellos. `items` y `box`,
+    como en `_spots`."""
     if _key(key) not in ANSWER_KEYS:
         return False
     found = dialog(items, box)
-    return bool(found) and any(_decides(b) or risky_accept(b, items, box) for b in found["botones"])
+    if found and any(_decides(b) or risky_accept(b, items, box) for b in found["botones"]):
+        return True
+    return _lost(_spots(items, box), _known(items, box))
 
 
 def key_refusal(key):
@@ -1167,13 +1346,17 @@ def risky_accept(label, items, box=None):
     reiniciar el equipo» con solo «Aceptar» es un mensaje, no una elección; una frase de ayuda de una ventana grande
     («…y elimine puntos de restauración», lejos de sus botones), tampoco. (R2) Un aviso sin pregunta tiene que AVISAR
     (`_warns`: «Formatear borrará…», no «La cuenta está bloqueada» ni «Umbral de bloqueo de cuenta»), y en un formulario
-    (`_form`: unas propiedades, una directiva) solo cuenta una pregunta: su «Aceptar» guarda lo elegido."""
+    (`_form`: unas propiedades, una directiva) solo cuenta una pregunta: su «Aceptar» guarda lo elegido. (M2) Salvo un
+    aviso de perder datos con sus botones debajo (`_lost`): ese nunca se toma por un formulario, se sepa o no cuál es la
+    ventana de delante."""
     mine = _button(label)
     if mine not in _OK_F:
         return False
     spots = _spots(items, box)
     says = [(t, g) for t, g in spots if _button(t) != mine and _statement(t)]
     if any(_asks(t) and risky(t) for t, _ in says):
+        return True
+    if _lost(spots, _known(items, box)):
         return True
     if _form(spots):
         return False

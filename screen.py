@@ -258,6 +258,20 @@ def _curtain(items, height):
     return None
 
 
+def _ventana_de_dialogo(items):
+    """¿Es una ventana corriente con su barra de título y sus botones («Propiedades de Bloquear ping ICMPv4», con
+    Aceptar, Cancelar y Aplicar)? La pantalla de bloqueo de verdad nunca lleva un título «Propiedades…» / «…
+    Properties» ni los botones Aceptar, OK o Aplicar (XFCE lleva Unlock, Switch User y Cancel). Así una regla del
+    cortafuegos cuyo nombre se parece a «Desbloquear» no para la práctica como si la máquina estuviera bloqueada."""
+    for it in items:
+        t = ocr.norm(it["text"]).strip()
+        if re.match(r"(propiedades|properties|propietats)\b", t) or t.endswith(" properties"):
+            return True
+        if _is(it, "Aceptar|OK|Aplicar|Apply|Accepta|D'acord", True):
+            return True
+    return False
+
+
 def _lock(items, width, height):
     """El bloqueo o el inicio de sesión de una pantalla gráfica: casi sin textos, y un campo de contraseña, los botones
     «Unlock / Switch User» de XFCE o «Ctrl+Alt+Supr». Si hay una terminal abierta, no."""
@@ -267,7 +281,7 @@ def _lock(items, width, height):
     texts = [ocr.norm(it["text"]) for it in items]
     unlock = next((it for it in items if _is(it, "Unlock|Desbloquear|Desbloqueja")), None)
     others = "Switch User|Cambiar de usuario|Canvia d'usuari|Cancel|Cancelar|Cancel·la"
-    if unlock and n <= 14 and any(_is(it, others) for it in items):
+    if unlock and n <= 14 and any(_is(it, others) for it in items) and not _ventana_de_dialogo(items):
         return _out("lock", _LOCKED, detail={"user": _user(items, unlock, width)})
     if n <= 14 and any(_CTRL_ALT.search(t) for t in texts):
         login = any(re.search(r"iniciar sesion|sign in|inicia la sessio", t) for t in texts)

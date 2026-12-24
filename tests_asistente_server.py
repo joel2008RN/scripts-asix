@@ -45,8 +45,8 @@ for _nombre in ("peligro", "motores", "agente"):
         sys.modules[_nombre] = _doble(_nombre)
 
 import conversaciones  # noqa: E402
+import ia_local  # noqa: E402
 import server  # noqa: E402
-import ventana  # noqa: E402
 from conversaciones import CANAL  # noqa: E402
 
 try:                       # el peligro.py de verdad si ya está relleno; si aún es la cara, el doble
@@ -110,10 +110,11 @@ class AgenteFalso:
 
 class MotoresFalso:
     """Lo que server.py usa de motores.py (CONTRATOS §A), sin red ni archivo de claves."""
-    SERVICIOS = ("gemini", "nvidia")
+    SERVICIOS = ("gemini", "nvidia", "local")
 
     def __init__(self, suelta=False):
         self.claves, self.on, self.preferido, self.suelta = {}, {}, "nvidia", suelta
+        self.llamadas = []
 
     def estado(self):
         def uno(s):
@@ -124,6 +125,9 @@ class MotoresFalso:
                 "servicios": {s: uno(s) for s in self.SERVICIOS}, "uso": {"hoy": 312, "tope": 1500}}
 
     def guardar_clave(self, s, clave):
+        self.llamadas.append(("guardar_clave", s))
+        if s == "local":
+            raise ValueError("La IA integrada no lleva clave.")
         clave = clave.strip()
         if not 20 <= len(clave) <= 200:
             return {"ok": False, "aviso": "La clave tiene que tener entre 20 y 200 letras."}
@@ -132,9 +136,11 @@ class MotoresFalso:
         return {"ok": True, "aviso": "Las claves de NVIDIA suelen empezar por nvapi-" if rara else ""}
 
     def usar(self, s, on):
+        self.llamadas.append(("usar", s, on))
         self.on[s] = on
 
     def quitar_clave(self, s):
+        self.llamadas.append(("quitar_clave", s))
         self.claves.pop(s, None)
 
     def poner_preferido(self, s):
@@ -144,6 +150,59 @@ class MotoresFalso:
         if s not in self.SERVICIOS:
             raise ValueError("servicio desconocido")
         return {"ok": True, "segundos": 1.8, "modelo": "gemini-3.8-flash", "por_que": ""}
+
+
+class IaLocalFalso:
+    """Lo que server.py usa de ia_local.py (CONTRATO §11), sin procesos ni descargas: apuntan lo que se les pide."""
+    NOMBRES = ("estado", "plan", "instalando", "instalar", "cancelar", "quitar", "parar", "limpiar_huerfanos")
+
+    def __init__(self):
+        self.llamadas, self.apto, self.en_curso, self.fase = [], True, False, "nada"
+        self.motivo = "Este PC tiene poca memoria para llevar una IA dentro. Usa una clave gratuita (es gratis y va mejor)."
+        self.limpio, self.suelta_parar, self.falla_parar = threading.Event(), None, False
+
+    def plan(self, eq=None):
+        self.llamadas.append("plan")
+        return {"apto": self.apto, "motivo": "" if self.apto else self.motivo, "donde": "procesador", "hilos": 2,
+                "contexto": 16384, "lenta": True, "aviso": "", "baja_mb": 5600, "ocupa_mb": 4000}
+
+    def estado(self):
+        pl = self.plan()
+        self.llamadas.pop()                                 # (mirar el estado no cuenta como llamada de la prueba)
+        return {"fase": self.fase, "instalada": self.fase == "lista", "paso": 0, "hecho_mb": 0, "total_mb": 0,
+                "texto": "" if self.fase == "nada" else self.fase, "error": "", "modelo": "Nemotron 3.5 Bolt", "version": "0.40.25",
+                "ocupa_mb": 4000, "en_marcha": False, "donde": "procesador", "plan": pl}
+
+    def instalando(self):
+        return self.en_curso
+
+    def instalar(self):
+        self.llamadas.append("instalar")
+        if self.en_curso or not self.apto:
+            return False
+        self.en_curso, self.fase = True, "bajando_programa"
+        return True
+
+    def cancelar(self):
+        self.llamadas.append("cancelar")
+        hubo, self.en_curso = self.en_curso, False
+        return hubo
+
+    def quitar(self):
+        self.llamadas.append("quitar")
+        self.fase = "quitando"
+        return True
+
+    def parar(self):
+        self.llamadas.append("parar")
+        if self.suelta_parar is not None:
+            self.suelta_parar.wait(10)
+        if self.falla_parar:
+            raise RuntimeError("no se deja parar")
+
+    def limpiar_huerfanos(self):
+        self.llamadas.append("limpiar_huerfanos")
+        self.limpio.set()
 
 
 def png():
@@ -192,6 +251,10 @@ class Base(unittest.TestCase):
         p = mock.patch.object(server, "abrir_externo", lambda d: self.abiertos.append(str(d)))
         p.start()
         self.addCleanup(p.stop)
+        # la IA integrada de mentira: ninguna prueba arranca, descarga ni para un proceso de verdad (las funciones de
+        # ia_local.py se parchean una a una: si el módulo de verdad perdiera alguna que usa el servidor, esto fallaría)
+        self.ia = IaLocalFalso()
+        self.enterContext(mock.patch.multiple(ia_local, **{n: getattr(self.ia, n) for n in IaLocalFalso.NOMBRES}))
         for modulo in (server, conversaciones):
             self.enterContext(mock.patch.object(modulo, "peligro", PELIGRO))
         server.RUN = None
@@ -759,13 +822,17 @@ class Abrir(Base):
 
 class Cierre(Base):
     def test_ocupado(self):
-        h = {"huella": ventana.huella(), "esperando": False,       # (APP-7) la huella del código, la misma cuenta que la ventana
+        # (APP-7) la huella del código con que arrancó este servidor, de la misma cuenta que la ventana (ventana.huella()). Se
+        # compara con la guardada al arrancar y no con la de ahora: si alguien edita un archivo durante la prueba, la de ahora cambia
+        self.assertRegex(server.HUELLA, r"^[0-9a-f]{16}$")
+        h = {"huella": server.HUELLA, "esperando": False,
              "espera_alumno": 900, "vigila_tarea": True}          # (N1) lo que se espera al alumno con la ventana cerrada
         self.assertEqual(self.call("/api/ocupado")[1], {"ocupado": False, "que": "", **h})
         server.RUN = RunQuieto()
         self.assertEqual(self.call("/api/ocupado")[1], {"ocupado": True, "que": "práctica", **h})
         self.agente.conv = "abcdefabcdef"
-        self.assertEqual(self.call("/api/ocupado")[1], {"ocupado": True, "que": "tarea", **h})
+        # (C1) la práctica de «Código» sigue a la vez: se dice también, para que la ventana no prometa cerrarse antes
+        self.assertEqual(self.call("/api/ocupado")[1], {"ocupado": True, "que": "tarea", "tambien": ["práctica"], **h})
         self.agente.conv = None
         server.RUN.status = "done"
         self.assertEqual(self.call("/api/ocupado")[1], {"ocupado": False, "que": "", **h})
@@ -803,9 +870,13 @@ class Cierre(Base):
         self.assertEqual(oc(), ("tarea", True))
         CANAL.emitir(cid, {"tipo": "fin_turno", "estado_tarea": None})
         self.assertEqual(oc(), ("tarea", False))              # lo de un turno acabado ya no espera a nadie
-        # la práctica que lanzó la tarea es la que espera
+        # la práctica que lanzó la tarea es la que espera (agente.ocupado()["practica"]: es parte de la tarea)
         server.RUN = RunQuieto(status="waiting")
-        self.assertEqual(oc(), ("tarea", True))
+        with mock.patch.object(self.agente, "ocupado", lambda: {"conv": cid, "tarea": t, "practica": True}):
+            self.assertEqual(oc(), ("tarea", True))
+        # (C1) la de «Código» (no la de la tarea) espera mientras la tarea trabaja: es ella la que espera
+        self.assertEqual(oc(), ("práctica", True))
+        self.assertEqual(self.call("/api/ocupado")[1]["tambien"], ["tarea"])
         server.RUN = None
         # si el agente ya lo dice él (agente.ocupado()["esperando"]), también vale
         with mock.patch.object(self.agente, "ocupado", lambda: {"conv": cid, "tarea": t, "practica": False, "esperando": True}):
@@ -1207,6 +1278,375 @@ class Cierre(Base):
                     httpd.shutdown()
                 httpd.server_close()
         self.agente.conv = None
+
+    # ------------------------------------------------------------ la IA integrada al arrancar y al salir
+
+    class _Srv:
+        """Un servidor de mentira para `main()`: `serve_forever` hace lo que se le diga y vuelve."""
+        accion = None
+
+        def __init__(self, *a, **k):
+            pass
+
+        def serve_forever(self):
+            if type(self).accion:
+                type(self).accion()
+
+    def correr_main(self, accion=None, eyes_stop=None, argv=("server.py", "--stay")):
+        """`main()` con un servidor de mentira cuyo `serve_forever` ejecuta `accion`; devuelve los manejadores de señal."""
+        manejadores = {}
+        srv = type("Srv", (self._Srv,), {"accion": staticmethod(accion) if accion else None})
+        with mock.patch.object(server, "ThreadingHTTPServer", srv), mock.patch.object(sys, "argv", list(argv)), \
+                mock.patch.object(server.signal, "signal", lambda sig, f: manejadores.__setitem__(sig, f)), \
+                mock.patch.object(server.eyes, "stop", eyes_stop or (lambda: None)), \
+                mock.patch.object(conversaciones, "limpiar_vacias", lambda **k: None):
+            server.main()
+        return manejadores
+
+    def test_al_arrancar_limpia_huerfanos_sin_retrasar_el_arranque(self):
+        suelta, visto = threading.Event(), []
+        self.ia.limpiar_huerfanos = lambda: (self.ia.llamadas.append("limpiar_huerfanos"), suelta.wait(10))
+        with mock.patch.object(ia_local, "limpiar_huerfanos", self.ia.limpiar_huerfanos):
+            t0 = time.monotonic()
+            self.correr_main(lambda: visto.append(time.monotonic() - t0))      # (lo que tarda en estar sirviendo)
+            self.assertLess(visto[0], 1.0)                   # el arranque no esperó a que acabara de limpiar
+            self.assertEqual(self.ia.llamadas.count("limpiar_huerfanos"), 1)
+            suelta.set()
+
+    def test_limpiar_huerfanos_con_fallo_no_impide_arrancar(self):
+        servido = []
+        salida = io.StringIO()
+        with mock.patch.object(ia_local, "limpiar_huerfanos", mock.Mock(side_effect=RuntimeError("roto"))), \
+                mock.patch.object(sys, "stderr", salida):
+            self.correr_main(lambda: servido.append(1))
+            time.sleep(0.2)
+        self.assertEqual(servido, [1])
+
+    def test_con_el_puerto_ocupado_no_toca_el_proceso_de_otra_copia(self):
+        """Si ya hay otra copia (el puerto está cogido), no se limpia nada: su proceso de la IA integrada es suyo."""
+        with mock.patch.object(server, "ThreadingHTTPServer", side_effect=OSError(98, "x")), \
+                mock.patch.object(sys, "stderr", io.StringIO()), self.assertRaises(SystemExit):
+            server.main()
+        self.assertEqual(self.ia.llamadas, [])
+
+    def test_al_salir_corta_la_instalacion_y_para_la_ia_integrada(self):
+        self.ia.en_curso = True
+        paradas = []
+        self.correr_main(eyes_stop=lambda: paradas.append("eyes"))
+        self.assertEqual(self.ia.llamadas[-2:], ["cancelar", "parar"])        # primero corta lo que baja, luego para
+        self.assertFalse(self.ia.en_curso)
+        self.assertEqual(paradas, ["eyes"])
+
+    def test_al_salir_por_la_senal_de_terminar_tambien_para(self):
+        """SIGTERM → sys.exit(0) → el `finally` de main: se para la IA integrada y el servidor sale con 0."""
+        manejadores = {}
+
+        def servir():
+            manejadores[server.signal.SIGTERM]()             # llega la señal en mitad de serve_forever
+            self.fail("la señal tenía que sacar al servidor")
+        with mock.patch.object(server, "ThreadingHTTPServer", type("S", (self._Srv,), {"accion": staticmethod(servir)})), \
+                mock.patch.object(sys, "argv", ["server.py", "--stay"]), \
+                mock.patch.object(server.signal, "signal", lambda sig, f: manejadores.__setitem__(sig, f)), \
+                mock.patch.object(server.eyes, "stop"), mock.patch.object(conversaciones, "limpiar_vacias", lambda **k: None), \
+                self.assertRaises(SystemExit) as e:
+            server.main()
+        self.assertEqual(e.exception.code, 0)
+        self.assertEqual(self.ia.llamadas[-2:], ["cancelar", "parar"])
+
+    def test_si_parar_falla_o_se_cuelga_el_servidor_se_cierra_igual(self):
+        paradas = []
+        self.ia.falla_parar = True
+        with mock.patch.object(sys, "stderr", io.StringIO()):
+            self.correr_main(eyes_stop=lambda: paradas.append(1))
+        self.assertEqual((self.ia.llamadas[-1], paradas), ("parar", [1]))
+        # y una parada que no acaba no retiene al servidor más que el plazo corto
+        self.ia.falla_parar, self.ia.suelta_parar = False, threading.Event()
+        self.addCleanup(self.ia.suelta_parar.set)
+        with mock.patch.object(server, "ESPERA_IA_LOCAL", 0.3):
+            t0 = time.monotonic()
+            self.correr_main(eyes_stop=lambda: paradas.append(2))
+            self.assertLess(time.monotonic() - t0, 2.0)
+        self.assertEqual(paradas, [1, 2])
+        # y un fallo al cancelar tampoco impide parar
+        self.ia.suelta_parar = None
+        with mock.patch.object(ia_local, "cancelar", mock.Mock(side_effect=RuntimeError("x"))), \
+                mock.patch.object(sys, "stderr", io.StringIO()):
+            self.correr_main()
+        self.assertEqual(self.ia.llamadas[-1], "parar")
+
+    def test_apagar_corta_la_instalacion_y_para_la_ia_integrada(self):
+        self.ia.en_curso = True
+        t = self.apagar(5)
+        self.assertIsNotNone(t)                               # el servidor se ha cerrado
+        self.assertIn("cancelar", self.ia.llamadas)
+        self.assertEqual(self.ia.llamadas[-1], "parar")
+        self.assertLess(t, 3.0)
+        # con la parada colgada, /api/apagar cierra igual (no espera más que el plazo corto)
+        self.ia.llamadas.clear()
+        self.ia.suelta_parar = threading.Event()
+        self.addCleanup(self.ia.suelta_parar.set)
+        with mock.patch.object(server, "ESPERA_IA_LOCAL", 0.6):
+            t = self.apagar(5)
+        self.assertIsNotNone(t)
+        self.assertLess(t, 3.0)
+        # y con un fallo al cancelar o al parar, también
+        self.ia.suelta_parar.set()                            # (la parada colgada de antes acaba aquí, sin fallo)
+        time.sleep(0.2)
+        self.ia.suelta_parar, self.ia.falla_parar = None, True
+        with mock.patch.object(sys, "stderr", io.StringIO()):
+            self.assertIsNotNone(self.apagar(5))
+
+    def test_la_instalacion_en_curso_no_alarga_el_cierre(self):
+        """Una instalación cuenta como «ocupado», pero al pedir apagar se corta y el cierre no la espera de más."""
+        def instalando():
+            return True                                       # no acaba ni cancelada: el tope de ESPERA_PARADA manda
+        with mock.patch.object(ia_local, "instalando", instalando), mock.patch.object(server, "ESPERA_PARADA", 0.5):
+            t = self.apagar(5)
+        self.assertIsNotNone(t)
+        self.assertLess(t, 3.0)
+        self.assertIn("parar", self.ia.llamadas)
+
+
+RUTAS_IA = ("/api/asistente/ia_local/instalar", "/api/asistente/ia_local/cancelar", "/api/asistente/ia_local/quitar")
+QUITAR_OCUPADO = "Ahora mismo el Asistente está trabajando. Espera a que termine para quitarla."
+
+
+class IaLocal(Base):
+    """Las rutas de la IA integrada (CONTRATO §6): el servidor solo traduce; `ia_local` es de mentira."""
+
+    def test_estado_tal_cual(self):
+        self.ia.fase = "bajando_programa"
+        code, r, _ = self.call("/api/asistente/ia_local")
+        self.assertEqual((code, r), (200, self.ia.estado()))
+        self.assertEqual(r["fase"], "bajando_programa")
+        self.assertEqual(self.ia.llamadas, [])              # mirar el estado no instala ni para nada
+
+    def test_las_cuatro_rutas_heredan_token_origen_y_host(self):
+        pedidas = [("/api/asistente/ia_local", None)] + [(r, {}) for r in RUTAS_IA]
+        for ruta, cuerpo in pedidas:
+            self.assertEqual(self.call(ruta, cuerpo, token=False)[0], 403, ruta)
+            self.assertEqual(self.call(ruta, cuerpo, token=False, headers={"X-Token": "otro"})[0], 403, ruta)
+            self.assertEqual(self.call(ruta, cuerpo, headers={"Host": "otro.com"})[0], 403, ruta)
+            self.assertEqual(self.call(ruta, cuerpo, headers={"Host": f"evil.com:{self.port}"})[0], 403, ruta)
+            for origen in ("http://evil.com", "null", f"http://127.0.0.1:{self.port + 1}", f"https://127.0.0.1:{self.port}"):
+                self.assertEqual(self.call(ruta, cuerpo, headers={"Origin": origen})[0], 403, (ruta, origen))
+            for sitio in ("cross-site", "same-site"):
+                self.assertEqual(self.call(ruta, cuerpo, headers={"Sec-Fetch-Site": sitio})[0], 403, (ruta, sitio))
+        self.assertEqual(self.ia.llamadas, [])              # ni una sola llamada a la IA integrada
+        # con todo en regla (con y sin Origin propio) pasan
+        for ruta, cuerpo in pedidas:
+            self.assertEqual(self.call(ruta, cuerpo)[0], 200, ruta)
+            self.assertEqual(self.call(ruta, cuerpo, headers={"Origin": f"http://localhost:{self.port}",
+                                                              "Host": f"localhost:{self.port}"})[0], 200, ruta)
+
+    def test_testigo_con_letras_raras_no_tumba(self):
+        cab, _ = self.crudo(f"POST /api/asistente/ia_local/instalar HTTP/1.1\r\nHost: 127.0.0.1:{self.port}\r\nX-Token: ñandú€\r\n"
+                            "Content-Length: 2\r\nConnection: close\r\n\r\n{}")
+        self.assertIn(" 403 ", cab.split("\r\n")[0])
+        self.assertNotIn("instalar", self.ia.llamadas)
+
+    def test_instalar_apto(self):
+        code, r, _ = self.call("/api/asistente/ia_local/instalar", {})
+        self.assertEqual(code, 200)
+        self.assertIs(r["ok"], True)
+        self.assertEqual(r["estado"], self.ia.estado())
+        self.assertEqual(r["estado"]["fase"], "bajando_programa")
+        self.assertEqual(self.ia.llamadas, ["instalar"])
+
+    def test_instalar_dos_veces_no_hace_nada_raro(self):
+        primera = self.call("/api/asistente/ia_local/instalar", {})
+        segunda = self.call("/api/asistente/ia_local/instalar", {})
+        self.assertEqual((primera[0], segunda[0]), (200, 200))
+        self.assertEqual(segunda[1], primera[1])
+        self.assertTrue(self.ia.en_curso)
+        self.assertEqual(self.ia.llamadas.count("instalar"), 2)      # (el módulo de verdad sabe que ya hay uno y no hace nada)
+        self.assertNotIn("plan", self.ia.llamadas)                   # y la segunda no lo toma por un PC que no vale
+
+    def test_instalar_no_apto_da_409_con_el_motivo(self):
+        self.ia.apto = False
+        code, r, _ = self.call("/api/asistente/ia_local/instalar", {})
+        self.assertEqual((code, r), (409, {"error": self.ia.motivo}))
+        self.assertFalse(self.ia.en_curso)
+        # el motivo es el llano del plan, tal cual
+        self.ia.motivo = "Hacen falta unos 12 GB libres en el disco y quedan 3."
+        self.assertEqual(self.call("/api/asistente/ia_local/instalar", {})[1], {"error": self.ia.motivo})
+
+    def test_instalar_que_no_empieza_sin_motivo_no_es_un_exito(self):
+        with mock.patch.object(ia_local, "instalar", lambda: False):
+            code, r, _ = self.call("/api/asistente/ia_local/instalar", {})
+        self.assertEqual(code, 409)
+        self.assertIn("No se ha podido empezar", r["error"])
+
+    def test_cancelar(self):
+        self.call("/api/asistente/ia_local/instalar", {})
+        code, r, _ = self.call("/api/asistente/ia_local/cancelar", {})
+        self.assertEqual((code, r["ok"], self.ia.en_curso), (200, True, False))
+        self.assertEqual(r["estado"], self.ia.estado())
+        self.assertEqual(self.ia.llamadas, ["instalar", "cancelar"])
+        # sin nada que cancelar, tampoco da error
+        self.assertEqual(self.call("/api/asistente/ia_local/cancelar", {})[0], 200)
+
+    def test_quitar_libre(self):
+        code, r, _ = self.call("/api/asistente/ia_local/quitar", {})
+        self.assertEqual((code, r["ok"]), (200, True))
+        self.assertEqual(r["estado"]["fase"], "quitando")
+        self.assertEqual(self.ia.llamadas, ["quitar"])
+
+    def test_quitar_con_una_tarea_en_marcha_da_409(self):
+        self.agente.conv = "abcdefabcdef"
+        code, r, _ = self.call("/api/asistente/ia_local/quitar", {})
+        self.assertEqual((code, r), (409, {"error": QUITAR_OCUPADO}))
+        self.assertEqual(self.ia.llamadas, [])              # no se ha tocado nada
+        self.agente.conv = None
+        self.assertEqual(self.call("/api/asistente/ia_local/quitar", {})[0], 200)
+        self.assertEqual(self.ia.llamadas, ["quitar"])
+
+    def test_metodos_equivocados_dan_el_mismo_error_que_las_otras_rutas(self):
+        viejo_get = self.call("/api/asistente/claves")            # GET a una ruta que es solo POST
+        viejo_post = self.call("/api/asistente/estado", {})       # POST a una ruta que es solo GET
+        self.assertEqual((viejo_get[0], viejo_get[1]), (404, {"error": "no existe"}))
+        self.assertEqual((viejo_post[0], viejo_post[1]), (404, {"error": "no existe"}))
+        for ruta in RUTAS_IA:
+            code, r, _ = self.call(ruta)
+            self.assertEqual((code, r), (404, {"error": "no existe"}), ruta)
+        code, r, _ = self.call("/api/asistente/ia_local", {})
+        self.assertEqual((code, r), (404, {"error": "no existe"}))
+        for rara in ("/api/asistente/ia_local/arrancar", "/api/asistente/ia_local/parar", "/api/asistente/ia_local/otra"):
+            self.assertEqual(self.call(rara, {})[0], 404, rara)
+            self.assertEqual(self.call(rara)[0], 404, rara)
+        self.assertEqual(self.ia.llamadas, [])              # ni «arrancar» ni «parar» a mano: no existen
+
+    def test_cuerpo_malo_se_trata_como_en_las_demas(self):
+        for ruta in RUTAS_IA:
+            self.assertEqual(self.call(ruta, raw=b"esto no es json")[0], 400, ruta)
+            self.assertEqual(self.call(ruta, raw=b"[1, 2]")[0], 400, ruta)
+        self.assertEqual(self.ia.llamadas, [])
+        # sin cuerpo (Content-Length 0) vale: la página no manda nada
+        cab, _ = self.crudo(f"POST /api/asistente/ia_local/cancelar HTTP/1.1\r\nHost: 127.0.0.1:{self.port}\r\n"
+                            f"X-Token: {server.TOKEN}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+        self.assertIn(" 200 ", cab.split("\r\n")[0])
+
+    def test_un_fallo_dentro_no_ensena_detalles(self):
+        with mock.patch.object(ia_local, "quitar", mock.Mock(side_effect=RuntimeError("/home/alguien/secreto"))):
+            code, r, _ = self.call("/api/asistente/ia_local/quitar", {})
+        self.assertEqual((code, r), (500, {"error": "Algo ha fallado en el servidor."}))
+        with mock.patch.object(ia_local, "estado", mock.Mock(side_effect=RuntimeError("x"))):
+            self.assertEqual(self.call("/api/asistente/ia_local")[0], 500)
+
+    # ------------------------------------------------------------ claves, probar y ajustes con «local»
+
+    def test_claves_local_solo_admite_usar(self):
+        for on in (True, False):
+            code, r, _ = self.call("/api/asistente/claves", {"servicio": "local", "usar": on})
+            self.assertEqual((code, r["ok"], r["aviso"]), (200, True, ""))
+            self.assertEqual(r["estado"]["servicios"]["local"]["usar"], on)
+            self.assertEqual(self.motores.llamadas[-1], ("usar", "local", on))
+
+    def test_claves_local_con_clave_da_400_y_no_la_repite(self):
+        for cuerpo in ({"servicio": "local", "clave": CLAVE}, {"servicio": "local", "clave": ""}, {"servicio": "local", "clave": 5},
+                       {"servicio": "local", "clave": CLAVE, "usar": True}, {"servicio": "local", "quitar": True}):
+            code, r, _ = self.call("/api/asistente/claves", cuerpo)
+            self.assertEqual((code, r), (400, {"error": "La IA integrada no lleva clave."}), cuerpo)
+            self.assertNotIn(CLAVE, json.dumps(r))
+        self.assertEqual([m for m in self.motores.llamadas if m[0] in ("guardar_clave", "quitar_clave")], [])
+        self.assertEqual(self.motores.claves, {})
+        for cuerpo in ({"servicio": "local"}, {"servicio": "local", "usar": "si"}, {"servicio": "local", "usar": 1}):
+            self.assertEqual(self.call("/api/asistente/claves", cuerpo)[0], 400, cuerpo)
+        self.assertEqual([m for m in self.motores.llamadas if m[0] == "usar"], [])
+
+    def test_servicio_local_se_valida_contra_motores_en_el_momento(self):
+        """Mientras motores.SERVICIOS no lo traiga, «local» no vale; cuando lo trae, vale: no se copia al importar."""
+        self.motores.SERVICIOS = ("gemini", "nvidia")
+        for ruta, cuerpo in (("/api/asistente/claves", {"servicio": "local", "usar": True}),
+                             ("/api/asistente/probar", {"servicio": "local"}), ("/api/asistente/ajustes", {"preferido": "local"})):
+            self.assertEqual(self.call(ruta, cuerpo)[0], 400, ruta)
+        self.motores.SERVICIOS = ("gemini", "nvidia", "local")
+        for ruta, cuerpo in (("/api/asistente/claves", {"servicio": "local", "usar": True}),
+                             ("/api/asistente/probar", {"servicio": "local"}), ("/api/asistente/ajustes", {"preferido": "local"})):
+            self.assertEqual(self.call(ruta, cuerpo)[0], 200, ruta)
+
+    def test_probar_local_puede_tardar_sin_que_la_ruta_la_corte(self):
+        def lenta(servicio):
+            time.sleep(1.5)                                  # (de verdad la primera vez son hasta 3 minutos)
+            return {"ok": True, "segundos": 1.5, "modelo": "Nemotron 3.5 Bolt", "por_que": ""}
+        self.motores.probar = lenta
+        t0 = time.monotonic()
+        code, r, _ = self.call("/api/asistente/probar", {"servicio": "local"})
+        self.assertEqual((code, r["ok"], r["modelo"]), (200, True, "Nemotron 3.5 Bolt"))
+        self.assertGreaterEqual(time.monotonic() - t0, 1.4)
+        self.assertEqual(self.call("/api/asistente/probar", {"servicio": "x"})[0], 400)
+
+    def test_preferido_local(self):
+        code, r, _ = self.call("/api/asistente/ajustes", {"preferido": "local"})
+        self.assertEqual((code, r["preferido"], self.motores.preferido), (200, "local", "local"))
+        for malo in ("otro", "", None, 5, ["local"]):
+            self.assertEqual(self.call("/api/asistente/ajustes", {"preferido": malo})[0], 400, malo)
+        self.assertEqual(self.motores.preferido, "local")
+
+    # ------------------------------------------------------------ «ocupado»
+
+    def test_una_instalacion_en_curso_cuenta_como_ocupado(self):
+        h = {"huella": server.HUELLA, "esperando": False, "espera_alumno": 900, "vigila_tarea": True}
+        self.assertEqual(self.call("/api/ocupado")[1], {"ocupado": False, "que": "", **h})
+        self.call("/api/asistente/ia_local/instalar", {})
+        self.assertEqual(self.call("/api/ocupado")[1], {"ocupado": True, "que": "instalación", **h})
+        self.assertEqual(server.ocupado_ahora(), "instalación")
+        # el vigilante no apaga a mitad aunque la ventana lleve rato cerrada
+        server.LAST_PING = time.time() - 5000
+        self.addCleanup(setattr, server, "LAST_PING", time.time())
+        self.assertFalse(server.debe_apagarse())
+        # lo que trabaja el alumno manda sobre la instalación
+        server.RUN = RunQuieto()
+        self.assertEqual(server.ocupado_ahora(), "práctica")
+        self.agente.conv = "abcdefabcdef"
+        self.assertEqual(server.ocupado_ahora(), "tarea")
+        self.agente.conv, server.RUN = None, None
+        # al cancelar o acabar, deja de contar y el vigilante vuelve a poder apagar
+        self.call("/api/asistente/ia_local/cancelar", {})
+        self.assertEqual(self.call("/api/ocupado")[1], {"ocupado": False, "que": "", **h})
+        server.LAST_PING = time.time() - 5000                # (cada petición de arriba da señal de vida)
+        self.assertTrue(server.debe_apagarse())
+
+    def test_c1_dos_cosas_a_la_vez_se_dicen_las_dos(self):
+        """C1: con dos cosas en marcha, /api/ocupado da en «que» la que espera al alumno (o la primera) y en «tambien»
+        las demás; con una sola, «tambien» no sale (como antes)."""
+        self.assertNotIn("tambien", self.call("/api/ocupado")[1])
+        self.ia.en_curso = True
+        self.agente.conv = "abcdefabcdef"
+        r = self.call("/api/ocupado")[1]
+        self.assertEqual((r["que"], r["tambien"]), ("tarea", ["instalación"]))
+        server.RUN = RunQuieto()
+        r = self.call("/api/ocupado")[1]
+        self.assertEqual((r["que"], r["tambien"]), ("tarea", ["práctica", "instalación"]))
+        server.RUN.status = "waiting"      # la práctica de Código espera y la tarea trabaja: manda la práctica
+        r = self.call("/api/ocupado")[1]
+        self.assertEqual((r["que"], r["tambien"], r["esperando"]), ("práctica", ["tarea", "instalación"], True))
+        self.agente.conv, self.ia.en_curso = None, False
+        r = self.call("/api/ocupado")[1]
+        self.assertEqual(r["que"], "práctica")
+        self.assertNotIn("tambien", r)
+        server.RUN = None
+
+    def test_quitar_en_curso_tambien_cuenta_y_un_fallo_de_ia_local_no_tumba(self):
+        self.ia.en_curso = True
+        self.assertEqual(server.ocupado_ahora(), "instalación")
+        with mock.patch.object(ia_local, "instalando", mock.Mock(side_effect=RuntimeError("x"))):
+            self.assertEqual(server.ocupado_ahora(), "")
+            self.assertEqual(self.call("/api/ocupado")[1]["que"], "")
+
+    def test_las_rutas_viejas_siguen_igual(self):
+        self.assertEqual(self.call("/api/asistente/estado")[0], 200)
+        self.assertEqual(self.call("/api/asistente/conversaciones")[1], [])
+        self.assertEqual(self.call("/api/asistente/ajustes", {"preferido": "gemini"})[1]["preferido"], "gemini")
+        self.call("/api/asistente/claves", {"servicio": "gemini", "clave": "A" * 30})
+        self.assertEqual(self.call("/api/asistente/claves", {"servicio": "gemini", "usar": False})[1]["estado"]
+                         ["servicios"]["gemini"]["usar"], False)
+        self.assertEqual(self.call("/api/asistente/claves", {"servicio": "gemini", "quitar": True})[1]["ok"], True)
+        self.assertEqual(self.call("/api/asistente/claves", {"servicio": "gemini", "clave": 5})[0], 400)
+        self.assertEqual(self.call("/api/asistente/probar", {"servicio": "nvidia"})[1]["ok"], True)
+        self.assertEqual(self.call("/api/asistente/claves", {"servicio": "openai", "clave": CLAVE})[0], 400)
+        self.assertEqual(self.call("/api/asistente/nada")[0], 404)
+        self.assertEqual(self.ia.llamadas, [])
 
 
 class Estaticos(Base):
