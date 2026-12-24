@@ -9,6 +9,7 @@ que se toca es el ordenador de verdad, las reglas son más estrictas que con una
   · Antes de cada tecla y de cada clic se comprueba que esa ventana es la que está delante; si deja de estarlo a
     media frase, se para en vez de seguir escribiendo en otro sitio.
   · No abre programas ni pulsa combinaciones del sistema (Super, Alt+Tab, Alt+F4 y cualquier Alt+tecla de función).
+  · Mientras se comparte la pantalla, ninguna imagen sale hacia la IA (`ai.NO_IMAGES`): ni de esta ventana ni de otra.
   · Si la pantalla está ampliada (escala distinta del 100 %) y las posiciones no cuadran, no se toca nada.
 
 Funciona en el escritorio GNOME (el de Ubuntu) por su vía oficial de «compartir pantalla y control remoto»: no hay
@@ -16,10 +17,13 @@ que instalar nada y, mientras está en marcha, GNOME lo indica en la barra de ar
 """
 import io
 import re
+import shutil
 import subprocess
 import threading
 import time
 
+import ai
+import core
 from vm import VMError
 
 ALLOWED = ("packettracer",)      # clase de ventana de los programas permitidos, en minúsculas y sin número de versión
@@ -61,8 +65,9 @@ def allowed(wid):
     return re.sub(r"[\d._ -]+$", "", wm_class(wid)) in ALLOWED
 
 
-def windows():
-    """Las ventanas abiertas de los programas permitidos: [{"id", "title"}]."""
+def windows(only=None):
+    """Las ventanas abiertas de los programas permitidos: [{"id", "title"}]. Con `only`, solo las que se llaman así (mira
+    la clase de menos ventanas: es lo que hay que hacer cuando se pregunta muchas veces seguidas)."""
     found = []
     for line in _run("wmctrl", "-l").splitlines():
         p = line.split(None, 3)      # identificador, escritorio, equipo, título
@@ -70,22 +75,41 @@ def windows():
             wid = int(p[0], 16)
         except (ValueError, IndexError):
             continue
-        if allowed(wid):
-            found.append({"id": wid, "title": p[3].strip() if len(p) > 3 else ""})
+        title = p[3].strip() if len(p) > 3 else ""
+        if (only is None or matches(only, [{"title": title}])) and allowed(wid):
+            found.append({"id": wid, "title": title})
     return found
 
 
-def pick(title, wins):
-    """La ventana con ese título. Vale el título entero (sin mirar mayúsculas) o su principio seguido de un separador:
-    «Cisco Packet Tracer» sirve para «Cisco Packet Tracer - red.pkt», pero «R1» no sirve para «R10». None si no hay
-    ninguna o si hay más de una: no se adivina a qué aparato se le va a escribir."""
+def matches(title, wins):
+    """Las ventanas con ese título. Vale el título entero (sin mirar mayúsculas) o su principio seguido de un separador:
+    «Cisco Packet Tracer» sirve para «Cisco Packet Tracer - red.pkt», pero «R1» no sirve para «R10»."""
     q = title.strip().casefold()
     if not q:
-        return wins[0] if wins else None
+        return list(wins)
     for test in (lambda t: t == q, lambda t: t.startswith(q) and not t[len(q):len(q) + 1].isalnum()):
         hits = [w for w in wins if test(w["title"].casefold())]
         if hits:
-            return hits[0] if len(hits) == 1 else None
+            return hits
+    return []
+
+
+def pick(title, wins):
+    """La ventana con ese título (ver `matches`). None si no hay ninguna o si hay más de una: no se adivina a qué
+    aparato se le va a escribir."""
+    hits = matches(title, wins)
+    return hits[0] if len(hits) == 1 or (hits and not title.strip()) else None
+
+
+def title_of(wid):
+    """El título que tiene ahora esa ventana, o None si ya no está en la lista de ventanas."""
+    for line in _run("wmctrl", "-l").splitlines():
+        p = line.split(None, 3)
+        try:
+            if int(p[0], 16) == wid:
+                return p[3].strip() if len(p) > 3 else ""
+        except (ValueError, IndexError):
+            continue
     return None
 
 
@@ -167,6 +191,9 @@ class Session:
             if "inhibited" in (e.message or "").lower():      # GNOME no deja compartir ahora (pantalla bloqueada, o lo acaban de cortar)
                 raise Unavailable("El escritorio no deja compartir la pantalla ahora mismo (pasa con la pantalla "
                                   "bloqueada o justo después de cortar la compartición).") from e
+            if any(w in (e.message or "").lower() for w in ("denied", "not allowed", "permission")):
+                raise Unavailable("El escritorio no me deja ver ni manejar la pantalla de este ordenador. Si GNOME te "
+                                  "pregunta si permites compartirla, acéptalo y vuelve a empezar.") from e
             raise Unavailable("En este ordenador no puedo manejar la pantalla: hace falta el escritorio GNOME "
                               f"(el de Ubuntu). Detalle: {e.message}") from e
         finally:
@@ -247,7 +274,12 @@ def session():
     global _session
     with _lock:
         if _session is None:
-            _session = Session()
+            ai.NO_IMAGES.set()      # desde que se comparte la pantalla de este ordenador, ninguna imagen va a la IA
+            try:
+                _session = Session()
+            except BaseException:
+                ai.NO_IMAGES.clear()
+                raise
         return _session
 
 
@@ -258,12 +290,14 @@ def stop():
         if _session is not None:
             _session.stop()
             _session = None
+        ai.NO_IMAGES.clear()
 
 
 class Window:
     """Una ventana de este ordenador con la misma cara que una máquina (vm.VM): captura, ratón y teclado."""
 
     windows, layout, host = False, "es", True
+    kind = "cisco"      # lo que hay dentro: una consola Cisco ("cisco") o el Command Prompt de un PC ("windows")
 
     s = property(lambda self: session())      # la sesión con el escritorio es una sola, compartida por todas las ventanas
 
@@ -285,9 +319,15 @@ class Window:
                               "con seguridad dónde está cada cosa. Ponla al 100 % en Configuración → Pantallas.")
 
     def find(self):
-        w = pick(self.title, windows())
+        wins = windows(self.title)
+        w = pick(self.title, wins)
         if not w:
-            raise VMError(f"No encuentro en este ordenador la ventana «{self.title}» de Packet Tracer.")
+            many = len(matches(self.title, wins))
+            if many > 1:
+                raise VMError(f"Hay {many} ventanas de Packet Tracer llamadas «{self.title}»: cierra las que sobren y sigo.")
+            gone = [t for t in ("wmctrl", "xprop", "xwininfo") if not shutil.which(t)]
+            raise VMError(f"No encuentro en este ordenador la ventana «{self.title}» de Packet Tracer."
+                          + (f" Además faltan estas herramientas del sistema: {', '.join(gone)}." if gone else ""))
         self.wid = w["id"]
 
     def fit(self):
@@ -311,7 +351,7 @@ class Window:
 
     def rect(self):
         """Dónde está la ventana en la pantalla: (x, y, ancho, alto)."""
-        for attempt in range(2):
+        for attempt in range(3):
             out = _run("xwininfo", "-id", hex(self.wid))
             got = {k: int(v) for k, v in re.findall(r"(Absolute upper-left X|Absolute upper-left Y|Width|Height):\s+(-?\d+)", out)}
             if len(got) == 4 and "IsViewable" in out:
@@ -319,12 +359,16 @@ class Window:
                 return (got["Absolute upper-left X"] - mon["x"], got["Absolute upper-left Y"] - mon["y"], got["Width"], got["Height"])
             if attempt == 0:
                 self.find()      # puede que la hayan cerrado y vuelto a abrir
+            elif attempt == 1 and allowed(self.wid):
+                _run("wmctrl", "-i", "-a", hex(self.wid))      # minimizada: se trae (solo esta ventana, que es de Packet Tracer)
+                time.sleep(0.6)
         raise VMError(f"La ventana «{self.title}» no está a la vista (¿minimizada?).")
 
     def front(self):
         """Comprueba que la ventana es la que está delante; si no, la trae. Nunca se actúa sobre otra ventana."""
-        if not allowed(self.wid):      # se ha cerrado (y su número lo puede tener ya otro programa): se busca otra vez
-            self.find()
+        now = title_of(self.wid)
+        if now is None or not allowed(self.wid) or not matches(self.title, [{"title": now}]):
+            self.find()      # se ha cerrado (y su número es de otro programa) o ya no se llama así: se busca otra vez
         for attempt in range(4):
             if self.active():
                 if self.fit() and not self.active():      # (al agrandarla no debe perder el sitio)
@@ -369,8 +413,9 @@ class Window:
         self.s.call("NotifyPointerMotionAbsolute", "(sdd)", self.s.stream, *self._point(x, y))
 
     def lost(self):
-        return VMError(f"La ventana «{self.title}» ha dejado de estar delante mientras trabajaba en ella y he parado. "
-                       "No toques el ratón ni el teclado mientras la app la maneja.")
+        """El foco se ha ido a otra ventana: se para (repetir no arregla nada) y se dice por qué."""
+        return core.NoRetry(f"La ventana «{self.title}» ha dejado de estar delante mientras trabajaba en ella y he parado. "
+                            "No toques el ratón ni el teclado mientras la app la maneja.")
 
     def click(self, x, y, button=1, double=False):
         self.front()
@@ -445,7 +490,7 @@ class Window:
     release_keys = lambda self: None  # noqa: E731  (aquí las teclas se pulsan y se sueltan siempre a pares)
 
     wake = lambda self: None  # noqa: E731  (la pantalla de este ordenador no se «despierta» desde aquí)
-    os_kind = lambda self: "pc"  # noqa: E731
+    os_kind = lambda self: self.kind  # noqa: E731
     ready = lambda self: []  # noqa: E731
 
     def close(self):

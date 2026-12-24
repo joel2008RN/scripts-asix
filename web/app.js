@@ -1,55 +1,30 @@
 "use strict";
 const TOKEN = document.querySelector('meta[name="token"]').content;
 const $ = (id) => document.getElementById(id);
-const XY = [["X %", "n"], ["Y %", "n"]];
-const SEG = ["seg", "n", "1"];
-const TXT = [["Texto que se ve en la pantalla de la VM", "l"], ["cuál", "n"]];
-// tipo de paso → [nombre, campos]; campo = [texto de ayuda, tamaño, ejemplo]
-const DEF = {
-  titol: ["Título", [["Nº", "s", "1.a"], ["Título tal como sale en el enunciado", "l"]]],
-  text: ["Texto", [["Párrafo sin captura (respuesta teórica)", "t"]]],
-  manual: ["Acción manual", [["Qué tiene que hacer la persona", "l"]]],
-  pregunta: ["Pregunta", [["VARIABLE", "v", "IP_KALI"], ["Qué dato hay que escribir", "l"]]],
-  ip_de: ["IP de una máquina", [["VARIABLE", "v", "IP_META"], ["id", "s", "meta"], ["Nombre visible", "l", "Metasploitable 2"]]],
-  xarxa_nat: ["Crear red NAT en VirtualBox", [["Nombre", "l", "ISO1"], ["Dirección de red", "l", "22.22.22.0/24"]]],
-  connecta_xarxa: ["Conectar esta VM a una red NAT", [["Nombre de la red", "l", "ISO1"]]],
-  vm: ["Cambiar de VM", [["id", "s", "kali"], ["Nombre visible", "l", "Kali Linux"]]],
-  pc: ["Ventana de este PC", [["Título de la ventana de Packet Tracer: R1, PC0, Cisco Packet Tracer…", "l"]]],
-  executa: ["Comanda", [["Comanda que se escribe en la VM (con Enter)", "l"], ["seg", "n", "2"]]],
-  escriu: ["Respuesta", [["Texto + Enter (contraseña, s/n…)", "l"]]],
-  tecleja: ["Escribir sin Enter", [["Texto que se escribe en la VM", "l"]]],
-  tecla: ["Tecla", [["ctrl+c, Return, Tab, super, alt+F4…", "l"]]],
-  clic_text: ["Clic en texto", TXT],
-  doble_clic_text: ["Doble clic en texto", TXT],
-  clic_dret_text: ["Clic dcho. en texto", TXT],
-  obre: ["Abrir programa", [["Nombre o comanda: lusrmgr.msc, cmd, Terminal, Configuración…", "l"]]],
-  omple: ["Rellenar campo", [["Etiqueta que hay a la izquierda del campo", "l"], ["Texto que se escribe", "l"]]],
-  marca: ["Marcar casilla", [["Texto que hay al lado de la casilla", "l"]]],
-  desmarca: ["Desmarcar casilla", [["Texto que hay al lado de la casilla", "l"]]],
-  roda: ["Rueda del ratón", [["avall o amunt", "s", "avall"], ["pasos", "n", "3"]]],
-  clic_icona: ["Clic en icono", [["Nombre del icono tal como lo llama el sistema: Papelera, Configuración, Cerrar…", "l"], ["zona (opcional)", "z", "dalt dreta"]]],
-  doble_clic_icona: ["Doble clic en icono", [["Nombre del icono tal como lo llama el sistema: Papelera, Configuración, Cerrar…", "l"], ["zona (opcional)", "z", "dalt dreta"]]],
-  clic_dret_icona: ["Clic dcho. en icono", [["Nombre del icono tal como lo llama el sistema: Papelera, Configuración, Cerrar…", "l"], ["zona (opcional)", "z", "dalt dreta"]]],
-  espera_text: ["Esperar texto", [["Texto que tiene que aparecer en la VM", "l"], ["seg máx", "n", "60"]]],
-  clic: ["Clic en punto", [...XY, SEG]],
-  doble_clic: ["Doble clic", [...XY, SEG]],
-  clic_dret: ["Clic derecho", [...XY, SEG]],
-  mou: ["Mover ratón", XY],
-  espera: ["Esperar", [["Segundos", "n", "5"]]],
-  captura_vm: ["Captura de la VM", [["Qué se ve", "m"], ["Texto explicativo del documento", "t"]]],
-  captura: ["Captura manual", [["Qué tiene que salir en pantalla", "m"], ["Texto explicativo del documento", "t"]]],
-};
-const MOUSE = ["clic", "doble_clic", "clic_dret", "mou"];
+let SPEC = null;       // la tabla del lenguaje: la da el servidor (/api/spec), aquí no hay ninguna copia
 const BASEVARS = ["ALUMNE", "COGNOM", "INICIALS", "USUARI"];
+const HEAD = ["modul", "ra", "professor", "curs"];   // el resto de la cabecera (además de «practica» y «titol»)
+// ejemplos que se ven en el campo vacío (paso:número de argumento)
+const EX = { "titol:0": "1.a", "vm:0": "kali", "vm:1": "Kali Linux", "pregunta:0": "IP_KALI", "ip_de:0": "IP_META", "ip_de:1": "meta",
+  "ip_de:2": "Metasploitable 2", "xarxa_nat:0": "ISO1", "xarxa_nat:1": "22.22.22.0/24", "connecta_xarxa:0": "ISO1",
+  "llegeix:0": "IP_VM", "clic_icona:1": "dalt dreta", "tecla:0": "ctrl+c, Return, Tab, alt+F4…" };
+// lo que se ve en las listas, con la palabra del código y su significado
+const OPT = { avall: "avall (hacia abajo)", amunt: "amunt (hacia arriba)", sobre: "sobre (encima del texto)", sota: "sota (debajo)",
+  esquerra: "esquerra (a la izquierda)", dreta: "dreta (a la derecha)", dins: "dins (dentro del campo)", afegeix: "afegeix (añadir al final)",
+  finestra: "finestra (la ventana de delante)", terminal: "terminal", tot: "tot (la pantalla entera)", admin: "admin (como administrador)",
+  "powershell admin": "powershell admin" };
+const TEXTAREA = ["text", "context", "captura_vm", "captura"];      // pasos cuyo argumento «text» es un párrafo
 
 let doc = blank();
 let sel = -1;          // paso seleccionado
 let last = null;       // última respuesta del servidor al guardar
 let run = { status: "idle" };
 let editing = false;   // false = solo ejecutor (pasos de solo lectura)
-let seq = 0, timer = null, promptKey = "", screenUrl = null, vmsOn = [];
+let seq = 0, timer = null, promptKey = "", screenUrl = null, vmsOn = [], iaUso = null, adopted = false, palGroup = "ordres";
 
-function blank() { return { id: null, practica: "", titol: "", steps: [] }; }
+function blank() { return { id: null, practica: "", titol: "", modul: "", ra: "", professor: "", curs: "", steps: [] }; }
+const info = (fn) => SPEC.spec[fn] || { nombre: fn, args: [], ajuda: "", grup: "altres" };      // un paso que ya no existe no rompe la lista
+const cap = (t) => t.charAt(0).toUpperCase() + t.slice(1);
 const busy = () => run.status === "running" || run.status === "waiting";
 
 async function api(path, body) {
@@ -74,6 +49,7 @@ function el(tag, cls, text) {
 async function refreshList(fillSettings) {
   const s = await api("/api/state");
   vmsOn = s.vms;
+  iaUso = s.ia_uso;
   const list = $("list");
   list.replaceChildren();
   if (!s.docs.length) list.append(el("div", "f", "Aún no hay ninguna."));
@@ -97,6 +73,10 @@ async function refreshList(fillSettings) {
     $("s_layout").value = s.layout;
     $("s_onfail").value = s.onfail;
     $("s_verify").checked = !!s.verify;
+    $("s_uac").checked = s.uac_auto !== false;
+    $("s_latido").checked = s.latido !== false;
+    $("s_plantilla").value = s.plantilla || "";
+    tplNote(s.plantilla_ok);
     renderIa(s.ia);
     if (!s.student.ALUMNE) $("settings").open = true;
   }
@@ -110,18 +90,37 @@ async function refreshList(fillSettings) {
 $("s_save").onclick = async () => {
   const student = {};
   for (const k of BASEVARS) student[k] = $("s_" + k).value;
-  await api("/api/settings", { student, layout: $("s_layout").value, onfail: $("s_onfail").value, verify: $("s_verify").checked });
+  const r = await api("/api/settings", { student, layout: $("s_layout").value, onfail: $("s_onfail").value, verify: $("s_verify").checked,
+    uac_auto: $("s_uac").checked, latido: $("s_latido").checked, plantilla: $("s_plantilla").value.trim() });
   await refreshList(true);
+  tplNote(r.plantilla_ok);
   $("s_save").textContent = "Guardado ✓";
   setTimeout(() => { $("s_save").textContent = "Guardar datos"; }, 1500);
+};
+
+function tplNote(ok) {
+  $("s_tplnote").textContent = ok === false ? "No puedo abrir ese archivo como plantilla: el documento saldrá con el formato de la aplicación." : "";
+}
+
+$("s_pick").onclick = async () => {
+  try {
+    const r = await api("/api/pickfile", {});
+    if (r.path) { $("s_plantilla").value = r.path; $("s_tplnote").textContent = "Pulsa «Guardar datos» para usarla."; }
+    else if (r.why) $("s_tplnote").textContent = r.why;
+  } catch (e) { $("s_tplnote").textContent = e.message; }
 };
 
 // ---------------------------------------------------------------- práctica y pasos
 
 function load(d) {
-  doc = d; sel = -1; last = null;
+  doc = { ...blank(), ...d }; sel = -1; last = null;
+  for (const st of doc.steps) {      // cada paso lleva todos sus argumentos, aunque estén vacíos
+    st.a = Array.isArray(st.a) ? st.a : [];
+    while (st.a.length < info(st.fn).args.length) st.a.push("");
+  }
   $("practica").value = doc.practica || "";
   $("titol").value = doc.titol || "";
+  for (const k of HEAD) $(k).value = doc[k] || "";
   renderSteps();
   refreshList();
   return build();
@@ -129,9 +128,99 @@ function load(d) {
 
 async function openDoc(id) { load(await api("/api/doc?id=" + id)); }
 
+const definesVar = (st) => { const a = info(st.fn).args[0]; return !!a && a.tipus === "var"; };
+
 function renderVars() {
-  const names = [...BASEVARS, ...doc.steps.filter((s) => (s.fn === "pregunta" || s.fn === "ip_de") && s.a[0]).map((s) => s.a[0])];
+  const names = [...BASEVARS, ...SPEC.vars_app, ...doc.steps.filter((s) => definesVar(s) && s.a[0]).map((s) => s.a[0].trim())];
   $("varlist").replaceChildren(...[...new Set(names)].map((n) => el("code", "", "$" + n)));
+}
+
+// un campo del paso: su nombre arriba y, debajo, lo que se escribe o se elige
+function field(st, i, k, a) {
+  const label = el("label", "fld");
+  const text = a.etiqueta ? cap(a.etiqueta) : a.nom;
+  const nice = SPEC.raton.includes(st.fn) && ["x", "y"].includes(a.nom) ? `${a.nom.toUpperCase()} (0 a 100 %)` : text;
+  label.append(el("small", "", nice + (a.opcional ? " (opcional)" : "")));
+  const set = (v) => { st.a[k] = v; if (k === 0 && definesVar(st)) renderVars(); schedule(); };
+  let inp;
+  const open = a.tipus === "tria" && a.opcions.some((o) => o.endsWith("…"));
+  if (a.tipus === "tria" && !open) {      // lista cerrada: si el código trae un valor que no está (un alias de la versión 1), se conserva
+    inp = el("select");
+    const cur = st.a[k] || "";
+    const opts = [["", a.opcional ? "(sin indicar)" : "Elige…"], ...a.opcions.map((o) => [o, OPT[o] || o])];
+    if (cur && !a.opcions.includes(cur)) opts.push([cur, cur]);
+    for (const [v, t] of opts) { const o = el("option", "", t); o.value = v; inp.append(o); }
+    inp.value = cur;
+    inp.disabled = !editing;
+    inp.onchange = () => set(inp.value);
+    label.classList.add("f-m");
+  } else {
+    inp = el(TEXTAREA.includes(st.fn) && a.nom === "text" ? "textarea" : "input");
+    const kind = inp.tagName === "TEXTAREA" ? "t" : a.tipus === "num" ? "n" : a.tipus === "id" ? "s" : a.tipus === "var" ? "v" : open ? "m" : "l";
+    label.classList.add("f-" + kind);
+    if (kind === "t") inp.rows = 2;
+    if (kind === "n") inp.inputMode = "decimal";
+    if ((SPEC.orden.includes(st.fn) || ["linia", "escriu", "tecleja"].includes(st.fn)) && k === 0) inp.classList.add("mono");
+    inp.placeholder = EX[st.fn + ":" + k] || "";
+    inp.value = st.a[k] || "";
+    inp.readOnly = !editing;
+    if (open) {
+      const dl = el("datalist");
+      dl.id = `dl-${i}-${k}`;
+      a.opcions.forEach((o) => { const d = el("option"); d.value = o.slice(0, -1); dl.append(d); });
+      inp.setAttribute("list", dl.id);
+      label.append(dl);
+    }
+    inp.oninput = () => set(inp.value);
+  }
+  inp.title = a.etiqueta || a.nom;
+  inp.onfocus = () => select(i);
+  label.append(inp);
+  return label;
+}
+
+// la condición del paso (siempre, si falla…, si se ve…) y la ventana donde buscar
+function condRow(st, i) {
+  const spec = info(st.fn), row = el("div", "condrow");
+  const free = !SPEC.sin_condicion.includes(st.fn);
+  if (editing && free) {
+    const c = el("select", "cond");
+    c.setAttribute("aria-label", `Condición del paso ${i + 1}`);
+    const opts = [["", "siempre"]];
+    for (const [k, v] of Object.entries(SPEC.condiciones)) {
+      if (k === "falla" && i === 0 && st.c !== "falla") continue;      // el primer paso no tiene «anterior»
+      opts.push([k, v.nombre + (k === "falla" ? "" : " el texto…")]);
+    }
+    for (const [v, t] of opts) { const o = el("option", "", t); o.value = v; c.append(o); }
+    c.value = st.c || "";
+    c.onchange = () => { st.c = c.value; if (!st.c) { delete st.c; delete st.ct; } else if (st.c === "falla") delete st.ct; changed(); };
+    row.append(c);
+    if (st.c && st.c !== "falla") {
+      const t = el("input", "f-m");
+      t.setAttribute("aria-label", "Texto de la condición");
+      t.placeholder = st.c === "surt" ? "Texto que tiene que salir en la última orden" : "Texto que se ve en la pantalla de la VM";
+      t.value = st.ct || "";
+      t.oninput = () => { st.ct = t.value; schedule(); };
+      t.onfocus = () => select(i);
+      row.append(t);
+    }
+  } else if (st.c) {
+    const name = st.c === "falla" ? "↳ plan B, si falla el anterior:" : `↳ solo ${SPEC.condiciones[st.c] ? SPEC.condiciones[st.c].nombre : st.c} «${st.ct || ""}»:`;
+    row.append(el("span", "condtag", name));
+  }
+  if (SPEC.dins.includes(st.fn) && (editing || st.w)) {      // `dins`: buscar solo dentro de la ventana con ese título
+    const w = el("label", "fld f-m");
+    w.append(el("small", "", "Solo dentro de la ventana (opcional)"));
+    const t = el("input");
+    t.placeholder = "Título de la ventana";
+    t.value = st.w || "";
+    t.readOnly = !editing;
+    t.oninput = () => { st.w = t.value; if (!st.w) delete st.w; schedule(); };
+    t.onfocus = () => select(i);
+    w.append(t);
+    row.append(w);
+  }
+  return row.children.length ? row : null;
 }
 
 function renderSteps(focus) {
@@ -144,7 +233,7 @@ function renderSteps(focus) {
     const e = el("div", "pastebox");
     const ta = el("textarea");
     ta.rows = 12;
-    ta.placeholder = 'PRACTICA="ISO-A2.3"\nTITOL="..."\n\nmanual "..."\nexecuta "..."\nclic_text "..."\n...\nfinal';
+    ta.placeholder = 'PRACTICA="ISO-A2.3"\nTITOL="..."\n\ncontext "..."\nexecuta "..."\nclic_text "..."\n...\nfinal';
     const go = el("button", "primary", "Preparar práctica");
     go.onclick = () => { if (ta.value.trim()) importText(ta.value); };
     e.append(el("h1", "", "Pega el código de la práctica"),
@@ -153,54 +242,36 @@ function renderSteps(focus) {
     box.append(e);
   }
   doc.steps.forEach((st, i) => {
-    const [name, fields] = DEF[st.fn];
-    const row = el("div", "step k-" + st.fn + (i === sel ? " sel" : "") + (st.c === "falla" ? " planb" : ""));
+    const spec = info(st.fn);
+    const row = el("div", "step k-" + st.fn + " g-" + spec.grup + (i === sel ? " sel" : "") + (st.c === "falla" ? " planb" : ""));
     row.dataset.i = i;
     row.onclick = () => select(i);
-    const tag = el("span", "tag", name);
+    const tag = el("span", "tag", spec.nombre);
     tag.title = st.fn;
     row.append(tag);
     const ins = el("div", "ins");
-    if (editing && i > 0 && st.fn !== "titol" && st.fn !== "text") {
-      const c = el("select", "cond");
-      [["", "siempre"], ["falla", "si falla el anterior"], ["veu", "si se ve el texto…"]].forEach(([v, t]) => { const o = el("option", "", t); o.value = v; c.append(o); });
-      c.value = st.c || "";
-      c.onchange = () => { st.c = c.value; if (!st.c) delete st.c; changed(); };
-      ins.append(c);
-      if (st.c === "veu") {
-        const t = el("input", "f-m");
-        t.placeholder = "Texto que tiene que verse en la VM";
-        t.value = st.ct || "";
-        t.oninput = () => { st.ct = t.value; schedule(); };
-        ins.append(t);
-      }
-    } else if (st.c) {
-      ins.append(el("span", "condtag", st.c === "falla" ? "↳ plan B, si falla el anterior:" : `↳ solo si se ve «${st.ct || ""}»:`));
-    }
-    fields.forEach(([ph, size, ex], k) => {
-      const inp = el(size === "t" ? "textarea" : "input", "f-" + size);
-      if (size === "t") inp.rows = 2;
-      inp.placeholder = ex && size !== "n" && size !== "s" && size !== "v" ? `${ph} (p. ej. ${ex})` : ph;
-      inp.title = ph;
-      inp.value = st.a[k] || "";
-      inp.readOnly = !editing;
-      inp.oninput = () => { st.a[k] = inp.value; if ((st.fn === "pregunta" || st.fn === "ip_de") && k === 0) renderVars(); schedule(); };
-      inp.onfocus = () => select(i);
-      ins.append(inp);
-    });
-    if (MOUSE.includes(st.fn)) {
+    const cond = condRow(st, i);
+    if (cond) ins.append(cond);
+    spec.args.forEach((a, k) => ins.append(field(st, i, k, a)));
+    if (editing && SPEC.raton.includes(st.fn)) {
       const b = el("button", "", "Elegir en la pantalla");
       b.onclick = () => pickPoint(i);
       ins.append(b);
     }
     row.append(ins);
     const tools = el("div", "tools");
-    const tool = (txt, title, fn) => { const b = el("button", "", txt); b.title = title; b.onclick = (e) => { e.stopPropagation(); fn(); }; tools.append(b); };
+    const tool = (txt, title, fn) => {
+      const b = el("button", "", txt);
+      b.title = title;
+      b.setAttribute("aria-label", `${title} el paso ${i + 1}`);
+      b.onclick = (e) => { e.stopPropagation(); fn(); };
+      tools.append(b);
+    };
     tool("↑", "Subir", () => move(i, -1));
     tool("↓", "Bajar", () => move(i, 1));
     tool("⧉", "Duplicar", () => { doc.steps.splice(i + 1, 0, { ...st, a: [...st.a] }); sel = i + 1; changed(sel); });
     tool("✕", "Borrar", () => { doc.steps.splice(i, 1); sel = Math.min(sel, doc.steps.length - 1); changed(); });
-    row.append(tools, el("div", "err"), el("div", "aimark"));
+    row.append(tools, el("div", "help", spec.ajuda), el("div", "err"), el("div", "aimark"));
     box.append(row);
   });
   renderVars();
@@ -216,7 +287,7 @@ function setMode(on) {
   editing = on;
   document.body.classList.toggle("view", !on);
   $("edit").textContent = on ? "Terminar edición" : "Editar pasos";
-  $("practica").readOnly = $("titol").readOnly = !on;
+  for (const k of ["practica", "titol", ...HEAD]) $(k).readOnly = !on;
   renderSteps();
 }
 
@@ -234,7 +305,7 @@ function move(i, d) {
 }
 
 function add(fn, args) {
-  const n = DEF[fn][1].length;
+  const n = info(fn).args.length;
   const st = { fn, a: Array.from({ length: n }, (_, k) => (args && args[k]) || "") };
   const at = sel >= 0 && sel < doc.steps.length ? sel + 1 : doc.steps.length;
   doc.steps.splice(at, 0, st);
@@ -248,6 +319,7 @@ function schedule() { clearTimeout(timer); timer = setTimeout(build, 350); }
 async function build() {
   clearTimeout(timer);
   doc.practica = $("practica").value; doc.titol = $("titol").value;
+  for (const k of HEAD) doc[k] = $(k).value;
   if (!doc.id && !doc.practica && !doc.titol && !doc.steps.length) { last = null; renderHead(); return; }
   const mine = ++seq;
   const r = await api("/api/save", { doc });
@@ -317,18 +389,31 @@ function markRun() {
   }
 }
 
-const answer = (value) => api("/api/run/answer", { value });
+// cada tarjeta se contesta una sola vez, y no en el primer medio segundo después de salir: así el segundo clic de un
+// doble clic no contesta también la pregunta siguiente (el servidor, además, descarta la respuesta a una tarjeta que ya no está)
+let sentPid = null, shownPid = null, cardAt = 0;
+const answer = (value) => {
+  const pid = run.pid;
+  if (pid == null || pid === sentPid || Date.now() - cardAt < 500) return;
+  sentPid = pid;
+  const bs = [...$("prompt").querySelectorAll("button")];
+  bs.forEach((b) => { b.disabled = true; });
+  return api("/api/run/answer", { value, pid }).catch(() => { sentPid = null; bs.forEach((b) => { b.disabled = false; }); });
+};
 
 function renderPrompt() {
   const p = busy() ? run.prompt : null;
-  const key = JSON.stringify(p) + run.status + (run.result || "");
+  const key = JSON.stringify(p) + run.pid + run.status + (run.result || "") + (run.doc || "");
   if (key === promptKey) return;
   promptKey = key;
+  if (p && run.pid !== shownPid) { shownPid = run.pid; cardAt = Date.now(); }
+  document.title = p ? "Te toca a ti · Scripts ASIX" : "Scripts ASIX";      // si la ventana está detrás, la pestaña avisa
   $("screen").classList.toggle("pick", !!p && p.kind === "icona");
   const mark = $("guess");          // dónde cree el modelo local que está el icono
   mark.hidden = !(p && p.kind === "icona" && p.guess);
   if (!mark.hidden) { mark.style.left = p.guess.x * 100 + "%"; mark.style.top = p.guess.y * 100 + "%"; }
   const box = $("prompt");
+  const hadFocus = box.contains(document.activeElement);      // la tarjeta se repinta al cambiar un estado: que el teclado no se pierda
   box.replaceChildren();
   box.className = "";
   box.hidden = false;
@@ -347,12 +432,34 @@ function renderPrompt() {
       const b = el("button", "primary", "Abrir la carpeta del documento");
       b.onclick = () => api("/api/folder", {});
       btns.append(b); box.append(btns);
-    } else if (run.status === "running") {
-      box.append(el("div", "q", "Trabajando en la VM…"));
-    } else box.hidden = true;
+    } else if (run.status === "stopped" && run.doc === doc.id) {
+      box.append(el("div", "q", "⏹ Práctica parada"),
+        el("div", "sub", "Para seguir, elige un paso en la lista y pulsa «Desde el paso…», o empieza de nuevo con «Ejecutar»."));
+    } else if (run.status === "error" && run.doc === doc.id) {
+      const e = [...(run.log || [])].reverse().find((x) => x.kind === "error");
+      box.classList.add("error");
+      box.append(el("div", "q", "⚠ La práctica se ha parado por un error"), el("div", "sub", e ? e.msg : ""),
+        el("div", "sub", "Mira la pantalla de la máquina, arréglalo si hace falta y vuelve a empezar desde el paso que toque."));
+    } else box.hidden = true;     // mientras trabaja, lo que hace se ve en la franja de «Ahora»
     return;
   }
-  if (p.kind === "manual") {
+  if (p.kind === "espera") {
+    // la app espera MIRANDO y sigue sola: una tarjeta grande pero baja, que no tapa la imagen de la máquina
+    box.classList.add("espera");
+    box.append(el("div", "q big", "👉 " + p.text));
+    if (p.cmd) {      // la orden exacta del guion (la tarjeta de «esto hazlo tú»), para copiarla
+      box.append(el("pre", "sub", p.cmd));
+      const c = el("button", "small", "Copiar la orden");
+      c.onclick = () => navigator.clipboard.writeText(p.cmd);
+      btns.append(c);
+    }
+    if ((p.machines || []).length) box.append(chips(p.machines));
+    if (!/sigo sola/i.test(p.text)) box.append(el("div", "sub", "Sigo sola en cuanto acabes."));
+    const b = el("button", "small", "Continuar");
+    b.title = "Solo si ya lo has hecho y la aplicación no se ha dado cuenta";
+    b.onclick = () => answer(true);
+    btns.append(b);
+  } else if (p.kind === "manual") {
     box.append(el("div", "q", "👉 " + p.text));
     btn("Hecho, continuar", true, "primary");
   } else if (p.kind === "pregunta") {
@@ -386,6 +493,54 @@ function renderPrompt() {
     btn("Parar", "stop");
   }
   box.append(btns);
+  if (hadFocus) { const f = box.querySelector("button, input"); if (f) f.focus(); }
+}
+
+// ---------------------------------------------------------------- qué hace ahora, máquinas y uso de la IA
+
+const NOW_LIMIT = 90;
+const clip = (t) => (t.length > NOW_LIMIT ? t.slice(0, NOW_LIMIT) + "…" : t);
+
+// una máquina de la práctica con su estado: el símbolo y el texto dicen lo mismo que el color
+function chip(m) {
+  const state = m.estado || "";
+  const tone = state === "lista" ? ["ok", "✓"] : /inicies sesión|tu contraseña/.test(state) ? ["you", "👉"] : /^(no |apagada)/.test(state) ? ["bad", "⚠"] : ["wait", "…"];
+  const e = el("span", "chip " + tone[0]);
+  e.append(el("span", "sym", tone[1]), el("b", "", m.name), el("span", "", state ? " · " + state : ""));
+  return e;
+}
+
+function chips(list) {
+  const box = el("div", "chips");
+  list.forEach((m) => box.append(chip(m)));
+  return box;
+}
+
+function renderNow() {
+  const box = $("now");
+  box.hidden = !busy();
+  if (!busy()) return;
+  const mine = run.doc === doc.id, st = mine ? doc.steps[run.i] : null;
+  const n = mine ? doc.steps.length : 0;
+  const head = (n ? `Paso ${run.i + 1} de ${n}` : "Trabajando") + (run.vm ? ` · en «${run.vm}»` : "");
+  const what = st ? info(st.fn).nombre + (st.a[0] ? `: ${clip(st.a[0])}` : "") : "";
+  const lastLog = (run.log || []).slice(-1)[0];
+  box.replaceChildren(el("div", "q", head), ...(what ? [el("div", "sub", what)] : []),
+    ...(lastLog && run.status === "running" ? [el("div", "sub soft", clip(lastLog.msg))] : []));
+}
+
+function renderFleet() {
+  const box = $("fleet");
+  const list = run.machines || [], ia = run.ia && run.ia.hoy !== undefined ? run.ia : iaUso;
+  const useIa = ia && (ia.hoy > 0 || busy());
+  box.hidden = !list.length && !useIa;
+  if (box.hidden) return;
+  box.replaceChildren();
+  if (list.length) box.append(chips(list));
+  if (useIa) {
+    const full = ia.tope && ia.hoy >= ia.tope * 0.8;
+    box.append(el("div", "ia" + (full ? " bad" : ""), `IA hoy: ${ia.hoy}${ia.tope ? " de " + ia.tope : ""} llamadas` + (full ? " (casi sin cupo)" : "")));
+  }
 }
 
 // cuando el programa no encuentra un icono, el alumno lo señala con un clic sobre la imagen de la VM
@@ -414,7 +569,8 @@ async function pollRun() {
   try {
     const was = run.status;
     run = await api("/api/run");
-    renderPrompt(); renderLog(); markRun();
+    renderPrompt(); renderNow(); renderFleet(); renderLog(); markRun();
+    if (!adopted && busy() && run.doc && !doc.id) { adopted = true; await openDoc(run.doc).catch(() => {}); }      // ventana reabierta con una práctica en marcha
     if (was !== run.status) { renderButtons(); refreshList(); }
   } catch (e) { /* se reintenta */ }
   setTimeout(pollRun, busy() ? 600 : 2000);
@@ -442,7 +598,7 @@ async function start(from) {
     if (editing) setMode(false);
     showCode(false);
     run = { status: "running", doc: doc.id, i: from, done: [], log: [] };
-    renderButtons(); renderPrompt();
+    renderButtons(); renderPrompt(); renderNow(); renderFleet();
   } catch (e) { alert(e.message); }
 }
 
@@ -510,22 +666,59 @@ async function importText(text) {
   } catch (err) { alert(err.message); }
 }
 
-$("practica").oninput = schedule;
-$("titol").oninput = schedule;
+for (const k of ["practica", "titol", ...HEAD]) $(k).oninput = schedule;
 $("new").onclick = () => { setMode(false); load(blank()); };
 $("edit").onclick = () => setMode(!editing);
-$("palette").onclick = (e) => {
-  const fn = e.target.dataset && e.target.dataset.add;
-  if (fn) changed(add(fn));
-};
-$("combo").onclick = () => {
+function combo() {
   add("executa", ["clear", "1"]);
   const at = add("executa", ["", "2"]);
   add("captura_vm");
   sel = at + 1;
   changed(at);
-};
-$("paste").onclick = () => { $("pastetext").value = ""; $("pastedlg").showModal(); };
+}
+
+// la lista de pasos que se pueden añadir sale de la tabla del lenguaje, por grupos; el último grupo son atajos
+function buildPalette() {
+  const pal = $("palette");
+  pal.replaceChildren();
+  const tabs = el("div", "ptabs");
+  const btns = el("div", "pbtns");
+  const help = el("div", "phelp", "Elige un tipo de paso. Pasa por un botón (ratón o teclado) para ver qué hace.");
+  help.id = "phelp";
+  const tell = (t) => () => { help.textContent = t; };
+  const button = (txt, tip, fn) => {
+    const b = el("button", "", txt);
+    b.title = tip;
+    b.onclick = fn;
+    b.onmouseenter = b.onfocus = tell(tip);
+    return b;
+  };
+  const show = (g) => {
+    palGroup = g;
+    tabs.querySelectorAll("button").forEach((t) => { t.setAttribute("aria-pressed", String(t.dataset.g === g)); });
+    btns.replaceChildren();
+    if (g === "atajos") {
+      btns.append(button("Comanda + captura", "Una comanda, otra para limpiar la pantalla y su captura.", combo),
+        button("Pegar varias comandas", "Pega una lista de comandas: cada línea será un paso «Comanda».", () => { $("pastetext").value = ""; $("pastedlg").showModal(); }));
+      return;
+    }
+    for (const [fn, st] of Object.entries(SPEC.spec)) {
+      if (st.grup !== g || SPEC.ocultos.includes(fn)) continue;
+      const b = button(st.nombre, st.ajuda, () => changed(add(fn)));
+      if (st.nou) b.classList.add("new");
+      btns.append(b);
+    }
+  };
+  for (const g of [...SPEC.grupos, { id: "atajos", titulo: "Atajos" }]) {
+    const t = el("button", "ptab", g.titulo);
+    t.dataset.g = g.id;
+    t.onclick = () => show(g.id);
+    tabs.append(t);
+  }
+  pal.append(tabs, btns, help);
+  show(palGroup);
+}
+
 $("pastedlg").onclose = () => {
   if ($("pastedlg").returnValue !== "ok") return;
   const lines = $("pastetext").value.split("\n").map((l) => l.trim()).filter(Boolean);
@@ -551,11 +744,16 @@ $("copy").onclick = async () => {
 $("folder").onclick = () => api("/api/folder", {}).catch((e) => alert(e.message));
 
 setInterval(() => api("/api/ping").catch(() => {}), 20000);
-setMode(false);
-renderHead();
-refreshList(true);
-pollRun();
-pollScreen();
+
+(async () => {
+  try { SPEC = await api("/api/spec"); } catch (e) { document.body.textContent = "No se ha podido cargar la lista de pasos: " + e.message; return; }
+  buildPalette();
+  setMode(false);
+  renderHead();
+  refreshList(true);
+  pollRun();
+  pollScreen();
+})();
 
 
 function renderIa(list) {
@@ -566,7 +764,7 @@ function renderIa(list) {
   else if (!list.length) box.append(el("div", "sub", "No hay ninguna IA activada."));
   else list.forEach((x) => box.append(el("div", "sub", (x.ok ? "✅ " : "⚠ ") + x.name + (x.ok ? (x.vision ? " (ve imágenes)" : " (solo texto)") : ": " + x.why))));
   if ($("s_verify").checked) {
-    box.append(el("div", "sub hint", "Para revisar se envía a esa IA lo que se lee en la pantalla de la máquina de prácticas, las órdenes del guion y la imagen de cada captura de la máquina (las de este ordenador, como Packet Tracer, no: de esas solo el texto). Las contraseñas que la práctica contesta con «escriu» se tachan antes de enviar; una que vaya dentro de una orden (por ejemplo, al crear un usuario) sí se envía. La clave de Gemini es gratis en aistudio.google.com/apikey; con la versión gratuita, Google puede usar ese texto para mejorar sus productos."));
+    box.append(el("div", "sub hint", "Para revisar se envía a esa IA lo que se lee en la pantalla de la máquina de prácticas, las órdenes del guion y la imagen de cada captura de la máquina (las de este ordenador, como Packet Tracer, no: de esas solo el texto). Las contraseñas que la práctica contesta con «escriu» se tachan antes de enviar; las de las órdenes más comunes (net user, chpasswd, passwd, -p…) también, pero no todas las formas: en las prácticas usa contraseñas de práctica, no las tuyas. La clave de Gemini es gratis en aistudio.google.com/apikey; con la versión gratuita, Google puede usar ese texto para mejorar sus productos."));
   }
   const b = el("button", "wide", "Abrir el archivo de claves");
   b.type = "button";

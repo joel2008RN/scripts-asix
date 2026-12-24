@@ -1,0 +1,134 @@
+PRACTICA="XARXA-LAB1"
+TITOL="Configuració de xarxa en un laboratori de VirtualBox"
+MODUL="Implantació de Sistemes Operatius"
+RA="RA2"
+PROFESSOR="Nom del professor"
+CURS="2026-2027"
+
+context "Objetivo: configurar la red de tres máquinas en una Red NAT de VirtualBox llamada LAB1 (10.20.30.0/24, puerta de enlace 10.20.30.1, el DHCP reparte de .100 a .200) y comprobarla con ping. Máquinas: Windows 10 en castellano (tarjeta «Ethernet»), Ubuntu Server en castellano sin escritorio y Kali en inglés (tarjeta eth0). IP fijas previstas: servidor 10.20.30.10, Windows 10.20.30.50 por ventanas y 10.20.30.60 por netsh con DNS 9.9.9.9."
+context "Avisos normales: «gateway4 has been deprecated» al aplicar netplan; el primer ping puede perder un paquete; Windows no responde a ping desde otras máquinas por su cortafuegos. El ping a la IP libre 10.20.30.99 FALLA a propósito."
+xarxa_nat "LAB1" "10.20.30.0/24"
+vm win "Windows 10" "windows"
+connecta_xarxa "LAB1"
+vm srv "Ubuntu Server" "ubuntu-server"
+connecta_xarxa "LAB1"
+vm kali "Kali Linux" "kali"
+connecta_xarxa "LAB1"
+
+titol "1" "Ubuntu Server: IP fixa amb netplan"
+context "Apartado 1: el servidor pasa de DHCP a la IP fija 10.20.30.10/24 con puerta 10.20.30.1 y DNS 8.8.8.8 y 8.8.4.4; al final debe verse esa IP y el ping a Internet sin pérdidas."
+vm srv
+titol "1.a" "El fitxer de netplan i la targeta de xarxa"
+executa "ls /etc/netplan" 5
+llegeix FITXER "re:(\S+\.ya?ml)"
+executa "ip -br a" 5
+llegeix NIC "re:(\S+)\s+UP\b"
+executa "sudo cp /etc/netplan/$FITXER /etc/netplan/$FITXER.bak" 5
+executa "sudo cat /etc/netplan/$FITXER" 5
+captura_vm "El contingut del fitxer de netplan abans de tocar-lo" "Miro el fitxer de configuració de netplan que hi ha a /etc/netplan abans de canviar-lo." "terminal"
+titol "1.b" "IP fixa, porta d'enllaç i DNS"
+fitxer "/etc/netplan/$FITXER"
+linia "network:"
+linia "  version: 2"
+linia "  ethernets:"
+linia "    $NIC:"
+linia "      dhcp4: false"
+linia "      addresses:"
+linia "        - 10.20.30.10/24"
+linia "      routes:"
+linia "        - to: default"
+linia "          via: 10.20.30.1"
+linia "      nameservers:"
+linia "        addresses: [8.8.8.8, 8.8.4.4]"
+fi_fitxer
+executa "clear" 2
+executa "sudo cat /etc/netplan/$FITXER" 5
+captura_vm "El fitxer de netplan amb dhcp4 false, l'adreça 10.20.30.10/24, la ruta per defecte i els DNS" "Escric el fitxer amb la IP fixa, la porta d'enllaç 10.20.30.1 i els servidors DNS 8.8.8.8 i 8.8.4.4." "terminal"
+titol "1.c" "Aplicar els canvis i comprovar-los"
+executa "sudo chmod 600 /etc/netplan/$FITXER" 5
+executa "sudo netplan apply" 30
+repeteix_fins "ip -4 -br a show $NIC" "10.20.30.10" 40
+llegeix IP_SRV "ip"
+executa "resolvectl dns $NIC" 5
+executa "ping -c 4 www.google.com" 20
+ha_de_sortir "0% packet loss|0% de pérdida" 10
+captura_vm "La IP 10.20.30.10 de la targeta, els DNS i el ping a Internet sense pèrdues" "Després de netplan apply la targeta té la IP $IP_SRV i el ping arriba a Internet." "terminal"
+
+titol "2" "Windows 10: DHCP, IP fixa per finestres i per netsh"
+context "Apartado 2: Windows usa una consola de administrador (netsh lo exige). 2.a por DHCP, 2.b muestra los paquetes DHCP en Kali, 2.c IP fija 10.20.30.50 por ventanas y 2.d IP fija 10.20.30.60 con DNS 9.9.9.9 por netsh."
+vm win
+terminal "admin"
+titol "2.a" "IP per DHCP"
+executa "netsh interface ip set address name=\"Ethernet\" dhcp" 15
+executa "netsh interface ip set dns name=\"Ethernet\" dhcp" 15
+repeteix_fins "ipconfig" "10.20.30.1" 60
+executa "cls" 3
+executa "ipconfig" 10
+llegeix IP_DHCP "ip" "IPv4"
+executa "ping -n 4 www.google.com" 30
+ha_de_sortir "perdidos = 0|Lost = 0" 10
+captura_vm "ipconfig amb una IP 10.20.30.x i el ping a Internet sense pèrdues" "Amb DHCP la màquina rep la IP $IP_DHCP i arriba a Internet." "terminal"
+titol "2.b" "Els paquets DHCP vistos des de Kali"
+vm kali
+terminal
+neteja "sudo pkill wireshark" 3
+executa "sudo -v" 5
+executa "sudo wireshark -i eth0 -k -Y dhcp >/dev/null 2>&1 &" 5
+espera_text "Capturing|Capturando" 40
+vm win
+terminal "admin"
+executa "ipconfig /release" 15
+executa "ipconfig /renew" 30
+vm kali
+espera_calma 3
+ressalta "Discover"
+ressalta "Offer"
+ressalta "ACK"
+captura_vm "Wireshark capturant a eth0 amb els paquets DHCP Discover, Offer, Request i ACK" "Mentre Windows demana una IP amb ipconfig /renew, Wireshark veu els quatre paquets del DHCP." "finestra"
+terminal
+executa "sudo pkill wireshark" 3
+titol "2.c" "IP fixa per finestres"
+vm win
+obre "ncpa.cpl" "Conexiones de red|Network Connections"
+clic_dret_text "Ethernet"
+clic_text "Propiedades"
+espera_text "Protocolo de Internet versión 4" 20
+doble_clic_text "Protocolo de Internet versión 4"
+espera_text "Usar la siguiente dirección IP" 15
+marca "Usar la siguiente dirección IP"
+omple "Dirección IP" "10.20.30.50"
+omple "Máscara de subred" "255.255.255.0"
+omple "Puerta de enlace predeterminada" "10.20.30.1"
+marca "Usar las siguientes direcciones de servidor DNS"
+omple "Servidor DNS preferido" "8.8.8.8"
+omple "Servidor DNS alternativo" "8.8.4.4"
+ressalta "10.20.30.50"
+captura_vm "Propietats d'IPv4 amb la IP fixa 10.20.30.50, la màscara, la porta d'enllaç i els DNS" "A les propietats d'IPv4 de la targeta poso una IP fixa de la xarxa LAB1, diferent de la que he rebut per DHCP." "finestra"
+dins "Protocolo de Internet versión 4" clic_text "Aceptar"
+clic_text "Cerrar|Aceptar"
+si_veu "Conexiones de red" tecla "alt+F4"
+terminal "admin"
+repeteix_fins "ipconfig" "10.20.30.50" 40
+titol "2.d" "IP fixa i DNS per netsh"
+executa "netsh interface ip set address name=\"Ethernet\" static 10.20.30.60 255.255.255.0 10.20.30.1" 15
+executa "netsh interface ip set dns name=\"Ethernet\" static 9.9.9.9" 15
+executa "cls" 3
+repeteix_fins "ipconfig /all | findstr /i \"IPv4 DNS\"" "10.20.30.60" 40
+executa "ping -n 4 $IP_SRV" 30
+ha_de_sortir "perdidos = 0|Lost = 0" 10
+ressalta "10.20.30.60"
+ressalta "9.9.9.9"
+captura_vm "La IP 10.20.30.60, el DNS 9.9.9.9 i el ping al servidor sense pèrdues" "Amb netsh poso la IP 10.20.30.60 i el DNS 9.9.9.9, i faig ping al servidor ($IP_SRV)." "terminal"
+
+titol "3" "Comprovació des de Kali"
+context "Apartado 3: desde Kali, ping al servidor (debe responder) y a la IP libre 10.20.30.99 (debe fallar: es un fallo buscado)."
+vm kali
+terminal
+ip_de IP_KALI kali "Kali Linux"
+executa "ping -c 4 $IP_SRV" 20
+ha_de_sortir "0% packet loss" 10
+captura_vm "El ping de Kali al servidor sense pèrdues" "Des de Kali arribo al servidor ($IP_SRV), així que les tres màquines es veuen dins de LAB1 (Kali té $IP_KALI)." "terminal"
+text "Ara faig ping a una adreça que no té cap màquina: ha de fallar."
+executa_error "ping -c 2 -W 2 10.20.30.99" "Destination Host Unreachable|100% packet loss" 20
+captura_vm "El ping a 10.20.30.99 amb Destination Host Unreachable i 100% packet loss" "Aquest error és el que s'espera: no hi ha cap màquina amb aquesta adreça." "terminal"
+final

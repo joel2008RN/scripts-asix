@@ -7,7 +7,6 @@ import json
 import os
 import re
 import secrets
-import shutil
 import signal
 import subprocess
 import sys
@@ -21,7 +20,12 @@ from urllib.parse import parse_qs, urlparse
 import ai
 import engine
 import eyes
+import report
 import vm as vmlib
+# el lenguaje de pasos vive en dsl.py (sin dependencias, para copiarlo a la skill); aquí se ofrece con los mismos nombres
+from dsl import (ARITY, AUTO_VARS, COND_CODE, COND_NAME, COND_RE, DINS_OK, FUNCS, HEADERS, MARK, MOUSE, NAMES, NO_COND,  # noqa: F401
+                 OPTIONAL, RESERVED, SHELL, SPEC, STUDENT_VARS, SYSTEMS, TEXTCLICK, build_doc, check_body, clean, import_script,
+                 quote, scan_line)
 
 APP = Path(__file__).resolve().parent
 PORT = int(os.environ.get("SCRIPTS_ASIX_PORT", "8765"))
@@ -30,328 +34,44 @@ OUT = Path(os.environ.get("SCRIPTS_ASIX_OUT", Path.home() / "practiques"))
 DOCS = DATA / "practiques"
 TOKEN = secrets.token_urlsafe(24)
 
-FUNCS = ("titol", "text", "pregunta", "ip_de", "xarxa_nat", "connecta_xarxa", "manual", "vm", "pc", "executa", "escriu", "tecleja", "tecla", "clic", "doble_clic",
-         "clic_dret", "mou", "espera", "clic_text", "doble_clic_text", "clic_dret_text", "espera_text", "clic_icona",
-         "doble_clic_icona", "clic_dret_icona",
-         "obre", "omple", "marca", "desmarca", "roda",
-         "captura_vm", "captura", "final")
-STUDENT_VARS = {"ALUMNE", "COGNOM", "INICIALS", "USUARI"}
-COND_RE = re.compile(r'^(si_falla|si_veu\s+"(?:[^"\\]|\\.)*")\s+')   # condición delante de un paso
-MOUSE = ("clic", "doble_clic", "clic_dret", "mou")
-TEXTCLICK = ("clic_text", "doble_clic_text", "clic_dret_text")
-RESERVED = STUDENT_VARS | {
-    "PRACTICA", "TITOL", "DIR", "DOC", "CONF", "N", "TERM_WID", "VMS", "VM_NOMS", "VM_ACTUAL",
-    "PATH", "HOME", "USER", "IFS", "PWD", "SHELL", "LANG", "TERM", "DISPLAY", "HOSTNAME", "RANDOM", "UID", "PS1",
+# ---------------------------------------------------------------- lo que sabe la ventana del lenguaje
+
+# nombre corto de cada paso para los botones y las filas del editor (el resto de cada paso sale de dsl.SPEC)
+TITLES = {
+    "titol": "Título", "text": "Texto", "context": "Nota para la IA", "vm": "Cambiar de máquina", "terminal": "Terminal abierta",
+    "xarxa_nat": "Crear red NAT", "connecta_xarxa": "Conectar a una red NAT", "connecta_pont": "Conectar en puente",
+    "sessio": "Iniciar sesión (prueba)", "sessio_alumne": "Volver a mi sesión (prueba)", "executa": "Comanda",
+    "executa_tot": "Comanda con páginas", "repeteix_fins": "Repetir hasta que salga", "executa_error": "Comanda que debe fallar",
+    "neteja": "Limpieza", "fitxer": "Escribir un archivo", "linia": "Línea del archivo", "fi_fitxer": "Fin del archivo",
+    "escriu": "Respuesta", "tecleja": "Escribir sin Enter", "tecla": "Tecla", "llegeix": "Leer un dato", "obre": "Abrir programa",
+    "obre_admin": "Abrir como administrador", "clic_text": "Clic en texto", "doble_clic_text": "Doble clic en texto",
+    "clic_dret_text": "Clic derecho en texto", "clic_prop": "Clic junto a un texto", "omple": "Rellenar campo",
+    "marca": "Marcar casilla", "desmarca": "Desmarcar casilla", "tria": "Elegir en un desplegable",
+    "marca_cella": "Marcar casilla de rejilla", "desmarca_cella": "Desmarcar casilla de rejilla", "roda": "Rueda del ratón",
+    "roda_fins": "Rueda hasta ver un texto", "clic_icona": "Clic en icono", "doble_clic_icona": "Doble clic en icono",
+    "clic_dret_icona": "Clic derecho en icono", "clic": "Clic en un punto", "doble_clic": "Doble clic", "clic_dret": "Clic derecho",
+    "mou": "Mover el ratón", "espera_text": "Esperar un texto", "espera_no_text": "Esperar a que se vaya un texto",
+    "espera_calma": "Esperar a que se calme", "ha_de_sortir": "Debe salir…", "ressalta": "Recuadrar texto",
+    "captura_vm": "Captura de la VM", "captura": "Captura manual", "pc": "Ventana de este PC", "pc_obre": "Abrir aparato",
+    "pc_ip": "Poner IP a un PC", "manual": "Acción manual", "pregunta": "Pregunta", "ip_de": "IP de una máquina", "espera": "Esperar",
 }
-
-# ---------------------------------------------------------------- validación
-
-def check_body(body):
-    """Devuelve (errores, estadísticas). Solo acepta llamadas a las funciones permitidas."""
-    errors, defined = [], set()
-    stats = {"auto": 0, "manual": 0, "preguntes": []}
-    lines = [l for l in body.splitlines()]
-    real = [(i + 1, l.strip()) for i, l in enumerate(lines) if l.strip() and not l.strip().startswith("#")]
-    if not real:
-        return ["El cos és buit."], stats
-    if real[-1][1] != "final":
-        errors.append("L'última línia ha de ser exactament: final")
-    for n, line in real:
-        line = COND_RE.sub("", line, count=1)
-        m = re.match(r"([A-Za-z_]+)(\s|$)", line)
-        fn = m.group(1) if m else ""
-        if fn not in FUNCS:
-            errors.append(f"Línia {n}: només es permeten crides a {', '.join(FUNCS)}. Trobat: {line[:60]}")
-            continue
-        err, used, words = scan_line(line)
-        if err:
-            errors.append(f"Línia {n}: {err} → {line[:80]}")
-            continue
-        for v in used:
-            if v not in STUDENT_VARS and v not in defined:
-                errors.append(f"Línia {n}: la variable ${v} no s'ha omplert abans amb pregunta (i no es poden fer servir variables de l'entorn).")
-        if fn == "pregunta":
-            var = words[1] if len(words) > 1 else ""
-            if not re.fullmatch(r"[A-Z][A-Z0-9_]*", var) or var in RESERVED:
-                errors.append(f"Línia {n}: nom de variable no vàlid o reservat a pregunta: {var!r}")
-            elif len(words) != 3:
-                errors.append(f"Línia {n}: pregunta porta dos arguments: VAR \"text\"")
-            else:
-                defined.add(var)
-                stats["preguntes"].append(var)
-        elif fn == "ip_de":
-            var = words[1] if len(words) > 1 else ""
-            if not re.fullmatch(r"[A-Z][A-Z0-9_]*", var) or var in RESERVED:
-                errors.append(f"Línia {n}: nom de variable no vàlid o reservat a ip_de: {var!r}")
-            elif len(words) not in (3, 4) or not re.fullmatch(r"[A-Za-z0-9_]+", words[2]):
-                errors.append(f"Línia {n}: ip_de porta la variable, l'id de la màquina i, opcionalment, el nom visible")
-            else:
-                defined.add(var)
-        elif fn == "final" and len(words) != 1:
-            errors.append(f"Línia {n}: final no porta arguments")
-        elif fn == "captura_vm":
-            stats["auto"] += 1
-        elif fn == "captura":
-            stats["manual"] += 1
-        if fn in ("captura", "captura_vm") and len(words) != 3:
-            errors.append(f"Línia {n}: {fn} porta exactament dos arguments entre cometes")
-        if fn == "titol" and len(words) != 3:
-            errors.append(f"Línia {n}: titol porta exactament dos arguments")
-        if fn in ("clic", "doble_clic", "clic_dret", "mou", "espera") and not (
-                2 <= len(words) <= 4 and all(re.fullmatch(r"\d+(\.\d+)?", w) for w in words[1:])):
-            errors.append(f"Línia {n}: {fn} només porta números")
-        if fn == "tecla" and len(words) == 2 and not re.fullmatch(r"[A-Za-z0-9_]+(\+[A-Za-z0-9_]+)*", words[1]):
-            errors.append(f"Línia {n}: la tecla {words[1]!r} no té el format de xdotool (p. ex. Return, ctrl+c, alt+F4)")
-        if fn in TEXTCLICK + ("espera_text",) and not (
-                len(words) == 2 or (len(words) == 3 and re.fullmatch(r"\d+(\.\d+)?", words[2]))):
-            errors.append(f"Línia {n}: {fn} porta el text entre cometes i, opcionalment, un número")
-        if fn in ("text", "manual", "escriu", "tecla", "tecleja", "pc") and len(words) != 2:
-            errors.append(f"Línia {n}: {fn} porta exactament un argument entre cometes")
-        if fn == "executa" and not (len(words) == 2 or (len(words) == 3 and re.fullmatch(r"\d+(\.\d+)?", words[2]))):
-            errors.append(f"Línia {n}: executa porta la comanda entre cometes i, opcionalment, els segons")
-        if fn == "vm" and len(words) not in (2, 3):
-            errors.append(f"Línia {n}: vm porta l'id i, opcionalment, el nom visible")
-    return errors[:25], stats
+GROUPS = [("document", "Documento"), ("maquines", "Máquinas y redes"), ("ordres", "Órdenes y teclado"),
+          ("finestres", "Ventanas y ratón"), ("comprovacions", "Comprobaciones y capturas"), ("pc", "Packet Tracer"), ("altres", "Otros")]
 
 
-def scan_line(line):
-    """Recorre una línea como lo haría bash. Devuelve (error, variables usadas, palabras)."""
-    used, words, cur, in_word = [], [], [], False
-    state, i, n = None, 0, len(line)
-
-    def var_at(j):
-        m = re.match(r"\$\{?([A-Za-z_][A-Za-z0-9_]*)(\}?)", line[j:])
-        if not m:
-            return None, "un $ que no és una variable s'ha d'escapar com \\$"
-        if line[j + 1] == "{" and m.group(2) != "}":
-            return None, "només es permet ${VAR} sense operadors"
-        return m, None
-
-    while i < n:
-        c = line[i]
-        if state is None:
-            if c in " \t":
-                if in_word:
-                    words.append("".join(cur)); cur, in_word = [], False
-            elif c in "'\"":
-                state, in_word = c, True
-            elif c == "#" and not in_word:
-                break
-            elif re.match(r"[A-Za-z0-9_.+-]", c):
-                cur.append(c); in_word = True
-            else:
-                return f"caràcter {c!r} fora de cometes (els arguments van entre cometes)", used, words
-        elif state == "'":
-            if c == "'":
-                state = None
-            else:
-                cur.append(c)
-        else:  # dins de cometes dobles
-            if c == "\\":
-                if i + 1 >= n:
-                    return "barra invertida al final de la línia", used, words
-                # como en bash: dentro de comillas dobles la barra solo «escapa» a \ " $ y `; delante de cualquier
-                # otra letra se queda tal cual. Así una ruta de Windows escrita normal ("C:\Windows") no pierde las barras
-                cur.append(line[i + 1] if line[i + 1] in '\\"$`' else c + line[i + 1]); i += 2
-                continue
-            if c == '"':
-                state = None
-            elif c == "`":
-                return "accent greu sense escapar (\\`)", used, words
-            elif c == "$":
-                m, err = var_at(i)
-                if err:
-                    return err, used, words
-                used.append(m.group(1)); cur.append(m.group(0)); i += m.end()
-                continue
-            else:
-                cur.append(c)
-        i += 1
-    if state is not None:
-        return "cometes sense tancar (cada crida ha d'anar en una sola línia)", used, words
-    if in_word:
-        words.append("".join(cur))
-    return None, used, words
-
-
-# ---------------------------------------------------------------- del editor al script
-
-ARITY = {"titol": 2, "text": 1, "pregunta": 2, "ip_de": 3, "xarxa_nat": 2, "connecta_xarxa": 1, "pc": 1, "manual": 1, "vm": 2, "executa": 2, "escriu": 1,
-         "tecla": 1, "captura_vm": 2, "captura": 2, "tecleja": 1, "clic": 3, "doble_clic": 3, "clic_dret": 3,
-         "mou": 2, "espera": 1, "clic_text": 2, "doble_clic_text": 2, "clic_dret_text": 2, "espera_text": 2, "clic_icona": 2, "doble_clic_icona": 2, "clic_dret_icona": 2,
-         "obre": 1, "omple": 2, "marca": 1, "desmarca": 1, "roda": 2}
-OPTIONAL = {("vm", 1), ("ip_de", 2), ("executa", 1), ("clic", 2), ("doble_clic", 2), ("clic_dret", 2), ("clic_text", 1),
-            ("doble_clic_text", 1), ("clic_dret_text", 1), ("espera_text", 1), ("roda", 1),
-            ("clic_icona", 1), ("doble_clic_icona", 1), ("clic_dret_icona", 1)}
-NAMES = {"titol": ("el número", "el título"), "text": ("el texto",), "pregunta": ("la variable", "qué se pregunta"),
-         "ip_de": ("la variable", "el id de la máquina", "el nombre"), "pc": ("el título de la ventana",),
-         "xarxa_nat": ("el nombre de la red", "la dirección de red"), "connecta_xarxa": ("el nombre de la red",),
-         "manual": ("la acción",), "vm": ("el id", "el nombre"), "executa": ("la comanda", "los segundos"),
-         "escriu": ("el texto",), "tecla": ("la tecla",), "captura_vm": ("qué se ve", "el texto explicativo"),
-         "captura": ("qué tiene que salir", "el texto explicativo"), "tecleja": ("el texto",),
-         "clic": ("la X", "la Y", "los segundos"), "doble_clic": ("la X", "la Y", "los segundos"),
-         "clic_dret": ("la X", "la Y", "los segundos"), "mou": ("la X", "la Y"), "espera": ("los segundos",),
-         "clic_text": ("el texto que hay que buscar", "cuál"), "doble_clic_text": ("el texto que hay que buscar", "cuál"),
-         "clic_dret_text": ("el texto que hay que buscar", "cuál"), "espera_text": ("el texto que hay que esperar", "los segundos"),
-         "clic_icona": ("el nombre del icono", "la zona"), "doble_clic_icona": ("el nombre del icono", "la zona"),
-         "clic_dret_icona": ("el nombre del icono", "la zona"), "obre": ("el programa",),
-         "omple": ("la etiqueta del campo", "el texto"), "marca": ("la etiqueta de la casilla",), "desmarca": ("la etiqueta de la casilla",), "roda": ("la dirección", "cuántos pasos")}
-
-
-def clean(v):
-    return re.sub(r"[\r\n\t]+", " ", str(v or "")).strip()
-
-
-def quote(s, known):
-    """Entre comillas dobles. $VAR solo se deja como variable si existe; el resto de $ va literal."""
-    out, i = [], 0
-    while i < len(s):
-        c = s[i]
-        if c == "$":
-            m = re.match(r"\$(\{)?([A-Za-z_][A-Za-z0-9_]*)(\})?", s[i:])
-            if m and m.group(2) in known and bool(m.group(1)) == bool(m.group(3)):
-                out.append(m.group(0)); i += m.end()
-                continue
-            out.append("\\$")
-        elif c in '\\"`':
-            out.append("\\" + c)
-        else:
-            out.append(c)
-        i += 1
-    return '"' + "".join(out) + '"'
-
-
-def build_doc(doc):
-    """Devuelve errores, avisos, script, estadísticas y nombre del archivo."""
-    errors, warnings, lines = [], [], []
-    known = set(STUDENT_VARS)
-    steps = doc.get("steps") or []
-    seen_manual = warned_manual = False
-    for i, st in enumerate(steps):
-        fn = st.get("fn")
-        if fn not in ARITY:
-            errors.append({"step": i, "msg": "Tipo de paso desconocido."})
-            lines.append("# ?")
-            continue
-        a = [clean(x) for x in (list(st.get("a") or []) + ["", "", ""])[:ARITY[fn]]]
-        for k, v in enumerate(a):
-            if not v and (fn, k) not in OPTIONAL:
-                errors.append({"step": i, "msg": f"Falta rellenar {NAMES[fn][k]}."})
-        if fn == "pregunta":
-            if a[0] and (not re.fullmatch(r"[A-Z][A-Z0-9_]*", a[0]) or a[0] in RESERVED):
-                errors.append({"step": i, "msg": "La variable va en mayúsculas, sin espacios (p. ej. IP_KALI), y no puede ser una de las reservadas."})
-                a[0] = "X"
-            line = f"pregunta {a[0] or 'X'} {quote(a[1], known)}"
-            known.add(a[0])
-        elif fn == "ip_de":
-            if a[0] and (not re.fullmatch(r"[A-Z][A-Z0-9_]*", a[0]) or a[0] in RESERVED):
-                errors.append({"step": i, "msg": "La variable va en mayúsculas, sin espacios (p. ej. IP_META), y no puede ser una de las reservadas."})
-                a[0] = "X"
-            if a[1] and not re.fullmatch(r"[A-Za-z0-9_]+", a[1]):
-                errors.append({"step": i, "msg": "El id de la máquina es una palabra corta sin espacios (p. ej. meta)."})
-                a[1] = "vm"
-            line = f"ip_de {a[0] or 'X'} {a[1] or 'vm'}" + (f" {quote(a[2], known)}" if a[2] else "")
-            known.add(a[0])
-        elif fn == "vm":
-            if a[0] and not re.fullmatch(r"[A-Za-z0-9_]+", a[0]):
-                errors.append({"step": i, "msg": "El id de la máquina es una palabra corta sin espacios (p. ej. kali)."})
-                a[0] = "vm"
-            line = f"vm {a[0] or 'vm'}" + (f" {quote(a[1], known)}" if a[1] else "")
-        elif fn == "executa":
-            a[1] = a[1].replace(",", ".")
-            if a[1] and not re.fullmatch(r"\d+(\.\d+)?", a[1]):
-                errors.append({"step": i, "msg": "Los segundos de espera tienen que ser un número."})
-                a[1] = ""
-            line = f"executa {quote(a[0], known)}" + (f" {a[1]}" if a[1] else "")
-        elif fn in MOUSE or fn == "espera":
-            a = [x.replace(",", ".").rstrip("%").strip() for x in a]
-            nums = []
-            for k, v in enumerate(a):
-                if not v:
-                    continue
-                ok = re.fullmatch(r"\d+(\.\d+)?", v) and (fn == "espera" or k == 2 or float(v) <= 100)
-                if not ok:
-                    errors.append({"step": i, "msg": "X e Y van de 0 a 100 (% de la ventana de la VM) y los segundos son un número."})
-                    v = "0"
-                nums.append(v)
-            line = fn + " " + " ".join(nums or ["0"])
-        elif fn in TEXTCLICK or fn == "espera_text":
-            if a[1] and not re.fullmatch(r"\d+", a[1]):
-                errors.append({"step": i, "msg": "El segundo campo es un número (o se deja vacío)."})
-                a[1] = ""
-            line = f"{fn} {quote(a[0], known)}" + (f" {a[1]}" if a[1] else "")
-        else:
-            line = fn + " " + " ".join(quote(x, known) for x in a)
-        cond = st.get("c") or ""
-        if cond == "falla":
-            line = "si_falla " + line
-            if i == 0 or fn in ("titol", "text"):
-                errors.append({"step": i, "msg": "«Si falla el anterior» solo sirve en pasos de acción y no en el primero."})
-        elif cond == "veu":
-            if not clean(st.get("ct")):
-                errors.append({"step": i, "msg": "Falta el texto de la condición «si se ve»."})
-            line = f"si_veu {quote(clean(st.get('ct')), known)} " + line
-        if fn == "titol" and "." not in a[0] and lines:
-            lines.append("")
-        if fn == "manual":
-            seen_manual = True
-        if fn in ("executa", "escriu", "tecla", "tecleja", "captura_vm") + MOUSE + TEXTCLICK and not seen_manual and not warned_manual:
-            warned_manual = True
-            warnings.append({"step": i, "msg": "Antes de la primera comanda conviene una acción manual para que el alumno encienda la VM y deje la terminal abierta."})
-        if fn == "titol":
-            nxt = steps[i + 1] if i + 1 < len(steps) else None
-            lvl = lambda t: clean(t).count(".")
-            if nxt is None or (nxt.get("fn") == "titol" and lvl((nxt.get("a") or [""])[0]) <= lvl(a[0])):
-                warnings.append({"step": i, "msg": "Este título se queda sin contenido debajo."})
-        lines.append(line)
-    body = "\n".join(lines + ["final"])
-    practica = clean(doc.get("practica"))
-    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,39}", practica):
-        errors.append({"step": -1, "msg": "El código de la práctica es corto y sin espacios ni acentos (p. ej. ISO-A2.3)."})
-    titol = clean(doc.get("titol"))[:200]
-    if not titol:
-        errors.append({"step": -1, "msg": "Falta el título de la actividad."})
-    code = f'PRACTICA="{practica}"\nTITOL="' + re.sub(r'([\\"$`])', r"\\\1", titol) + '"\n\n' + body + "\n"
-    backstop, stats = check_body(body)
-    if not errors:
-        errors += [{"step": -1, "msg": m} for m in backstop]
-    return errors, warnings, code, stats
-
-
-def import_script(text):
-    """Convierte un .sh ya hecho en pasos del editor."""
-    doc = {"practica": "", "titol": "", "fitxer": "", "steps": []}
-    problems = []
-    m = re.search(r'^\s*PRACTICA="(.*)"\s*$', text, re.M)
-    if m:
-        doc["practica"] = m.group(1)
-    m = re.search(r'^\s*TITOL="(.*)"\s*$', text, re.M)
-    if m:
-        doc["titol"] = re.sub(r'\\([\\"$`])', r"\1", m.group(1))
-    body = text.split(MARK, 1)[1] if MARK in text else text  # también abre los .sh antiguos
-    for n, raw in enumerate(body.splitlines(), 1):
-        line = raw.strip()
-        if not line or line.startswith(("#", "```")) or line == "final" or re.match(r"(PRACTICA|TITOL)=", line):
-            continue
-        err, _, words = scan_line(line)
-        cond = {}
-        if not err and words and words[0] == "si_falla":
-            cond, words = {"c": "falla"}, words[1:]
-        elif not err and len(words) > 2 and words[0] == "si_veu":
-            cond, words = {"c": "veu", "ct": words[1]}, words[2:]
-        if err or not words or words[0] not in ARITY or len(words) - 1 > ARITY[words[0]]:
-            problems.append(f"Línea {n} no reconocida: {line[:70]}")
-            continue
-        if words[0] == "pregunta" and len(words) > 1 and words[1] in STUDENT_VARS:
-            continue   # los scripts antiguos preguntaban los datos del alumno; ahora los pone la aplicación
-        doc["steps"].append({"fn": words[0], "a": (words[1:] + ["", "", ""])[:ARITY[words[0]]], **cond})
-    doc["titol"] = doc["titol"] or doc["practica"]
-    return doc, problems
+def spec_payload():
+    """Lo que el editor necesita para pintar sus pasos, sacado de la tabla del lenguaje: nada de esto está copiado en app.js."""
+    return {"spec": {fn: {**s, "nombre": TITLES.get(fn, fn)} for fn, s in SPEC.items()},
+            "grupos": [{"id": g, "titulo": t} for g, t in GROUPS],
+            "condiciones": {k: {"codigo": COND_CODE[k], "nombre": COND_NAME[k]} for k in COND_CODE},
+            "sin_condicion": list(NO_COND), "dins": list(DINS_OK), "orden": list(SHELL), "raton": list(MOUSE), "ocultos": ["final"],
+            "cabecera": [h.lower() for h in HEADERS],
+            "vars_alumne": ["ALUMNE", "COGNOM", "INICIALS", "USUARI"],
+            "vars_app": [v for v in ("NOM", "USUARI_VM", "HOST_VM") if v in AUTO_VARS]}
 
 
 # ---------------------------------------------------------------- prácticas guardadas
 
-MARK = "# ===================== COS DE LA PRÀCTICA ====================="
 LOCK = threading.Lock()
 LAST_PING = time.time()
 
@@ -381,22 +101,49 @@ def load_settings():
     try:
         return json.loads((DATA / "settings.json").read_text(encoding="utf-8"))
     except (OSError, ValueError):
-        # quien todavía no ha elegido nada y ya tiene una IA puesta con su clave: que la IA resuelva y revise, sin preguntar
-        return {"onfail": "ia", "verify": True} if ai.ready() else {}
+        # quien todavía no ha elegido nada y ya tiene una IA puesta con su clave: que la IA resuelva y revise, sin preguntar.
+        # (la de este ordenador no cuenta: viene activada de serie aunque no esté instalada)
+        return {"onfail": "ia", "verify": True} if any(s.get("key") for s in ai.ready()) else {}
+
+
+def run_settings(conf=None):
+    """Los ajustes de la práctica que lee el motor (`Run(settings=…)`). Lo que falta vale lo de siempre: aceptar sola el aviso
+    de administrador, mantener despiertas las máquinas y el documento propio de la app."""
+    conf = load_settings() if conf is None else conf
+    return {"uac_auto": bool(conf.get("uac_auto", True)), "latido": bool(conf.get("latido", True)),
+            "plantilla": str(conf.get("plantilla") or "").strip()}
+
+
+def template_state(path):
+    """None si no hay plantilla; si la hay, si se puede abrir (si no, el documento sale con el formato propio de la app)."""
+    return report.template_ok(path) if path else None
+
+
+def ia_today():
+    """Lo gastado hoy de la IA, como lo cuenta el motor durante la práctica: {"hoy", "tope"}."""
+    try:
+        u = ai.usage()
+        return {"hoy": u.get("total", 0), "tope": u.get("limite")}
+    except Exception:  # noqa: BLE001  (la ventana funciona igual sin este dato)
+        return None
 
 
 def save_doc(d):
     with LOCK:
         doc = {"id": d.get("id") or uuid.uuid4().hex[:12], "practica": clean(d.get("practica"))[:60],
                "titol": clean(d.get("titol"))[:200], "steps": [], "updated": time.time()}
+        for key in HEADERS[2:]:      # módulo, RA, profesor y curso: opcionales
+            doc[key.lower()] = clean(d.get(key.lower()))[:200]
         for st in (d.get("steps") or [])[:2000]:
             fn = st.get("fn")
             if fn in ARITY:
-                new = {"fn": fn, "a": [str(x)[:4000] for x in (list(st.get("a") or []) + ["", "", ""])[:ARITY[fn]]]}
-                if st.get("c") in ("falla", "veu"):
+                new = {"fn": fn, "a": [str(x)[:4000] for x in (list(st.get("a") or []) + [""] * 4)[:ARITY[fn]]]}
+                if st.get("c") in COND_CODE:
                     new["c"] = st["c"]
-                    if st["c"] == "veu":
+                    if st["c"] != "falla":
                         new["ct"] = str(st.get("ct") or "")[:300]
+                if st.get("w"):
+                    new["w"] = str(st["w"])[:300]
                 doc["steps"].append(new)
         errors, warnings, code, stats = build_doc(doc)
         path = doc_path(doc["id"])
@@ -407,6 +154,29 @@ def save_doc(d):
 
 
 RUN = None   # la ejecución en marcha (solo una a la vez)
+_CARD = {"obj": None, "n": 0}      # la última tarjeta (pregunta) vista y su número
+_CARD_LOCK = threading.Lock()
+
+
+def card_id(prompt):
+    """Número de la tarjeta que tiene puesta la práctica: cambia con cada pregunta nueva, aunque diga lo mismo que la
+    anterior. La ventana lo devuelve con la respuesta y así el segundo clic de un doble clic no contesta la siguiente."""
+    if prompt is None:
+        return None
+    with _CARD_LOCK:
+        if prompt is not _CARD["obj"]:      # (se guarda la tarjeta misma: su número no se confunde con el de otra)
+            _CARD["obj"], _CARD["n"] = prompt, _CARD["n"] + 1
+        return _CARD["n"]
+
+
+def pick_file():
+    """Abre el selector de archivos de Word del escritorio y devuelve {"path"} ("" si se cancela o no hay selector)."""
+    cmd = ["zenity", "--file-selection", "--title=Plantilla de Word (.docx)", "--file-filter=Word | *.docx"]
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
+    except (OSError, subprocess.TimeoutExpired):
+        return {"path": "", "why": "No puedo abrir el selector de archivos: escribe la ruta a mano."}
+    return {"path": p.stdout.strip() if p.returncode == 0 else ""}
 
 
 def idle_screen():
@@ -462,6 +232,8 @@ class Handler(BaseHTTPRequestHandler):
             if u.path in ("/app.js", "/app.css"):
                 ctype = "text/javascript" if u.path.endswith(".js") else "text/css"
                 return self.send(200, (APP / "web" / u.path[1:]).read_bytes(), ctype + "; charset=utf-8")
+            if u.path == "/api/spec":
+                return self.send(200, spec_payload())
             if u.path == "/api/ping":
                 LAST_PING = time.time()
                 return self.send(200, {"ok": True})
@@ -471,11 +243,16 @@ class Handler(BaseHTTPRequestHandler):
                                        "student": engine.load_student(), "layout": load_settings().get("layout", "es"),
                                        "onfail": load_settings().get("onfail", "ask"),
                                        "verify": bool(load_settings().get("verify")),
+                                       **run_settings(), "plantilla_ok": template_state(run_settings()["plantilla"]),
+                                       "ia_uso": ia_today(),
                                        "ia": ai.status() if load_settings().get("onfail") == "ia" or load_settings().get("verify") else None,
                                        "eye": eyes.installed()})
             if u.path == "/api/run":
                 LAST_PING = time.time()
-                return self.send(200, RUN.state() if RUN else {"status": "idle"})
+                if not RUN:
+                    return self.send(200, {"status": "idle"})
+                st = RUN.state()
+                return self.send(200, {**st, "pid": card_id(st.get("prompt"))})
             if u.path == "/api/screen":
                 busy = RUN and RUN.status in ("running", "waiting")
                 png = (RUN.screen if busy else None) or idle_screen()
@@ -516,14 +293,27 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/iatest":      # una pregunta de prueba a cada IA activada (dos casos de ejemplo, nada del alumno)
                 return self.send(200, {"ia": ai.selftest()})
             if path == "/api/settings":
-                engine.save_student(d.get("student") or {})
-                layout = d.get("layout") if d.get("layout") in vmlib.LAYOUTS else "es"
-                onfail = d.get("onfail") if d.get("onfail") in ("auto", "ia") else "ask"
-                (DATA / "settings.json").write_text(json.dumps({"layout": layout, "onfail": onfail, "verify": bool(d.get("verify"))}),
-                                                    encoding="utf-8")
-                return self.send(200, {"ok": True})
+                # solo cambia lo que viene: un ajuste suelto no borra los datos del alumno ni devuelve lo demás al de fábrica
+                if isinstance(d.get("student"), dict):
+                    engine.save_student({**engine.load_student(), **d["student"]})
+                old = load_settings()
+
+                def pick(k, valid, default):
+                    ok = [v for v in (d.get(k), old.get(k)) if isinstance(v, str) and v in valid]
+                    return ok[0] if ok else default
+                layout = pick("layout", vmlib.LAYOUTS, "es")
+                onfail = pick("onfail", ("ask", "auto", "ia"), "ask")
+                verify = bool(d["verify"] if "verify" in d else old.get("verify"))
+                new = run_settings({**old, **{k: d[k] for k in ("uac_auto", "latido", "plantilla") if k in d}})
+                new["plantilla"] = os.path.expanduser(new["plantilla"])[:500]
+                (DATA / "settings.json").write_text(
+                    json.dumps({"layout": layout, "onfail": onfail, "verify": verify, **new}), encoding="utf-8")
+                return self.send(200, {"ok": True, "plantilla_ok": template_state(new["plantilla"])})
+            if path == "/api/pickfile":      # el selector de archivos del escritorio: un navegador no dice la ruta de lo que se elige
+                return self.send(200, pick_file())
             if path == "/api/run/answer":
-                if RUN and RUN.status == "waiting":
+                # solo cuenta la respuesta a la tarjeta que se ve ahora (no la de un clic que llega tarde)
+                if RUN and RUN.status == "waiting" and d.get("pid") is not None and d.get("pid") == card_id(RUN.prompt):
                     RUN.answer(d.get("value"))
                 return self.send(200, {"ok": True})
             if path == "/api/run/stop":
@@ -542,7 +332,8 @@ class Handler(BaseHTTPRequestHandler):
                         return self.send(400, {"error": "La práctica tiene errores. Corrígelos antes de ejecutarla."})
                     start = max(0, min(int(d.get("from") or 0), len(doc["steps"])))
                     conf = load_settings()
-                    RUN = engine.Run(doc, conf.get("layout", "es"), start, OUT, conf.get("onfail", "ask"), bool(conf.get("verify")))
+                    RUN = engine.Run(doc, conf.get("layout", "es"), start, OUT, conf.get("onfail", "ask"), bool(conf.get("verify")),
+                                     run_settings(conf))
                 return self.send(200, {"ok": True})
         except (ValueError, FileNotFoundError, KeyError, TypeError):
             return self.send(400, {"error": "petición no válida"})

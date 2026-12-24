@@ -1,6 +1,7 @@
 """Guarda tu clave de una IA en el archivo de claves sin que se vea en pantalla ni quede en el historial.
 
     .venv/bin/python poner_clave.py            (Gemini)
+    .venv/bin/python poner_clave.py NVIDIA     (Nemotron, de reserva: clave gratis en https://build.nvidia.com)
     .venv/bin/python poner_clave.py Groq       (otro servicio de la lista)
 """
 import getpass

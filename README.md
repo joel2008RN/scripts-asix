@@ -1,136 +1,209 @@
 # Scripts ASIX · ejecutor de prácticas
 
-Aplicación local que ejecuta, paso a paso, una práctica dentro de una máquina virtual de VirtualBox:
-escribe comandas, pulsa teclas, hace clic en textos e iconos, saca capturas y monta el documento Word.
+Scripts ASIX hace por ti las prácticas de clase en las máquinas virtuales de VirtualBox. Escribe las órdenes, abre las ventanas, pulsa los botones, saca las capturas y monta el documento Word.
 
-No lleva IA dentro: el «código de la práctica» lo escribe una skill de Claude (carpeta `skill/`) y la
-aplicación solo lo ejecuta. Opcionalmente, cuando un paso falla, puede pedir ayuda a una IA gratuita
-(Ollama en local o una API con plan gratuito).
+La aplicación no piensa: hace lo que dice el «código de la práctica». Ese código lo escribe Claude con la skill `codi-practica-asix` (carpeta `skill/`). Tú le pasas el enunciado y él te devuelve el código.
 
-## Requisitos
+**Lo único que te toca a ti son las contraseñas.** Todo lo demás lo hace la aplicación (más abajo, la lista completa).
 
-- Linux con VirtualBox 7 y su módulo de Python (`vboxapi`). Funciona en Wayland: controla la VM
-  directamente, no el escritorio.
-- Python 3.12.
-- En la VM: «Tableta USB» como dispositivo apuntador.
+## Qué necesitas
 
-## Instalación
+- Ubuntu (o Debian) con VirtualBox 7 y su pieza de Python (`vboxapi`). Esa pieza la trae el instalador de virtualbox.org, no el de la tienda de Ubuntu. Funciona en Wayland.
+- Python 3.10, 3.11 o 3.12 (lo traen Ubuntu 22.04 y 24.04). Con Python 3.13 o más nuevo no se instala la pieza que lee la pantalla, y el instalador lo avisa.
+- En cada máquina virtual: Configuración → Sistema → Dispositivo apuntador → «Tableta USB».
+- La app de Claude, para usar la skill.
+- Opcional: una clave gratuita de Gemini para que una IA revise y ayude (ver «La IA gratuita»).
+
+## 1. Instalar la aplicación
 
 ```bash
 bash instalar.sh
 ```
 
-Instala los paquetes del sistema que falten, comprueba VirtualBox, descarga las piezas de Python, pasa las pruebas y deja «Scripts ASIX» en el menú de aplicaciones. Se puede repetir sin problema.
+Te pide tu contraseña de administrador una vez (para instalar paquetes del sistema). Comprueba VirtualBox, descarga las piezas de Python (la primera vez, unos 300 MB), pasa las pruebas y deja «Scripts ASIX» en el menú de aplicaciones. Se puede repetir sin problema.
 
-## Uso
+## 2. Instalar la skill en Claude
+
+1. Abre la app de Claude y ve a la sección de skills (Configuración → Capacidades; el nombre exacto puede cambiar según la versión).
+2. Si ya tenías una skill antigua de prácticas, bórrala: `script-practica-asix` ya no sirve. Si tenías una versión anterior de `codi-practica-asix`, sustitúyela.
+3. Sube el archivo `skill/codi-practica-asix.skill` de esta carpeta.
+
+## 3. Poner tus datos
+
+1. Abre la aplicación: busca «Scripts ASIX» en el menú, o ejecuta `./abrir.sh`. Se abre una ventana en `http://127.0.0.1:8765/`.
+2. Abre «Tus datos y teclado» (panel de la izquierda) y rellena tu nombre y apellidos, tu primer apellido sin acentos, tus iniciales en minúsculas y el usuario de las máquinas virtuales.
+3. Elige el teclado de las máquinas (Español o Inglés) y pulsa «Guardar datos».
+
+El código de la práctica usa estos datos sin llevarlos escritos (`$ALUMNE`, `$COGNOM`, `$NOM`, `$INICIALS`, `$USUARI`). Por eso el mismo código sirve para todos los compañeros.
+
+## 4. Hacer una práctica
+
+1. En Claude, con la skill, pega el enunciado entero (con sus imágenes y tablas) y pide «el código de la práctica». Si te pregunta qué sistema tiene cada máquina o qué parte te toca, contesta.
+2. Claude te devuelve el código y un resumen: qué máquinas usa, cuántas capturas saca y **qué contraseñas tendrás que escribir y cuándo**. Léelo.
+3. Copia el código. En Scripts ASIX pulsa «+ Pegar código nuevo», pégalo y pulsa «Preparar práctica».
+4. La aplicación revisa el código. Un **error** impide ejecutarlo; un **aviso** no. Si salen errores o avisos, cópialos, pégalos en Claude y pídele que corrija el código.
+5. Pulsa «▶ Ejecutar».
+6. Cuando una máquina te pida una contraseña, escríbela en la ventana de esa máquina. La aplicación espera y sigue sola cuando la has puesto (el botón «Continuar» también vale).
+7. Al terminar, todo queda en `~/practiques/<PRACTICA>/`: el Word (`<PRACTICA>-<apellido>.docx`), el `registro.txt` y las capturas de los pasos que fallaron. El botón «Abrir carpeta» te lleva allí.
+
+Mientras trabaja puedes mirar la pantalla de la máquina en la propia aplicación. Botones útiles: «■ Parar», «Ver código», «Editar pasos» y «▶ Desde el paso elegido» (para seguir una práctica desde un punto).
+
+No bloquees ni cierres la sesión de las máquinas mientras corre una práctica.
+
+## Qué hace sola y qué te toca a ti
+
+La aplicación hace sola:
+
+- Encender las máquinas apagadas y despertar las dormidas. Si no sabe cuál es cuál, te lo pregunta una sola vez y lo recuerda.
+- Esperar a que cada máquina arranque.
+- Abrir las terminales y las ventanas que pide la práctica.
+- Comprobar lo que escribe antes de pulsar Intro y esperar a que cada orden termine.
+- Aceptar el aviso de administrador de Windows cuando solo pregunta Sí/No (se puede apagar, ver «Ajustes»).
+- Leer los datos que salen en pantalla (una IP, un identificador) en vez de preguntártelos.
+- Hacer las capturas y montar el Word.
+
+Te toca a ti:
+
+- **La contraseña de inicio de sesión** de cada máquina, si al empezar está en la pantalla de inicio o bloqueada. La aplicación te lo avisa con una sola tarjeta que lista todas las máquinas y sigue sola cuando estén dentro.
+- **La contraseña de `sudo`, `su` o `passwd`** en la terminal, la ventana «Se necesita autenticación» de Ubuntu y el botón «Desbloquear…» de Usuarios.
+- **La contraseña de administrador** si Windows la pide (el aviso con Sí/No no la pide).
+- **Volver a tu sesión** si la práctica entra con otro usuario: la aplicación llega hasta la contraseña y espera a que la escribas. Si el código encadena varias sesiones, la vuelta es una sola vez al final. Cambiar de usuario es experimental.
+
+Las contraseñas de la práctica (las que da el enunciado o las que se inventan para los usuarios que crea) sí van en el código. Las tuyas, nunca.
+
+Packet Tracer es la excepción: ver más abajo.
+
+## Ajustes nuevos
+
+Están en «Tus datos y teclado».
+
+- **«Aceptar sola el aviso de administrador de Windows»** (activado). La aplicación pulsa «Sí» cuando el aviso solo pregunta Sí/No y lo ha provocado la práctica. Si pide contraseña, nunca lo toca. La IA nunca lo acepta. Cada vez que lo acepta queda escrito en el informe. Desactívalo si prefieres aceptarlo tú: entonces la aplicación espera a que lo hagas.
+- **«Mantener despiertas las máquinas»** (activado). Si una máquina lleva un rato sin recibir nada, la aplicación le mueve un poco el ratón para que no se oscurezca ni se bloquee. Esto todavía no está probado en una máquina real.
+- **«Plantilla de Word propia»**. Elige un archivo `.docx` tuyo (por ejemplo, el del centro) y el documento se monta con él. Si el archivo no se puede abrir, sale el documento normal.
+
+## Si un paso falla
+
+El ajuste «Si un paso falla» tiene tres modos:
+
+- **Parar y preguntarme**: se para y te cuenta qué ha pasado.
+- **No parar: reintentar y seguir**: lo reintenta y sigue; lo dejado a medias queda en los avisos del informe.
+- **No preguntar: que lo resuelva la IA gratuita**: antes de dar el paso por perdido prueba lo que sabe hacer sola y, si hay IA, le pide ayuda.
+
+En cualquier modo, si fallan tres pasos de acción seguidos (o seis en el mismo apartado), la práctica se para y te pregunta si seguir o parar.
+
+Antes de rendirse, la aplicación mira otra vez a los 2 segundos, prueba el plan B del código si lo hay, usa lo que recordaba de otras veces y el rescate (más abajo) y reintenta. Todo queda anotado en el informe.
+
+### Si se equivoca de sitio
+
+A veces pulsa algo que se parece a lo que buscaba y no es (por ejemplo, «Red de SSH» en vez de «Red») y se abre una ventana que no tocaba. Entonces:
+
+1. **Se da cuenta**: lo que tenía que salir después no sale y la pantalla ha cambiado de una forma que no encaja con el paso.
+2. **Lo cierra sin aceptar nada**: con Escape o con el botón «Cancelar» de esa ventana, y comprueba que la pantalla vuelve a estar como antes.
+3. **Lo vuelve a hacer**: primero sola, sin volver a pulsar donde se equivocó (por ejemplo, girando la lista para encontrar el «Red» bueno); si no lo consigue y has elegido el modo de la IA, le cuenta a la IA lo que ha pasado y le pide cómo hacerlo bien.
+4. **Si no puede**, te lo dice, deja la pantalla como estaba antes del error y sigue sin ese paso (y sin los que dependían de él). Al acabar, ese paso lo haces tú a mano.
+
+Para volver atrás nunca pulsa «Aceptar», «Sí», «No», «Guardar», «Aplicar» ni Intro: solo Escape, el botón «Cancelar» o «Cerrar» de esa ventana, o deshacer justo lo que hizo (volver a pulsar la casilla que marcó, girar la lista al revés). Por su cuenta solo vuelve atrás cuando dudaba al pulsar (pulsó un texto parecido, no el que decía el código). Si pulsó justo lo que decía el código y aun así se abre algo que estorba, lo decide la IA; sin IA no se deshace nada. Lo que el código ya prevé (una confirmación con `si_veu`) tampoco se deshace. Si una ventana pide una contraseña o un permiso, no la toca: te pide que la cierres tú. En el modo «Parar y preguntarme» no vuelve atrás por su cuenta: te para y te cuenta lo que ha visto. Como mucho vuelve a hacer cuatro pasos por práctica; a partir de ahí solo cierra lo que abrió y sigue. Lo que aprende (el sitio donde no hay que pulsar y lo que sí funcionó) lo recuerda para la próxima vez; si falla dos veces, lo olvida.
+
+## La IA gratuita (opcional)
+
+Una IA con clave gratuita puede hacer dos cosas: **revisar** cada paso (pone «bien», «fallo» o «duda») y **ayudar** cuando un paso falla en el modo «que lo resuelva la IA gratuita». Solo puede elegir una acción corta (un clic, una tecla, esperar, pedirte algo). No escribe órdenes ni contraseñas.
+
+Para activarla:
+
+1. Consigue una clave gratuita de Gemini en `https://aistudio.google.com/apikey` (cuenta de Google, sin tarjeta).
+2. En una terminal, en la carpeta de la aplicación: `.venv/bin/python poner_clave.py`. Pega la clave y pulsa Intro; no se ve al escribirla. **Nunca la pegues en el chat ni en un archivo de este proyecto.**
+3. En «Tus datos y teclado», marca «Que una IA gratuita revise cada paso».
+
+La clave se guarda en `~/.config/scripts-asix-ia.json`, fuera de esta carpeta. Cada compañero usa la suya, así que no gasta nada de nadie más. Si el cupo gratuito se agota, la IA se apaga con un aviso y la práctica sigue igual. «Probar la IA» manda dos casos de ejemplo y dice si contesta bien.
+
+**Nemotron de NVIDIA, como reserva (opcional, viene apagada).** Sirve para cuando a Gemini se le acaba el cupo gratis del día. Saca tu clave gratis en `https://build.nvidia.com` (con una cuenta; cada alumno, la suya) y ponla con `.venv/bin/python poner_clave.py NVIDIA`, que la guarda y la enciende. Usa un Nemotron que mira imágenes; si se retira o se queda sin cupo, prueba otro Nemotron, nunca otra IA. Con Gemini la app está probada a fondo; con Nemotron todavía no.
+
+Qué recibe la IA:
+
+- Las órdenes del código, el texto leído en la pantalla de la máquina, los títulos de cada apartado y los textos de contexto que Claude puso en el código (de qué va la práctica y qué se espera de cada orden). También recibe una chuleta de ASIX (`skill/codi-practica-asix/referencia/context-ia.md`) para entender mejor lo que ve.
+- Alguna captura de la pantalla de una **máquina virtual**, si el modelo sabe mirar imágenes.
+
+Qué no recibe:
+
+- **Nunca una contraseña.** Lo que el código escribe con `escriu` y las contraseñas escritas dentro de las órdenes más típicas (`net user nombre clave /add`, `chpasswd`, `echo … | passwd`, `-p clave`, `IDENTIFIED BY`, `net use … /user:`…) se tachan antes de enviar. Se tachan las más comunes, no todas: una escrita de una forma rara podría colarse. Por eso, en las prácticas, usa contraseñas de práctica y no las tuyas reales. Las de `sudo` y de inicio de sesión las escribes tú en la máquina y no se ven en pantalla.
+- **Nunca imágenes de tu ordenador** (la ventana de Packet Tracer): de ahí solo sale texto, y ninguna IA decide teclas ni clics en él.
+
+Con la versión gratuita de Gemini, Google puede usar lo que le envías para mejorar sus productos. Si no quieres, no actives la IA.
+
+## Packet Tracer
+
+Packet Tracer no va dentro de una máquina virtual: está en tu ordenador. La aplicación solo ve y maneja **sus ventanas**, y solo si están delante.
+
+Qué hace sola: abrir la ventana de cada aparato y su pestaña, escribir en la consola del router y en el Command Prompt de los PC, poner la IP de un PC, pasar las páginas de `--More--` y sacar capturas de esa ventana (nunca del escritorio entero).
+
+Qué te toca:
+
+- **Montar la topología** (arrastrar los aparatos y tirar los cables). Es lo único manual de estas prácticas. El código te dará al principio la lista exacta de aparatos, modelos, nombres y cables. Si el enunciado trae un archivo `.pkt`, ábrelo tú y te ahorras el montaje.
+- **Aceptar el permiso de GNOME** para compartir pantalla, una vez por ejecución. Mientras trabaja, GNOME enseña su aviso de «pantalla compartida». Conviene activar «No molestar», para que ningún aviso se pinte encima de las capturas.
+
+Requisitos: el escritorio GNOME (el de Ubuntu). Si la pantalla está ampliada y las posiciones no cuadran, la aplicación no toca nada y lo dice. El título del aparato tiene que ser tal cual: `R1` no vale para una ventana «R10». Nunca pulsa teclas del sistema (Super, Alt+Tab, Alt+F4…).
+
+## Problemas frecuentes
+
+- **Una máquina sale negra.** Suele estar dormida: la aplicación la despierta sola. Si no, mira en VirtualBox si está en marcha.
+- **Escribe letras raras o en mayúsculas.** Cambia «Teclado de la VM» en «Tus datos y teclado». La aplicación también lo detecta, lo corrige solo en esa máquina y lo avisa.
+- **Se ha parado y no hace nada.** Mira la ventana de cada máquina: lo normal es que esté esperando una contraseña. Escríbela. Si ya la has escrito, pulsa «Continuar».
+- **Escribe unas letras raras en la terminal y las borra sin pulsar Intro.** Está aprendiendo la letra de esa terminal (ver «Cómo escribe una orden»). No ejecuta nada: déjala acabar.
+- **Un paso `obre` dice que la ventana «ya está delante» y no la abre otra vez.** La ventana de delante ya era la de ese programa (su título lo dice y el texto que espera se ve dentro): no hace falta abrirla. Si no era la buena, pide a Claude que ponga como texto el título de la ventana nueva.
+- **El código sale con avisos o errores.** Pégalos en Claude y pídele que corrija el código. No lo arregles a mano si no sabes qué hace cada paso.
+- **No encuentra un botón.** Dile a Claude en qué idioma está la máquina y pídele el código otra vez. La aplicación ya prueba sola el mismo botón en castellano, catalán e inglés.
+- **Quiero repetir la práctica.** El código bien hecho borra antes lo que crea (usuarios, grupos, carpetas), así que se puede ejecutar otra vez. Si falló a medias, usa «▶ Desde el paso elegido».
+- **Se apaga la IA con un aviso de «cupo».** Llegaste al límite gratuito del día. La práctica sigue; la IA vuelve al día siguiente.
+- **Sale «Falta la pieza de Python de VirtualBox».** Tu VirtualBox es el de la tienda de Ubuntu. Instálalo desde virtualbox.org y vuelve a abrir la aplicación.
+- **Quiero saber cuándo ha mandado algo a la máquina.** Con la aplicación cerrada, ábrela con `SCRIPTS_ASIX_TRACE=/tmp/traza.txt ./abrir.sh`. Ese archivo apunta la hora, cuántas teclas manda y dónde hace clic. Nunca apunta qué escribe, así que tus contraseñas no salen.
+- **Las pruebas fallan al instalar.** Mira `/tmp/scripts-asix-pruebas.log`. La aplicación puede funcionar igualmente.
+
+## Pruebas
 
 ```bash
-./abrir.sh
+.venv/bin/python -m unittest tests
 ```
 
-Se abre una ventana en `http://127.0.0.1:8765/`. Se pega el código que da la skill, se pulsa
-«Preparar práctica» y luego «Ejecutar». El resultado queda en `~/practiques/<PRACTICA>/`.
+Comprueban el validador, la lectura de pantalla, los iconos, el rescate, la escritura de órdenes y el revisor con máquinas y servicios de IA de mentira: no hace falta ninguna máquina virtual ni ninguna clave. Cada parte tiene además su archivo `tests_<parte>.py` (por ejemplo, `.venv/bin/python -m unittest tests_dsl`).
 
-## Cómo escribe una orden para que no falle
+```bash
+.venv/bin/python bench_ia.py
+```
 
-Teclear a ciegas es lo que más prácticas rompía: una tecla que no entra, el teclado de la máquina en otro idioma, el Bloq Mayús puesto, una ventana que roba el foco. Ahora cada `executa` sigue el mismo guion que usan las pruebas automáticas de los sistemas operativos (openQA): **escribir → comprobar que ha salido bien escrito → Enter → esperar a que la terminal vuelva a pedir órdenes**.
+Mide cuánto acierta la IA que tengas activada (gasta unas 8 preguntas de tu cupo).
 
-- Antes de pulsar Enter lee el renglón recién escrito. Si no coincide con la orden, lo borra y lo vuelve a escribir más despacio; nunca ejecuta una orden a medias.
-- Si las letras salen como en otro teclado, cambia el teclado **solo de esa máquina**, lo avisa y lo recuerda (`teclados.json` en la memoria de la app). Si salen en mayúsculas, quita el Bloq Mayús.
-- Los segundos de `executa` son un **máximo**: en cuanto vuelve el indicador (`$`, `#`, `C:\>`, `PS>`, `Router#`) sigue. Si la orden pide una contraseña, se para y se la pide al alumno.
-- No teclea dentro de un programa que no llegó a abrirse (`vim` sin instalar), ni contesta una pregunta que no se ha hecho (`rm -i` de un archivo que no existe), ni pulsa `q` en un paginador que ya había terminado.
-- Los errores conocidos que salen en la salida de esa orden (no los de órdenes anteriores) quedan como avisos.
+## Cómo funciona por dentro (para curiosos)
 
-Medido el 17-12-2026: tanda de 48 pasos en Ubuntu (carpetas, `ping`, `more`, `nano`, `vi`, `rm -i`, un `nvim` que no existe a propósito) sin ningún fallo que no fuera el buscado, a unos 5 s por orden; tanda de 22 pasos en Windows 10 (cmd y PowerShell) sin fallos; y con el teclado mal elegido a propósito, lo detecta y lo corrige en la primera orden.
+### Cómo escribe una orden
 
-`ip_de VAR id "Nombre"` guarda en una variable la IP de una máquina preguntándosela a VirtualBox (sin entrar en ella); si VirtualBox no la sabe, se la pide al alumno.
+Teclear a ciegas rompía muchas prácticas: una tecla que no entra, el teclado en otro idioma, el Bloq Mayús, una ventana que roba el foco. Cada orden sigue este guion: **escribir, comprobar que ha salido bien escrito, Intro, esperar a que la terminal vuelva a pedir órdenes**.
 
-## La red de VirtualBox
+- Si lo escrito no coincide con la orden, lo borra y lo repite más despacio. Nunca ejecuta una orden a medias.
+- Los segundos de una orden son un máximo: en cuanto vuelve el indicador, sigue.
+- Si la terminal pide una contraseña, se para y espera a que la escribas tú.
+- Jamás teclea una orden mientras la terminal no esté esperando una.
+- La primera vez que usa una terminal, **aprende su letra**: escribe cuatro líneas de prueba (letras y símbolos) sin pulsar Intro, las lee y las borra. Tarda unos segundos, no ejecuta nada y en el registro sale «Aprendo la letra de esta terminal». Es normal: así luego lee mejor lo que sale en esa terminal.
 
-Dos pasos montan la red sin tocar la ventana de VirtualBox (la app se lo pide directamente a VirtualBox):
+### Qué hace cuando un paso no encuentra lo que busca
 
-- `xarxa_nat "ISO1" "22.22.22.0/24"` crea la red NAT con DHCP. Si ya existe igual no hace nada; si existe con otra dirección, no la toca y avisa.
-- `connecta_xarxa "ISO1"` conecta a esa red la máquina del último `vm`, aunque esté encendida, y deja apuntado dónde estaba antes.
+Antes de dar el paso por fallido, prueba por su cuenta, de lo más inocente a lo más atrevido, y comprueba cada prueba (si no sirve, la deshace):
 
-Probado de verdad creando y borrando una red de prueba. Conectar una máquina está probado solo con VirtualBox de mentira.
+1. El mismo botón con otro nombre (en catalán, castellano o inglés).
+2. La ventana de detrás.
+3. Esperar un poco más (en los pasos de espera).
+4. Más abajo o más arriba en la lista.
+5. Dentro de un menú cerrado.
+6. Escape, por si algo lo tapa. Es lo único que no se puede deshacer, así que va el último y nunca en formularios.
 
-## La pantalla de este ordenador (Packet Tracer)
+El rescate no toca la pantalla de bloqueo ni una ventana que pida contraseña o permisos: se para y espera a que lo hagas tú. Del aviso de administrador de Windows solo se ocupa el ajuste «Aceptar sola…».
 
-Las prácticas de Cisco Packet Tracer no van dentro de una máquina virtual: el programa está en el ordenador del alumno. El paso `pc "Título de la ventana"` hace que los pasos siguientes (`executa`, `clic_text`, `tecla`, `captura_vm`…) vayan a esa ventana en vez de a una VM.
+### Cómo encuentra un icono sin texto
 
-- Solo sirve para ventanas de **Packet Tracer** (lista cerrada en `host.py`). Las capturas son el recorte de esa ventana, nunca el escritorio entero.
-- Antes de cada tecla y de cada clic comprueba que esa ventana es la que está delante; si otra se pone delante a media frase, se para en vez de seguir escribiendo. No pulsa combinaciones del sistema (Super, Alt+Tab, Alt+F4 ni ningún Alt+tecla de función), no abre programas en el ordenador y pide permiso al alumno una vez por ejecución (y otra vez si se deja de compartir la pantalla).
-- El título tiene que ser el del aparato tal cual: `pc "R1"` no vale para una ventana «R10».
-- La captura es el trozo de pantalla que ocupa la ventana: si justo entonces el sistema pinta encima el aviso de un mensaje, saldría. Conviene activar «No molestar» (la app lo recuerda al pedir permiso).
-- Con la pantalla ampliada (escala distinta del 100 %) y posiciones que no cuadran, la app no toca nada y lo dice.
-- Hace falta el escritorio GNOME (el de Ubuntu): usa su vía oficial para ver la pantalla y manejar ratón y teclado, sin instalar nada. Mientras trabaja, GNOME enseña su aviso de «pantalla compartida». En otros escritorios el paso se deja al alumno con un mensaje claro.
-- Probado el 17-12-2026 con Packet Tracer 9: colocar un router, abrir su ventana, contestar el diálogo inicial, `enable`, configurar una interfaz, `show ip interface brief`, guardar la configuración y tres capturas con su Word. Montar la topología (arrastrar y cablear), abrir la pestaña CLI de cada aparato y configurar la IP de los PC siguen siendo cosa del alumno (`manual`): eso no está probado con la app.
-
-## Revisión con IA (opcional)
-
-Con la casilla «Que una IA gratuita revise cada paso» (en «Tus datos y teclado»), una IA mira el texto que ha salido después de cada orden y de cada captura y pone una etiqueta: **bien**, **fallo** (con el motivo) o **duda**. Se ve en cada paso («IA ✓», «IA ✗ …») y en el resumen final.
-
-- **No gasta nada de nadie más**: usa la clave de cada uno, en `~/.config/scripts-asix-ia.json`. La de Gemini es gratis en `https://aistudio.google.com/apikey` (cuenta de Google, sin tarjeta). Vale cualquier servicio con el formato de «chat completions» (Gemini, Groq, OpenRouter, Cerebras, Mistral…) o un modelo en el propio ordenador con Ollama.
-- Con `"model": ""` elige solo el modelo gratuito vigente (los nombres de Gemini cambian cada pocos meses). Si un modelo deja de existir o agota su cupo, prueba el siguiente; si no queda ninguno, **se apaga con un aviso y la práctica sigue igual**.
-- Solo opina: no toca la máquina. En modo «parar y preguntarme», si ve un fallo se para a contárselo al alumno; en los modos sin parar lo deja en los avisos.
-- Para no gastar el cupo gratuito manda los pasos en tandas (unas 8 preguntas por minuto como mucho; una práctica de 100 órdenes son unas 50 preguntas).
-- Qué se envía: las órdenes del guion, el texto leído en la pantalla de la máquina de prácticas y los títulos del apartado. Lo que la práctica contesta con `escriu` (las contraseñas de `passwd`, `su`…) y los datos del alumno con nombre de contraseña se tachan antes de enviar. Una contraseña escrita dentro de una orden (`net user nombre contraseña /add`) sí se envía: es parte de la orden. Las de `sudo` y de inicio de sesión las escribe el alumno y no se ven en pantalla. Con la versión gratuita de Gemini, Google puede usar ese texto para mejorar sus productos.
-- En el modo «que lo resuelva la IA» (aparte del revisor), cuando un paso falla en una máquina virtual se envía además la captura de su pantalla. De la pantalla de este ordenador (Packet Tracer) solo sale texto, y solo si el revisor está encendido: ninguna IA decide teclas ni clics aquí.
-- «Probar la IA» manda dos casos de ejemplo y dice si contesta y acierta. `bench_ia.py` mide cualquier IA con 37 casos reales (Linux, Windows, Cisco, capturas) y cuenta aciertos, falsas alarmas y fallos que se le escapan.
-
-Probado el 17-12-2026 con un servicio de mentira que habla el mismo formato (protocolo, tandas, cupo agotado, modelo retirado, marcas en la ventana) en Ubuntu y en Windows. El revisor mira cada orden (`executa`), cada acción (abrir un programa, clics en textos e iconos, campos y casillas, lo tecleado dentro de un programa) y cada captura. De las capturas de una máquina virtual manda también la imagen, si el modelo ve; de las de este ordenador (Packet Tracer), solo el texto. Solo opina: para que además se intenten arreglar los fallos hay que elegir «que lo resuelva la IA gratuita» en «Si un paso falla».
-
-Cuando un paso falla y está elegido «que lo resuelva la IA», a la IA se le cuenta de qué va la práctica, el apartado, los diez pasos anteriores y cómo salieron, lo ya probado, los pasos siguientes y la pantalla (texto e imagen). Se le pide que razone antes de decidir, y lo que piensa se enseña en la app («La IA piensa: …») y queda en `registro.txt`. Para decidir se intenta primero el modelo más capaz, con 15 s de margen; si está saturado se usa el rápido.
-
-Medido con Gemini de verdad el 17-12-2026 (clave gratuita, modelo `gemini-3.5-flash-lite`): **42 de 42 casos acertados** (37 órdenes y capturas y 5 acciones), sin falsas alarmas ni fallos escapados, a 2,2 s por tanda de 6. Los modelos «flash» grandes estaban saturados ese día (errores 503 o más de 45 s), por eso la app usa primero el «lite» y salta los saturados. Para guardar la clave sin que se vea: `.venv/bin/python poner_clave.py`.
-
-## Qué hace cuando un paso no encuentra lo que busca
-
-Antes, si `clic_text "Guardar como..."` no veía ese texto, el paso fallaba y ya está. Ahora prueba por su cuenta, de lo más inocente a lo más atrevido, y cada prueba se comprueba sola (¿se ve ya el texto?); si no sirve, la deshace:
-
-1. **El mismo botón con otro nombre**: el código dice «Desa» y en la máquina pone «Guardar». Usa una tabla de equivalencias exactas en catalán, castellano e inglés y, si está instalado, la traducción del modelo local.
-2. **La ventana de detrás**: cambia con Alt+Tab, mira, y si tampoco está vuelve a la de antes.
-3. **Esperar otra vez** (solo en `espera_text`): por si la orden aún no ha acabado.
-4. **Más abajo o más arriba en la lista**: gira la rueda encima de cada lista que se ve y va mirando. Si no lo encuentra, deja la lista donde estaba.
-5. **Dentro de un menú cerrado**: si la ventana tiene barra de menús (Archivo, Edición…), los abre uno a uno.
-6. **Escape**, por si algo lo tapa (un aviso, el menú Inicio). Es lo único que no se puede deshacer: va lo último, nunca en formularios, y con el alumno delante (modo «preguntar») no se pulsa solo: se le ofrece un botón «Pulsar Escape y reintentar».
-
-Además, si un texto sale varias veces y al hacer clic en el primero no pasa nada (suele ser un título), prueba con el siguiente.
-
-Todo lo que ha tenido que rescatar queda en los avisos del informe, con la corrección que conviene hacer en el código, y lo que funcionó se recuerda para la próxima vez. Nunca toca la pantalla de bloqueo, el aviso de permiso de administrador ni una ventana que pida contraseña: se para y lo contesta el alumno; si sigue ahí, el paso falla sin pulsar nada.
-
-Qué se midió (16-12-2026, máquinas de Ubuntu 26.04 y Windows 10):
-
-| Prueba | Resultado |
-|---|---|
-| Fallos provocados a propósito en las dos máquinas (nombre en catalán, menú sin abrir, ventana detrás, carpeta o apartado fuera de la vista, panel que tapa, texto repetido) | 9 de 9 resueltos sin ayuda |
-| Botón que no existe | falla limpio en 20 a 60 s y deja la pantalla como estaba |
-| La misma práctica por segunda vez | aplica lo que recordaba, sin volver a buscar |
-| Ventana de contraseña de Ubuntu abierta en mitad de un paso | se para y la pide al alumno; no la cierra ni escribe nada |
-| Práctica entera escrita con las reglas de la skill, en Ubuntu (40 pasos) y en Windows (40 pasos) | las dos completas, 11 capturas correctas |
-
-Cada rescate tardó entre 3 y 20 segundos. El peldaño de Escape está comprobado en las pruebas automáticas; en las máquinas no llegó a hacer falta, porque lo que tapaba se cerraba ya al cambiar de ventana.
-
-También se probó dejar que el modelo local decidiera qué hacer mirando la pantalla, que es lo que hacen los agentes tipo «computer use». Con 16 fallos reales de Windows acertó 6 de los 7 que se usaron para afinar la pregunta y solo 3 de los 9 que no había visto, y cambiaba de respuesta según cómo se le preguntara. Por eso el rescate va con reglas que se comprueban solas y el modelo solo traduce nombres (43 de 47 bien, usando su primera respuesta; las demás se descartan porque inventa: «Sistema» → «Configuración»).
-
-## Cómo encuentra un icono sin texto
-
-`clic_icona "Paperera"` no necesita internet ni ninguna IA de pago. Va por capas, de la más barata a la más cara:
-
-1. **Memoria**: si ya lo encontró otra vez, busca el recorte guardado.
-2. **Modelo local + rótulo** (si el modelo está instalado): un modelo pequeño mira la captura y señala dónde cree que está; el programa deja el ratón ahí y solo lo da por bueno si el nombre que saca el sistema («Papelera», «Cerrar»…) coincide. Tarda unos segundos.
-3. **Rótulos del sistema**: pasa el ratón por encima de cada icono y lee su nombre. Entiende catalán, castellano e inglés. Es lento (hasta 2 minutos en Windows), pero no se equivoca.
-4. **IA** (si hay una configurada): con vista mira la captura numerada; sin vista elige entre los rótulos leídos.
-5. **Modelo local sin rótulo**: para iconos a los que el sistema no pone nombre (la barra de arriba de Ubuntu). Solo si el modelo está bastante seguro; lo avisa en el informe para que se repase.
-6. **El alumno lo señala** una vez con un clic sobre la imagen de la VM (o pulsa «Sí, es ese» si el modelo ya lo ha marcado), y queda guardado.
-
-Después de pulsar un icono, el ratón se aparta a una zona vacía de la pantalla: así el cartelito del icono no sale en la captura ni hace creer al paso siguiente que ya se ha abierto la ventana que espera.
-
-Lo aprendido se guarda en `~/.local/share/scripts-asix/memoria/iconos/`. Para que vuelva a buscar un icono, borra sus dos archivos de ahí.
+Por capas, de la más barata a la más cara: la memoria de lo que ya encontró; el modelo local (si está instalado) con el nombre que da el sistema; los rótulos que salen al pasar el ratón; la IA, si hay una configurada; y, si nada sirve, te pide que lo señales una vez con un clic. Lo aprendido se guarda en `~/.local/share/scripts-asix/memoria/iconos/`.
 
 ### El modelo local (opcional)
 
-Es [Holo2-4B](https://huggingface.co/Hcompany/Holo2-4B) (licencia Apache 2.0), un modelo hecho para decir en qué punto de una captura está un botón. Aquí hace dos trabajos: señalar iconos y traducir el nombre de un botón al idioma de la máquina. Funciona en este ordenador con [llama.cpp](https://github.com/ggml-org/llama.cpp), sin internet y sin claves. Ocupa 5,5 GB en disco y unos 7 GB de memoria de la tarjeta gráfica mientras está encendido. La aplicación lo enciende sola la primera vez que lo necesita y lo apaga al cerrarse. En las máquinas virtuales no se instala nada.
+[Holo2-4B](https://huggingface.co/Hcompany/Holo2-4B) (licencia Apache 2.0) señala iconos y traduce nombres de botones. Funciona con [llama.cpp](https://github.com/ggml-org/llama.cpp), sin internet y sin claves. Ocupa 5,5 GB en disco y unos 7 GB de memoria de la tarjeta gráfica mientras está encendido. La aplicación lo enciende sola cuando lo necesita y lo apaga al cerrarse.
 
 ```bash
 curl -fsSL https://llama.app/install.sh | sh
@@ -139,56 +212,37 @@ curl -LO https://huggingface.co/mradermacher/Holo2-4B-GGUF/resolve/main/Holo2-4B
 curl -LO https://huggingface.co/mradermacher/Holo2-4B-GGUF/resolve/main/Holo2-4B.mmproj-f16.gguf
 ```
 
-Si no está instalado, la aplicación funciona igual, solo que salta las capas 2 y 5 de los iconos y, en el rescate, traduce solo con la tabla. Para apagarlo sin desinstalarlo: `SCRIPTS_ASIX_EYE=off ./abrir.sh`.
-
-Qué se midió (16-12-2026, 114 iconos de cuatro pantallas de Ubuntu y Windows 10, con el nombre que les da el sistema como respuesta correcta):
-
-| Cómo se le pregunta | Acierta |
-|---|---|
-| Una sola vez, con el nombre en castellano | 58 % |
-| Tres veces (en inglés, tal cual y las dos juntas), probando hasta 4 sitios | 79 % |
-| Cuando está «seguro» y no hay rótulo que lo confirme | 80 % |
-
-Por eso el modelo nunca decide solo cuando hay rótulo: propone y el sistema confirma. También se midió que su «sí/no» al preguntarle si un icono es el que se busca no sirve (dice que sí casi siempre), así que no se usa para comprobar.
-
-## Pruebas
-
-```bash
-.venv/bin/python -m unittest tests -v
-```
-
-Comprueban el validador, la lectura de pantalla, los iconos, el rescate (con una máquina virtual de mentira), la escritura de órdenes (con una terminal de mentira), los límites de la pantalla del PC y el revisor (con un servicio de IA de mentira), sin necesitar ninguna VM ni ninguna clave.
-
-```bash
-.venv/bin/python bench_ia.py
-```
-
-Mide cuánto acierta la IA que tengas activada (gasta unas 8 preguntas de tu cupo).
+Si no está instalado, la aplicación funciona igual: salta esas capas. Para apagarlo sin desinstalarlo: `SCRIPTS_ASIX_EYE=off ./abrir.sh`. El modelo nunca decide solo si hay un rótulo del sistema: propone y el sistema confirma.
 
 ## Archivos
 
 | Archivo | Para qué sirve |
 |---|---|
-| `server.py` | Servidor local y validador del código de práctica |
-| `engine.py` | Motor que ejecuta los pasos, comprueba resultados y monta el Word |
-| `vm.py` | Control de la VM (pantalla, ratón, teclado), lectura de pantalla e iconos |
-| `icons.py` | Encontrar iconos sin texto: nombres, sinónimos, zonas y candidatos |
-| `rescue.py` | Qué probar cuando un paso no encuentra su texto: equivalencias, menús y listas |
-| `eyes.py` | El modelo local: señala dónde está un icono y traduce nombres de botones (opcional) |
-| `host.py` | La ventana de Packet Tracer de este ordenador: verla y manejarla, con límites estrictos |
-| `ai.py` | IA opcional con la clave de cada uno: desatascar un paso que falla y revisar cada paso |
-| `bench_ia.py` | Mide cuánto acierta el revisor con la IA que tengas puesta |
-| `tests.py` | Pruebas automáticas |
+| `server.py` | Servidor local de la ventana |
+| `dsl.py` | El lenguaje del código de práctica y su validador (la skill lleva una copia) |
+| `engine.py` | Motor que ejecuta los pasos y monta el Word |
+| `steps_term.py`, `steps_gui.py`, `steps_pc.py` | Pasos de terminal, de ventanas y de Packet Tracer |
+| `vm.py`, `fleet.py` | Control de las máquinas: pantalla, ratón, teclado, encendido |
+| `ocr.py`, `glyphs.py`, `screen.py`, `term.py`, `gui.py` | Lectura de la pantalla, de la terminal y de las ventanas |
+| `icons.py`, `eyes.py` | Encontrar iconos sin texto; modelo local (opcional) |
+| `rescue.py`, `recover.py` | Qué probar cuando un paso falla |
+| `rectify.py`, `undo.py` | Darse cuenta de que pulsó en el sitio equivocado, cerrar lo que abrió sin aceptar nada y volver a hacer el paso |
+| `~/.local/share/scripts-asix/memoria/evitar.json` | Los sitios donde se equivocó en cada paso, para no volver a pulsarlos (fuera de esta carpeta) |
+| `review.py`, `ai.py`, `bench_ia.py` | La IA opcional: revisar, ayudar y medir |
+| `host.py` | La ventana de Packet Tracer de este ordenador, con límites estrictos |
+| `report.py` | El documento Word |
 | `web/` | La ventana de la aplicación |
-| `skill/` | La skill de Claude que genera el código de cada práctica |
+| `skill/` | La skill de Claude que escribe el código de cada práctica |
+| `skill/empaqueta.py` | Rehace `skill/codi-practica-asix.skill` después de cambiar la skill (`python skill/empaqueta.py`) |
+| `tests.py`, `tests_*.py` | Pruebas automáticas |
 
 ## Seguridad
 
-- Las claves de las APIs van en `~/.config/scripts-asix-ia.json`, fuera de esta carpeta. No se suben. Solo viajan por https y nunca se reenvían si el servicio redirige a otra dirección.
-- Si el archivo de claves dice un modelo, la app usa ese y ningún otro. Solo elige modelo por su cuenta donde no puede costar dinero: en el propio ordenador, entre los «flash» de Gemini y entre los «:free» de OpenRouter.
-- La aplicación nunca escribe la contraseña de `sudo` ni la de inicio de sesión: eso lo hace el alumno.
-- La IA solo puede elegir entre acciones cortas (clic, tecla, esperar, saltar); no escribe comandas. El revisor solo pone etiquetas (bien, fallo, duda): lo que conteste de más se descarta.
-- La clave de la IA viaja solo en la cabecera de la petición; no se guarda en registros ni la enseña la ventana.
-- En el ordenador del alumno la app solo ve y toca la ventana de Packet Tracer, y solo si está delante (ver arriba).
-- El rescate tampoco decide botones que borran, apagan o desinstalan: un nombre así solo vale si es la traducción exacta de lo que pedía el paso.
-- Si la máquina está pidiendo una contraseña (la ventana de autenticación de Ubuntu, `sudo` en la terminal), el rescate no pulsa Escape ni ninguna otra cosa.
+- Las claves de las IA van en `~/.config/scripts-asix-ia.json`, fuera de esta carpeta, y no se suben a ningún sitio. Solo viajan por https y nunca se reenvían si el servicio redirige a otra dirección. Tampoco se guardan en registros ni las enseña la ventana.
+- Si el archivo de claves dice un modelo, la app usa ese y ningún otro. Solo elige modelo por su cuenta donde no puede costar dinero.
+- La aplicación nunca escribe tus contraseñas: la de `sudo`, la de inicio de sesión y las de administrador las escribes tú. Las contraseñas que lleva el código son solo las de la práctica.
+- La IA elige entre acciones cortas (clic, tecla, esperar, pedirte algo) y solo con teclas seguras: nada que cierre, bloquee, apague o cambie de consola. Nunca pulsa botones que borran, apagan, reinician, formatean o cierran sesión, ni contesta «Sí» por ti. El revisor solo pone etiquetas (bien, fallo, duda).
+- Si lo que hay en pantalla pide una contraseña o un permiso, la IA no hace nada más que esperar o avisarte.
+- Para volver atrás después de equivocarse solo usa Escape, el botón «Cancelar» (o «Cerrar», «Ahora no»…) de la ventana que abrió, la rueda al revés, Alt+Tab, un clic en el mismo interruptor o vaciar un campo que estaba vacío; y si se ha cerrado sin querer la ventana del paso, la vuelve a abrir una vez con el mismo `obre` del guion (lo único en que se escribe una orden, la que puso el autor). Alt+F4 solo si la ventana es nueva, no es una terminal y no tiene nada que ver con el paso. Antes de cada tecla mira si lo que abrió sigue ahí: si ya no está, no toca nada. Por su cuenta, para volver atrás, **nunca** pulsa Intro, espacio, Supr ni Ctrl+Z, y nunca «Aceptar», «Sí», «No», «Aplicar», «Guardar», «No guardar», «Descartar», «Eliminar», «Continuar», «Permitir» ni nada parecido. La IA tampoco: solo puede pedir «atrás», y lo hace la aplicación con esta misma lista.
+- En tu ordenador, la aplicación solo ve y toca la ventana de Packet Tracer, y solo si está delante.
+- El repositorio es público: no subas a él tus contraseñas, tus claves, tus capturas ni documentos de clase.

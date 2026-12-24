@@ -37,9 +37,12 @@ button.wide { width: 100%; }
 .note code { font-size: 12px; }
 
 #editor { display: flex; flex-direction: column; min-height: 0; min-width: 0; }
-#meta { display: flex; gap: 10px; padding: 14px 16px 6px; }
+#meta { display: flex; flex-wrap: wrap; gap: 6px 10px; padding: 14px 16px 6px; }
+#meta input { width: 100%; }
+#meta label:not(.grow) { flex: 0 1 110px; }
+#meta label:first-child { flex-basis: 130px; }
+#meta .grow { flex: 1 1 260px; }
 #meta label { display: flex; flex-direction: column; font-size: 12px; color: var(--soft); gap: 2px; }
-#meta .grow { flex: 1; }
 input, textarea { font: inherit; color: var(--ink); background: var(--card); border: 1px solid var(--line);
                   border-radius: 7px; padding: 5px 8px; min-width: 0; }
 input:focus, textarea:focus { outline: 2px solid var(--acc); outline-offset: -1px; }
@@ -58,9 +61,17 @@ textarea { resize: vertical; }
 .step.bad { border-color: #d24b3e; } .step.warn { border-color: #d9a441; }
 .tag { font-size: 12.5px; font-weight: 600; padding-top: 6px; }
 .ins { display: flex; flex-wrap: wrap; gap: 6px; }
-.ins .f-l, .ins .f-t { flex: 1 1 240px; } .ins .f-m { flex: 1 1 160px; }
-.ins .f-s { width: 64px; } .ins .f-n { width: 62px; } .ins .f-v { width: 130px; font-family: ui-monospace, monospace; }
-.ins .f-t { flex-basis: 100%; }
+.ins .f-l { flex: 1 1 240px; } .ins .f-t { flex: 1 1 100%; } .ins .f-m { flex: 1 1 160px; }
+.ins .f-s { width: 90px; } .ins .f-n { width: 80px; } .ins .f-v { width: 140px; }
+.ins .f-v input, .ins input.mono, .ins textarea.mono { font-family: ui-monospace, monospace; }
+.fld { display: flex; flex-direction: column; gap: 1px; min-width: 0; }
+.fld small { font-size: 11.5px; color: var(--soft); line-height: 1.3; }
+.fld input, .fld select, .fld textarea { width: 100%; }
+.condrow { flex: 1 1 100%; display: flex; flex-wrap: wrap; gap: 6px; align-items: flex-end; }
+.condrow .f-m { flex: 1 1 200px; }
+.help { grid-column: 2 / 4; font-size: 12.5px; color: var(--soft); }
+.step:not(.sel) .help, body.view .help { display: none; }
+.step.k-linia { margin-left: 26px; }
 .tools { display: flex; gap: 2px; }
 .tools button, .ins button { padding: 3px 7px; font-size: 13px; }
 .tools button { border-color: transparent; background: none; color: var(--soft); }
@@ -68,9 +79,13 @@ textarea { resize: vertical; }
 .step.warn:not(.bad) .err { color: #a87a12; }
 .err:empty { display: none; }
 #palette { border-top: 1px solid var(--line); background: var(--side); padding: 8px 16px 10px; display: flex; flex-direction: column; gap: 5px; }
-.pgroup { display: flex; flex-wrap: wrap; gap: 5px; align-items: center; }
-.pgroup span { width: 82px; font-size: 12px; text-transform: uppercase; letter-spacing: .05em; color: var(--soft); }
-.pgroup button { padding: 3px 10px; font-size: 13.5px; }
+#palette { max-height: 42vh; overflow: auto; }
+.ptabs, .pbtns { display: flex; flex-wrap: wrap; gap: 5px; align-items: center; }
+.ptab { padding: 3px 10px; font-size: 13px; border-radius: 999px; }
+.ptab[aria-pressed="true"] { background: var(--ink); color: var(--bg); border-color: var(--ink); }
+.pbtns button { padding: 3px 10px; font-size: 13.5px; }
+.pbtns button.new { border-style: dashed; }
+.phelp { font-size: 12.5px; color: var(--soft); min-height: 1.5em; }
 .row { display: flex; align-items: center; gap: 10px; margin-top: 10px; }
 .hint { flex: 1; font-size: 12.5px; color: var(--soft); }
 dialog { border: 1px solid var(--line); border-radius: 12px; background: var(--card); color: var(--ink); width: min(900px, 92vw); padding: 18px; }
@@ -173,3 +188,42 @@ body.view #prompt input { background: #1b1b1b; color: #fff; border-color: #6b5a2
 #screenwrap { position: relative; }
 #guess { position: absolute; width: 34px; height: 34px; margin: -17px 0 0 -17px; border: 3px solid #ff2fb3; border-radius: 50%; box-shadow: 0 0 0 2px #000a, 0 0 14px #ff2fb3; pointer-events: none; }
 #guess[hidden] { display: none; }
+
+button:focus-visible, select:focus-visible, summary:focus-visible { outline: 2px solid var(--acc); outline-offset: 2px; }
+.step.sel { box-shadow: 0 0 0 1px var(--acc); }
+body.view .fld small { display: none; }
+body.view .condrow .fld small { display: block; }
+body.view select:disabled { appearance: none; color: var(--ink); opacity: 1; border-color: transparent; background: none; padding-left: 4px; }
+body.view .condrow { margin-bottom: 0; }
+
+/* ajustes nuevos */
+#settings .field { display: flex; flex-direction: column; gap: 2px; margin-top: 7px; color: var(--soft); }
+#settings .field small, #settings label.check small { display: block; font-weight: 400; opacity: .8; line-height: 1.4; }
+.pickrow { display: flex; gap: 6px; align-items: center; }
+.pickrow input { flex: 1; }
+#settings .pickrow button { margin-top: 0; white-space: nowrap; }
+#settings .sub { font-size: 12.5px; color: var(--warn-ink); background: var(--warn); border-radius: 6px; padding: 0 6px; }
+#settings .sub:empty { display: none; }
+
+/* qué está haciendo, máquinas y uso de la IA */
+#now { background: #202226; border: 1px solid #3a3d44; border-radius: 10px; padding: 8px 12px; flex: none; }
+#now .q { font-size: 15px; font-weight: 600; color: var(--code-ink); }
+#now .sub { font-size: 13px; color: #b9bcc4; overflow-wrap: anywhere; }
+#now .sub.soft { color: #8c909a; }
+#fleet { display: flex; flex-wrap: wrap; gap: 6px 12px; align-items: center; flex: none; font-size: 13px; }
+.chips { display: flex; flex-wrap: wrap; gap: 6px; margin: 6px 0 2px; }
+#fleet .chips { margin: 0; }
+.chip { display: inline-flex; gap: 4px; align-items: baseline; border: 1px solid #4a4d55; border-radius: 999px; padding: 1px 10px; font-size: 13px; }
+.chip .sym { font-weight: 700; }
+.chip.ok { border-color: #3f8f5c; color: #a6e3b8; } .chip.bad { border-color: #d24b3e; color: #ffb4a9; }
+.chip.you { border-color: #d9a441; color: #f4e7c5; background: #3a3114; }
+#fleet .ia { color: #9a9da5; } #fleet .ia.bad { color: #f2c46d; }
+
+/* tarjeta «espera»: grande para leerla de lejos, pero baja; no tapa la imagen de la máquina ni abre ventanas */
+#prompt.espera { border-width: 2px; padding: 10px 14px; }
+#prompt .q.big { font-size: 20px; line-height: 1.35; }
+#prompt.espera .btns { justify-content: flex-end; margin-top: 4px; }
+#prompt button.small { font-size: 12.5px; padding: 2px 10px; opacity: .85; }
+#prompt.espera .chip.you, #prompt.espera .chip { color: #f4e7c5; border-color: #8a7a4a; }
+#prompt.espera .chip.ok { color: #a6e3b8; border-color: #3f8f5c; }
+#prompt.espera .chip.bad { color: #ffb4a9; border-color: #d24b3e; }

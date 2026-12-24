@@ -24,6 +24,13 @@
     <label>Teclado de la VM <select id="s_layout"><option value="es">Español</option><option value="us">Inglés (EE. UU.)</option></select></label>
     <label>Si un paso falla <select id="s_onfail"><option value="ask">Parar y preguntarme</option><option value="auto">No parar: reintentar y seguir</option><option value="ia">No preguntar: que lo resuelva la IA gratuita</option></select></label>
     <label class="check"><input type="checkbox" id="s_verify"> <span>Que una IA gratuita revise cada paso <small>(con tu clave; mira órdenes, programas abiertos, clics y capturas; dice «bien» o «fallo», no toca nada. Para que además intente arreglar los fallos, elige arriba «que lo resuelva la IA gratuita»)</small></span></label>
+    <label class="check"><input type="checkbox" id="s_uac"> <span>Aceptar sola el aviso de administrador de Windows <small>Cuando Windows solo pregunta «Sí» o «No» para dejar abrir un programa como administrador, la aplicación pulsa «Sí» (solo si acaba de abrirlo ella). Si te pide una contraseña, no toca nada: la escribes tú.</small></span></label>
+    <label class="check"><input type="checkbox" id="s_latido"> <span>Mantener despiertas las máquinas <small>Mientras dura la práctica, mueve un poco el ratón en las máquinas para que no se apague la pantalla ni se bloquee la sesión. No pulsa teclas ni hace clics.</small></span></label>
+    <div class="field">
+      <label for="s_plantilla">Plantilla de Word propia <small>Un .docx tuyo (por ejemplo el del centro). Se rellenan marcadores como {{TITOL}} o {{ALUMNE}}. Vacío: la aplicación usa su propio documento.</small></label>
+      <div class="pickrow"><input id="s_plantilla" placeholder="/ruta/a/mi-plantilla.docx"><button type="button" id="s_pick">Elegir archivo…</button></div>
+      <div id="s_tplnote" class="sub" role="status"></div>
+    </div>
     <div id="s_ia" class="iabox"></div>
     <button id="s_save" class="wide">Guardar datos</button>
   </details>
@@ -34,26 +41,14 @@
   <div id="meta">
     <label>Código <input id="practica" placeholder="ISO-A2.3" maxlength="40"></label>
     <label class="grow">Título de la actividad <input id="titol" placeholder="Activitat 2.3: Usuaris i grups en Linux" maxlength="200"></label>
+    <label>Módulo <input id="modul" placeholder="MP02" maxlength="200"></label>
+    <label>RA <input id="ra" placeholder="RA3" maxlength="200"></label>
+    <label>Profesor <input id="professor" maxlength="200"></label>
+    <label>Curso <input id="curs" placeholder="ASIX1" maxlength="200"></label>
   </div>
   <div id="vars">Variables que puedes usar en los textos y comandas: <span id="varlist"></span></div>
   <div id="steps"></div>
-  <div id="palette">
-    <div class="pgroup"><span>Documento</span>
-      <button data-add="titol">Título</button><button data-add="text">Texto</button>
-      <button data-add="captura_vm">Captura de la VM</button><button data-add="captura">Captura manual</button></div>
-    <div class="pgroup"><span>Teclado</span>
-      <button data-add="executa">Comanda</button><button data-add="escriu">Respuesta</button>
-      <button data-add="tecleja">Escribir sin Enter</button><button data-add="tecla">Tecla</button></div>
-    <div class="pgroup"><span>Ratón</span>
-      <button data-add="clic_text">Clic en un texto</button><button data-add="doble_clic_text">Doble clic en texto</button>
-      <button data-add="clic_dret_text">Clic derecho en texto</button><button data-add="espera_text">Esperar un texto</button><button data-add="clic_icona">Clic en icono</button><button data-add="obre">Abrir programa</button><button data-add="omple">Rellenar campo</button><button data-add="marca">Marcar casilla</button><button data-add="desmarca">Desmarcar casilla</button><button data-add="roda">Rueda del ratón</button>
-      <button data-add="clic">Clic en un punto</button><button data-add="doble_clic">Doble clic</button>
-      <button data-add="clic_dret">Clic derecho</button><button data-add="mou">Mover</button></div>
-    <div class="pgroup"><span>Otros</span>
-      <button data-add="manual">Acción manual</button><button data-add="pregunta">Pregunta</button>
-      <button data-add="espera">Esperar</button><button data-add="vm">Cambiar de VM</button>
-      <button id="combo">Comanda + captura</button><button id="paste">Pegar varias comandas</button></div>
-  </div>
+  <div id="palette" aria-label="Añadir un paso"></div>
 </main>
 
 <section id="panel">
@@ -73,7 +68,9 @@
   </header>
   <div id="problems"></div>
   <div id="runview">
-    <div id="prompt" hidden></div>
+    <div id="prompt" hidden role="status" aria-live="polite"></div>
+    <div id="now" hidden></div>
+    <div id="fleet" hidden></div>
     <div id="screenwrap"><img id="screen" alt="Pantalla de la máquina virtual"><div id="noscreen">Aquí verás la pantalla de la máquina virtual cuando haya una encendida.</div><div id="guess" hidden></div></div>
     <div id="log"></div>
   </div>

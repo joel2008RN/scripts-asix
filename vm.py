@@ -5,11 +5,15 @@ funciona igual en Wayland y en X11, y aunque la ventana de la VM esté tapada.
 Todos los métodos se llaman desde un mismo hilo.
 """
 import io
+import os
 import re
 import subprocess
 import threading
 import time
 import unicodedata
+
+import fleet
+import ocr
 
 # ---------------------------------------------------------------- teclado (scancodes, set 1)
 
@@ -21,7 +25,8 @@ KEYS = {
     "left": [0xE0, 0x4B], "right": [0xE0, 0x4D], "home": [0xE0, 0x47], "end": [0xE0, 0x4F],
     "prior": [0xE0, 0x49], "page_up": [0xE0, 0x49], "next": [0xE0, 0x51], "page_down": [0xE0, 0x51],
     "pageup": [0xE0, 0x49], "pagedown": [0xE0, 0x51], "repag": [0xE0, 0x49], "avpag": [0xE0, 0x51], "supr": [0xE0, 0x53],
-    "menu": [0xE0, 0x5D], "print": [0xE0, 0x37],
+    "menu": [0xE0, 0x5D], "print": [0xE0, 0x37], "printscreen": [0xE0, 0x37], "inicio": [0xE0, 0x47], "fin": [0xE0, 0x4F],
+    "numlock": [0x45],
     "ctrl": CTRL, "control": CTRL, "shift": SHIFT, "alt": ALT, "altgr": ALTGR,
     "super": SUPER, "win": SUPER, "windows": SUPER, "meta": SUPER,
     "f11": [0x57], "f12": [0x58], "capslock": [0x3A], "bloqmayus": [0x3A],
@@ -78,18 +83,49 @@ LAYOUTS = {"es": _layout_es(), "us": _layout_us()}
 # letras con acento en teclado español: tecla muerta + vocal
 DEAD_ES = {"´": "áéíóúÁÉÍÓÚ", "`": "àèìòùÀÈÌÒÙ", "¨": "äëïöüÄËÏÖÜ", "^": "âêîôûÂÊÎÔÛ"}
 PLAIN = "aeiouAEIOU"
+CAPS = (0x3A, 0, 0)      # Bloq Mayús
+WIN_SPECIAL = "~" + "".join(c for chars in DEAD_ES.values() for c in chars if c.isupper())      # se teclean distinto en Windows
 
 
 def release(codes):
     return codes[:-1] + [codes[-1] | 0x80]
 
 
+TRACE = os.environ.get("SCRIPTS_ASIX_TRACE", "")      # diagnóstico: un archivo donde apuntar CUÁNDO se manda algo a la máquina
+
+
+def _trace(what):
+    """Apunta en el archivo de diagnóstico la hora, el hilo y qué se ha mandado (cuántas teclas, nunca cuáles: lo que
+    se teclea puede ser una contraseña). Sin la variable SCRIPTS_ASIX_TRACE no hace nada."""
+    if TRACE:
+        try:
+            with open(TRACE, "a", encoding="utf-8") as f:
+                f.write("%.3f %s %s\n" % (time.time(), threading.current_thread().name, what))
+        except OSError:
+            pass
+
+
 class VMError(Exception):
     pass
 
 
+class NoAPI(VMError):
+    """Falta la pieza de Python de VirtualBox (`vboxapi`): repetir no lo arregla, hay que instalarla."""
+
+
+NO_API = ("Falta la pieza de Python de VirtualBox (vboxapi), y sin ella no puedo manejar las máquinas. La VirtualBox de "
+          "la tienda de Ubuntu no la trae: instala VirtualBox desde virtualbox.org (lo explica el README) y vuelve a "
+          "abrir la aplicación.")
+
+
 def running_vms():
-    out = subprocess.run(["VBoxManage", "list", "runningvms"], capture_output=True, text=True).stdout
+    """Los nombres de las máquinas encendidas. Si VirtualBox no contesta a tiempo o no está, una lista vacía: la app
+    sigue viva y dice que no ve la máquina, en vez de quedarse esperando."""
+    try:
+        out = subprocess.run(["VBoxManage", "list", "runningvms"], capture_output=True, text=True, errors="replace",
+                             timeout=10).stdout
+    except (OSError, subprocess.SubprocessError):
+        return []
     return re.findall(r'^"(.+)" \{', out, re.M)
 
 
@@ -102,14 +138,51 @@ def manager():
     No se crea una por máquina: cuando Python desecha una, deja inservible la conexión para las siguientes."""
     global _mgr
     if _mgr is None:
-        from vboxapi import VirtualBoxManager
-        _mgr = VirtualBoxManager(None, None)
+        try:
+            from vboxapi import VirtualBoxManager
+            _mgr = VirtualBoxManager(None, None)
+        except ImportError:
+            raise NoAPI(NO_API) from None
     return _mgr
 
 
+def check_api():
+    """Se mira antes de encender nada: sin la pieza de Python de VirtualBox no se puede manejar ninguna máquina
+    (VBoxManage sí funciona y las encendería para nada). Lanza NoAPI con lo que tiene que hacer el alumno."""
+    manager()
+
+
+def strokes(ch, layout, windows=False):
+    """Las pulsaciones [(scancode, shift, altgr)] que escriben el carácter en ese teclado, o None si no sabe escribirlo."""
+    table = LAYOUTS[layout]
+    if ch in table:
+        scan, shift, altgr, dead = table[ch]
+        out = [(scan, shift, altgr)]
+        if dead or (ch == "~" and windows and layout == "es"):
+            out.append((0x39, 0, 0))      # tecla muerta + espacio = el símbolo solo
+        return out
+    if layout == "es":
+        for dead_key, chars in DEAD_ES.items():
+            if ch in chars:
+                scan, shift, altgr, _ = table[dead_key]
+                vowel = table[PLAIN[chars.index(ch)]][:2]
+                if windows and vowel[1]:
+                    # PowerShell pierde «muerta + Mayús+vocal»: con Bloq Mayús y la vocal sin Mayús sí sale (y en cmd
+                    # también). Bloq Mayús va siempre por parejas: `VM.type` lo vuelve a pulsar aunque algo falle.
+                    return [CAPS, (scan, shift, altgr), (vowel[0], 0, 0), CAPS]
+                return [(scan, shift, altgr), (*vowel, 0)]
+    return None
+
+
 class VM:
+    FIRST_PAUSE = 0.8      # la primera tecla tras conectar se pierde a menudo: antes se espera a que el teclado esté listo
+
     def __init__(self, name, layout="es"):
         self.name, self.layout = name, layout
+        self.last_input = 0.0      # cuándo mandó la app lo último a esta máquina (tecla, texto o clic; el ratón suelto no cuenta)
+        self.pointer = None        # el último punto al que se llevó el ratón, (x, y)
+        self._warm = False         # ¿ya se ha mandado alguna tecla desde que se conectó?
+        self._live_ostype = ""
         self.mgr = manager()
         try:
             self.mgr.initPerThread()      # cada práctica va en su propio hilo
@@ -121,14 +194,25 @@ class VM:
             machine.lockMachine(self.session, self.mgr.constants.LockType_Shared)
             self.console = self.session.console
             self.os_type = str(machine.OSTypeId or "")
-            self.windows = "windows" in str(machine.OSTypeId).lower()
         except Exception as e:  # noqa: BLE001
             raise VMError(f"No puedo conectar con la máquina «{name}». ¿Está encendida? ({e})")
         if self.console is None:
             raise VMError(f"La máquina «{name}» no está encendida.")
 
     def os_kind(self):
-        return "windows" if "windows" in getattr(self, "os_type", "").lower() else "linux"
+        """«windows» o «linux». Manda el sistema que corre de verdad (VirtualBox lo sabe por el núcleo, sin Guest
+        Additions): una máquina de doble arranque o creada con otro tipo no engaña. Si aún no lo cuenta, vale el tipo
+        elegido al crearla (VirtualBox lo clasifica por familias: lo que no es Windows se maneja como Linux)."""
+        if not self._live_ostype:
+            try:
+                self._live_ostype = str(self.console.guest.OSTypeId or "")
+            except Exception:  # noqa: BLE001
+                pass
+        return "windows" if "windows" in (self._live_ostype or getattr(self, "os_type", "")).lower() else "linux"
+
+    @property
+    def windows(self):
+        return self.os_kind() == "windows"
 
     def scroll(self, x, y, notches):
         """Rueda del ratón sobre un punto: positivo baja, negativo sube."""
@@ -138,6 +222,9 @@ class VM:
         for _ in range(abs(int(notches))):
             self.console.mouse.putMouseEventAbsolute(int(x) + 1, int(y) + 1, step, 0, 0)
             time.sleep(0.08)
+        if int(notches):
+            self._nudge(x, y)      # sin él, la última muesca se queda a medias (ver _nudge)
+        self.last_input = time.time()
 
     def ready(self):
         """Deja la VM lista para recibir órdenes: la reanuda si está en pausa y quita el bloqueo de mayúsculas."""
@@ -159,10 +246,16 @@ class VM:
         return notes
 
     def wake(self):
-        """Pulsa una tecla que no escribe nada, para despertar una pantalla apagada."""
-        self._send(SHIFT + release(SHIFT))
+        """Despierta una pantalla dormida con un barrido del ratón (sin teclas ni clics: no puede cerrar ni bloquear nada)
+        y deja el ratón donde estaba. Una tecla suelta no sirve: cinco Mayús seguidas abren las «Teclas especiales»."""
+        spot = self.pointer
+        fleet.wake(self)
+        w, h = self.size()
+        if spot and 0 <= spot[0] < w and 0 <= spot[1] < h:      # fleet ya devuelve el ratón, pero ve el último punto del barrido
+            self.move(*spot)
 
     def close(self):
+        self.release_keys()
         try:
             self.session.unlockMachine()
         except Exception:  # noqa: BLE001
@@ -175,10 +268,10 @@ class VM:
 
     def screenshot(self):
         """PNG de la pantalla de la VM, tal como la ve ella."""
-        w, h = self.size()
-        if not w or not h:
-            raise VMError("La máquina todavía no tiene pantalla.")
         for attempt in range(4):
+            w, h = self.size()      # se vuelve a leer cada vez: al despertar, la resolución puede ser otra
+            if not w or not h:
+                raise VMError("La máquina todavía no tiene pantalla.")
             try:
                 return bytes(self.console.display.takeScreenShotToArray(0, w, h, self.mgr.constants.BitmapFormat_PNG))
             except Exception:  # noqa: BLE001
@@ -188,28 +281,60 @@ class VM:
                                   "Haz clic dentro de la VM para despertarla.")
                 try:
                     self.wake()
-                    if attempt:
-                        self.console.mouse.putMouseEventAbsolute(w - 3, h // 2 + attempt, 0, 0, 0)
                 except Exception:  # noqa: BLE001
                     pass
-                time.sleep(2)
+                time.sleep(1)
 
     # ---- ratón
     def move(self, x, y, buttons=0):
+        _trace("raton %d,%d b%d" % (int(x), int(y), buttons))
         self.console.mouse.putMouseEventAbsolute(int(x) + 1, int(y) + 1, 0, 0, buttons)
+        self.pointer = (int(x), int(y))
 
     def click(self, x, y, button=1, double=False):
         if not self.console.mouse.absoluteSupported:
             raise VMError("Esta máquina no acepta ratón absoluto. En VirtualBox: Configuración → Sistema → "
                           "Dispositivo apuntador → «Tableta USB».")
-        self.move(x, y); time.sleep(0.25)
-        for _ in range(2 if double else 1):
-            self.move(x, y, button); time.sleep(0.06)
-            self.move(x, y, 0); time.sleep(0.09)
+        try:
+            self.move(x, y); time.sleep(0.25)
+            for _ in range(2 if double else 1):
+                self.move(x, y, button); time.sleep(0.06)
+                self.move(x, y, 0); time.sleep(0.09)
+            self._nudge(x, y)      # solo tras la última suelta (en el doble clic, el segundo apretón ya empuja la primera)
+        finally:
+            self.last_input = time.time()
+
+    def _nudge(self, x, y):
+        """Un meneo relativo de 1 px y vuelta, y el ratón otra vez en (x, y). Solo con los botones ya sueltos: el suceso
+        relativo los manda sueltos, y a medio arrastre soltaría el botón. Si la máquina no lo admite, se ignora (el clic
+        ya está hecho)."""
+        # Por qué existe (no quitarlo): en Ubuntu y Kali la máquina a veces no ve SOLTAR el botón (ni la última muesca de la
+        # rueda) hasta el siguiente suceso del ratón, y uno de cada dos clics no hacía nada. Este meneo es ese suceso.
+        time.sleep(0.1)
+        _trace("meneo")
+        try:
+            self.console.mouse.putMouseEvent(1, 0, 0, 0, 0)
+            time.sleep(0.05)
+            self.console.mouse.putMouseEvent(-1, 0, 0, 0, 0)
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            time.sleep(0.05)
+            self.move(x, y)
+        except Exception:  # noqa: BLE001
+            pass
 
     # ---- teclado
     def _send(self, codes):
-        self.console.keyboard.putScancodes(codes)
+        _trace("teclas %d%s" % (len(codes), " INTRO" if list(codes) == [0x1C, 0x9C] else " ESC" if list(codes)[:1] == [0x01] else ""))
+        if not self._warm:
+            self._warm = True
+            self.release_keys()
+            time.sleep(self.FIRST_PAUSE)
+        try:
+            self.console.keyboard.putScancodes(codes)
+        finally:
+            self.last_input = time.time()
 
     def _stroke(self, scan, shift=0, altgr=0):
         mods = (SHIFT if shift else []), (ALTGR if altgr else [])
@@ -221,64 +346,80 @@ class VM:
         self._send(seq)
         time.sleep(getattr(self, "pause", 0.03))
 
+    def can_type(self, text):
+        """Los caracteres de `text` que este teclado no sabe escribir (los mismos que `type` devolvería), sin teclear nada."""
+        win = any(c in WIN_SPECIAL for c in text) and self.windows
+        return [ch for ch in text if strokes(ch, self.layout, win) is None]
+
     def type(self, text, slow=False):
         """Escribe el texto. Devuelve los caracteres que este teclado no sabe escribir."""
-        table, missing = LAYOUTS[self.layout], []
+        missing, win = [], any(c in WIN_SPECIAL for c in text) and self.windows
         self.pause = 0.09 if slow else 0.03
-        for ch in text:
-            if ch in table:
-                scan, shift, altgr, dead = table[ch]
-                self._stroke(scan, shift, altgr)
-                if dead or (ch == "~" and self.windows and self.layout == "es"):
-                    self._stroke(0x39)  # tecla muerta + espacio = el símbolo solo
-                continue
-            done = False
-            if self.layout == "es":
-                for dead_key, chars in DEAD_ES.items():
-                    if ch in chars:
-                        scan, shift, altgr, _ = table[dead_key]
-                        self._stroke(scan, shift, altgr)
-                        self._stroke(*table[PLAIN[chars.index(ch)]][:2])
-                        done = True
-            if not done:
-                missing.append(ch)
+        try:
+            for ch in text:
+                plan = strokes(ch, self.layout, win)
+                if plan is None:
+                    missing.append(ch)
+                elif plan[0] == CAPS:
+                    self._stroke(*CAPS)
+                    try:
+                        for stroke in plan[1:-1]:
+                            self._stroke(*stroke)
+                    except BaseException:
+                        self.release_keys()
+                        raise
+                    finally:
+                        self._stroke(*CAPS)      # nunca se deja el teclado en mayúsculas
+                else:
+                    for stroke in plan:
+                        self._stroke(*stroke)
+        except BaseException:
+            self.release_keys()      # si algo falla con Mayús o AltGr pulsados, no se quedan así
+            raise
         return missing
 
     def key(self, combo):
-        """Pulsa una tecla o combinación con formato «ctrl+alt+t», «Return», «super»."""
+        """Pulsa una tecla o combinación con formato «ctrl+alt+t», «Return», «super». Suelta siempre lo que pulsó."""
         parts = [p.strip().lower() for p in combo.split("+") if p.strip()]
         codes = []
         for p in parts:
             if p not in KEYS:
                 raise VMError(f"No conozco la tecla «{p}».")
             codes.append(KEYS[p])
-        seq = [c for k in codes for c in k]
-        for k in reversed(codes):
-            seq += release(k)
-        self._send(seq)
+        if codes == [KEYS["return"]]:
+            return self.enter()      # Intro sola: igual que enter (y la misma marca INTRO en la traza)
+        try:
+            self._send([c for k in codes for c in k])
+            time.sleep(0.05)      # con el modificador pulsado un momento, el sistema no pierde la combinación
+        finally:
+            try:
+                self._send([c for k in reversed(codes) for c in release(k)])
+            except Exception:  # noqa: BLE001
+                self.release_keys()      # si ni así se pudo soltar, se le pide a VirtualBox que suelte todo
 
     def enter(self):
         self._send([0x1C, 0x9C])
 
     def backspace(self, n):
-        """Borra n caracteres hacia atrás. Vale en cualquier sitio donde se pueda escribir, sin efectos raros."""
-        for _ in range(0, n, 10):
-            self._send([0x0E, 0x8E] * 10)
+        """Borra exactamente n caracteres hacia atrás, de diez en diez como mucho. Vale en cualquier sitio donde se pueda
+        escribir, sin efectos raros."""
+        left = int(n)
+        while left > 0:
+            part = min(left, 10)
+            self._send([0x0E, 0x8E] * part)
+            left -= part
             time.sleep(0.05)
 
     def release_keys(self):
         """Suelta cualquier tecla que se hubiera quedado «pulsada» (un Ctrl o un Alt a medias estropea lo siguiente)."""
+        _trace("soltar")
         try:
             self.console.keyboard.releaseKeys()
         except Exception:  # noqa: BLE001
             pass
 
 
-# ---------------------------------------------------------------- leer el texto de la pantalla
-
-_ocr = None
-_ocr_lock = threading.Lock()      # el lector de pantalla se usa de uno en uno (también lo llama el revisor, desde otro hilo)
-
+# ---------------------------------------------------------------- leer el texto de la pantalla (lo que queda: lo lee `ocr`)
 
 def norm(s):
     s = unicodedata.normalize("NFD", s.lower())
@@ -296,8 +437,13 @@ def gray(png, size=None):
 
 
 def is_blank(png):
-    """Pantalla apagada o de un solo color."""
-    return float(gray(png, (160, 100)).std()) < 2.5
+    """Pantalla apagada o de un solo color. Una consola con un solo renglón de texto NO lo es: se cuentan los píxeles que se
+    apartan del fondo, a tamaño real (en la miniatura un renglón se diluye). Es el mismo criterio con que `screen.state`
+    dice «off»."""
+    import numpy as np
+    from PIL import Image
+    import screen
+    return screen._ink(np.asarray(Image.open(io.BytesIO(png)).convert("RGB")))[0] < 50
 
 
 def same_screen(a, b):
@@ -318,22 +464,6 @@ def same_screen(a, b):
     return int(xs[-1] - xs[0]) <= w / 40 and int(ys[-1] - ys[0]) <= h / 18
 
 
-def quiet_spot(png):
-    """Un sitio tranquilo donde dejar el ratón: la zona más lisa de la parte central de la pantalla (fondo vacío),
-    donde no hay nada que saque un cartelito por tener el ratón encima. Lejos de los bordes y las esquinas."""
-    g = gray(png)
-    h, w = g.shape
-    r = max(16, w // 64)
-    best, where = None, (w * 0.5, h * 0.62)
-    for fy in (0.62, 0.5, 0.7, 0.4, 0.3):
-        for fx in (0.5, 0.6, 0.4, 0.7, 0.3, 0.8, 0.2):
-            x, y = int(w * fx), int(h * fy)
-            rough = float(g[y - r:y + r, x - r:x + r].std())
-            if best is None or rough < best - 1:      # a igualdad, el primero: el más cerca del centro
-                best, where = rough, (x, y)
-    return where
-
-
 def as_typed(text, have, real):
     """Cómo queda `text` en pantalla si se teclea creyendo que el teclado es `have` y la máquina lo tiene en `real`."""
     back = {}
@@ -348,54 +478,6 @@ _LOOK = str.maketrans({"0": "o", "1": "l", "i": "l", "|": "l", "5": "s", "'": ""
 def _fold(s):
     """El texto tal como lo confunde el lector de pantalla: sin espacios ni mayúsculas, 0=o, 1=l=i=|, 5=s, sin comillas."""
     return re.sub(r"\s+", "", s).lower().translate(_LOOK)
-
-
-def main_change(mask):
-    """De dónde a dónde (filas) va el cambio principal de la pantalla. Los cambios sueltos y pequeños lejos de él (el
-    reloj que pasa de minuto, un aviso) no cuentan."""
-    import numpy as np
-    per_row = mask.sum(axis=1)
-    ys = np.where(per_row > 0)[0]
-    groups, start = [], int(ys[0])
-    for a, b in zip(ys, ys[1:]):
-        if b - a > 40:
-            groups.append((start, int(a)))
-            start = int(b)
-    groups.append((start, int(ys[-1])))
-    size = [int(per_row[a:b + 1].sum()) for a, b in groups]
-    keep = [g for g, n in zip(groups, size) if n >= max(size) * 0.25]
-    return keep[0][0], keep[-1][1]
-
-
-def typed_rows(before, after, wide=False):
-    """Lo que ha cambiado en la pantalla al teclear, leído por renglones de arriba abajo: [{"text", "x", "y"}].
-    None si no ha cambiado nada: lo tecleado no ha salido en ningún sitio. Lee solo la franja que ha cambiado (es
-    rápido); con `wide` lee la pantalla entera, que es la segunda opinión cuando la franja no convence."""
-    import numpy as np
-    from PIL import Image
-    a, b = gray(before), gray(after)
-    if a.shape != b.shape:
-        return None
-    mask = abs(a - b) > 30
-    if int(mask.sum()) < 12:
-        return None
-    h, w = a.shape
-    lo, hi = main_change(mask)
-    top, bottom = (0, h) if wide else (max(0, lo - 30), min(h, hi + 30))
-    buf = io.BytesIO()
-    Image.open(io.BytesIO(after)).convert("RGB").crop((0, top, w, bottom)).save(buf, "PNG")
-    out = []
-    for its in _row_groups(read_screen(buf.getvalue())):
-        y0, y1 = int(min(i["y"] for i in its)) + top, int(max(i["y"] + i["h"] for i in its)) + top
-        cols = np.where(mask[max(0, y0 - 3):min(h, max(y1, y0 + 1) + 3)].any(axis=0))[0]
-        if not len(cols):
-            continue
-        # lo que queda a la derecha de lo último que ha cambiado no es lo tecleado (otra ventana, un aviso…)
-        its = [i for i in its if i["x"] <= int(cols[-1]) + 8]
-        if its:
-            main = next((i for i in its if len(i["text"].strip()) >= 6), its[0])
-            out.append({"text": " ".join(i["text"] for i in its), "x": main["x"], "y": y0})
-    return out
 
 
 def typed_verdict(rows, cmd, layout):
@@ -447,28 +529,13 @@ def typed_verdict(rows, cmd, layout):
 
 
 def guest_ip(name):
-    """La dirección IP de una máquina, sacada de VirtualBox sin entrar en ella: la que dicen las Guest Additions o, si no,
-    la que le ha dado el servidor de direcciones de su red de VirtualBox. None si no se puede saber."""
-    def run(*args):
-        try:
-            return subprocess.run(["VBoxManage", *args], capture_output=True, text=True, timeout=15).stdout
-        except (OSError, subprocess.SubprocessError):
-            return ""
-    ip = re.search(r"Value:\s*(\d+\.\d+\.\d+\.\d+)", run("guestproperty", "get", name, "/VirtualBox/GuestInfo/Net/0/V4/IP"))
-    if ip and "Up" in run("guestproperty", "get", name, "/VirtualBox/GuestInfo/Net/0/Status"):
-        return ip.group(1)
-    info = dict(line.split("=", 1) for line in run("showvminfo", name, "--machinereadable").splitlines() if "=" in line)
-    val = lambda k: info.get(k, "").strip().strip('"')
-    for n in range(1, 5):
-        net = {"natnetwork": val(f"nat-network{n}"), "intnet": val(f"intnet{n}"),
-               "hostonly": "HostInterfaceNetworking-" + val(f"hostonlyadapter{n}")}.get(val(f"nic{n}"))
-        if not net or not val(f"macaddress{n}"):
-            continue
-        out = run("dhcpserver", "findlease", f"--network={net}", f"--mac-address={val(f'macaddress{n}')}")
-        ip = re.search(r"IP Address:\s*(\d+\.\d+\.\d+\.\d+)", out)
-        if ip and re.search(r"State:\s*acked", out):
-            return ip.group(1)
-    return None
+    """La dirección IP de una máquina, sacada de VirtualBox sin entrar en ella (la ficha de `fleet`: mira todas las
+    tarjetas, con lo que cuentan las Guest Additions o, si no, con el reparto de direcciones de sus redes). Si hay
+    varias, gana la de una red de práctica: ni la NAT de fábrica (10.0.2.x, que no ve a las otras máquinas) ni una
+    de enlace local (169.254.x.x). None si no se puede saber."""
+    ips = fleet.card(name)["ips"]
+    usable = [ip for ip in ips if not ip.startswith(("10.0.2.", "169.254."))]
+    return (usable or ips or [None])[0]
 
 
 def _vbox(*args):
@@ -559,6 +626,85 @@ def attach_nat(vm_name, net, adapter=1):
     return f"He conectado «{vm_name}» a la red NAT «{net}» (antes estaba en {before})."
 
 
+ROUTES = "/proc/net/route"      # las rutas de este ordenador (Linux)
+VIRTUAL_IFACES = re.compile(r"(lo|docker\d*|br-.*|veth.*|virbr.*|vboxnet.*|tun\d*|tap\d*)$")
+
+
+def default_interface():
+    """La interfaz por la que este ordenador sale a la red (la de la ruta por defecto; si hay varias, la de menor coste), o
+    None si no sale a ninguna parte."""
+    try:
+        with open(ROUTES, encoding="utf-8") as f:
+            rows = f.read().splitlines()[1:]
+    except OSError:
+        return None
+    best = None
+    for row in rows:
+        c = row.split()
+        if len(c) >= 8 and c[1] == "00000000" and c[7] == "00000000" and int(c[3], 16) & 1:      # destino 0.0.0.0/0 y ruta activa
+            if best is None or int(c[6]) < best[0]:
+                best = int(c[6]), c[0]
+    return best[1] if best else None
+
+
+def bridged_interfaces():
+    """Las interfaces de este ordenador a las que VirtualBox deja pegar un adaptador puente: [{"name", "up", "wireless"}]."""
+    out, cur = [], None
+    for line in _vbox("list", "bridgedifs")[1].splitlines():
+        key, _, value = line.partition(":")
+        key, value = key.strip(), value.strip()
+        if key == "Name":
+            cur = {"name": value, "up": False, "wireless": False}
+            out.append(cur)
+        elif cur and key == "Status":
+            cur["up"] = value.lower() == "up"
+        elif cur and key == "Wireless":
+            cur["wireless"] = value.lower() == "yes"
+    return out
+
+
+def bridge_interface():
+    """La interfaz física con la que hacer el puente: la de la ruta por defecto del ordenador. Si esa no se puede usar
+    (una VPN, sin ruta), la primera física que esté conectada. Lanza VMError si no hay ninguna."""
+    ifaces = bridged_interfaces()
+    want = default_interface()
+    for pick in [i for i in ifaces if i["name"] == want] + [i for i in ifaces if i["up"] and not VIRTUAL_IFACES.match(i["name"])]:
+        return pick
+    raise VMError("No encuentro ninguna tarjeta de red de este ordenador con la que hacer el puente. "
+                  "¿Está conectado a la red (cable o wifi)?")
+
+
+def attach_bridged(vm_name, card=1):
+    """Pasa la tarjeta de red `card` de una máquina a adaptador puente con la interfaz por la que sale este ordenador a la
+    red. Devuelve una frase con lo hecho y cómo estaba, como `attach_nat`."""
+    try:
+        n = int(str(card).strip() or 1)
+        if not 1 <= n <= 8:
+            raise ValueError
+    except ValueError:
+        raise VMError(f"«{card}» no es una tarjeta de red: pon un número del 1 al 8.") from None
+    iface = bridge_interface()
+    info = dict(line.split("=", 1) for line in _vbox("showvminfo", vm_name, "--machinereadable")[1].splitlines() if "=" in line)
+    val = lambda k: info.get(k, "").strip().strip('"')  # noqa: E731
+    kind = val(f"nic{n}")
+    if kind == "bridged" and val(f"bridgeadapter{n}") == iface["name"]:
+        return f"«{vm_name}» ya estaba en adaptador puente con «{iface['name']}»."
+    before = {"natnetwork": f"la red NAT «{val(f'nat-network{n}')}»", "nat": "NAT", "bridged": f"puente con «{val(f'bridgeadapter{n}')}»",
+              "intnet": "red interna", "hostonly": "solo anfitrión", "none": "sin red"}.get(kind, kind or "sin red")
+    if val("VMState") in ("running", "paused"):
+        ok, said = _vbox("controlvm", vm_name, f"nic{n}", "bridged", iface["name"])
+    else:
+        ok, said = _vbox("modifyvm", vm_name, f"--nic{n}", "bridged", f"--bridgeadapter{n}", iface["name"])
+    if not ok:
+        raise VMError(f"No he podido pasar «{vm_name}» a adaptador puente con «{iface['name']}»: {said[:200]}")
+    if val("VMState") == "running":      # desenchufar y enchufar el cable: así la máquina pide dirección ya, sin esperar
+        _vbox("controlvm", vm_name, f"setlinkstate{n}", "off")
+        time.sleep(2)
+        _vbox("controlvm", vm_name, f"setlinkstate{n}", "on")
+    wifi = " Este ordenador va por wifi: algunos routers no dan dirección a una máquina virtual por ahí." if iface["wireless"] else ""
+    return f"He pasado «{vm_name}» a adaptador puente con «{iface['name']}» (antes estaba en {before}).{wifi}"
+
+
 def has_lease(vm_name, net, adapter=1):
     """La dirección que el DHCP de esa red de VirtualBox le ha dado a la máquina, o None si aún no tiene."""
     info = dict(line.split("=", 1) for line in _vbox("showvminfo", vm_name, "--machinereadable")[1].splitlines() if "=" in line)
@@ -576,124 +722,7 @@ def changed_share(a, b):
     return float((abs(ga - gb) > 30).mean())
 
 
-def read_screen(png, scale=None):
-    """Lista de textos que se ven: [{text, x, y, w, h}] en píxeles de la pantalla de la VM."""
-    global _ocr
-    import numpy as np
-    from PIL import Image
-    with _ocr_lock:
-        if _ocr is None:
-            from rapidocr_onnxruntime import RapidOCR
-            _ocr = RapidOCR()
-    img = Image.open(io.BytesIO(png)).convert("RGB")
-    scale = scale or (2 if img.width < 3000 else 1)   # las letras pequeñas se leen mejor ampliadas
-    if scale > 1:
-        img = img.resize((int(img.width * scale), int(img.height * scale)), Image.LANCZOS)
-    with _ocr_lock:
-        result, _ = _ocr(np.array(img))
-    items = []
-    for box, text, _score in result or []:
-        xs, ys = [p[0] for p in box], [p[1] for p in box]
-        items.append({"text": text, "x": min(xs) / scale, "y": min(ys) / scale,
-                      "w": (max(xs) - min(xs)) / scale, "h": (max(ys) - min(ys)) / scale})
-    return items
-
-
-def find_text(items, query, nth=1):
-    """Punto (x, y) del texto buscado, o None. Admite alternativas separadas por «|»."""
-    span = find_span(items, query, nth)
-    return (span[0], span[1]) if span else None
-
-
-def find_span(items, query, nth=1):
-    """(x centro, y centro, x izquierda, x derecha, alto) del texto buscado, o None."""
-    for option in query.split("|"):
-        span = _find_one(items, option, nth)
-        if span:
-            return span
-    return None
-
-
-def _find_one(items, query, nth, every=False):
-    q = norm(query)
-    if not q:
-        return None
-    hits = []
-    for it in items:
-        t = norm(it["text"])
-        if t == q:
-            hits.append((0, it["y"], it["x"], it["x"] + it["w"] / 2, it["y"] + it["h"] / 2, it["x"], it["x"] + it["w"], it["h"]))
-        elif q in t:
-            # el texto buscado es un trozo de una línea más larga: se calcula su posición dentro
-            pos = (t.index(q) + len(q) / 2) / max(len(t), 1)
-            rank = 1 if re.search(r"(^|\W)" + re.escape(q) + r"($|\W)", t) else 2
-            a, n = t.index(q) / max(len(t), 1), len(q) / max(len(t), 1)
-            hits.append((rank, it["y"], it["x"], it["x"] + it["w"] * pos, it["y"] + it["h"] / 2,
-                         it["x"] + it["w"] * a, it["x"] + it["w"] * (a + n), it["h"]))
-    if not hits:
-        # el lector a veces confunde alguna letra: se acepta un texto casi igual
-        import difflib
-        for it in items:
-            t = norm(it["text"])
-            if len(q) >= 5 and abs(len(t) - len(q)) <= 2 and difflib.SequenceMatcher(None, q, t).ratio() >= 0.8:
-                hits.append((3, it["y"], it["x"], it["x"] + it["w"] / 2, it["y"] + it["h"] / 2, it["x"], it["x"] + it["w"], it["h"]))
-    if not hits and len(q) >= 8:
-        # letra pequeña mal leída: se busca un trozo de renglón que se parezca mucho al texto
-        import difflib
-        for it in items:
-            t = norm(it["text"])
-            if len(t) < len(q) - 2:
-                continue
-            best_r, best_i = 0, 0
-            for i in range(0, max(1, len(t) - len(q) + 1)):
-                r = difflib.SequenceMatcher(None, q, t[i:i + len(q)], autojunk=False).ratio()
-                if r > best_r:
-                    best_r, best_i = r, i
-            if best_r >= 0.8:
-                a, n = best_i / max(len(t), 1), len(q) / max(len(t), 1)
-                hits.append((4, it["y"], it["x"], it["x"] + it["w"] * (a + n / 2), it["y"] + it["h"] / 2,
-                             it["x"] + it["w"] * a, it["x"] + it["w"] * min(1, a + n), it["h"]))
-    if not hits:
-        return None
-    if every:
-        return [h[3:8] for h in sorted(hits)]
-    best = min(h[0] for h in hits)
-    hits = sorted(h for h in hits if h[0] == best)
-    if nth > len(hits):
-        return None
-    return hits[nth - 1][3:8]
-
-
-def find_all(items, query):
-    """Todas las apariciones del texto, de la más exacta a la menos: [(cx, cy, izquierda, derecha, alto)]."""
-    out = []
-    for option in query.split("|"):
-        out += _find_one(items, option, 1, every=True) or []
-    return out
-
-
-def count_text(items, query):
-    """Cuántas veces sale el texto en pantalla (para avisar si hay más de una)."""
-    n = 0
-    for option in query.split("|"):
-        q = norm(option)
-        n = max(n, sum(1 for it in items if q and q in norm(it["text"])))
-    return n
-
-
 PASSWORD_RE = re.compile(r"(\[sudo\]|password|contrasena|contrasenya|passphrase)")
-ERROR_TEXTS = ("command not found", "orden no encontrada", "no se encontro la orden", "no se ha encontrado la orden",
-               "not found, but can be installed", "not found, did you mean", "does not exist", "no existe o la entrada", "permission denied",
-               "permiso denegado", "no such file or directory", "no existe el archivo o el directorio", "no existe el archivo o directorio", "no existeix el fitxer",
-               "is not recognized as", "no se reconoce como", "commandnotfoundexception", "fullyqualifiederrorid", "unable to locate package",
-               "no se ha podido localizar el paquete", "sorry, try again", "lo siento, pruebe otra vez",
-               "authentication failure", "fallo de autenticacion", "syntax error", "error de sintaxis",
-               "access is denied", "acceso denegado", "connection refused", "conexion rehusada",
-               "name or service not known", "temporary failure in name resolution", "is not in the sudoers file",
-               "no esta en el archivo sudoers",
-               # la consola de los aparatos Cisco (Packet Tracer)
-               "invalid input detected", "incomplete command", "ambiguous command", "unknown command or computer name",
-               "bad mask", "overlaps with")
 
 
 def asks_password(items, height):
@@ -745,31 +774,11 @@ def text_rows(items):
     return out
 
 
-def last_line(items, height, left=None):
-    """El último renglón de la terminal: con `left` (dónde empieza el renglón de la orden que se tecleó), el más bajo
-    que empieza en esa columna; sin él, el más bajo de la pantalla. "" si no hay ninguno. `height` es hasta dónde
-    llega la parte útil de la pantalla (en Windows, sin la barra de tareas)."""
-    # los avisos que un router Cisco suelta por su cuenta (%LINK-5-CHANGED: …) salen después del indicador: no cuentan
-    body = [it for it in items if it["y"] + it["h"] <= height and it["text"].strip()
-            and not re.match(r"^\S{0,2}[A-Z][A-Z0-9_]{1,14}-\d-[A-Z0-9_ ]{2,24}:", it["text"].strip(), re.I)]
-    if not body:
-        return ""
-    if left is not None:
-        col = [it for it in body if abs(it["x"] - left) <= 14]
-        if col:
-            low = max(col, key=lambda it: it["y"])
-            cy = low["y"] + low["h"] / 2
-            line = [it for it in body if it["x"] >= low["x"] and abs(it["y"] + it["h"] / 2 - cy) < max(low["h"], 8) * 0.6]
-            return " ".join(it["text"] for it in sorted(line, key=lambda it: it["x"])).strip()
-    return text_rows(body)[-1]["text"].strip()
-
-
 def read_changed_tail(before, after, tall=150):
     """Lee solo la parte de abajo de lo que ha cambiado entre dos capturas (ahí están el final de la salida de una orden
     y el indicador de la terminal). Es varias veces más rápido que leer una pantalla llena. None si no ha cambiado nada.
     Con `tall=None` se lee toda la franja que ha cambiado (la orden entera con su salida)."""
     import numpy as np
-    from PIL import Image
     a, b = gray(before), gray(after)
     if a.shape != b.shape:
         return None
@@ -778,9 +787,7 @@ def read_changed_tail(before, after, tall=150):
         return None
     h, w = a.shape
     top, bottom = max(0, int(ys[0]) - 26, int(ys[-1]) - (tall or h)), min(h, int(ys[-1]) + 14)
-    buf = io.BytesIO()
-    Image.open(io.BytesIO(after)).convert("RGB").crop((0, top, w, bottom)).save(buf, "PNG")
-    return [{**it, "y": it["y"] + top} for it in read_screen(buf.getvalue())]
+    return ocr.read(after, zone=(0, top, w, bottom))
 
 
 def changed_height(before, after):
@@ -809,79 +816,10 @@ def output_rows(items, cmd, prompt=""):
     return rows, start
 
 
-def output_errors(items, cmd, prompt=""):
-    """Los mensajes de error conocidos que salen en la salida de la última orden (por debajo de donde está escrita)."""
-    rows, start = output_rows(items, cmd, prompt)
-    text = " \n ".join(norm(r["text"]) for r in rows[start:])
-    return [e for e in ERROR_TEXTS if e in text]
-
-
 def output_text(items, cmd, prompt=""):
     """El renglón de la última orden y todo lo que ha salido debajo, como texto: lo que se le enseña al revisor."""
     rows, start = output_rows(items, cmd, prompt)
     return "\n".join(r["text"] for r in rows[max(0, start - 1):])
-
-
-def prompt_back(items, height, left=None, cmd=None):
-    """True si la terminal vuelve a esperar una orden (mira su último renglón)."""
-    return is_prompt(last_line(items, height, left), cmd)
-
-
-def is_more(last):
-    """True si el último renglón es el «--More--» de una salida que sigue en otra página (router Cisco, more)."""
-    return bool(re.search(r"-\s*(more|m[aá]s)\s*-", last, re.I))
-
-
-def same_prompt(before, now):
-    """True si el indicador de ahora es el de la misma terminal de antes (y no el de un programa que se ha quedado
-    abierto, como mysql> o >>>): empieza igual, aunque la carpeta haya cambiado."""
-    import difflib
-    a, b = _fold(before), _fold(now)
-    if not a or not b:
-        return False
-    return a[:6] == b[:6] or difflib.SequenceMatcher(None, a, b, autojunk=False).ratio() >= 0.7
-
-
-def like_prompt(known, front):
-    """True si lo que hay escrito delante de la orden es el indicador que esa terminal tenía antes, aunque la lectura
-    haya confundido algún signo («Routert» por «Router#»). Si hay bastante más texto, es que quedaba algo escrito."""
-    a, b = re.sub(r"\s+", "", known or ""), re.sub(r"\s+", "", front or "")
-    if not a or len(a) != len(b):
-        return False      # una letra de más ya es algo escrito de antes
-    return sum(x != y for x, y in zip(_fold(a), _fold(b))) <= max(1, len(a) // 6)
-
-
-def is_pager(cmd):
-    """True si la orden enseña algo página a página (more, less, man) y se sale con q."""
-    w = cmd.split("|")[-1].split()
-    while w and w[0] == "sudo":
-        w = w[1:]
-    return bool(w) and w[0] in ("more", "less", "man")
-
-
-# órdenes que no «vuelven»: abren algo que se queda esperando teclas (un editor, un paginador, otra sesión)
-_STAYS = {"nano", "vi", "vim", "nvim", "less", "more", "man", "top", "htop", "watch", "telnet", "ftp", "sftp", "ssh", "su",
-          "netdiscover", "msfconsole", "visudo", "cfdisk", "wireshark", "tcpdump", "adduser", "passwd", "screen", "tmux"}
-_SHELLS = {"mysql", "mariadb", "psql", "python", "python3", "bash", "sh", "zsh", "powershell", "pwsh", "cmd", "nslookup",
-           "fdisk", "parted", "bc", "ftp", "diskpart"}
-
-
-def stays_open(cmd):
-    """True si, después de esta orden, la terminal no vuelve a su indicador de siempre (editor, paginador, otra sesión…)."""
-    last = cmd.split("|")[-1].split()
-    if "|" in cmd and last and last[0] in ("more", "less"):
-        return True
-    w = cmd.split()
-    while w and (w[0] in ("sudo", "time", "nohup", "env") or (w[0].startswith("-") and len(w) > 1) or re.fullmatch(r"\w+=\S*", w[0])):
-        w = w[1:]
-    if not w:
-        return cmd.split()[:2] in (["sudo", "-i"], ["sudo", "-s"]) or cmd.strip() in ("sudo su", "sudo -i", "sudo -s")
-    first = w[0].split("/")[-1].lower().removesuffix(".exe")
-    if first in _STAYS:
-        return not (first == "netdiscover" and "-P" in w) and not (first == "top" and "-b" in w)
-    if first in ("tail", "journalctl") and ("-f" in w or "--follow" in w):
-        return True
-    return first in _SHELLS and len(w) == 1
 
 
 def is_locked(items):
@@ -911,12 +849,6 @@ def is_locked(items):
             if it["h"] >= others[len(others) // 2] * 1.8:
                 return True
     return False
-
-
-def error_counts(items):
-    """Cuántas veces sale cada mensaje de error conocido."""
-    text = " \n ".join(norm(it["text"]) for it in items)
-    return {e: text.count(e) for e in ERROR_TEXTS if e in text}
 
 
 def shows_command(items, cmd):
@@ -1043,88 +975,6 @@ def find_image(png, piece, threshold=0.92):
     return loc[0] + small.shape[1] / 2, loc[1] + small.shape[0] / 2
 
 
-def field_right_of(png, right, cy, h):
-    """Punto (x, y) dentro del campo de texto que hay a la derecha de una etiqueta, o None si no se distingue."""
-    import cv2
-    import numpy as np
-    img = cv2.imdecode(np.frombuffer(png, np.uint8), cv2.IMREAD_GRAYSCALE)
-    edges = cv2.dilate(cv2.Canny(img, 12, 40), np.ones((3, 3), np.uint8))
-    contours, _ = cv2.findContours(edges, cv2.RETR_LIST, cv2.CHAIN_APPROX_SIMPLE)
-    best = None
-    for c in contours:
-        x, y, w, hh = cv2.boundingRect(c)
-        if w < 60 or not (max(14, h) <= hh <= max(70, h * 5)) or not (y <= cy <= y + hh):
-            continue
-        if x < right - 4 or x > right + 420:
-            continue
-        if best is None or x < best[0]:
-            best = (x, y, w, hh)
-    if not best:
-        return None
-    return best[0] + min(40, best[2] / 2), best[1] + best[3] / 2
-
-
-def checkbox_near(png, left, cy, h):
-    """Centro (x, y) de la casilla cuadrada que hay justo a la izquierda (o al principio) de un texto, o None."""
-    import cv2
-    import numpy as np
-    img = cv2.imdecode(np.frombuffer(png, np.uint8), cv2.IMREAD_GRAYSCALE)
-    x0, y0 = int(max(0, left - 45)), int(max(0, cy - h * 1.2))
-    roi = img[y0:int(cy + h * 1.2), x0:int(left + 30)]
-    if roi.size == 0:
-        return None
-    edges = cv2.dilate(cv2.Canny(roi, 20, 70), np.ones((2, 2), np.uint8))
-    contours, _ = cv2.findContours(edges, cv2.RETR_LIST, cv2.CHAIN_APPROX_SIMPLE)
-    best = None
-    for c in contours:
-        x, y, w, hh = cv2.boundingRect(c)
-        if not (9 <= w <= 26 and 9 <= hh <= 26 and 0.8 <= w / hh <= 1.25):
-            continue
-        dy = abs((y0 + y + hh / 2) - cy)
-        if dy > max(5, h * 0.4):
-            continue
-        score = dy + 0.2 * abs((x0 + x + w / 2) - left)
-        if best is None or score < best[4]:
-            best = (x, y, w, hh, score)
-    if not best:
-        return None
-    return x0 + best[0] + best[2] / 2, y0 + best[1] + best[3] / 2
-
-
-def closest_label(png, items, query, floor=0.58):
-    """Etiqueta con un campo a su derecha que más se parece al texto, para letra pequeña mal leída.
-
-    Solo vale si gana con claridad a las demás etiquetas. Devuelve (cx, cy, izquierda, derecha, alto) o None."""
-    import difflib
-    q, scored = norm(query).rstrip(":").strip(), []
-    for it in items:
-        t = norm(it["text"]).rstrip(":").strip()
-        if not t or abs(len(t) - len(q)) > max(3, len(q) // 3):
-            continue
-        r = difflib.SequenceMatcher(None, q, t, autojunk=False).ratio()
-        cy = it["y"] + it["h"] / 2
-        if r >= floor and field_right_of(png, it["x"] + it["w"], cy, it["h"]):
-            scored.append((r, it))
-    scored.sort(key=lambda s: -s[0])
-    if not scored or (len(scored) > 1 and scored[0][0] - scored[1][0] < 0.12):
-        return None
-    it = scored[0][1]
-    return it["x"] + it["w"] / 2, it["y"] + it["h"] / 2, it["x"], it["x"] + it["w"], it["h"]
-
-
-def checkbox_checked(png, x, y):
-    """True si la casilla con centro en (x, y) está marcada, False si está vacía, None si no se distingue."""
-    import cv2
-    import numpy as np
-    img = cv2.imdecode(np.frombuffer(png, np.uint8), cv2.IMREAD_COLOR)
-    patch = img[int(y) - 4:int(y) + 5, int(x) - 4:int(x) + 5].astype(int)
-    if patch.shape[:2] != (9, 9):
-        return None
-    gray = patch.mean(axis=2)
-    colour = (patch.max(axis=2) - patch.min(axis=2)).mean()      # relleno de color (Ubuntu) = marcada
-    return bool(gray.std() > 22 or colour > 60 or gray.mean() < 110)
-
-
 def asks_admin(items):
     """True si Windows está mostrando el aviso de permiso de administrador (Control de cuentas de usuario)."""
     text = norm(" ".join(it["text"] for it in items))
@@ -1171,7 +1021,7 @@ def new_labels(before_png, after_png, box, reach=(460, 230)):
             piece = cv2.copyMakeBorder(piece, 14, 14, 14, 14, cv2.BORDER_REPLICATE)
         buf = io.BytesIO()
         Image.fromarray(piece[:, :, ::-1]).save(buf, "PNG")
-        for it in read_screen(buf.getvalue(), scale=3 if h < 40 else 2):
+        for it in ocr.read(buf.getvalue(), scale=3 if h < 40 else 2):
             t = it["text"].strip()
             if (len(t) >= 2 and t not in out and not re.fullmatch(r"\d{1,2}[:.]\d{2}", t)
                     and re.search(r"[A-Za-zÀ-ÿ]{2}", t)):       # un nombre tiene letras; lo demás son dibujos mal leídos

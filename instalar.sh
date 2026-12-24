@@ -9,7 +9,11 @@ fail() { echo "  ❌ $*"; exit 1; }
 echo "1/5 · Comprobando el ordenador"
 command -v apt-get >/dev/null || fail "Este instalador es para Ubuntu (o Debian). En otros sistemas, mira el README."
 command -v python3 >/dev/null || fail "Falta Python 3."
-python3 -c 'import sys; sys.exit(sys.version_info < (3, 10))' || fail "Hace falta Python 3.10 o más nuevo."
+# la pieza que lee la pantalla (rapidocr-onnxruntime) solo se instala hasta Python 3.12
+PYV=$(python3 -c 'import sys; print("%d.%d" % sys.version_info[:2])')
+PYMIN=${PYV#*.}
+{ [ "${PYV%%.*}" = 3 ] && [ "$PYMIN" -ge 10 ]; } 2>/dev/null || fail "Hace falta Python 3.10, 3.11 o 3.12 (tienes el $PYV)."
+[ "$PYMIN" -le 12 ] || fail "Tu Python $PYV es demasiado nuevo para la pieza que lee la pantalla, que solo funciona hasta Python 3.12. Por ahora la aplicación necesita un Ubuntu con Python 3.10, 3.11 o 3.12 (Ubuntu 22.04 o 24.04)."
 ok "Ubuntu y Python $(python3 -c 'import platform; print(platform.python_version())')"
 
 echo "2/5 · Paquetes del sistema (te pedirá tu contraseña de administrador)"
@@ -36,7 +40,7 @@ fi
 echo "4/5 · La aplicación (la primera vez descarga unos 300 MB y tarda unos minutos)"
 [ -x .venv/bin/python ] || python3 -m venv --system-site-packages .venv || fail "No he podido crear la carpeta .venv"
 .venv/bin/pip install -q --upgrade pip >/dev/null 2>&1
-.venv/bin/pip install -q -r requirements.txt || fail "No se han podido descargar las piezas de Python. ¿Hay internet?"
+.venv/bin/pip install -q -r requirements.txt || fail "No se han podido instalar las piezas de Python: mira el mensaje de arriba (¿hay internet?)."
 ok "Piezas de Python instaladas"
 chmod +x abrir.sh
 if timeout 300 .venv/bin/python -m unittest tests >/tmp/scripts-asix-pruebas.log 2>&1; then

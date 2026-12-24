@@ -1,0 +1,44 @@
+PRACTICA="CIBER-HASHES"
+TITOL="Hashes de contrasenyes i crackeig amb John the Ripper"
+
+context "Practica de ciberseguretat dins Kali Linux: generar un hash de contrasenya com el que es trobaria a /etc/shadow, preparar un diccionari petit i trencar-lo amb John the Ripper. Tot dins la propia VM, sense tocar cap maquina de fora."
+vm kali "Kali Linux" kali
+terminal
+
+titol "1" "Un hash com el de /etc/shadow"
+context "Objectiu: tenir un hash SHA-512 real per treballar sense dependre d'un usuari existent al sistema. openssl passwd -6 genera exactament el mateix format que guarda /etc/shadow."
+executa "clear" 1
+executa "openssl passwd -6 -salt practica2027 'Contrasenya_Prova1'" 5
+llegeix HASH "linia"
+fitxer "~/hash.txt"
+linia "practica:$HASH"
+fi_fitxer
+captura_vm "la comanda openssl passwd i el hash $HASH que ha sortit" "Genero un hash SHA-512 amb openssl passwd -6 i un salt fix. Es el mateix format que fa servir /etc/shadow (identificador, cost, sal i hash separats per \$). El guardo a hash.txt amb l'usuari practica al davant perque John el pugui llegir."
+
+titol "2" "Un diccionari petit"
+text "Per no haver d'esperar un diccionari enorme com el rockyou.txt, en faig un de curt amb unes quantes contrasenyes candidates, amb la bona inclosa."
+fitxer "~/diccionari.txt"
+linia "123456"
+linia "contrasenya2027"
+linia "Contrasenya_Prova1"
+linia "admin2027"
+fi_fitxer
+executa "clear" 1
+executa "cat ~/diccionari.txt" 3
+ha_de_sortir "Contrasenya_Prova1" 5
+captura_vm "el contingut del diccionari amb les quatre contrasenyes candidates" "Aqui es veu el diccionari petit que he creat, amb la contrasenya certa barrejada amb unes altres de semblants."
+
+titol "3" "Crackeig amb John the Ripper"
+context "Objectiu: que John provi cada paraula del diccionari contra el hash fins trobar la que coincideix. Quan la troba, l'escriu directament per pantalla."
+executa "clear" 1
+executa "john --wordlist=~/diccionari.txt ~/hash.txt" 60
+ha_de_sortir "Contrasenya_Prova1" 60
+captura_vm "John ensenyant la contrasenya Contrasenya_Prova1 ja trobada" "John the Ripper prova cada paraula del diccionari xifrant-la amb el mateix salt i comparant el resultat amb el hash. Quan coincideix, escriu la contrasenya en clar al costat de l'usuari."
+
+titol "4" "Repetir el resultat sense tornar a provar"
+executa "clear" 1
+executa "john --show ~/hash.txt" 5
+ha_de_sortir "Contrasenya_Prova1" 5
+captura_vm "john --show amb la contrasenya ja recordada" "john --show ensenya les contrasenyes que ja ha trobat abans sense haver de tornar a provar tot el diccionari."
+neteja "rm -f ~/hash.txt ~/diccionari.txt" 5
+final

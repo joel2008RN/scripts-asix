@@ -1,0 +1,859 @@
+import testkit  # noqa: F401
+
+import io
+import time
+import unittest
+
+import numpy as np
+from PIL import Image, ImageDraw, ImageFont
+
+import glyphs
+import term
+
+MONO = "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf"
+SANS = "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"
+PROMPT = "anna@pc:~$ "
+
+
+def png(img):
+    buf = io.BytesIO()
+    img.save(buf, "PNG")
+    return buf.getvalue()
+
+
+def desktop(lines, cursor=True, light_desk=True, dark_term=True, icons=True):
+    """Un escritorio fabricado: una ventana de terminal con `lines`, rótulos de iconos a su izquierda y un buscador a su
+    derecha, a la altura del último renglón (lo que antes se mezclaba con la orden)."""
+    desk, win = ((225, 225, 225) if light_desk else (35, 40, 60)), ((25, 25, 25) if dark_term else (250, 250, 250))
+    ink = (220, 220, 220) if dark_term else (20, 20, 20)
+    img = Image.new("RGB", (1000, 560), desk)
+    d, f, sans = ImageDraw.Draw(img), ImageFont.truetype(MONO, 16), ImageFont.truetype(SANS, 14)
+    d.rectangle([200, 80, 800, 110], fill=(90, 90, 120))                 # barra de título
+    d.text((210, 86), "Terminal", font=sans, fill=(255, 255, 255))
+    d.rectangle([200, 110, 800, 420], fill=win)
+    y = 116 + 22 * len(lines) - 22
+    if icons:
+        d.text((30, y), "WinZip", font=sans, fill=(0, 0, 0) if light_desk else (255, 255, 255))
+        d.text((830, y), "Buscar en", font=sans, fill=(0, 0, 0) if light_desk else (255, 255, 255))
+    for n, line in enumerate(lines):
+        d.text((206, 116 + 22 * n), line, font=f, fill=ink)
+    if cursor:
+        x = 206 + int(f.getlength(lines[-1]))
+        d.rectangle([x, y + 2, x + 9, y + 19], fill=ink)
+    return png(img)
+
+
+def console(lines):
+    """Una consola de texto de Linux dibujada con el propio tipo del sistema (celdas de 8×16)."""
+    table = {c: k for k, c in glyphs._console_font().items()}
+    img = np.zeros((25 * 16, 80 * 8), np.uint8)
+    for r, line in enumerate(lines):
+        for c, ch in enumerate(line):
+            if ch != " ":
+                bits = np.unpackbits(np.frombuffer(table[ch], np.uint8)).reshape(16, 8)
+                img[r * 16:(r + 1) * 16, c * 8:(c + 1) * 8] = bits * 170
+    return png(Image.fromarray(img).convert("RGB"))
+
+
+def cells(lines, cursor, cols=60, rows=8):
+    """Una terminal con cada letra en su celda de 9×18 (como las de verdad, lo que el lector exacto sabe medir)."""
+    img = Image.new("RGB", (6 + cols * 9 + 3, 4 + rows * 18 + 3), (30, 30, 30))
+    d, f = ImageDraw.Draw(img), ImageFont.truetype(MONO, 13)
+    for r, line in enumerate(lines):
+        for c, ch in enumerate(line):
+            d.text((6 + c * 9, 4 + r * 18), ch, font=f, fill=(220, 220, 220))
+    r, c = cursor
+    d.rectangle([6 + c * 9, 4 + r * 18, 6 + c * 9 + 8, 4 + r * 18 + 17], fill=(220, 220, 220))
+    return png(img)
+
+
+def underlined(lines, cursor, under, cols=60):
+    """`cells` con un subrayado en la misma fila que el «_», que queda tapado (zsh en la QTerminal de Kali). `under` =
+    (renglón, columna donde empieza, columna donde acaba)."""
+    img = Image.open(io.BytesIO(cells(lines, cursor, cols)))
+    r, c0, c1 = under
+    ImageDraw.Draw(img).line([6 + c0 * 9, 4 + r * 18 + 15, 6 + c1 * 9 - 1, 4 + r * 18 + 15], fill=(220, 220, 220))
+    return png(img)
+
+
+class TestIndicador(unittest.TestCase):
+    def test_indicadores_con_cursor_y_lecturas_reales(self):
+        for t in ("anna@anna:~$", "anna@anna:~$_", "anna@anna:~$ _", "anna@anna:~$~", "anna@anna:~$.", "amna@inna:~s~",
+                  "anna@anna:/etc#", "root@srv:~# |", "ubuntuinnaaubuntuinna-VirtualBox:~S",
+                  "ubuntuanna@ubuntuanna-Vtrtua LBox:~S", "anna@anna:~5", "C:\\Users\\Anna>", "C: \\Users\\Anna>.",
+                  "C:\\Users\\Anna>-", "PS C:\\Windows\\system32>", "Router>", "R1(config-if)#", "Routert#", "mysql>",
+                  ">>>", "└─$", "└─#", "L-$", "T$■", "└─$□", "┌──(kali㉿kali)-[~] └─$", "msf6 >",
+                  "msf6 exploit(handler) >",
+                  "sqlite>", "(venv) anna@anna:~/p$"):
+            self.assertTrue(term.is_prompt(t), t)
+
+    def test_lo_que_no_es_indicador(self):
+        for t in ("Contraseña:", "anna login:", "--More--", "¿Desea continuar? [S/n]", "network:$", "$",
+                  "<BROADCAST,MULTICAST,UP,LOWER_UP>", "15/11/2026  13:30    <DIR>", "Introduzca el nombre:",
+                  "hola que tal", "> ", ">>", "anna@anna:~$ ls -la", ""):
+            self.assertFalse(term.is_prompt(t), t)
+
+    def test_el_renglon_de_la_orden_no_cuenta(self):
+        self.assertFalse(term.is_prompt("anna@anna:~$ sudo -s#", "sudo -s#"))
+
+    def test_prompt_row_y_cabecera_de_kali(self):
+        rows = [{"text": t, "x": 0, "y": 16 * n, "h": 16} for n, t in enumerate(["salida", "(kalikali)-[~]", "└─$"])]
+        self.assertEqual(term.prompt_row(rows)["text"], "└─$")
+        self.assertEqual(term.waiting(["salida", "┌──(kali㉿kali)-[~]"]), "prompt")
+        self.assertIsNone(term.prompt_row(["anna@anna:~$ ls", "a.txt b.txt"]))
+
+
+class TestQueEspera(unittest.TestCase):
+    def test_cada_caso(self):
+        cases = {
+            "prompt": ["anna@anna:~$ ", "anna@anna:~$_", "C:\\Windows\\system32>", "R1(config)#", "└─$"],
+            "sudo": ["[sudo] password for anna:", "[sudo] contraseña para anna: ", "[sudo: authenticate] Password:",
+                     "[sudo: authenticate] Contraseña:", "[sudo] contraseia para ubuntuanna:"],
+            "password": ["Contraseña:", "Contrasena:", "Password:", "Contrasenya:", "Nueva contraseña:",
+                         "Vuelva a escribir la nueva contrasefia:", "Contrasenia:", "Enter PEM pass phrase:",
+                         "anna@10.0.2.5's password:", "Enter passphrase for key '/home/anna/.ssh/id_rsa':"],
+            "login": ["anna login:", "metasploitable login: "],
+            "more": ["--More--", "--More--(12%)", "-- Más  --", " --More-- "],
+            "pager": ["(END)", ":", "lines 1-23", "lines 1-20/20 (END)", "/etc/hostname (END)",
+                      "Manual page ls(1) line 1 (press h for help or q to quit)", "Página de manual ls(1) línea 1"],
+            "leftover": ["anna@anna:~$ q", "C:\\Users\\Anna>dir", "└─$ ls"],
+            "yesno": ["¿Desea continuar? [S/n]", "Do you want to continue? [Y/n]",
+                      "Are you sure you want to continue connecting (yes/no/[fingerprint])?"],
+            "input": [">", "> ", ">>", "> network:"],
+            "question": ["Introduzca el nombre:", "¿Seguro?", "Full Name []:"],
+            None: ["PING 8.8.8.8 (8.8.8.8) 56(84) bytes of data.", "64 bytes from 8.8.8.8: icmp_seq=1",
+                   "alumne@pc01-VirtualBox: ~", "alumne@pc01: ~"],      # (el título de la ventana: la ~ es la carpeta)
+        }
+        for want, lines in cases.items():
+            for line in lines:
+                self.assertEqual(term.waiting(["algo de antes", line]), want, line)
+
+    def test_la_orden_escrita_sin_ejecutar_no_es_resto(self):
+        self.assertIsNone(term.waiting(["anna@anna:~$ ls -la"], "ls -la"))
+        self.assertEqual(term.waiting(["anna@anna:~$ ls -la"], "pwd"), "leftover")
+
+    def test_zsh_pide_mas_renglones_con_lo_que_falta_cerrar(self):
+        """zsh (Kali) no pide los renglones de un bloque con «>» sino con lo que falta cerrar: «heredoc>», «dquote>»,
+        «cmdsubst dquote>»; el lector exacto puede dejar el «>» como letra dudosa. Eso no es un indicador (ni de Cisco):
+        es «input». Un renglón de salida que acaba en «>» no lo es."""
+        u = glyphs.UNKNOWN
+        for line in ("heredoc>", "heredoc> ", "heredoc> network:", "dquote>", "quote> 'a b", "cmdsubst dquote>",
+                     "for if>", "pipe>", "heredoc" + u, "heredoc" + u + " tee ~/notes.txt >/dev/null <<'FI_ASIX'"):
+            self.assertEqual(term.waiting(["algo de antes", line]), "input", line)
+            self.assertIsNone(term.prompt_row(["algo de antes", line]), line)
+            self.assertFalse(term.is_prompt(line), line)
+        for line in ("<html>", "  <body>", "heredocs>", "mi heredoc>", "if x>", "Router>"):
+            self.assertNotEqual(term.waiting(["algo de antes", line]), "input", line)
+        self.assertEqual(term.waiting(["heredoc> FI_ASIX", "┌──(alumne㉿srv01)-[~]", "└─$"]), "prompt")
+
+    def test_avisos_del_sistema(self):
+        self.assertTrue(term.noise("[ 7476.099496] rcu: INFO: rcu_preempt detected stalls"))
+        self.assertTrue(term.noise("%LINK-5-CHANGED: Interface FastEthernet0/0, changed state to up"))
+        self.assertFalse(term.noise("anna@anna:~$"))
+        for misread in ("sSYS-5-CoNFIG_I: Configured from console by console", "8LINEPROTO-5-UPDOWN: Line protocol on Interface",
+                        "&SYs-5-coNFIG I:Configured from console"):      # el «%» y las mayúsculas mal leídos en la letra fina
+            self.assertTrue(term.noise(misread), misread)
+            self.assertEqual(term.waiting(["R2(config-if)#end", "R2#", misread]), "prompt", misread)
+        self.assertFalse(term.noise("total 0") or term.noise("anna@pc:~$ ls -1") or term.noise("2-1-3: x"))
+        rows = ["drwx------ 2 root root 16384 lost+found", "anna@anna:~$ [ 7476.099496] rcu: INFO: rcu_preempt detected"] \
+            + [f"[ 7476.0995{n}] rcu: aviso {n}" for n in range(15)]
+        self.assertEqual(term.waiting(rows), "prompt")
+        self.assertTrue(term.dirty(rows))
+        self.assertFalse(term.dirty(["[ 1.0] rcu: x", "anna@anna:~$"]))
+        cisco = ["R1(config-if)#no shutdown", "R1(config-if)#",
+                 "%LINEPROTO-5-UPDOWN: Line protocol on Interface FastEthernet0/0, changed state to up for real", "up"]
+        self.assertEqual(term.waiting(cisco), "prompt")
+        self.assertTrue(term.dirty(cisco))
+
+
+class TestFoto(unittest.TestCase):
+    def test_vuelve_el_indicador_y_no_antes(self):
+        before = desktop([PROMPT])
+        box = term.area(before)
+        row = term.prompt_row(term.tail(before, box, 2))
+        photo = term.Photo()
+        self.assertTrue(photo.take(before, row, box))
+        self.assertIsNotNone(photo.seen(before, box))
+        self.assertIsNone(photo.seen(desktop([PROMPT + "ls -la"], cursor=False), box))      # escrita, sin Intro
+        self.assertIsNone(photo.seen(desktop([PROMPT + "ls", "a.txt b.txt"]), box))          # a media salida
+        done = desktop([PROMPT + "ls", "a.txt b.txt", PROMPT])
+        t = time.time()
+        self.assertIsNotNone(photo.seen(done, box))
+        self.assertLess(time.time() - t, 0.1)
+
+    def test_terminal_atenuada_detras_de_un_cuadro_no_esta_lista(self):
+        # un cuadro (como el de Alt+F2) oscurece toda la pantalla: el indicador sigue ahí, pero lo tecleado iría al cuadro
+        from PIL import ImageEnhance
+        for dark in (True, False):
+            before = desktop([PROMPT], dark_term=dark)
+            box = term.area(before)
+            photo = term.Photo()
+            self.assertTrue(photo.take(before, term.prompt_row(term.tail(before, box, 2)), box))
+            img = ImageEnhance.Brightness(Image.open(io.BytesIO(before)).convert("RGB")).enhance(0.45)
+            ImageDraw.Draw(img).rectangle([380, 220, 640, 330], fill=(54, 54, 54))
+            self.assertIsNotNone(photo.seen(before, box))
+            self.assertIsNone(photo.seen(png(img), box), dark)
+
+
+class TestTecleado(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.before = desktop(["anna@pc:~$ echo hola", "hola", PROMPT])
+        cls.after = desktop(["anna@pc:~$ echo hola", "hola", PROMPT + "ls -la /tmp"])
+        cls.box = term.area(cls.before)
+
+    def test_bien_tecleada_y_sin_mezclar_los_rotulos_de_al_lado(self):
+        r = term.typed(self.before, self.after, "ls -la /tmp", "es", self.box)
+        self.assertEqual(r["verdict"], "ok")
+        self.assertNotIn("winzip", r["front"])
+        self.assertIn("anna@pc", r["front"])
+        self.assertNotIn("buscar", r["seen"])
+
+    def test_una_letra_de_menos_no_pasa(self):
+        r = term.typed(self.before, self.after, "ls -la /tmpx", "es", self.box)
+        self.assertNotEqual(r["verdict"], "ok")
+        self.assertTrue(r["short"])
+
+    def test_el_lector_exacto_ve_la_orden_mal_escrita_y_no_la_da_por_buena(self):
+        rd, p = glyphs.Reader(), "alumne@pc:~$ "
+        before = cells(["echo hola", "hola", p], (2, len(p)))
+        good = cells(["echo hola", "hola", p + "ls -la /tmp"], (2, len(p) + 11))
+        bad = cells(["echo hola", "hola", p + "ls -al /tmp"], (2, len(p) + 11))
+        box = (0, 0) + Image.open(io.BytesIO(before)).size
+        self.assertEqual(term.typed(before, good, "ls -la /tmp", "es", box, rd)["verdict"], "ok")
+        self.assertTrue(rd.chars)                                    # ha aprendido las letras de la orden
+        self.assertIs(rd.check_typed(before, bad, box, "ls -la /tmp")["ok"], False)
+        r = term.typed(before, bad, "ls -la /tmp", "es", box, rd)
+        self.assertEqual(r["verdict"], "duda")                       # nunca «ok»: se borra y se repite, sin Intro
+        self.assertFalse(r["exact"])
+        r = term.typed(before, good, "ls -la /tmp", "es", box, rd)
+        self.assertEqual((r["verdict"], r["exact"]), ("ok", True))
+
+    def test_letras_que_el_lector_nunca_lee_bien_no_atascan_la_orden(self):
+        # con letra pequeña el lector lee siempre «&&» como «66»: el exacto ve las celdas justas, solo le faltan esas
+        # letras; se da por buena y las aprende. Con demasiadas letras sin ver, o una que sea otra, nunca «ok».
+        from unittest import mock
+        p, train = "alumne@pc:~$ ", "chmod 750 /srv/dades; chown root:alumnes /srv/dades"
+        cmd = "chmod 750 /srv/dades && chown root:alumnes /srv/dades"
+        before = cells(["echo hola", "hola", p], (2, len(p)), cols=70)
+        shot = cells(["echo hola", "hola", p + train], (2, len(p) + len(train)), cols=70)
+        box = (0, 0) + Image.open(io.BytesIO(before)).size
+        real = term._read_band
+
+        def misread(png, band, scale=None):
+            return real(png, band, scale).replace("&&", "66")
+
+        def fresh():
+            rd = glyphs.Reader()
+            self.assertGreater(rd.learn(shot, box, 4 + 2 * 18 + 9, p + train, x=6), 20)
+            return rd
+        good = cells(["echo hola", "hola", p + cmd], (2, len(p) + len(cmd)), cols=70)
+        with mock.patch.object(term, "_read_band", misread):
+            rd = fresh()
+            self.assertNotIn("&", rd.chars)
+            self.assertEqual(term.typed(before, good, cmd, "es", box, None)["verdict"], "duda")   # sin el exacto, duda
+            self.assertEqual(term.typed(before, good, cmd, "es", box, rd)["verdict"], "ok")
+            self.assertIn("&", rd.chars)                                  # y ya la sabe leer
+            # una letra de las aprendidas cambiada por otra: nunca «ok»
+            bad = cells(["echo hola", "hola", p + cmd.replace("750", "760")], (2, len(p) + len(cmd)), cols=70)
+            self.assertNotEqual(term.typed(before, bad, cmd, "es", box, fresh())["verdict"], "ok")
+            # muchos signos sin aprender, bien escritos y con las celdas justas: también (lo que manda son las celdas)
+            many = "echo {[(<&&>)]} %% ##"
+            shot2 = cells(["echo hola", "hola", p + many], (2, len(p) + len(many)), cols=70)
+            self.assertEqual(term.typed(before, shot2, many, "es", box, fresh())["verdict"], "ok")
+            # pero con una tecla de más, nunca
+            more = cells(["echo hola", "hola", p + many + "#"], (2, len(p) + len(many) + 1), cols=70)
+            self.assertNotEqual(term.typed(before, more, many, "es", box, fresh())["verdict"], "ok")
+
+    def test_signos_que_el_lector_no_lee_no_atascan_una_orden_bien_escrita(self):
+        # Windows: el lector no lee «~» ni «;» (lee «echo a~b vc #e f g»). La consola es una rejilla: con las celdas
+        # justas (tinta y huecos en su sitio), las letras y cifras leídas tal cual y los signos con tinta, la orden está bien
+        # escrita aunque el exacto no sepa aún ninguna letra; y aprende los signos para la vez siguiente.
+        from unittest import mock
+        p, cmd = "C:\\Users\\alumne>", "echo a~b ~c #e ~f ;g"
+        before = cells(["Microsoft Windows", "", p], (2, len(p)), cols=70)
+        box = (0, 0) + Image.open(io.BytesIO(before)).size
+        real = term._read_band
+
+        def misread(png, band, scale=None):
+            return real(png, band, scale).replace("~c", "vc").replace("~f", "f").replace(";", "")
+
+        def shot(t):
+            return cells(["Microsoft Windows", "", p + t], (2, len(p) + len(t)), cols=70)
+        with mock.patch.object(term, "_read_band", misread):
+            self.assertEqual(term.typed(before, shot(cmd), cmd, "es", box)["verdict"], "duda")      # sin el exacto, duda
+            rd = glyphs.Reader()
+            self.assertEqual(term.typed(before, shot(cmd), cmd, "es", box, rd)["verdict"], "ok")
+            self.assertTrue({"~", ";", "#"} <= set(rd.chars))                  # los ha aprendido
+            r = term.typed(before, shot(cmd), cmd, "es", box, rd)
+            self.assertEqual((r["verdict"], r["exact"]), ("ok", True))         # y ya lo comprueba celda a celda
+            # una tecla de menos o de más, otro signo, otra letra o el AltGr perdido («4» por «~»): nunca «ok»
+            for bad in ("echo a~b ~c #e ~f g", "echo a~b ~c #e ~f ;gg", "echo a~b ~c #e ~f :g", "echo a~b ~c #e ~f ;q",
+                        "echo a~b 4c #e ~f ;g"):
+                self.assertNotEqual(term.typed(before, shot(bad), cmd, "es", box, glyphs.Reader())["verdict"], "ok", bad)
+            # solo signos sin leer que cambian con el otro teclado, y ninguno de los que cambian visto bien: duda
+            self.assertNotEqual(term.typed(before, shot("echo ~f;g"), "echo ~f;g", "es", box, glyphs.Reader())["verdict"], "ok")
+
+    def test_otro_teclado_o_mal_escrito_solo_con_prueba(self):
+        # Kali: el lector de pantalla lee «&&» como «66» y la «i» como «l», o cree ver el otro teclado; el exacto ve las
+        # celdas justas y la mayoría de las letras bien (las «&&», ligadura, no las sabe): ni «no» ni «otro», duda
+        from unittest import mock
+        p, cmd = "alumne@kali:~$ ", "mkdir -p ~/prova_1 && whoami"
+        before = cells(["", p], (1, len(p)), cols=70)
+        after = cells(["", p + cmd], (1, len(p) + len(cmd)), cols=70)
+        box = (0, 0) + Image.open(io.BytesIO(after)).size
+        rd = glyphs.Reader()
+        train = p + "mkdir -p ~/prova_1 whoami"
+        shot = cells([train], (0, len(train)), cols=70)
+        self.assertGreater(rd.learn(shot, box, 4 + 9, train, x=6), 15)
+        snap = rd.snapshot()
+        for seen in ("mkdlr-p~/prova_166whoaml", "mkdir /p &prova?1 ^^ whoami", "MKDIR -P ~/PROVA_1 && WHOAMI"):
+            rd.restore(snap)                                 # (lo que aprende de una vez no vale para la siguiente)
+            with mock.patch.object(term, "_read_band", lambda png, band, scale=None, s=seen: p + s):
+                v = term.typed(before, after, cmd, "es", box, rd)["verdict"]
+            self.assertNotIn(v, ("no", "otro", "mayus"), seen)
+        with mock.patch.object(term, "_read_band", lambda png, band, scale=None: p + "mkdir /p &prova?1 ^^ whoami"):
+            self.assertEqual(term.typed(before, after, cmd, "es", box)["verdict"], "otro")     # (sin el exacto, como antes)
+
+    def test_nada_si_no_ha_cambiado(self):
+        self.assertEqual(term.typed(self.before, self.before, "ls", "es", self.box)["verdict"], "nada")
+
+    def test_consola_exacta(self):
+        if not glyphs._console_font():
+            self.skipTest("faltan los tipos de la consola")
+        b, a = console([PROMPT]), console([PROMPT + "sudo apt update"])
+        r = term.typed(b, a, "sudo apt update", "es", (0, 0, 640, 400))
+        self.assertEqual((r["verdict"], r["exact"], r["front"], r["left"]), ("ok", True, "anna@pc:~$", len(PROMPT) * 8))
+        self.assertEqual(term.typed(b, console([PROMPT + "sudo apt updat"]), "sudo apt update", "es")["short"], True)
+        self.assertEqual(term.typed(b, console([PROMPT + "udo apt update"]), "sudo apt update", "es")["verdict"], "duda")
+        self.assertEqual(term.typed(b, b, "sudo apt update", "es")["verdict"], "nada")
+
+    def test_consola_orden_que_da_la_vuelta_al_renglon(self):
+        if not glyphs._console_font():
+            self.skipTest("faltan los tipos de la consola")
+        p = "alumne@srv01:~$ "
+        cmd = "echo " + "abcdefghij" * 9 + " fin"                  # no cabe en las 80 columnas que quedan
+        cut = 80 - len(p)
+        b, a = console([p]), console([p + cmd[:cut], cmd[cut:]])
+        r = term.typed(b, a, cmd, "es", (0, 0, 640, 400))
+        self.assertEqual((r["verdict"], r["seen"]), ("ok", cmd))
+        tres = "x" * (cut + 80 + 5)                                    # tres renglones
+        a = console([p + tres[:cut], tres[cut:cut + 80], tres[cut + 80:]])
+        self.assertEqual(term.typed(b, a, tres, "es", (0, 0, 640, 400))["verdict"], "ok")
+
+
+class TestRectangulo(unittest.TestCase):
+    def test_ventana_oscura_en_escritorio_claro_y_clara_en_oscuro(self):
+        for light_desk, dark_term in ((True, True), (False, False)):
+            shot = desktop(["anna@pc:~$ ls", "a.txt  b.txt", PROMPT], light_desk=light_desk, dark_term=dark_term)
+            box = term.area(shot)
+            self.assertIsNotNone(box)
+            self.assertTrue(all(abs(a - b) <= 2 for a, b in zip(box, (200, 110, 801, 421))), box)
+            self.assertEqual(term.area(shot, hint=(230, 150)), box)
+
+    def test_pantalla_al_doble_con_un_solo_renglon(self):
+        img = Image.new("RGB", (2560, 1600), (225, 225, 225))      # (letra al doble: el renglón con el cursor mide 43 px)
+        d, f = ImageDraw.Draw(img), ImageFont.truetype(MONO, 34)
+        d.rectangle([300, 200, 2200, 1400], fill=(25, 25, 25))
+        d.text((312, 214), PROMPT, font=f, fill=(220, 220, 220))
+        x = 312 + int(f.getlength(PROMPT))
+        d.rectangle([x, 212, x + 20, 254], fill=(220, 220, 220))
+        box = term.area(png(img))
+        self.assertTrue(box and all(abs(a - b) <= 2 for a, b in zip(box, (300, 200, 2201, 1401))), box)
+
+    def test_una_fila_de_configuracion_no_es_una_terminal(self):
+        # Configuración delante: una lista de filas blancas sobre gris; la última, «Proxy   Apagado >», parece un
+        # indicador de Cisco («ProxyApagado>»). Una fila de 54 px no es una terminal, ni con la pista de dónde estaba.
+        img = Image.new("RGB", (1280, 800), (60, 60, 80))
+        d, sans = ImageDraw.Draw(img), ImageFont.truetype(SANS, 15)
+        d.rectangle([300, 100, 1150, 700], fill=(235, 235, 235))
+        d.text((330, 120), "Red", font=sans, fill=(20, 20, 20))
+        for n, (left, right) in enumerate((("Cableada", "Conectado"), ("VPN", "+"), ("Proxy", "Apagado >"))):
+            y = 260 + 90 * n
+            d.rectangle([516, y, 1074, y + 54], fill=(255, 255, 255))
+            d.text((536, y + 18), left, font=sans, fill=(20, 20, 20))
+            d.text((1074 - 20 - int(sans.getlength(right)), y + 18), right, font=sans, fill=(20, 20, 20))
+        shot = png(img)
+        self.assertIsNone(term.area(shot, hint=(540, 460)))
+        box = term.area(shot)
+        self.assertTrue(box is None or box[3] - box[1] >= 120, box)
+        self.assertTrue(term.cisco_only("ProxyApagado>"))
+        for t in ("Router>", "R1(config-if)#"):
+            self.assertTrue(term.cisco_only(t), t)
+        for t in ("ftp>", "DISKPART>", "alumne@pc:~$", "C:\\Users\\alumne>", "mysql>", "texto normal"):
+            self.assertFalse(term.cisco_only(t), t)
+
+    def test_consola_de_texto_es_toda_la_pantalla(self):
+        if not glyphs._console_font():
+            self.skipTest("faltan los tipos de la consola")
+        self.assertEqual(term.area(console([PROMPT])), (0, 0, 640, 400))
+
+
+class TestSalida(unittest.TestCase):
+    def test_con_error_y_con_el_indicador_de_vuelta(self):
+        if not glyphs._console_font():
+            self.skipTest("faltan los tipos de la consola")
+        old = ["anna@pc:~$ ls", "a.txt"]
+        before = console(old + [PROMPT + "cat /nada"])
+        after = console(old + [PROMPT + "cat /nada", "cat: /nada: No existe el archivo o el directorio", PROMPT])
+        o = term.output(before, after, (0, 0, 640, 400), "cat /nada")
+        self.assertEqual([r["text"] for r in o["rows"]], ["cat: /nada: No existe el archivo o el directorio"])
+        self.assertIn("no existe el archivo o el directorio", o["errors"])
+        self.assertTrue(o["back"])
+        self.assertEqual(o["waiting"], "prompt")
+        half = console(old + [PROMPT + "ping -c 4 8.8.8.8", "PING 8.8.8.8 56(84) bytes of data."])
+        o = term.output(before, half, (0, 0, 640, 400), "ping -c 4 8.8.8.8")
+        self.assertFalse(o["back"])
+        self.assertEqual(o["rows"][0]["text"], "PING 8.8.8.8 56(84) bytes of data.")
+
+    def test_aviso_largo_del_nucleo_no_esconde_la_salida(self):
+        if not glyphs._console_font():
+            self.skipTest("faltan los tipos de la consola")
+        p = "alumne@srv01:~$ "
+        aviso = "[ 7476.099496] rcu: INFO: rcu_preempt detected stalls on CPUs/tasks: {1-}"   # 74 letras: no da la vuelta
+        uid = "uid=1000(alumne) gid=1000(alumne) grupos=1000(alumne),27(sudo)"
+        o = term.output(console([p + "id"]), console([p + "id", aviso, uid, "Hecho", p]), (0, 0, 640, 400), "id")
+        self.assertEqual([r["text"] for r in o["rows"]], [uid, "Hecho"])
+        err = "E: No se ha podido localizar el paquete nginxx"
+        o = term.output(console([p + "apt install nginxx"]), console([p + "apt install nginxx", aviso, err, p]),
+                        (0, 0, 640, 400), "apt install nginxx")
+        self.assertTrue(o["errors"], o)
+        largo = aviso + " 2 jiffies s: 7 root: 0 idle=9e2"                          # este sí da la vuelta
+        o = term.output(console([p + "id"]), console([p + "id", largo[:80], largo[80:], uid, p]), (0, 0, 640, 400), "id")
+        self.assertEqual([r["text"] for r in o["rows"]], [uid])
+
+    def test_salida_leida_con_el_lector(self):
+        before = desktop(["anna@pc:~$ id", "uid=1000(anna)", PROMPT + "echo adios"])
+        after = desktop(["anna@pc:~$ id", "uid=1000(anna)", PROMPT + "echo adios", "adios", PROMPT])
+        o = term.output(before, after, term.area(after), "echo adios")
+        self.assertEqual([r["text"] for r in o["rows"]], ["adios"])
+        self.assertTrue(o["back"])
+
+    def test_con_las_letras_aprendidas_la_salida_se_lee_exacta(self):
+        # el lector de pantalla lee «DESKT0P» y «amb-1letra»; el exacto, que ya conoce la letra, lee lo que pone. Un
+        # renglón con celdas que no conoce («├──») lo completa el otro lector, pero lo que el exacto conoce manda.
+        from unittest import mock
+        p = "alumne@srv01:~$ "
+        before = cells(["", p], (1, len(p)), cols=60)
+        after = cells(["", p + "tree", "├── DESKTOP-AB5C210", "amb-lletra", p], (4, len(p)), cols=60)
+        box = (0, 0) + Image.open(io.BytesIO(after)).size
+        rd = glyphs.Reader()
+        train = p + "DESKTOP-AB5C210 amb-lletra tree"
+        shot = cells([train], (0, len(train)), cols=60)
+        self.assertGreater(rd.learn(shot, box, 4 + 9, train, x=6), 20)
+        real = term._read_band
+
+        def misread(png, band, scale=None):
+            return real(png, band, scale).replace("DESKTOP", "DESKT0P").replace("lletra", "1letra")
+        with mock.patch.object(term, "_read_band", misread):
+            o = term.output(before, after, box, "tree", reader=rd)
+            plain = term.output(before, after, box, "tree")
+        rows = o["rows"]
+        self.assertEqual([r["text"] for r in rows][1:], ["amb-lletra"])
+        self.assertTrue(rows[0]["text"].endswith(" DESKTOP-AB5C210"), rows[0]["text"])
+        self.assertNotIn(glyphs.UNKNOWN, rows[0]["text"])
+        self.assertEqual([r["exact"] for r in rows], [False, True])
+        self.assertIn("amb-1letra", [r["text"] for r in plain["rows"]])     # (sin el exacto, como antes)
+
+    def test_completar_un_renglon_a_medias(self):
+        u = glyphs.UNKNOWN
+        self.assertEqual(term._merge(u * 3 + " DESKTOP-AB5C210", "|-- DESKT0P-AB5C210"), "|-- DESKTOP-AB5C210")
+        self.assertEqual(term._merge(f"cami{u} pla{u}a", "cami6 placa"), "cami6 placa")
+        self.assertEqual(term._merge(f"ok {u}{u} fin", "ok fin"), "ok fin")       # lo que el otro no ve, fuera
+
+    def test_errores_y_esperados(self):
+        self.assertEqual(term.errors_in("Orden «qpkexec» no encontrada"), ["orden … no encontrada"])
+        self.assertIn("unit … not found", term.errors_in("Unit ssh.service not found."))
+        self.assertIn("100% perdidos", term.errors_in("(100% perdidos),"))
+        self.assertIn("acceso denegado", term.errors_in("Accesodenegado."))
+        self.assertEqual(term.errors_in("todo bien"), [])
+        out = "Direccion IPv4. . . . . : 22.22.22.100\nMascara de subred . . . : 255.255.255.0"
+        self.assertTrue(term.expected(out, "22.22.22.100"))
+        self.assertFalse(term.expected(out, "22.22.22.10"))
+        self.assertTrue(term.expected(out, "Mascara de subred|Subnet mask"))
+        self.assertTrue(term.expected({"text": "passwd: contrasefia actualizada"}, "contraseña actualizada"))
+        self.assertFalse(term.expected(out, "Puerta de enlace"))
+
+    def test_esperado_con_las_cifras_en_su_sitio(self):
+        # un ping que lo pierde todo no cumple «sin pérdidas»
+        pt = "Packets: Sent = 4, Received = 0, Lost = 4 (100% loss),"
+        lin = "4 packets transmitted, 0 received, 100% packet loss, time 3060ms"
+        win = "Paquetes: enviados = 4, recibidos = 0, perdidos = 4\n(100% perdidos),"
+        self.assertFalse(term.expected(pt, "Lost = 0"))
+        self.assertFalse(term.expected(lin, "0% packet loss"))
+        self.assertFalse(term.expected(win, "perdidos = 0|Lost = 0"))
+        self.assertTrue(term.expected("Packets: Sent = 4, Received = 4, Lost = 0 (0% loss),", "Lost = 0"))
+        self.assertTrue(term.expected("4 packets transmitted, 4 received, 0% packet loss, time 3004ms", "0% packet loss"))
+        self.assertTrue(term.expected("Paquetes: enviados = 4, recibidos = 4, perdidos = 0", "perdidos = 0|Lost = 0"))
+        self.assertTrue(term.expected("4 packets transmitted, 4 received, O% packet loss", "0% packet loss"))
+        # las cifras, enteras: alumne1 no es alumne10, ni la .1 es la .10
+        self.assertFalse(term.expected("alumne10:x:1010:1010::/home/alumne10:/bin/bash", "alumne1"))
+        self.assertTrue(term.expected("alumne1:x:1001:1001::/home/alumne1:/bin/bash", "alumne1"))
+        self.assertFalse(term.expected("default via 10.10.10.10 dev enp0s3", "default via 10.10.10.1"))
+        self.assertTrue(term.expected("    inet 192.168.1.10/24 brd 192.168.1.255 scope global", "inet 192.168.1.10"))
+        self.assertTrue(term.expected("    inet l92.168.1.10/24 brd 192.168.1.255 scope global", "inet 192.168.1.10"))
+        # las palabras cortas también se miran, y como palabra entera
+        self.assertFalse(term.expected("lo UNKNOWN 127.0.0.1/8\nenp0s3 DOWN", "UP"))
+        self.assertTrue(term.expected("lo UNKNOWN 127.0.0.1/8\nenp0s3 UP 10.0.0.5/24", "UP"))
+        self.assertFalse(term.expected("Error: fallo total", "OK"))
+        self.assertFalse(term.expected("", "Sí"))
+        self.assertFalse(term.expected("From 10.0.0.1 icmp_seq=1 Destination Host Unreachable", "reachable"))
+        self.assertTrue(term.expected("Active: active (running) since Tue", "active (running)"))
+        self.assertTrue(term.expected("Accesodenegado.", "Acceso denegado|Access is denied"))
+        # un renglón que llega al borde sigue en el siguiente
+        rows = {"text": "", "rows": [{"text": "4 packets transmitted, 4 received, 0% pack", "full": True},
+                                     {"text": "et loss, time 3004ms", "full": False}]}
+        self.assertTrue(term.expected(rows, "0% packet loss"))
+
+    def test_esperado_con_acentos_que_el_lector_no_conoce(self):
+        # el lector lee «ó» como «6», «ñ» como «n», «ç» como «c», «ü» como «u» y «l·l» como «l-l» o «ll»
+        want = "camió plaça España pingüí"
+        for seen in ("cami6 placa Espana pingui", "camio placa Espana pingui", "camió plaça España pingüí"):
+            self.assertTrue(term.expected({"text": seen}, want), seen)
+        for seen in ("col-legi", "collegi", "col·legi"):
+            self.assertTrue(term.expected(seen, "col·legi"), seen)
+        # lo demás, igual de exigente
+        self.assertFalse(term.expected("camión", "camio"))
+        self.assertFalse(term.expected("cami6n", "camió"))
+        self.assertFalse(term.expected("cam6 placa", "camió plaça"))
+        self.assertFalse(term.expected("versió 10", "versió 1"))
+
+
+class TestOrdenes(unittest.TestCase):
+    def test_reinicia_o_apaga(self):
+        for cmd in ("reboot", "sudo reboot", "shutdown -r now", "systemctl reboot", "init 6", "shutdown /r /t 0",
+                    "Restart-Computer", "sudo apt update && sudo reboot"):
+            self.assertEqual(term.restarts(cmd), "reboot", cmd)
+        for cmd in ("poweroff", "halt", "shutdown -h now", "shutdown now", "systemctl poweroff", "init 0",
+                    "shutdown /s /t 0", "Stop-Computer"):
+            self.assertEqual(term.restarts(cmd), "poweroff", cmd)
+        for cmd in ("shutdown -c", "shutdown /a", "shutdown /l", "ls", "echo reboot"):
+            self.assertIsNone(term.restarts(cmd), cmd)
+
+    def test_se_queda_abierta_y_paginadores(self):
+        for cmd in ("sudo -i", "sudo -s", "sudo su", "ssh anna@10.0.2.5", "nano a.txt", "mysql -u root -p", "crontab -e",
+                    "sudo fdisk /dev/sda", "nc -lvp 4444", "python3 -m http.server", "ping -t 8.8.8.8", "cat a | less",
+                    "tail -f /var/log/syslog", "sudo -u postgres psql"):
+            self.assertTrue(term.stays_open(cmd), cmd)
+        for cmd in ("ls -la", "sudo fdisk -l", "mysql -u root -e 'show databases'", "sudo apt update", "crontab -l"):
+            self.assertFalse(term.stays_open(cmd), cmd)
+        self.assertTrue(term.is_pager("man ls"))
+        self.assertTrue(term.is_pager("cat /etc/services | more"))
+        self.assertFalse(term.is_pager("ls"))
+        self.assertTrue(term.asks_sudo("sudo apt update"))
+        self.assertTrue(term.asks_sudo("echo hola | sudo tee a"))
+        self.assertTrue(term.asks_sudo("cd /tmp && sudo ls"))
+        self.assertFalse(term.asks_sudo("echo sudo"))
+
+    def test_cisco(self):
+        steps = [("Router>", "enable", "Router#"), ("Router>", "en", "Router#"), ("Router#", "configure terminal",
+                 "Router(config)#"), ("Router#", "conf t", "Router(config)#"), ("Router(config)#", "hostname R1",
+                 "R1(config)#"), ("R1(config)#", "interface fa0/0", "R1(config-if)#"), ("R1(config)#", "int range fa0/1-4",
+                 "R1(config-if-range)#"), ("R1(config-if)#", "exit", "R1(config)#"), ("R1(config)#", "router rip",
+                 "R1(config-router)#"), ("R1(config)#", "line vty 0 4", "R1(config-line)#"), ("R1(config-line)#", "end",
+                 "R1#"), ("R1(config)#", "exit", "R1#"), ("R1#", "disable", "R1>")]
+        for prompt, cmd, want in steps:
+            self.assertEqual(term.cisco_next(prompt, cmd), want, (prompt, cmd))
+        for prompt, cmd in (("R1(config-if)#", "ip address 10.0.0.1 255.0.0.0"), ("R1#", "show ip route"),
+                            ("R1(config-if)#", "interface fa0/1"), ("Router>", "ping 10.0.0.1")):
+            self.assertIsNone(term.cisco_next(prompt, cmd), (prompt, cmd))
+
+
+
+def _pwsh(rows, size=(1280, 800), box=(55, 31, 1255, 752), at=None, mark=True):
+    """Una consola grande de Windows (PowerShell, fondo azul) con `rows` arriba (o desde `at`) y, ENCIMA de su esquina
+    de abajo a la derecha, la marca de agua translúcida de Windows sin activar."""
+    img = Image.new("RGB", size, (20, 60, 110))
+    d, f, sans = ImageDraw.Draw(img), ImageFont.truetype(MONO, 15), ImageFont.truetype(SANS, 15)
+    d.rectangle([box[0], box[1] - 30, box[2], box[1]], fill=(255, 255, 255))
+    d.rectangle(box, fill=(1, 36, 86))
+    y = box[1] + 4 if at is None else at
+    for line in rows:
+        d.text((box[0] + 2, y), line, font=f, fill=(238, 238, 238))
+        y += 16
+    if mark:
+        w, h = size
+        d.text((w - 326, h - 115), "Activar Windows", font=sans, fill=(120, 130, 150))
+        d.text((w - 326, h - 91), "Ve a Configuración para activar Windows.", font=sans, fill=(120, 130, 150))
+    return png(img)
+
+
+def _cmd(rows, box=(190, 213, 1150, 693), size=(1280, 800), mark=True, extra=None):
+    """Una consola negra de Windows (cmd, renglones cada 16 px, barra de desplazamiento clara a la derecha) sobre el
+    escritorio azul, con `rows` hasta abajo del todo y, ENCIMA de la esquina de abajo a la derecha de la pantalla, la
+    marca de agua de verdad: letra blanca a medio transparentar (gris sobre la consola, azul claro sobre el escritorio).
+    Con la caja por defecto la consola cruza la esquina, como en la máquina de verdad. `extra` = (x, y, texto, tamaño):
+    algo más pintado encima (un aviso)."""
+    img = Image.new("RGB", size, (1, 92, 199))
+    d, f = ImageDraw.Draw(img), ImageFont.truetype(MONO, 13)
+    d.rectangle([box[0], box[1] - 30, box[2] + 16, box[1]], fill=(255, 255, 255))
+    d.rectangle([box[0], box[1], box[2], box[3]], fill=(12, 12, 12))
+    d.rectangle([box[2], box[1], box[2] + 16, box[3]], fill=(240, 240, 240))
+    y = box[3] - 29 - 16 * (len(rows) - 1)
+    for line in rows:
+        d.text((box[0], y), line, font=f, fill=(204, 204, 204))
+        y += 16
+    layer = Image.new("RGBA", size, (0, 0, 0, 0))
+    dl = ImageDraw.Draw(layer)
+    if mark:
+        w, h = size
+        dl.text((w - 327, h - 119), "Activar Windows", font=ImageFont.truetype(SANS, 17), fill=(255, 255, 255, 120))
+        dl.text((w - 328, h - 95), "Ve a Configuración para activar Windows.", font=ImageFont.truetype(SANS, 13),
+                fill=(255, 255, 255, 120))
+    if extra:
+        dl.text(extra[:2], extra[2], font=ImageFont.truetype(SANS, extra[3]), fill=(255, 255, 255, 200))
+    return png(Image.alpha_composite(img.convert("RGBA"), layer).convert("RGB"))
+
+
+class TestMarcaDeAgua(unittest.TestCase):
+    """Windows sin activar pinta «Activar Windows / Ve a Configuración…» encima de todo: no es texto de la consola."""
+
+    def test_consola_grande_con_la_marca_encima_esta_libre(self):
+        p = _pwsh(["Windows PowerShell", "Copyright (C) Microsoft Corporation.", "", "PS C:\\Users\\alumne>"])
+        box = term.area(p, os_kind="windows")
+        rows = term.tail(p, box, 6)
+        self.assertEqual(term.waiting(rows), "prompt", [r["text"] for r in rows])
+        self.assertIsNotNone(term.prompt_row(rows))
+        self.assertFalse(any("ndows" in r["text"] and "ctiv" in r["text"] for r in rows))
+
+    def test_la_marca_en_el_mismo_renglon_que_el_indicador(self):
+        lines = ["linea %d de la salida" % n for n in range(40)] + ["C:\\Users\\alumne>"]
+        p = _pwsh(lines, at=752 - 16 * len(lines) - 26)
+        rows = term.tail(p, (55, 31, 1255, 752), 6)
+        self.assertEqual(term.waiting(rows), "prompt", [r["text"] for r in rows])
+        before = _pwsh(lines[:-2] + ["C:\\Users\\alumne>echo hola"], at=752 - 16 * len(lines) - 26 + 16)
+        o = term.output(before, p, (55, 31, 1255, 752), "echo hola")
+        self.assertTrue(o["back"], o["last"])
+        self.assertFalse(any("ndows" in r["text"] for r in o["rows"]), [r["text"] for r in o["rows"]])
+
+    def test_un_renglon_suelto_a_la_derecha_lejos_de_todo_no_es_de_la_consola(self):
+        p = _pwsh(["C:\\Users\\alumne>"], mark=False)
+        img = Image.open(io.BytesIO(p))
+        ImageDraw.Draw(img).text((900, 600), "Aviso flotante", font=ImageFont.truetype(SANS, 15), fill=(200, 200, 200))
+        rows = term.tail(png(img), (55, 31, 1255, 752), 6)
+        self.assertEqual(term.waiting(rows), "prompt", [r["text"] for r in rows])
+
+    def test_la_salida_alineada_a_la_derecha_si_cuenta(self):
+        p = _pwsh(["C:\\Users\\alumne>dir", "                                               12 archivos", "C:\\Users\\alumne>"],
+                  mark=False)
+        rows = term.tail(p, (55, 31, 1255, 752), 6)
+        self.assertEqual(len(rows), 3, [r["text"] for r in rows])
+
+    ROWS = ["C:\\Users\\alumne>dir C:\\no-existe", "No se encuentra el archivo", "", "C:\\Users\\alumne>"]
+
+    def test_la_consola_cruza_la_esquina_y_la_marca_no_es_su_ultimo_renglon(self):
+        # (pasó de verdad: con media esquina negra y media azul la marca no se veía y «Activarwindows» era el último
+        # renglón: la terminal quedaba «ocupada» para siempre)
+        p = _cmd(self.ROWS)
+        mark = term._mark(p)
+        self.assertIsNotNone(mark)
+        self.assertTrue(mark[0] <= 955 and mark[1] <= 684 and mark[2] >= 1218 and mark[3] >= 718, mark)
+        box = term.area(p, os_kind="windows")
+        rows = term.tail(p, box, 6)
+        self.assertEqual(term.waiting(rows), "prompt", [r["text"] for r in rows])
+        self.assertFalse(any("ndows" in r["text"] for r in rows), [r["text"] for r in rows])
+
+    def test_la_marca_sale_igual_con_el_escritorio_vacio_y_con_la_consola_donde_caiga(self):
+        empty = term._mark(_cmd(self.ROWS, box=(100, 100, 700, 500)))
+        self.assertIsNotNone(empty)
+        for box in ((190, 213, 1150, 693), (190, 213, 1150, 686), (190, 213, 1150, 700), (190, 213, 1150, 712),
+                    (300, 300, 1240, 730), (190, 213, 1010, 693)):
+            mark = term._mark(_cmd(self.ROWS, box=box))
+            self.assertIsNotNone(mark, box)
+            self.assertTrue(all(abs(a - b) <= 12 for a, b in zip(mark, empty)), (box, mark, empty))
+
+    def test_la_salida_que_sigue_bajo_la_marca_y_una_pregunta_cuentan(self):
+        p = _cmd(self.ROWS[:-1] + ["C:\\Users\\alumne>del *.txt", "C:\\Users\\alumne\\*.txt, ¿Desea continuar (S/N)? "])
+        rows = term.tail(p, term.area(p, os_kind="windows"), 6)
+        self.assertEqual(term.waiting(rows), "yesno", [r["text"] for r in rows])
+        p = _cmd(self.ROWS + ["   Respuesta desde 10.0.0.1: bytes=32 tiempo<1m TTL=64"])
+        rows = term.tail(p, term.area(p, os_kind="windows"), 6)
+        self.assertIsNone(term.waiting(rows), [r["text"] for r in rows])
+
+    def test_algo_pintado_debajo_del_indicador_fuera_de_la_rejilla_no_es_de_la_consola(self):
+        # sin reconocer el letrero: un aviso de otra letra, muy a la derecha y fuera de la rejilla de 16 px
+        p = _cmd(self.ROWS, mark=False, extra=(760, 685, "Nueva notificación", 17))
+        self.assertIsNone(term._mark(p))
+        rows = term.tail(p, (190, 213, 1150, 693), 6)
+        self.assertEqual(term.waiting(rows), "prompt", [r["text"] for r in rows])
+        self.assertIsNotNone(term.prompt_row(rows))
+        # en la rejilla, con la letra de la consola, sí es de la consola (aunque empiece a la derecha)
+        p = _cmd(self.ROWS + [" " * 70 + "12 archivos"], box=(190, 213, 1150, 709), mark=False)
+        rows = term.tail(p, (190, 213, 1150, 709), 6)
+        self.assertIsNone(term.waiting(rows), [r["text"] for r in rows])
+
+
+class TestDato(unittest.TestCase):
+    def test_ip_mac_y_puerta_de_enlace(self):
+        ip_a = ["2: enp0s3: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc fq_codel state UP",
+                "    link/ether 08:00:27:ab:cd:ef brd ff:ff:ff:ff:ff:ff",
+                "    inet 10.0.2.15/24 brd 10.0.2.255 scope global dynamic enp0s3"]
+        self.assertEqual(term.pick(ip_a, "ip", "inet"), "10.0.2.15")
+        self.assertEqual(term.pick(ip_a, "mac", "link/ether"), "08:00:27:ab:cd:ef")
+        self.assertEqual(term.pick(ip_a, "ip"), "10.0.2.15")
+        win = ["Adaptador de Ethernet Ethernet:", "   Dirección IPv4. . . . . . . . . . . . . . : 22.22.22.50",
+               "   Máscara de subred . . . . . . . . . . . . : 255.255.255.0",
+               "   Puerta de enlace predeterminada . . . . . :", "                                       22.22.22.1",
+               "   Dirección física. . . . . . . . . . . . . : O8-00-27-AB-CD-EF"]
+        self.assertEqual(term.pick(win, "ip", "Dirección IPv4|IPv4 Address"), "22.22.22.50")
+        self.assertEqual(term.pick(win, "ip", "Puerta de enlace|Default Gateway"), "22.22.22.1")
+        self.assertEqual(term.pick(win, "mac", "física"), "08-00-27-AB-CD-EF")
+        self.assertEqual(term.pick([{"text": "Direcci6n IPv4. . . : 22.22.22.l00"}], "ip", "Dirección IPv4"), "22.22.22.100")
+        self.assertEqual(term.pick(["uid=1000(anna) gid=1000(anna)"], "re:uid=(\\d+)"), "1000")
+        self.assertEqual(term.pick(["Nombre de host: PC-ANNA"], "paraula", "Nombre de host"), "PC-ANNA")
+        self.assertIsNone(term.pick(win, "ip", "Servidor DNS"))
+
+
+def _scrolled(bar=True, tree=False):
+    """Una terminal de GNOME llena de `date +%S`, con la barrita de desplazamiento (3 px, a la derecha) junto a los 6
+    últimos renglones; con `tree`, rayas «│ ├ └» seguidas pegadas al texto, a la izquierda."""
+    bg, fg = (48, 10, 36), (230, 230, 230)
+    img = Image.new("RGB", (700, 12 * 18 + 8), bg)
+    d, f = ImageDraw.Draw(img), ImageFont.truetype(MONO, 13)
+    p = "alumne@pc01:~$ "
+    lines = []
+    for k in range(5):
+        lines += [p + "date +%S", str(10 + 11 * k)]
+    lines += [p + "tree", p]
+    for r, line in enumerate(lines):
+        d.text((6, 4 + 18 * r), line, font=f, fill=fg)
+    if tree:
+        x = 10
+        d.line([x, 4 + 18 * 2 + 9, x, 4 + 18 * 7 + 9], fill=fg)       # «│» de arriba abajo, con brazos «├──» y «└──»
+        for r in range(2, 8):
+            d.line([x, 4 + 18 * r + 9, x + 12, 4 + 18 * r + 9], fill=fg)
+    if bar:
+        d.rectangle([700 - 7, 4 + 18 * 6, 700 - 5, 12 * 18 + 6], fill=(89, 59, 80))
+    return png(img)
+
+
+class TestBarraDeDesplazamiento(unittest.TestCase):
+    def test_la_barrita_no_parte_los_renglones(self):
+        box = (0, 0, 700, 12 * 18 + 8)
+        clean, barred = _scrolled(bar=False), _scrolled()
+        self.assertEqual([b[:2] for b in term._bands(barred, box)], [b[:2] for b in term._bands(clean, box)])
+        rows = term.tail(barred, box, 4)
+        self.assertEqual([r["text"] for r in rows], [r["text"] for r in term.tail(clean, box, 4)])
+        self.assertEqual(term.waiting(rows), "prompt")
+        self.assertIsNotNone(term.prompt_row(rows))
+        photo = term.Photo()
+        self.assertTrue(photo.take(clean, rows[-1], box))
+        self.assertIsNotNone(photo.seen(barred, box))
+
+    def test_las_rayas_de_tree_se_quedan(self):
+        shot = _scrolled(bar=False, tree=True)
+        g = term._img(shot)[1]
+        ink = np.abs(g.astype(np.int16) - term._bg(g)) > term.INK
+        self.assertTrue((term._unbar(ink) == ink).all())
+
+
+def colored(rows, cursor=None, inside="", cols=60):
+    """Una terminal de celdas 9×18 con colores: cada renglón, una lista de (texto, color). `inside`: la letra que se ve
+    oscura dentro del cursor (la sugerencia de zsh)."""
+    img = Image.new("RGB", (6 + cols * 9 + 3, 4 + max(8, len(rows) + 1) * 18 + 3), (30, 30, 30))
+    d, f = ImageDraw.Draw(img), ImageFont.truetype(MONO, 13)
+    for r, segs in enumerate(rows):
+        c = 0
+        for text, color in segs:
+            for ch in text:
+                d.text((6 + c * 9, 4 + r * 18), ch, font=f, fill=color)
+                c += 1
+    if cursor:
+        r, c = cursor
+        d.rectangle([6 + c * 9, 4 + r * 18, 6 + c * 9 + 8, 4 + r * 18 + 17], fill=(220, 220, 220))
+        d.text((6 + c * 9, 4 + r * 18), inside, font=f, fill=(30, 30, 30))
+    return png(img)
+
+
+BLUE, LIGHT, GREY, GREEN, VIOLET = (80, 140, 240), (220, 220, 220), (95, 100, 112), (90, 220, 90), (190, 110, 230)
+
+
+class TestKali(unittest.TestCase):
+    def test_la_sugerencia_gris_de_zsh_no_esta_tecleada(self):
+        # tecleado «ls -l»; zsh sugiere en gris «a /etc/hosts» y el cursor tapa la «a» (sale oscura dentro)
+        p = [("alumne@pc01:~$ ", BLUE)]
+        before = colored([[("ok", LIGHT)], p], (1, 15))
+        after = colored([[("ok", LIGHT)], p + [("ls -l", LIGHT), ("a /etc/hosts", GREY)]], (1, 20), inside="a")
+        box = (0, 0) + Image.open(io.BytesIO(after)).size
+        rows = term.tail(after, box)
+        self.assertEqual(term._split(rows[-1]["text"])[1], "ls -l")
+        self.assertIsNone(term.waiting(rows, "ls -l"))               # la orden puesta, sin ejecutar
+        self.assertEqual(term.typed(before, after, "ls -l", "es", box)["verdict"], "ok")
+        self.assertNotEqual(term.typed(before, after, "ls -la /etc/hosts", "es", box)["verdict"], "ok")
+        self.assertNotEqual(term.typed(before, after, "ls -la /etc/hosts", "es", box, glyphs.Reader())["verdict"], "ok")
+        # lo tecleado del mismo color que lo de detrás del cursor (un editor, una orden a medio corregir) sí cuenta
+        same = colored([[("ok", LIGHT)], p + [("ls -l", LIGHT), ("a /etc/hosts", LIGHT)]], (1, 20), inside="a")
+        self.assertIn("hosts", term.tail(same, box)[-1]["text"])
+
+    def _ip(self, user, sign):
+        head = [("┌──(", GREEN), (user + "@kali", BLUE), (")-[", GREEN), ("~", LIGHT), ("]", GREEN)]
+        cmd = "ip -4 -br addr"
+        lines = [head, [("└─", GREEN), (sign + " ", BLUE), (cmd, LIGHT)],
+                 [("lo               ", LIGHT), ("UNKNOWN        ", GREY), ("127.0.0.1/8", VIOLET)],
+                 [("eth0             ", LIGHT), ("UP             ", GREEN), ("10.0.2.15/24", VIOLET)],
+                 [], head, [("└─", GREEN), (sign + " ", BLUE)]]
+        before = colored(lines[:2], (1, 4 + len(cmd)))
+        after = colored(lines, (6, 4))
+        return before, after, (0, 0) + Image.open(io.BytesIO(after)).size, cmd
+
+    def test_columnas_con_sus_huecos_y_el_indicador_de_dos_renglones(self):
+        import re
+        for user, sign in (("alumne", "$"), ("root", "#")):
+            before, after, box, cmd = self._ip(user, sign)
+            out = term.output(before, after, box, cmd)
+            texts = [r["text"] for r in out["rows"]]
+            self.assertEqual(len(texts), 2, texts)                    # ni la cabecera ni el «└─$» de debajo
+            self.assertTrue(re.search(r"UNKNOWN\s+127\.0\.0\.1/8", texts[0]), texts)
+            self.assertTrue(re.search(r"\bUP\s+10\.0\.2\.15/24", texts[1]), texts)
+            self.assertTrue(term.expected(out, "eth0 UP"))
+            self.assertTrue(out["back"])
+            self.assertEqual(out["errors"], [])
+            rows = term.tail(after, box)
+            self.assertEqual(term.waiting(rows), "prompt")
+            self.assertIsNotNone(term.prompt_row(rows))
+
+    def test_guion_bajo_tapado_por_el_subrayado_no_es_un_fallo(self):
+        # dentro de un heredoc zsh subraya la primera palabra de cada renglón en la fila del «_», que se queda sin
+        # tinta: el lector exacto (aún sin el «_» aprendido) ve las celdas justas y comprueba las demás letras; el de
+        # pantalla lee un espacio o nada en su sitio. No es un fallo; una tecla perdida o cambiada sigue sin ser «ok»
+        p, line = "heredoc> ", "mi_variable"
+        before = cells([p], (0, len(p)))
+        box = (0, 0) + Image.open(io.BytesIO(before)).size
+        rd = glyphs.Reader()
+        train = p + "mivariable"
+        self.assertGreater(rd.learn(cells([train], (0, len(train))), box, 4 + 9, train, x=6), 8)
+        snap = rd.snapshot()
+
+        def shot(t):
+            return underlined([p + t], (0, len(p + t)), (0, len(p), len(p + t)))
+        self.assertEqual(term.typed(before, shot(line), line, "es", box, rd)["verdict"], "ok")
+        for bad in ("mivariable", "mi-variable", "mi?variable", "mi__variable"):
+            rd.restore(snap)
+            self.assertNotEqual(term.typed(before, shot(bad), line, "es", box, rd)["verdict"], "ok", bad)
+        rd.restore(snap)
+        self.assertNotEqual(term.typed(before, shot(line), line, "es", box)["verdict"], "ok")     # sin el exacto, no se sabe
+
+    def test_el_lector_exacto_pone_los_huecos_de_las_columnas(self):
+        u = glyphs.UNKNOWN
+        self.assertEqual(term._merge(u * 2 + " " * 15 + "UNKNOWN" + " " * 8 + u * 10 + "8", "loUNKNOWN127.0.0.1/8"),
+                         "lo UNKNOWN 127.0.0.1/8")
+        self.assertEqual(term._merge(u * 4 + " " * 13 + u * 2 + " " * 13 + u * 13 + "24", "eth0UP22.22.22.101/24"),
+                         "eth0 UP 22.22.22.101/24")
+        self.assertEqual(term._merge(u * 3 + " dir", "├── dir"), "├── dir")              # (como antes)
+
+    def test_la_raya_baja_no_es_un_renglon(self):
+        # la «_» de «a~b_c-d» queda 1 px por debajo de su renglón: no es un renglón aparte («=»)
+        img = Image.new("RGB", (6 + 30 * 9, 4 + 4 * 18), (30, 30, 30))
+        d, f = ImageDraw.Draw(img), ImageFont.truetype(MONO, 13)
+        d.text((6, 4), "a~b c-d", font=f, fill=LIGHT)
+        d.text((6, 4 + 18), "/etc/network  /usr/share/doc", font=f, fill=LIGHT)
+        ys = [y for y in range(4, 22) if any(img.getpixel((x, y))[0] > 100 for x in range(6, 70))]
+        d.line([(6 + 27, ys[-1] + 2), (6 + 34, ys[-1] + 2)], fill=LIGHT)
+        shot = png(img)
+        box = (0, 0) + img.size
+        self.assertEqual(len(term._bands(shot, box)), 2)
+        self.assertEqual([r["text"].replace(" ", "") for r in term.tail(shot, box)][-1], "/etc/network/usr/share/doc")
+
+
+if __name__ == "__main__":
+    unittest.main()

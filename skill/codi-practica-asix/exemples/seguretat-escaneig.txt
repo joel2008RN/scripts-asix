@@ -1,0 +1,45 @@
+PRACTICA="SEG-ESCANEIG"
+TITOL="Descobriment de maquines i escaneig de ports amb Nmap"
+
+context "Practica de ciberseguretat: des de Kali Linux, trobar una Metasploitable2 dins la mateixa Red NAT aillada de VirtualBox i analitzar els seus ports i serveis amb nmap. Totes les ordres van cap a maquines propies de la mateixa xarxa, mai cap a fora."
+vm kali "Kali Linux" kali
+vm meta "Metasploitable2" metasploitable
+ip_de IP_META meta "Metasploitable2"
+
+titol "1" "Descobriment actiu de maquines"
+context "Cal trobar la Metasploitable2 sense preguntar la seva IP: arp-scan envia peticions ARP a tota la xarxa local i la maquina respon perque esta engegada i a la mateixa xarxa."
+vm kali "Kali Linux"
+terminal
+executa "clear" 1
+executa "sudo arp-scan --localnet" 30
+ha_de_sortir "$IP_META" 10
+captura_vm "la llista de l'arp-scan amb la IP $IP_META de la Metasploitable2" "He fet un arp-scan a la xarxa local des de Kali. Surten totes les maquines enceses i hi reconec la IP $IP_META de la Metasploitable2."
+
+titol "2" "Escaneig de ports i serveis"
+context "Objectiu: trobar quins ports te oberts la Metasploitable2 i quin programa hi ha darrere de cada un amb nmap -sV."
+executa "clear" 1
+executa "nmap -sV $IP_META" 150
+ha_de_sortir "open" 10
+captura_vm "els ports oberts de $IP_META amb el programa i la versio de cada servei" "Amb nmap -sV escanejo tots els ports habituals de la Metasploitable2. Aquesta opcio, a mes de dir si un port esta obert, pregunta al servei per saber quin programa i quina versio hi corren."
+
+titol "3" "Un servei antic i vulnerable"
+text "El port 21 d'una Metasploitable2 sol tenir un servidor FTP (vsftpd) molt antic. Nomes identificar la versio ja demostra per que es un servei de risc: no cal explotar-lo si l'enunciat no ho demana."
+executa "clear" 1
+executa "nmap -p 21 -sV $IP_META" 40
+ha_de_sortir "21" 10
+captura_vm "el port 21 obert amb el nom i la versio del servidor FTP" "Repeteixo l'escaneig nomes contra el port 21 per veure clarament quin servidor FTP hi ha i quina versio. Una versio tan antiga es un dels motius pels quals aquesta maquina es fa servir per practicar."
+
+titol "4" "Escaneig complet dels 65535 ports"
+context "Un escaneig amb -p- mira tots els ports, no nomes els mes habituals: triga molt mes. No cal cap pas manual, nomes donar-li a executa prou segons perque l'aplicacio esperi sola fins que acabi."
+executa "clear" 1
+executa "nmap -p- -T4 $IP_META" 900
+ha_de_sortir "open" 10
+captura_vm "tots els ports oberts trobats amb l'escaneig -p-" "Amb -p- escanejo els 65535 ports de la maquina. -T4 fa l'escaneig mes rapid sense arriscar massa a perdre cap port dins d'una xarxa local com aquesta."
+
+titol "5" "Sistema operatiu de la victima"
+context "Objectiu: que nmap endevini el sistema operatiu de la Metasploitable2 mirant com respon a certs paquets. Necessita permisos d'administrador."
+executa "clear" 1
+executa "sudo nmap -O $IP_META" 60
+ha_de_sortir "OS|Linux" 10
+captura_vm "la deteccio de sistema operatiu feta per nmap" "Amb sudo nmap -O envio paquets especials que nomes es poden interpretar amb permisos d'administrador. Nmap compara les respostes amb la seva base de dades i endevina quin sistema operatiu hi ha darrere."
+final

@@ -1,0 +1,69 @@
+PRACTICA="ISO-XARXA-GRAFIC"
+TITOL="Activitat d'exemple: xarxa d'Ubuntu d'escriptori per l'entorn gràfic"
+MODUL="Implantació de Sistemes Operatius"
+RA="RA1"
+PROFESSOR="Nom del professor"
+CURS="2026-2027"
+
+context "Objectiu: posar una IP fixa a Ubuntu d'escriptori (GNOME, en castellà) des de Configuració > Red, i comprovar-la amb ip. Xarxa: Red NAT de VirtualBox 10.10.10.0/24, porta d'enllaç 10.10.10.1, DHCP de la .100 a la .200; la IP fixa és la 10.10.10.80 (fora del rang). Només Aplicar, a la finestra Cableada, canvia la xarxa."
+xarxa_nat "RedPractica" "10.10.10.0/24"
+vm ub "Ubuntu Desktop" ubuntu
+connecta_xarxa "RedPractica"
+terminal
+
+titol "1" "Estat inicial de la xarxa"
+titol "1.a" "Mira la targeta i la IP que dona el DHCP"
+context "Correcte: ip -4 -br addr mostra lo amb 127.0.0.1 i una targeta UP (enp0s3 o semblant) amb una IP 10.10.10.x repartida pel DHCP."
+executa "clear"
+executa "ip -4 -br addr"
+ha_de_sortir "UP"
+llegeix NIC "re:\b(en\w+|eth\d+)\b"
+llegeix IP_ABANS "ip" "$NIC"
+captura_vm "ip -4 -br addr amb la targeta $NIC en estat UP i una IP 10.10.10.x" "Amb ip -4 -br addr veig que la targeta és $NIC i que ara té la IP $IP_ABANS, que la hi ha donat el DHCP."
+
+titol "2" "IP fixa des de l'entorn gràfic"
+titol "2.a" "Posa la IP 10.10.10.80 a la connexió cablejada"
+context "Correcte: a la pestanya IPv4 de la finestra Cableada queda marcat Manual amb 10.10.10.80, 255.255.255.0 i 10.10.10.1, i el DNS 8.8.8.8. No s'ha de tocar Eliminar perfil de conexión."
+obre "gnome-control-center network" "Cableado|VPN"
+captura_vm "la finestra Configuració amb el panell Red i la connexió cablejada Conectado" "Obro Configuració > Red: la connexió cablejada està connectada." "finestra"
+clic_icona "Configuración|Opciones" "dreta"
+si_falla clic_prop "Conectado" "dreta" 700
+espera_text "Identidad" 20
+dins "Cableada" clic_text "IPv4"
+dins "Cableada" marca "Manual"
+dins "Cableada" omple "Dirección" "10.10.10.80" "sota"
+dins "Cableada" omple "Máscara de red" "255.255.255.0" "sota"
+dins "Cableada" omple "Puerta de enlace" "10.10.10.1" "sota"
+dins "Cableada" desmarca "Automático" 1
+dins "Cableada" omple "DNS" "8.8.8.8" "sota"
+ressalta "10.10.10.80"
+captura_vm "la pestanya IPv4 amb Manual marcat, 10.10.10.80, 255.255.255.0, 10.10.10.1 i el DNS 8.8.8.8" "A la pestanya IPv4 trio Manual i escric la IP 10.10.10.80, la màscara 255.255.255.0, la porta d'enllaç 10.10.10.1 i el DNS 8.8.8.8." "finestra"
+dins "Cableada" clic_text "Aplicar"
+espera_calma
+titol "2.b" "Comprova que la IP s'ha aplicat"
+terminal
+context "Si l'Ubuntu ve de l'instal·lador, el netplan porta dhcp4: true i la IP fixa pot no quedar: llavors ip diu «dynamic» i es corregeix amb sed + netplan apply."
+executa "ip -4 addr show $NIC" 5
+si_surt "dynamic" executa "sudo sed -i 's/dhcp4: true/dhcp4: false/' /etc/netplan/*.yaml && sudo netplan apply" 30
+repeteix_fins "ip -4 -br addr show $NIC" "10.10.10.80" 40
+captura_vm "ip -4 -br addr amb 10.10.10.80 a la targeta $NIC" "Amb ip comprovo que $NIC té la IP 10.10.10.80." "terminal"
+executa "ip route"
+ha_de_sortir "default via 10.10.10.1"
+executa "resolvectl dns $NIC"
+ha_de_sortir "8.8.8.8"
+captura_vm "ip route amb default via 10.10.10.1 i el DNS 8.8.8.8 de la targeta" "ip route mostra la porta d'enllaç 10.10.10.1 i resolvectl el DNS 8.8.8.8." "terminal"
+
+titol "3" "Tornar al DHCP"
+titol "3.a" "Deixa la connexió en automàtic"
+obre "gnome-control-center network" "Cableado|VPN"
+clic_icona "Configuración|Opciones" "dreta"
+si_falla clic_prop "Conectado" "dreta" 700
+espera_text "Identidad" 20
+dins "Cableada" clic_text "IPv4"
+dins "Cableada" marca "Automático (DHCP)"
+dins "Cableada" clic_text "Aplicar"
+espera_calma
+terminal
+repeteix_fins "ip -4 addr show $NIC" "dynamic" 40
+captura_vm "ip -4 addr amb l'adreça dynamic repartida pel DHCP" "Torno a Automático (DHCP) i ip diu que l'adreça torna a ser dinàmica." "terminal"
+final

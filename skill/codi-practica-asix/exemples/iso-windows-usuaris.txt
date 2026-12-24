@@ -1,0 +1,125 @@
+PRACTICA="ISO-EXEMPLE-WIN"
+TITOL="Usuaris i grups locals a Windows 10"
+MODUL="MP01 Implantació de Sistemes Operatius"
+RA="RA1"
+PROFESSOR="Nom del professor"
+CURS="2026-2027"
+
+context "Pràctica d'usuaris i grups locals en un Windows 10 en castellà. Es creen usuaris i un grup, es comparteix una carpeta i es comprova el permís amb una sessió real d'un usuari de la pràctica. Les ordres van en una consola d'administrador."
+context "Contrasenya de la pràctica: Practica2027! (no és cap contrasenya de l'alumne). Errors buscats a propòsit: «Error de sistema 1378» (l'usuari ja és membre del grup) i «Acceso denegado» a la carpeta."
+vm w10 "Windows 10" "windows"
+terminal "admin"
+neteja "net user admin$COGNOM /delete" 10
+neteja "net user alumne1 /delete" 10
+neteja "net user alumne2 /delete" 10
+neteja "net user alumne3 /delete" 10
+neteja "net user alumne4 /delete" 10
+neteja "net localgroup g$COGNOM /delete" 10
+neteja "net share dades /delete" 10
+neteja "rmdir /s /q C:\dades" 10
+
+titol "1" "Exercici 1: usuari administrador"
+titol "1.a" "Crea l'usuari admin$COGNOM"
+context "Es crea per ordre perquè l'enunciat no demana l'entorn gràfic. «Se ha completado el comando correctamente» vol dir que ha anat bé."
+executa "cls" 2
+executa "net user admin$COGNOM Practica2027! /add" 10
+ha_de_sortir "correctamente|correctly"
+captura_vm "La consola d'administrador amb net user admin$COGNOM i el missatge Se ha completado el comando correctamente" "Creo l'usuari amb net user i l'opció /add; la contrasenya va just darrere del nom."
+titol "1.b" "Fes-lo membre del grup Administradores"
+executa "cls" 2
+executa "net localgroup Administradores admin$COGNOM /add" 10
+executa "net localgroup Administradores" 10
+ha_de_sortir "admin$COGNOM"
+ressalta "admin$COGNOM"
+captura_vm "La llista del grup Administradores amb admin$COGNOM" "Amb net localgroup afegeixo l'usuari al grup i després llisto els membres per comprovar-ho."
+titol "1.c" "Demostra que pot fer sessió i executar com a administrador"
+context "Cal una sessió real de l'usuari: l'aplicació canvia d'usuari (la sessió de l'alumne es queda oberta al darrere) i, en tornar, espera que l'alumne escrigui la seva contrasenya."
+sessio "admin$COGNOM" "Practica2027!"
+terminal "admin"
+executa "cls" 2
+executa "whoami" 10
+executa 'whoami /groups | findstr /i "Administradores obligatorio"' 10
+ha_de_sortir "Administradores"
+captura_vm "whoami amb l'usuari admin$COGNOM i els grups Administradores i Etiqueta obligatoria nivel alto" "He iniciat sessió amb el nou usuari i amb whoami /groups comprovo que té el grup Administradores i el nivell alt."
+sessio_alumne
+terminal "admin"
+
+titol "2" "Exercici 2: entorn gràfic i carpeta compartida"
+titol "2.a" "Crea els usuaris alumne1 i alumne2"
+executa "lusrmgr.msc" 5
+espera_text "Usuarios y grupos locales" 40
+doble_clic_text "Usuarios" 1
+ha_de_sortir "Invitado|Guest" 15
+clic_text "Acción"
+clic_text "Usuario nuevo"
+ha_de_sortir "Nombre de usuario" 15
+dins "Usuario nuevo" omple "Nombre de usuario" "alumne1"
+dins "Usuario nuevo" omple "Contraseña" "Practica2027!"
+dins "Usuario nuevo" omple "Confirmar contraseña" "Practica2027!"
+dins "Usuario nuevo" desmarca "El usuario debe cambiar la contraseña en el siguiente inicio de sesión"
+dins "Usuario nuevo" marca "La contraseña nunca expira"
+captura_vm "El diàleg Usuario nuevo amb Nombre de usuario alumne1 i les caselles de la contrasenya" "Al diàleg d'usuari nou poso el nom i la contrasenya, trec la marca d'haver-la de canviar i marco que no expira."
+dins "Usuario nuevo" clic_text "Crear"
+dins "Usuario nuevo" omple "Nombre de usuario" "alumne2"
+dins "Usuario nuevo" omple "Contraseña" "Practica2027!"
+dins "Usuario nuevo" omple "Confirmar contraseña" "Practica2027!"
+dins "Usuario nuevo" desmarca "El usuario debe cambiar la contraseña en el siguiente inicio de sesión"
+dins "Usuario nuevo" marca "La contraseña nunca expira"
+dins "Usuario nuevo" clic_text "Crear"
+dins "Usuario nuevo" clic_text "Cerrar"
+espera_no_text "Confirmar contraseña" 15
+captura_vm "La llista d'usuaris de lusrmgr amb alumne1 i alumne2" "Els dos usuaris ja surten a la llista."
+titol "2.b" "Crea el grup g$COGNOM amb els dos usuaris"
+clic_text "Grupos"
+ha_de_sortir "Administradores" 15
+clic_text "Acción"
+clic_text "Grupo nuevo"
+ha_de_sortir "Miembros" 15
+dins "Grupo nuevo" omple "Nombre de grupo" "g$COGNOM"
+si_falla tecleja "g$COGNOM"
+dins "Grupo nuevo" clic_text "Agregar..."
+espera_text "Seleccionar Usuarios" 15
+dins "Seleccionar Usuarios" omple "Escriba los nombres de objeto" "alumne1; alumne2" "sota"
+dins "Seleccionar Usuarios" clic_text "Comprobar nombres"
+dins "Seleccionar Usuarios" clic_text "Aceptar"
+captura_vm "El diàleg Grupo nuevo amb el nom g$COGNOM i els membres alumne1 i alumne2" "Poso el nom del grup i hi afegeixo els dos usuaris amb Agregar i Comprobar nombres."
+dins "Grupo nuevo" clic_text "Crear"
+dins "Grupo nuevo" clic_text "Cerrar"
+clic_icona "Tancar"
+terminal "admin"
+titol "2.c" "Crea la carpeta compartida dades i dona permís de lectura i escriptura al grup"
+executa "mkdir C:\dades" 10
+executa "net share dades=C:\dades /grant:g$COGNOM,CHANGE" 10
+ha_de_sortir "dades"
+executa "icacls C:\dades /grant g$COGNOM:(OI)(CI)M" 10
+executa "cls" 2
+executa "icacls C:\dades" 10
+ha_de_sortir "g$COGNOM"
+ressalta "g$COGNOM"
+captura_vm "icacls de C:\dades amb el grup g$COGNOM" "Comparteixo la carpeta amb net share i amb icacls dono el permís de modificar al grup."
+titol "2.d" "Crea l'usuari alumne3 i denega-li la carpeta"
+executa "net user alumne3 Practica2027! /add" 10
+executa_error "net localgroup Usuarios alumne3 /add" "1378" 10
+executa "icacls C:\dades /deny alumne3:(OI)(CI)F" 10
+ha_de_sortir "alumne3"
+captura_vm "L'error de sistema 1378 perquè alumne3 ja era a Usuarios i la denegació amb icacls" "El primer error és normal: net user /add ja deixa l'usuari dins Usuarios. Després li denego el control total de la carpeta."
+titol "2.e" "Comprova que alumne3 no pot entrar a la carpeta"
+sessio "alumne3" "Practica2027!"
+terminal
+executa_error "dir C:\dades" "Acceso denegado|Se denegó el acceso|Access is denied" 10
+captura_vm "dir C:\dades amb el missatge Acceso denegado" "Amb alumne3 no puc entrar a la carpeta: Windows em diu que l'accés està denegat."
+sessio_alumne
+
+titol "3" "Exercici 3: PowerShell"
+terminal "powershell admin"
+executa 'New-LocalUser -Name alumne4 -Password (ConvertTo-SecureString "Practica2027!" -AsPlainText -Force) -Description "Usuari de prova"' 20
+ha_de_sortir "alumne4"
+executa 'Add-LocalGroupMember -Group "Usuarios" -Member alumne4' 10
+executa 'Get-LocalGroupMember -Group "Usuarios"' 10
+ha_de_sortir "alumne4"
+captura_vm "Els membres del grup Usuarios amb alumne4" "Amb New-LocalUser creo l'usuari i amb Add-LocalGroupMember l'afegeixo a Usuarios, perquè PowerShell no ho fa sol."
+
+titol "4" "Exercici 4: teoria"
+titol "4.a" "Per què net user /add posa l'usuari a Usuarios?"
+text "Amb net user /add Windows deixa el nou usuari dins del grup Usuarios, però amb New-LocalUser no ho fa: per això en PowerShell l'hi he d'afegir jo."
+final

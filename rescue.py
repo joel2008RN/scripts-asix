@@ -1,6 +1,6 @@
 """Rescate: qué probar cuando un paso no encuentra en la pantalla el texto que busca.
 
-Aquí solo hay lógica que no toca la VM (se puede probar sin ella). El motor (engine.Run.rescue) sube la escalera:
+Aquí solo hay lógica que no toca la VM (se puede probar sin ella). El motor (`recover.Recovery.unstick`) sube la escalera:
 
     mismo     el mismo botón escrito con otras palabras o en otro idioma («Desa» = «Guardar»)
     ventana   lo que se busca está en la ventana de detrás (Alt+Tab)
@@ -10,7 +10,9 @@ Aquí solo hay lógica que no toca la VM (se puede probar sin ella). El motor (e
     escape    algo lo tapa: un aviso, el menú Inicio, la vista de tareas (Escape)
 
 Cada peldaño se comprueba solo: si después se ve el texto buscado, vale; si no, se deshace y se pasa al siguiente.
-Escape es el único que no se puede deshacer: va el último y, con el alumno delante, se le ofrece en vez de hacerlo.
+Escape es el único que no se puede deshacer: va el último y, con el alumno delante, se le ofrece en vez de hacerlo. Y
+solo se pulsa si lo de delante puede ser algo que tapa: si es una ventana o un diálogo de la práctica, no (lo decide la
+IA; ver `recover.Recovery.escape_risk`).
 En los pasos de formulario (omple, marca) no se usa: cerraría el formulario con lo ya escrito.
 
 Se probó dejar que el modelo local decidiera qué hacer mirando la pantalla (16 fallos reales en Windows): acertó
@@ -18,6 +20,7 @@ Se probó dejar que el modelo local decidiera qué hacer mirando la pantalla (16
 """
 import re
 
+import ai
 import vm as vmlib
 
 CLICK_STEPS = ("clic_text", "doble_clic_text", "clic_dret_text")
@@ -69,10 +72,9 @@ SAME = [
     ("nom d'usuari", "nombre de usuario", "username", "user name"), ("opcions avançades", "opciones avanzadas", "advanced options"),
 ]
 _SMALL = {"de", "del", "d", "la", "el", "l", "les", "los", "las", "els", "i", "y", "e", "a", "en", "and", "the", "of"}
-# un nombre que venga del modelo (no de la tabla) nunca vale si es uno de estos: un error suyo aquí haría daño
-RISKY = {"eliminar", "elimina", "borrar", "suprimir", "suprimeix", "delete", "remove", "quitar", "formatear", "formateja", "format",
-         "desinstalar", "uninstall", "apagar", "apaga", "reiniciar", "reinicia", "restart", "shut", "reboot", "restablecer", "reset",
-         "descartar", "descarta", "discard", "vaciar", "buida", "empty"}
+# Los textos de riesgo (borrar, formatear, apagar, un «Sí» a secas…) son UNA sola lista, la de `ai.risky`: la IA y el
+# rescate dicen lo mismo. Un nombre que venga del modelo nunca vale si es de riesgo: un error suyo aquí haría daño.
+RISKY = ai._RISK_WORDS
 
 
 AUTH = re.compile(r"autenticacion (necesaria|requerida)|(necesita|requiere) autenticacion|authentication (is )?(required|needed)|"
@@ -114,7 +116,7 @@ def same(wanted, items, extra=()):
     asked = {key(q) for q in str(wanted).split("|")} - {()}
     group = set().union(*(_SAME.get(k, set()) for k in asked)) - asked if asked else set()
     names = [t[:1].upper() + t[1:] for g in SAME for t in g if key(t) in group]      # lo que ya se buscó y no estaba, fuera
-    names += [n for n in extra if key(n) and key(n) not in asked and not RISKY & set(key(n))]
+    names += [n for n in extra if key(n) and key(n) not in asked and not ai.risky(n)]
     by_key, glued = {key(n): n for n in reversed(names)}, {squash(n): n for n in reversed(names)}
     for it in sorted(items, key=lambda t: (t["y"], t["x"])):
         text = it["text"].strip()
@@ -123,11 +125,6 @@ def same(wanted, items, extra=()):
             if name:
                 return text, name
     return None
-
-
-def same_text(wanted, items, extra=()):
-    hit = same(wanted, items, extra)
-    return hit[0] if hit else None
 
 
 def _split(word):
@@ -241,12 +238,18 @@ def same_rows(a, b, left=None, width=1280):
     return still >= 0.8 * len(a)
 
 
-def scroll_points(items, size, last=None):
+def scroll_points(items, size, last=None, box=None):
     """Dónde poner el ratón para girar la rueda: [(x, y, borde izquierdo de la lista o None)]. Encima de cada lista
-    que se ve; si no se ve ninguna, donde fue el último clic y el centro de la pantalla."""
+    que se ve; si no se ve ninguna, donde fue el último clic y el centro de la pantalla. Con `box` (la ventana con la que
+    se trabaja: x0, y0, x1, y1), todo dentro de ella: solo cuentan sus textos, y nunca se gira sobre otra ventana (la
+    tira de una terminal de detrás que asoma al lado también es una «lista», y girar ahí mueve su historial)."""
+    if box:
+        items = [it for it in items if box[0] <= it["x"] + it["w"] / 2 <= box[2] and box[1] <= it["y"] + it["h"] / 2 <= box[3]]
     found = lists(items, size)
     if found:
         return found
     w, h = size
+    x0, y0, x1, y1 = box or (0, 0, w, h)
     out = [(*last, None)] if last and 0.05 * w <= last[0] <= 0.95 * w and 0.15 * h <= last[1] <= 0.9 * h else []
-    return out + [(w * 0.5, h * 0.55, None)]
+    out = [p for p in out if x0 <= p[0] <= x1 and y0 <= p[1] <= y1]
+    return out + [(x0 + (x1 - x0) * 0.5, y0 + (y1 - y0) * 0.55, None)]

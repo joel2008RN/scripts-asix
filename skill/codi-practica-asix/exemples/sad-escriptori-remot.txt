@@ -1,0 +1,77 @@
+PRACTICA="SAD-EXEMPLE-RDP"
+TITOL="Administració remota d'un Windows Server amb Escriptori remot"
+MODUL="Seguretat i alta disponibilitat"
+RA="RA3"
+PROFESSOR="Nom del professor"
+CURS="2026-2027"
+
+context "Dues màquines a la mateixa xarxa: ws = Windows Server en castellà (el servidor) i w10 = Windows 10 en castellà (el client). El servidor es prepara per Escriptori remot (usuari, grup, rol i permís) i el client s'hi connecta amb mstsc. Contrasenya de la pràctica: Practica2027! (no és cap contrasenya de l'alumne)."
+context "Avisos esperats que NO són errors: el certificat del servidor és autosignat («No puede comprobarse la identidad del equipo remoto») i, en instal·lar el rol, Windows demana un reinici («Restart Needed»)."
+vm ws "Windows Server" "windows-server"
+vm w10 "Windows 10" "windows"
+vm ws
+terminal "powershell admin"
+neteja "net user ${COGNOM}RDP /delete" 10
+
+titol "1" "Exercici 1: Escriptori remot"
+titol "1.a" "Crea l'usuari ${COGNOM}RDP al servidor"
+executa "cls" 2
+executa "net user ${COGNOM}RDP Practica2027! /add" 10
+ha_de_sortir "correctamente|correctly"
+captura_vm "net user ${COGNOM}RDP amb el missatge Se ha completado el comando correctamente" "Creo l'usuari al servidor amb net user i l'opció /add."
+titol "1.b" "Fes-lo membre del grup Usuarios de escritorio remoto"
+context "El grup es tria pel seu SID (S-1-5-32-555) perquè el nom canvia segons l'idioma de Windows."
+executa "cls" 2
+executa "Get-LocalGroup -SID S-1-5-32-555 | Add-LocalGroupMember -Member ${COGNOM}RDP" 15
+executa "Get-LocalGroupMember -SID S-1-5-32-555" 15
+ha_de_sortir "${COGNOM}RDP"
+ressalta "${COGNOM}RDP"
+captura_vm "Els membres del grup Usuarios de escritorio remoto amb ${COGNOM}RDP" "Amb Add-LocalGroupMember afegeixo l'usuari al grup i després llisto els membres per comprovar-ho."
+titol "1.c" "Instal·la el rol Servicios de Escritorio remoto"
+executa "cls" 2
+executa "Install-WindowsFeature -Name RDS-RD-Server,RDS-Licensing -IncludeManagementTools" 900
+ha_de_sortir "Success|Exit Code|ExitCode" 30
+captura_vm "El resultat d'Install-WindowsFeature amb Success True i la llista de característiques instal·lades" "Instal·lo el rol amb Install-WindowsFeature; el servidor diu que cal reiniciar per acabar."
+titol "1.d" "Permet les connexions remotes al servidor"
+obre_admin "SystemPropertiesRemote" "Propiedades del sistema"
+marca "Permitir las conexiones remotas a este equipo"
+si_falla tecla "alt+m"
+ressalta "Autenticación a nivel de red"
+captura_vm "La pestanya Acceso remoto amb l'opció Permitir las conexiones remotas a este equipo marcada" "A Propiedades del sistema, pestanya d'accés remot, deixo marcada l'opció de permetre les connexions remotes." "finestra"
+dins "Propiedades del sistema" clic_text "Aceptar"
+espera_no_text "Propiedades del sistema" 15
+terminal "powershell admin"
+executa "ipconfig" 10
+llegeix IP_WS "ip" "Dirección IPv4"
+
+titol "1.e" "Connecta des de Windows 10 i comprova que pots administrar el servidor"
+vm w10
+terminal
+neteja "cmdkey /delete:TERMSRV/$IP_WS" 10
+executa "cls" 2
+executa "powershell -c \"Test-NetConnection $IP_WS -Port 3389\"" 30
+ha_de_sortir "TcpTestSucceeded : True" 10
+ressalta "TcpTestSucceeded : True"
+captura_vm "Test-NetConnection amb TcpTestSucceeded : True al port 3389" "Abans de connectar comprovo que el port 3389 del servidor respon."
+context "Després de mstsc el teclat i la pantalla són els del servidor (sessió remota a pantalla completa): el que es veu és el Windows Server, no el Windows 10."
+executa "cmdkey /add:TERMSRV/$IP_WS /user:${COGNOM}RDP /pass:Practica2027!" 10
+executa "mstsc /v:$IP_WS" 10
+espera_calma 10
+si_veu "No puede comprobarse la identidad" clic_text "Sí"
+espera_text "Papelera de reciclaje" 180
+terminal
+executa "cls" 2
+executa "whoami" 10
+executa "query user" 10
+ha_de_sortir "rdp-tcp"
+ressalta "rdp-tcp"
+captura_vm "whoami i query user amb la sessió rdp-tcp dins del servidor" "Estic dins del servidor amb l'usuari remot: query user mostra la meva sessió rdp-tcp."
+executa "logoff" 5
+vm w10
+terminal
+neteja "cmdkey /delete:TERMSRV/$IP_WS" 10
+
+titol "2" "Exercici 2: teoria"
+titol "2.a" "Per quin port escolta RDP?"
+text "RDP escolta pel port 3389 del servidor; per això abans de connectar he comprovat que aquest port respon."
+final
