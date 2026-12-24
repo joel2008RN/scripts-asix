@@ -1307,3 +1307,52 @@ class AvisosEnLaPracticaR3(unittest.TestCase):
                 run, fake = _avisos_practice(("tecla", "Return", "Mía"), {"a": rows, "b": rows + [box("Hola", 60, 300, 60, 17)]},
                                              {("a", "tecla return"): "b"}, {"a": whole, "b": whole})
                 self.assertEqual((run.status, [a for a in run.asked if a[0] != "pregunta"]), ("done", []))
+
+
+class TarjetaSinCodigoHR15(unittest.TestCase):
+    """HR-15, regla 3: ni la tarjeta de «esto hazlo tú» (`yours`) ni la frase de un paso (`plain`) enseñan código del guion,
+    para TODOS los pasos del lenguaje (`dsl.SPEC`)."""
+    SPANISH = {"terminal", "captura", "tecla", "pregunta", "clic", "pc"}      # nombres de paso que también son palabras llanas
+
+    def card(self, fn, args):
+        run, fake = fake_run('clic_text "Uno"', {"a": []}, {})
+        run.steps, run.vm_names = [{"fn": fn, "a": list(args)}], {"vm": "UbuntuServer"}
+        return run, run.yours(0, "")[0]
+
+    def assertPlain(self, text, ctx):
+        import dsl
+        self.assertNotIn('"', text, ctx)
+        for fn in dsl.SPEC:
+            if fn not in self.SPANISH:
+                self.assertIsNone(re.search(rf"(?<![\w-]){re.escape(fn)}(?![\w-])", text, re.I), (fn, text, ctx))
+        self.assertIsNone(recover._CODE.search(text), (text, ctx))
+
+    def test_todos_los_pasos_del_lenguaje(self):
+        import dsl
+        for fn, spec in dsl.SPEC.items():
+            args = ["abc"] * len(spec["args"])
+            run, text = self.card(fn, args)
+            self.assertTrue(text.startswith("Esto tienes que hacerlo tú en «UbuntuServer»: "), text)
+            self.assertPlain(text, fn)
+            self.assertPlain(run.plain(run.steps[0]), fn)
+            self.assertIn(fn, run.SAY, fn)      # (una frase propia; la genérica es solo para un paso nuevo)
+
+    def test_el_caso_exacto_y_variantes(self):
+        for fn, args, want in (("ha_de_sortir", ["active (running)"], "Comprobar que sale «active (running)»"),
+                               ("ha_de_sortir", ["active|activo", "8"], "Comprobar que sale «active» o «activo»"),
+                               ("espera_no_text", ["Instalando"], "Esperar a que deje de verse «Instalando»"),
+                               ("captura_vm", ["Puerto 22", "La salida"], "Capturar la pantalla, donde tiene que verse "
+                                                                          "«Puerto 22»")):
+            run, text = self.card(fn, args)
+            self.assertEqual(text, f"Esto tienes que hacerlo tú en «UbuntuServer»: {want}.")
+
+    def test_lo_que_puede_ser_una_contrasena_no_sale(self):
+        for fn, args in (("escriu", ["Secreta123"]), ("tecleja", ["Secreta123"]), ("sessio", ["prova7", "Secreta123"])):
+            run, text = self.card(fn, args)
+            self.assertNotIn("Secreta123", text, fn)
+            self.assertNotIn("Secreta123", run.plain(run.steps[0]), fn)
+
+    def test_la_orden_va_en_su_recuadro(self):
+        run, text = self.card("executa", ["systemctl status ssh --no-pager"])
+        self.assertEqual(run.yours(0, "")[1], {"cmd": "systemctl status ssh --no-pager"})
+        self.assertPlain(text, "executa")

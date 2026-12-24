@@ -1322,6 +1322,72 @@ class IAIntegrada(Base):
         self.assertEqual((r.texto, r.cortada), ("uno dos ", True))
         self.assertTrue(motores.conversar(HOLA, "charla").cortada)
 
+    # --- RF: corte sin texto (A-5) y preferido sin clave (B-1)
+
+    def test_a5_corte_sin_texto_se_repite_una_vez_y_contesta(self):
+        """La IA integrada (única) corta antes de dar nada (el proceso se cayó): se pone en marcha otra vez y se repite
+        UNA vez, sin que el alumno tenga que hacer nada ni se la aparte."""
+        fake = self.local(local=[{"texto": "hola", "cortar_tras": 0}, "segunda, que sí contesta"])
+        r = motores.conversar(HOLA, "charla")
+        self.assertEqual((r.texto, r.servicio), ("segunda, que sí contesta", "local"))
+        self.assertEqual(len(fake.de("local")), 2)
+        self.assertEqual(self.cupos(), {})
+
+    def test_a5_variante_dos_cortes_seguidos_dicen_en_un_momento_y_la_apartan(self):
+        fake = self.local(local=[{"texto": "a", "cortar_tras": 0}, {"texto": "b", "cortar_tras": 0}, "tercera"])
+        with self.assertRaises(motores.SinMotor) as cm:
+            motores.conversar(HOLA, "charla")
+        self.assertEqual(cm.exception.texto, "La IA integrada ha cortado la respuesta: prueba otra vez en un momento.")
+        self.assertEqual(len(fake.de("local")), 2)       # (repetida UNA vez, no más)
+        self.assertEqual([v["motivo"] for v in self.cupos().values()], ["red"])
+
+    def test_a5_variante_asegurar_se_llama_otra_vez_al_repetir(self):
+        fake = self.local(local=[{"texto": "a", "cortar_tras": 0}, "ya"])
+        llamadas = []
+        original = ia_local.asegurar
+
+        def asegurar(cancelar=None, plazo=300):
+            llamadas.append(1)
+            return original(cancelar=cancelar, plazo=plazo)
+        with mock.patch.object(ia_local, "asegurar", asegurar):
+            self.assertEqual(motores.conversar(HOLA, "charla").texto, "ya")
+        self.assertEqual((len(llamadas), len(fake.de("local"))), (2, 2))
+
+    def test_a5_variante_corte_con_texto_ya_enseñado_no_se_repite(self):
+        fake = self.local(local=[{"trozos": ["uno ", "dos ", "tres"], "cortar_tras": 2}, "no se pide"])
+        trozos = []
+        r = motores.conversar(HOLA, "charla", al_trozo=trozos.append)
+        self.assertEqual((r.texto, r.cortada), ("uno dos ", True))
+        self.assertEqual(len(fake.de("local")), 1)
+
+    def test_b1_preferido_de_la_nube_sin_clave_y_solo_la_integrada_manda_ella(self):
+        """Un «preferido» guardado (NVIDIA) al que ya se le quitó la clave no manda si solo queda la IA integrada (§4)."""
+        self.local(local=["de la integrada"], claves=(), preferido="nvidia")
+        e = motores.estado()
+        self.assertEqual((e["preferido"], e["en_uso"], e["hay_motor"]), ("local", "local", True))
+        self.assertEqual(motores.candidatos("charla")[0]["servicio"], "local")
+        self.assertEqual(motores.conversar(HOLA, "charla").servicio, "local")
+
+    def test_b1_variante_otro_servicio_de_la_nube_sin_clave_tambien(self):
+        self.local(local=["x"], claves=(), preferido="gemini")
+        self.assertEqual(motores.estado()["preferido"], "local")
+
+    def test_b1_variante_con_una_clave_el_preferido_guardado_se_respeta(self):
+        """Si queda alguna clave de la nube, lo elegido manda como siempre (aunque su clave ya no esté)."""
+        self.local(local=["x"], gemini=["g"], claves=("gemini",), preferido="nvidia")
+        self.assertEqual(motores.estado()["preferido"], "nvidia")
+        motores.poner_preferido("gemini")
+        self.assertEqual(motores.estado()["preferido"], "gemini")
+
+    def test_b1_variante_sin_la_integrada_instalada_no_cambia_nada(self):
+        self.motor(gemini=["g"], claves=(), preferido="nvidia")
+        self.assertFalse(ia_local.instalada())
+        self.assertEqual(motores.estado()["preferido"], "nvidia")
+
+    def test_b1_variante_elegida_ella_misma_sigue_siendo_ella(self):
+        self.local(local=["x"], claves=(), preferido="local")
+        self.assertEqual(motores.estado()["preferido"], "local")
+
     # --- ponerla en marcha (asegurar) y sus plazos
 
     def test_asegurar_va_antes_y_su_espera_no_rompe_el_primer_byte(self):

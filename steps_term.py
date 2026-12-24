@@ -66,7 +66,7 @@ def _who(rows, cisco=False):
              or re.search(r"\(([\w.-]+)[^\w.()-]+([\w.-]+)\)-\[", t))
         if m:
             return m.group(1), m.group(2)
-        m = re.match(r"^(?:[Pp][Ss5] )?[A-Za-z]: ?\\[Uu]sers\\([^\\>]+)", t)
+        m = re.match(r"^(?:[Pp][Ss5]\s*)?[A-Za-z]: ?\\[Uu]sers\\([^\\>]+)", t)      # («PSC:\…» pegado, nota 4 de RP)
         if m:
             return m.group(1).strip(), ""
         m = cisco and re.match(r"^([A-Za-z][\w.-]{0,30})(?:\([\w-]+\))?[>#]$", t)
@@ -371,7 +371,7 @@ class TermSteps:
         admin sin powershell, una cmd: al revés; admin: su título dice «Administrador»). Si no lo es, se olvida su
         foto: ningún paso la puede dar por buena sin volver a mirarla."""
         ts = self.ts()
-        ps = re.match(r"[Pp][Ss5] ", ts["prompt"]) is not None
+        ps = term.powershell(ts["prompt"])      # (nota 4 de RP: la única regla, también «PSC:\…>» pegado)
         wrong = not ps if "powershell" in mode else (ps and "admin" in mode and self.os_kind() == "windows")
         if not wrong and "admin" in mode and self.os_kind() == "windows":
             title = ocr.read(png, zone=(max(0, box[0] - 12), max(0, box[1] - 44), box[2] + 12, box[1]))
@@ -823,10 +823,33 @@ class TermSteps:
         png = self.after_input(box)
         for k in range(3):
             res = term.typed(before, png, text, m.layout, box, self._reader())
+            if res["verdict"] in ("duda", "no") and getattr(m, "host", False):
+                res = self._typed_zone(res, png, text)
             if res["verdict"] in ("ok", "otro", "mayus") or k == 2:
                 return res, png
             self.sleep(0.6)
             png = m.screenshot()
+
+    def _typed_zone(self, res, png, text):
+        """(HR-20, visto de verdad en Packet Tracer 9) La letra de sus consolas es fina y lleva pegado el cursor, una
+        barra: leído el renglón suelto, el lector lo toma por una letra más («enable» → «enablem») y la orden no se
+        ejecutaba nunca. Leída la zona entera al doble de tamaño sale bien (`pc_rows`): si ahí el último renglón es el
+        indicador y detrás justo `text` (como mucho con la barra del cursor leída como una raya), está bien escrito.
+        Solo en ventanas de este ordenador: en las máquinas manda el lector exacto."""
+        try:
+            rows = self.pc_rows(png, 2)
+        except Exception:  # noqa: BLE001  (sin esa segunda lectura, vale la primera)
+            return res
+        if not rows or not text.strip():
+            return res
+        last = term._bare(rows[-1]["text"])
+        sp = term._split(last)
+        if not sp:
+            return res
+        seen, want = ocr.fold(sp[1]), ocr.fold(text)
+        if want and (seen == want or seen == want + ocr.fold("|")):
+            return dict(res, verdict="ok", score=1.0, seen=text.strip(), exact=False, short=False)
+        return res
 
     def _put(self, text, slow=False, retype=None):
         """Teclea `text` donde está el cursor de la terminal y comprueba que ha salido tal cual, SIN Intro. Si sale como
@@ -1443,10 +1466,20 @@ class TermSteps:
         out, end = self.last_out, time.time() + secs
         while not (out and term.expected(out, a[0])):
             if not out or time.time() > end:
-                self.fail_step(f"No ha salido «{a[0]}» en la salida de «{(out or {}).get('cmd', 'la orden')[:50]}».")
+                self.fail_step(f"No ha salido «{a[0]}» en la salida de «{(out or {}).get('cmd', 'la orden')[:50]}»"
+                               f"{self._got(out)}.")
             self.sleep(1)      # la salida puede seguir llegando: se vuelve a leer la terminal
             png = self.machine().screenshot()
             out = self.last_out = dict(out, **self._read(out.get("sent"), png, out["cmd"]), png=png)
+
+    def _got(self, out):
+        """(HR-15, punto 3) Lo que salió de verdad, para el motivo de un `ha_de_sortir` que no se cumple: «; ha salido:
+        «Unit ssh.service could not be found.»». Recortado y con los datos del alumno tachados, como lo que va a la IA."""
+        text = " ".join(str((out or {}).get("text") or "").split())
+        if not text:
+            return "; no ha salido nada" if out else ""
+        text = ai.mask(text, self.hidden())
+        return f"; ha salido: «{text[:157] + '…' if len(text) > 160 else text}»"
 
     def do_llegeix(self, a, st):
         """Guarda en una variable un dato leído de la salida de la última orden (o de la pantalla). Nunca inventa: si no

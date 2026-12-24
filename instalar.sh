@@ -22,7 +22,16 @@ MISSING=""
 for p in $PKGS; do dpkg -s "$p" >/dev/null 2>&1 || MISSING="$MISSING $p"; done
 if [ -n "$MISSING" ]; then
   echo "  Faltan:$MISSING"
-  sudo apt-get install -y $MISSING || warn "No se han podido instalar todos. Sin ellos no funciona la parte de Packet Tracer."
+  sudo apt-get install -y $MISSING || warn "No se han podido instalar todos los paquetes."
+  # Qué se pierde sin cada pieza: no es lo mismo. zstd coloca la IA integrada; las demás, la parte de Packet Tracer.
+  SIN_ZSTD=""
+  SIN_OTROS=""
+  for p in $MISSING; do
+    dpkg -s "$p" >/dev/null 2>&1 && continue
+    if [ "$p" = zstd ]; then SIN_ZSTD=1; else SIN_OTROS="$SIN_OTROS $p"; fi
+  done
+  [ -z "$SIN_OTROS" ] || warn "Siguen sin instalar:$SIN_OTROS. Sin ellos no funciona la parte de Packet Tracer."
+  [ -z "$SIN_ZSTD" ] || warn "Sigue sin instalar zstd. Sin él la aplicación no ofrece la IA integrada (las claves gratuitas funcionan igual)."
 else
   ok "Ya estaban todos"
 fi

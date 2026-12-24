@@ -62,7 +62,12 @@ CARPETAS_PC = "toca carpetas de tu PC"
 FUERA = "envía datos fuera"
 RED_VBOX = "cambia la red de VirtualBox en tu PC"
 SESION = "cambia la sesión de la máquina"
-MOTIVOS = (BORRA, FORMATEA, APAGA, SIN_RED, BASE_DATOS, ARRANQUE, ROOT, OPACA, CARPETAS_PC, FUERA, RED_VBOX, SESION)
+# Quitar, bloquear o caducar una cuenta (HR-1): solo cuando es la de la sesión, del sistema o no se sabe cuál es.
+CUENTA_TUYA = "borra o bloquea la cuenta con la que trabajas en esa máquina"
+CUENTA_SISTEMA = "borra o bloquea una cuenta del sistema"
+CUENTA_DUDA = "borra o bloquea una cuenta que puede ser la tuya"
+MOTIVOS = (BORRA, FORMATEA, APAGA, SIN_RED, BASE_DATOS, ARRANQUE, ROOT, OPACA, CARPETAS_PC, FUERA, RED_VBOX, SESION,
+           CUENTA_TUYA, CUENTA_SISTEMA, CUENTA_DUDA)
 
 # Primera palabra (tras sudo) de las órdenes de solo lectura; además valen las que empiezan por Get- (PowerShell).
 SOLO_LECTURA = ("ip", "ifconfig", "ipconfig", "hostname", "whoami", "id", "groups", "uname", "cat", "head", "tail", "ls",
@@ -884,6 +889,246 @@ def _root(prog: str, resto: list[str], low: str) -> bool:
     return bool(re.search(r"\b(disable-localuser|remove-localuser|rename-localuser|set-localuser)\b.*administra", low))
 
 
+# ---------------------------------------------------------------- quitar o bloquear una cuenta (HR-1)
+# En las prácticas de usuarios se crean y se borran cuentas de prueba todo el rato: borrar una cuenta corriente no pide
+# permiso. Sí lo pide cuando la cuenta es la PRINCIPAL de la máquina (la de la sesión con la que entra la app), una del
+# sistema, root/Administrador, o no se puede saber cuál es (variable, comodín, lista leída de otro sitio). Va por lo que
+# HACE la orden (quitar, bloquear, caducar o sacar de los administradores) y por de QUIÉN es la cuenta.
+_CUENTAS_SISTEMA = {"daemon", "bin", "sys", "sync", "games", "man", "lp", "mail", "news", "uucp", "proxy", "www-data",
+                    "backup", "list", "irc", "gnats", "nobody", "sshd", "mysql", "postgres", "syslog", "messagebus",
+                    "uuidd", "tcpdump", "tss", "landscape", "pollinate", "polkitd", "rtkit", "avahi", "colord", "dnsmasq",
+                    "usbmux", "kernoops", "saned", "pulse", "geoclue", "gdm", "lightdm", "sddm", "whoopsie", "lxd",
+                    "dhcpcd", "statd", "ntp", "chrony", "postfix", "dovecot", "bind", "named", "redis", "mongodb",
+                    "ftp", "nginx", "apache", "speech-dispatcher", "cups-pk-helper", "fwupd-refresh", "hplip"}
+_ROOTS = {"root", "administrador", "administrator"}
+_GRUPOS_ADMIN = {"sudo", "adm", "wheel", "admin", "administradores", "administrators"}
+_LA_DE_LA_SESION = {"$user", "${user}", "$logname", "${logname}", "$(whoami)", "`whoami`", "%username%",
+                    "$env:username", "${env:username}"}
+_NOMBRE_INCIERTO = re.compile(r"[$%`*?\[\]{}()]")      # variable, sustitución o comodín: no se sabe qué cuenta es
+_PS_INTERRUPTORES = {"confirm", "whatif", "verbose", "debug", "force", "passthru"}
+
+
+def _norm_cuenta(nombre) -> str:
+    """El nombre de una cuenta para compararlo: sin comillas ni espacios de los lados y en minúsculas (Windows no
+    distingue; en Linux, con la duda, mejor una tarjeta de más que una cuenta borrada)."""
+    return str(nombre or "").strip().strip("'\"").lower()
+
+
+def _caduca(valor) -> bool:
+    """¿Esta fecha de caducidad (usermod -e, chage -E) deja la cuenta ya caducada? 0, 1, una fecha pasada o algo que no
+    se entiende: sí. «-1» o vacío (quitar la caducidad) y una fecha futura: no."""
+    import datetime
+    v = str(valor or "").strip().strip("'\"")
+    if v in ("", "-1"):
+        return False
+    hoy = datetime.date.today()
+    if re.fullmatch(r"\d+", v):
+        return int(v) <= (hoy - datetime.date(1970, 1, 1)).days
+    m = re.fullmatch(r"(\d{4})-(\d{1,2})-(\d{1,2})", v)
+    if m:
+        try:
+            return datetime.date(*map(int, m.groups())) <= hoy
+        except ValueError:
+            return True
+    return True
+
+
+def _separar(resto: list[str], cortas: str = "", largas=()) -> tuple[list[tuple[str, str]], list[str]]:
+    """(opciones, sueltos) de una orden de Linux: cada opción como (nombre, valor). `cortas` = letras que se llevan un
+    valor («-e 1», «-e1»), `largas` = las largas que lo llevan sin «=» («--shell /bin/false»). «--» acaba."""
+    opciones, sueltos, k = [], [], 0
+    while k < len(resto):
+        w = resto[k]
+        if w == "--":
+            sueltos += resto[k + 1:]
+            break
+        if w.startswith("--") and len(w) > 2:
+            nombre, igual, valor = w.partition("=")
+            if not igual and nombre[2:] in largas and k + 1 < len(resto):
+                k += 1
+                valor = resto[k]
+            opciones.append((nombre, valor))
+        elif w.startswith("-") and len(w) > 1:
+            for j, c in enumerate(w[1:]):
+                if c in cortas:
+                    valor = w[j + 2:]
+                    if not valor and k + 1 < len(resto):
+                        k += 1
+                        valor = resto[k]
+                    opciones.append(("-" + c, valor))
+                    break
+                opciones.append(("-" + c, ""))
+        else:
+            sueltos.append(w)
+        k += 1
+    return opciones, sueltos
+
+
+def _parametros_ps(resto: list[str]) -> tuple[dict, list[str]]:
+    """({parámetro: valor}, sueltos) de un cmdlet de PowerShell («-Name x», «-Name:x»; -Confirm y compañía sin valor)."""
+    params, sueltos, k = {}, [], 0
+    while k < len(resto):
+        w = resto[k]
+        if re.match(r"-[A-Za-z]", w):
+            nombre, dos, valor = w[1:].partition(":")
+            nombre = nombre.lower()
+            if not dos and nombre not in _PS_INTERRUPTORES and k + 1 < len(resto):
+                k += 1
+                valor = resto[k]
+            params[nombre] = valor
+        else:
+            sueltos.append(w)
+        k += 1
+    return params, sueltos
+
+
+def _param_ps(params: dict, *nombres: str) -> str | None:
+    """El valor del primer parámetro escrito con cualquiera de esos nombres o su abreviatura (-N, -Na… = -Name)."""
+    for clave, valor in params.items():
+        if any(n.startswith(clave) for n in nombres):
+            return valor
+    return None
+
+
+def _cuentas_quitadas(prog: str, resto: list[str]) -> list[str]:
+    """Las cuentas que esta orden borra, bloquea, caduca, deja sin poder entrar o saca de los administradores ("" = toca
+    una y no dice cuál; «$user» = la del que la escribe). [] si no hace nada de eso con ninguna cuenta."""
+    resto = _sin_redirecciones(resto)
+    if any(w in ("-h", "--help", "/?", "-?") for w in resto):
+        return []
+    if prog == "userdel":
+        return _separar(resto, "RP", ("root", "prefix"))[1][:1] or [""]
+    if prog == "deluser":
+        opciones, sueltos = _separar(resto, "c", ("conf", "backup-to"))
+        if any(n == "--group" for n, _ in opciones):
+            return []      # (borra un grupo)
+        if len(sueltos) >= 2:      # deluser X grupo: la saca del grupo; solo cuenta si es el de los administradores
+            return sueltos[:1] if _norm_cuenta(sueltos[1]) in _GRUPOS_ADMIN else []
+        return sueltos[:1] or [""]
+    if prog == "gpasswd":
+        opciones, sueltos = _separar(resto, "adAMQ", ("add", "delete", "administrators", "members", "root"))
+        quitada = next((v for n, v in opciones if n in ("-d", "--delete")), None)
+        if quitada is None or not sueltos or _norm_cuenta(sueltos[-1]) not in _GRUPOS_ADMIN:
+            return []
+        return [quitada]
+    if prog == "usermod":
+        opciones, sueltos = _separar(resto, "cdefgGlpRPsuvVwWZ", (
+            "comment", "home", "expiredate", "inactive", "gid", "groups", "login", "password", "root", "prefix", "shell",
+            "uid", "add-subuids", "del-subuids", "add-subgids", "del-subgids", "selinux-user"))
+        nombres = [n for n, _ in opciones]
+        grupos = next((v for n, v in opciones if n in ("-G", "--groups")), None)
+        admin_en = grupos is not None and bool({_norm_cuenta(g) for g in grupos.split(",")} & _GRUPOS_ADMIN)
+        bloquea = (any(n in ("-L", "--lock") for n in nombres)
+                   or any(n in ("-e", "--expiredate") and _caduca(v) for n, v in opciones)
+                   or any(n in ("-s", "--shell") and _base(v) in ("nologin", "false") for n, v in opciones)
+                   # -G sin -a cambia TODOS sus grupos (la saca de sudo si no lo nombra); -r -G sudo la saca de sudo
+                   or grupos is not None and not any(n in ("-a", "--append") for n in nombres) and (
+                       admin_en if any(n in ("-r", "--remove") for n in nombres) else not admin_en))
+        return (sueltos[-1:] or [""]) if bloquea else []
+    if prog == "passwd":
+        opciones, sueltos = _separar(resto, "nxwirRP", ("mindays", "maxdays", "warndays", "inactive", "repository",
+                                                         "root", "prefix"))
+        if not any(n in ("-l", "--lock", "-d", "--delete") for n, _ in opciones):
+            return []
+        return sueltos[:1] or ["$user"]      # (sin nombre: la del que la escribe)
+    if prog == "chage":
+        opciones, sueltos = _separar(resto, "dEImMRPW", ("lastday", "expiredate", "inactive", "mindays", "maxdays",
+                                                          "root", "prefix", "warndays"))
+        if not any(n in ("-E", "--expiredate") and _caduca(v) for n, v in opciones):
+            return []
+        return sueltos[-1:] or [""]
+    if prog == "chsh":
+        opciones, sueltos = _separar(resto, "sR", ("shell", "root"))
+        if not any(n in ("-s", "--shell") and _base(v) in ("nologin", "false") for n, v in opciones):
+            return []
+        return sueltos[-1:] or ["$user"]
+    if prog == "net" and resto:
+        que, sueltos = resto[0].lower(), [w for w in resto[1:] if not w.startswith("/")]
+        interruptores = [w.lower() for w in resto[1:] if w.startswith("/")]
+        quita = any(i in ("/delete", "/del") for i in interruptores)
+        if que in ("user", "users") and (quita or any(re.fullmatch(r"/active:no", i) for i in interruptores)):
+            return sueltos[:1] or [""]
+        if que == "localgroup" and quita and len(sueltos) >= 2 and _norm_cuenta(sueltos[0]) in _GRUPOS_ADMIN:
+            return sueltos[1:]
+        return []
+    if prog in ("remove-localuser", "disable-localuser"):
+        params, sueltos = _parametros_ps(resto)
+        if _param_ps(params, "sid", "inputobject") is not None:
+            return [""]
+        nombre = _param_ps(params, "name")
+        nombres = nombre if nombre is not None else ",".join(sueltos)
+        return [n for n in nombres.split(",") if n.strip()] or [""]
+    if prog == "remove-localgroupmember":
+        params, sueltos = _parametros_ps(resto)
+        grupo = _param_ps(params, "group", "name")
+        miembros = _param_ps(params, "member")
+        grupo = grupo if grupo is not None else (sueltos.pop(0) if sueltos else "")
+        miembros = miembros if miembros is not None else ",".join(sueltos)
+        if _norm_cuenta(grupo) not in _GRUPOS_ADMIN:
+            return []
+        return [n for n in miembros.split(",") if n.strip()] or [""]
+    return []
+
+
+def _contexto_cuentas() -> tuple[str, frozenset]:
+    """(la cuenta de la sesión, las creadas en la tarea) que ha recibido `peligrosa`, ya normalizadas."""
+    return getattr(_LOCAL, "cuentas", None) or ("", frozenset())
+
+
+def _motivo_cuenta(nombre: str) -> str:
+    """Por qué quitar o bloquear esta cuenta pide permiso, o "" si es una cuenta corriente de prácticas."""
+    sesion, nuevas = _contexto_cuentas()
+    n = _norm_cuenta(nombre)
+    if n in _ROOTS:
+        return ROOT
+    if n in _LA_DE_LA_SESION or (sesion and n == sesion):
+        return CUENTA_TUYA
+    if n in _CUENTAS_SISTEMA or n.startswith(("systemd-", "_")):
+        return CUENTA_SISTEMA
+    if not n or _NOMBRE_INCIERTO.search(n):
+        return CUENTA_DUDA
+    if n in nuevas or sesion:      # creada en esta tarea, o se sabe cuál es la de la sesión y no es esta
+        return ""
+    return CUENTA_DUDA      # no se sabe cuál es la de la sesión: podría ser esta
+
+
+def _cuenta(prog: str, resto: list[str]) -> str:
+    """El motivo más grave de las cuentas que quita o bloquea esta orden (basta una), o ""."""
+    motivos = {_motivo_cuenta(n) for n in _cuentas_quitadas(prog, resto)}
+    return next((m for m in (ROOT, CUENTA_TUYA, CUENTA_SISTEMA, CUENTA_DUDA) if m in motivos), "")
+
+
+def cuentas_creadas(orden: str) -> set[str]:
+    """Las cuentas que crea esta orden (useradd, adduser, «net user X … /add», New-LocalUser), en minúsculas y solo las
+    de nombre escrito. Las de una práctica o una tarea que las crea son de prueba: borrarlas no pide permiso (HR-1)."""
+    out = set()
+    for ws, _ in _comandos(str(orden or "")):      # (leída como bash: «--gecos '' x» conserva su valor vacío)
+        k = _inicio(ws)
+        if k >= len(ws):
+            continue
+        prog, resto, _ = _prog_real(ws, k)
+        resto = _sin_redirecciones(resto)
+        nombres = []
+        if prog == "useradd":
+            opciones, sueltos = _separar(resto, "bcdefgGkKpRPsuZ", (
+                "base-dir", "comment", "home-dir", "expiredate", "inactive", "gid", "groups", "skel", "key", "password",
+                "root", "prefix", "shell", "uid", "selinux-user"))
+            nombres = [] if any(n in ("-D", "--defaults") for n, _ in opciones) else sueltos[-1:]
+        elif prog == "adduser":
+            sueltos = _separar(resto, "", ("home", "shell", "uid", "gid", "ingroup", "gecos", "firstuid", "lastuid",
+                                           "firstgid", "lastgid", "conf", "comment"))[1]
+            nombres = sueltos if len(sueltos) == 1 else []      # (adduser X grupo: la mete en un grupo)
+        elif prog == "net" and resto[:1] and resto[0].lower() in ("user", "users"):
+            if any(w.lower() == "/add" for w in resto):
+                nombres = [w for w in resto[1:] if not w.startswith("/")][:1]
+        elif prog == "new-localuser":
+            params, sueltos = _parametros_ps(resto)
+            nombre = _param_ps(params, "name")
+            nombres = [nombre] if nombre is not None else sueltos[:1]
+        out |= {_norm_cuenta(n) for n in nombres if n and not _NOMBRE_INCIERTO.search(n)}
+    return out
+
+
 def _opaca(entera: str) -> bool:
     """Lo que no se puede saber qué hace sin ejecutarlo: texto codificado que se ejecuta, lo bajado de internet a sh,
     eval, código en una línea y las sustituciones $( ), ` ` y <( )."""
@@ -993,14 +1238,16 @@ def _por_trozos(orden: str) -> str:
             continue
         ws = _palabras(trozo)
         prog, resto = _orden_de(ws)
-        motivo = _motivo(ws, prog, resto, low, entera, trozo)
+        motivo = _motivo(ws, prog, resto, low, entera, trozo, cuentas=False)
         if motivo:
             return motivo
     return ""
 
 
-def _motivo(ws, prog, resto, low, entera, trozo) -> str:
-    """El motivo de un comando (por orden de gravedad del contrato), o ""."""
+def _motivo(ws, prog, resto, low, entera, trozo, cuentas: bool = True) -> str:
+    """El motivo de un comando (por orden de gravedad del contrato), o "". `cuentas`: mirar también si quita o bloquea
+    una cuenta (solo con la orden leída como bash o cmd: leída tal cual, las comillas vacías desaparecen y «-e '' x» se
+    leería «-e x», sin cuenta)."""
     if _borra(ws, low):
         return BORRA
     if _formatea(prog, resto, low):
@@ -1015,6 +1262,9 @@ def _motivo(ws, prog, resto, low, entera, trozo) -> str:
         return ARRANQUE
     if _root(prog, resto, low):
         return ROOT
+    motivo = _cuenta(prog, resto) if cuentas else ""
+    if motivo:
+        return motivo
     if _carpetas_pc(low):
         return CARPETAS_PC
     if _fuera(prog, resto, trozo):
@@ -2093,7 +2343,8 @@ def _historial(orden: str) -> bool:
     return False
 
 
-def peligrosa(orden: str, *, interactiva: bool = True) -> str:
+def peligrosa(orden: str, *, interactiva: bool = True, cuenta_sesion: str = "",
+              cuentas_nuevas: frozenset = frozenset()) -> str:
     """El motivo por el que esta orden pide permiso al alumno, o "" si no lo pide. Sin mirar mayúsculas. La orden se mira
     tal cual por trozos (`;`, `&&`, `||`, `|`, saltos de línea) y entera (curl … | sh), y además leída como bash y como
     cmd/PowerShell: `&`, `( )`, `{ }` (también las llaves que se expanden: {sudo,reboot}), `$( )`, comillas vacías y
@@ -2104,6 +2355,10 @@ def peligrosa(orden: str, *, interactiva: bool = True) -> str:
     qué hace». Con `interactiva` (una terminal con su indicador, lo normal), también el historial de bash (!!, !$, ^a^b).
     Y todo eso también sin los caracteres que el teclado no sabe escribir (la máquina los salta). Una orden enorme, o que
     obliga a mirar demasiadas órdenes metidas unas en otras, es «no puedo saber qué hace»: nunca se queda pensando.
+    Quitar, bloquear o caducar una cuenta (userdel, usermod -L, net user X /delete, Remove-LocalUser…) pide permiso solo
+    si es `cuenta_sesion` (la de la sesión con la que entra la app en esa máquina) o $USER/%USERNAME%…, root o
+    Administrador, una del sistema, o no se sabe cuál es; con `cuenta_sesion` vacía, toda cuenta que no esté en
+    `cuentas_nuevas` (las creadas en la misma tarea) (HR-1).
     Patrones en CONTRATOS §P. Ante la duda, peligrosa."""
     orden = str(orden or "")
     if not orden.strip():
@@ -2113,6 +2368,8 @@ def peligrosa(orden: str, *, interactiva: bool = True) -> str:
     propio = getattr(_LOCAL, "pasos", None) is None
     if propio:
         _LOCAL.pasos, _LOCAL.memo, _LOCAL.cwd = 0, {}, None
+    cuentas_antes = getattr(_LOCAL, "cuentas", None)
+    _LOCAL.cuentas = (_norm_cuenta(cuenta_sesion), frozenset(_norm_cuenta(c) for c in (cuentas_nuevas or ())))
     try:
         variantes = _variantes(orden)
         for v in variantes:
@@ -2125,6 +2382,7 @@ def peligrosa(orden: str, *, interactiva: bool = True) -> str:
     except (_Demasiado, RecursionError):
         return OPACA
     finally:
+        _LOCAL.cuentas = cuentas_antes
         if propio:
             _LOCAL.pasos = _LOCAL.memo = _LOCAL.cwd = None
 
@@ -2394,7 +2652,8 @@ class _Renglon:
         self.vista.append(f"[{nombre.strip()}]")
 
 
-def peligros_en_doc(doc: dict, vars: dict | None = None, desde: int = 1) -> list[dict]:
+def peligros_en_doc(doc: dict, vars: dict | None = None, desde: int = 1, *, cuenta_sesion: str = "",
+                    cuentas_nuevas: frozenset = frozenset()) -> list[dict]:
     """Lo peligroso de una práctica, desde el paso `desde` (de 1), mirando lo que de verdad acaba en la terminal:
     - el texto de cada paso que teclea (`PASOS_TECLEAN`), con las $VAR de `vars` ya puestas (una $VAR sin valor como
       programa, p. ej. la leída con `llegeix`, es «no puedo saber qué hace»);
@@ -2405,9 +2664,21 @@ def peligros_en_doc(doc: dict, vars: dict | None = None, desde: int = 1) -> list
       deja para el sistema (ExecStart= de systemd, la orden de una línea de cron, CLAVE=valor…) y, si ninguno es
       peligroso, entero (en el paso del `fitxer`: un guion que luego se ejecuta con «bash x.sh» lleva aquí lo que hará);
     - cada paso de `PASOS_CONFIRMAR`.
+    Las cuentas que crea la propia práctica (en cualquier paso: la limpieza del principio borra las que crea luego)
+    cuentan como `cuentas_nuevas` SOLO si se sabe cuál es la de la sesión (HR-14: si no se sabe, limpiar-y-crear podría
+    borrar la del alumno antes de crearla: tarjeta); `cuenta_sesion` y `cuentas_nuevas` van a `peligrosa` (HR-1).
     → [{"paso": 4, "orden": "sudo rm -rf /", "motivo": "borra muchas cosas a la vez"}], en el orden de los pasos."""
     steps = list((doc or {}).get("steps") or [])
     vars = dict(vars or {})
+    nuevas = frozenset(cuentas_nuevas or ())
+    if str(cuenta_sesion or "").strip():
+        nuevas |= frozenset().union(*(cuentas_creadas(_poner_vars(str((st.get("a") or [""])[0]), vars))
+                                      for st in steps if st.get("fn") in PASOS_TECLEAN and st.get("a")))
+
+    def mirar(texto, interactiva=True):
+        """`peligrosa` con las cuentas de esta práctica."""
+        return peligrosa(texto, interactiva=interactiva, cuenta_sesion=cuenta_sesion, cuentas_nuevas=nuevas)
+
     inicio = max(0, int(desde or 1) - 1)
     while 0 < inicio < len(steps) and steps[inicio].get("fn") in ("linia", "fi_fitxer"):      # el motor repite el bloque entero
         inicio -= 1
@@ -2428,7 +2699,7 @@ def peligros_en_doc(doc: dict, vars: dict | None = None, desde: int = 1) -> list
             if renglon.opaco and renglon.en_terminal:
                 apuntar(paso, "".join(renglon.vista), OPACA)
             elif n_piezas + (1 if mas else 0) > 1 or renglon.cambiado:      # (una pieza sola ya se ha mirado en su paso)
-                apuntar(paso, texto, peligrosa(texto))
+                apuntar(paso, texto, mirar(texto))
         renglon.limpiar()
 
     while k < len(steps):
@@ -2444,21 +2715,21 @@ def peligros_en_doc(doc: dict, vars: dict | None = None, desde: int = 1) -> list
             antes = len(out)
             apuntar(k + 1, renglones[0].strip(), _vital(renglones[0]))      # fitxer "/etc/sudoers": lo escribe entero (S2)
             for r in renglones:
-                apuntar(k + 1, r.strip(), peligrosa(r, interactiva=False))
+                apuntar(k + 1, r.strip(), mirar(r, interactiva=False))
                 for x in _ordenes_de_renglon(r):      # ExecStart=/sbin/reboot, «* * * * * root /sbin/reboot»
-                    m = peligrosa(x, interactiva=False)
+                    m = mirar(x, interactiva=False)
                     if m and m != OPACA:
                         apuntar(k + 1, r.strip(), m)
             entero = "\n".join(renglones[1:])
             if len(out) == antes and entero.strip():
-                apuntar(k + 1, entero.strip(), peligrosa(entero, interactiva=False))
+                apuntar(k + 1, entero.strip(), mirar(entero, interactiva=False))
             k = j
             continue
         if fn in PASOS_CONFIRMAR:
             out.append({"paso": k + 1, "orden": _poner_vars(_linea(st), vars), "motivo": PASOS_CONFIRMAR[fn]})
         elif fn in PASOS_TECLEAN and a:
             texto = _poner_vars(a[1] if fn == "omple" and len(a) > 1 else a[0], vars)
-            apuntar(k + 1, texto, peligrosa(texto))
+            apuntar(k + 1, texto, mirar(texto))
             if fn == "tecleja":
                 renglon.escribir(texto)
             elif fn == "escriu":      # escriu teclea detrás de lo que ya hay y pulsa Intro

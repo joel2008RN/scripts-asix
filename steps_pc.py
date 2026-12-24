@@ -22,6 +22,7 @@ PROOF = {"CLI": "IOS Command Line Interface|Command Line Interface",
          "Desktop": "Command Prompt|Prompt|IP Configuration|Configuration|Web Browser|Terminal|Command Line 1.0"}
 CMD_OPEN = "Cisco Packet Tracer PC Command Line 1.0|Packet Tracer PC Command Line"
 STARTED = "Press RETURN to get started!"
+LAUNCH_WAIT = 90      # segundos que se espera a que salga la ventana de un Packet Tracer recién abierto
 
 
 def size_of(png):
@@ -32,17 +33,25 @@ def console_box(png):
     """El rectángulo de la zona de texto de la consola que hay abierta en una ventana de aparato (la pestaña CLI: un
     recuadro negro de 1 px; el Command Prompt de un PC: un fondo negro), o None si no se ve ninguna. Se busca por los
     píxeles porque el recuadro de la consola es lo único largo y oscuro bajo las pestañas (la barra de título también,
-    pero queda más arriba)."""
+    pero va de lado a lado de la ventana y el recuadro no)."""
     g = np.array(Image.open(io.BytesIO(png)).convert("L"))
     h, w = g.shape
-    top = int(0.12 * h)
-    dark = (g[top:] < 110).astype(np.uint8)
+    dark = (g < 110).astype(np.uint8)
     lines = cv2.morphologyEx(dark, cv2.MORPH_OPEN, np.ones((1, max(20, int(0.5 * w))), np.uint8))
     ys = np.nonzero(lines.any(axis=1))[0]
-    if not len(ys) or ys[-1] - ys[0] < 0.25 * h:
+    if not len(ys):
         return None
-    xs = np.nonzero(lines[ys[0]])[0]
-    return (int(xs[0]) + 2, top + int(ys[0]) + 2, int(xs[-1]) - 1, top + int(ys[-1]) - 1)
+    # El lado de arriba es la primera raya que empieza y acaba donde la de abajo: así no hace falta suponer a qué altura
+    # cae (en Packet Tracer 9 el recuadro queda pegado a las pestañas, más arriba que en el 8) y una barra de título
+    # oscura, que va de lado a lado de la ventana, no se toma por él.
+    low = np.nonzero(lines[ys[-1]])[0]
+    for y in ys:
+        xs = np.nonzero(lines[y])[0]
+        if abs(int(xs[0]) - int(low[0])) <= 3 and abs(int(xs[-1]) - int(low[-1])) <= 3:
+            break
+    if ys[-1] - y < 0.25 * h:
+        return None
+    return (int(xs[0]) + 2, int(y) + 2, int(xs[-1]) - 1, int(ys[-1]) - 1)
 
 
 def icon_point(png, hit):
@@ -130,13 +139,38 @@ class PcSteps:
         if not getattr(self, "_pc_ok", False):
             self.ask("manual", "Esta práctica va a manejar con el ratón y el teclado la ventana de Packet Tracer de ESTE "
                                "ordenador (solo esa ventana). Mientras trabaja, no toques el ratón ni el teclado. "
+                               "Si Packet Tracer no está abierto, lo abre ella. "
                                "Activa «No molestar» si no quieres que un aviso de mensaje salga en una captura. "
                                "Pulsa «Hecho, continuar» para permitirlo.")
             self._pc_ok = True
 
+    def pc_launch(self):
+        """Si no hay NINGUNA ventana de Packet Tracer, lo abre (una sola vez por práctica) y espera a que salga la suya.
+        Se llama después del permiso del alumno. Lo único que se lanza es el ejecutable de Packet Tracer (`host.launch_pt`:
+        sin órdenes de shell ni argumentos). Recién abierto puede pedir iniciar sesión y no tiene ninguna red cargada: eso es
+        del alumno, y se le dice en una tarjeta. Con una ventana ya abierta, o si no se puede mirar, no hace nada."""
+        if getattr(self, "_pt_launched", False) or not host.can_launch() or host.windows():
+            return
+        try:
+            host.launch_pt()
+        except vmlib.VMError as e:
+            raise core.NoRetry(f"{e} Ábrelo tú con tu práctica y vuelve a empezar este apartado.") from e
+        self._pt_launched = True
+        self.say("Packet Tracer no estaba abierto: lo abro.")
+        for n in range(LAUNCH_WAIT):
+            if host.windows():
+                break
+            self.sleep(1.0)
+        else:
+            raise core.NoRetry(f"He abierto Packet Tracer y en {LAUNCH_WAIT} segundos no ha salido ninguna ventana. Ábrelo "
+                               "tú con tu práctica y vuelve a empezar este apartado.")
+        self.ask("manual", "He abierto Packet Tracer. Si te pide iniciar sesión, entra con tu cuenta; abre en él la red de "
+                           "la práctica y pulsa «Hecho, continuar».")
+
     def open_pc(self, title):
-        """Una ventana de Packet Tracer de este ordenador."""
+        """Una ventana de Packet Tracer de este ordenador (si Packet Tracer no está abierto, lo abre: ver `pc_launch`)."""
         self.pc_permit()
+        self.pc_launch()
         for attempt in range(4):
             try:
                 w = host.Window(title)

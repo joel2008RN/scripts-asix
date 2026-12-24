@@ -23,7 +23,9 @@ os.environ.update(SCRIPTS_ASIX_DATA=TMP, SCRIPTS_ASIX_OUT=TMP, SCRIPTS_ASIX_CONF
                   SCRIPTS_ASIX_EYE="off", SCRIPTS_ASIX_MODELS=TMP + "/modelos",       # las pruebas no encienden el modelo
                   # la IA integrada, también aparte: aunque alguien tenga puesta la variable en su entorno, ninguna prueba
                   # toca (ni lee, ni arranca) la instalación de verdad del PC
-                  SCRIPTS_ASIX_IA_LOCAL=TMP + "/ia-local")
+                  SCRIPTS_ASIX_IA_LOCAL=TMP + "/ia-local",
+                  # y ninguna prueba abre el Packet Tracer de verdad de este ordenador (`host.launch_pt` lo mira)
+                  SCRIPTS_ASIX_PRUEBAS="1")
 
 
 def isolate():

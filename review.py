@@ -350,6 +350,45 @@ class Review:
                "desmarca_cella": "Desmarcar la casilla de la fila «{0}»",
                "tecleja": "Escribir dentro del programa abierto: «{0}»"}
 
+    # (HR-15, regla 3) cada paso del lenguaje dicho en llano para el alumno (la tarjeta de «esto hazlo tú», un motivo):
+    # nunca el código del guion. {0}, {1}…: los datos del paso (sin los que pueden ser una contraseña: `escriu`, `tecleja`,
+    # la de `sessio`). `tests_recover` comprueba que están TODOS los de `dsl.SPEC` y que ninguno suena a código
+    SAY = {**ACTIONS, "terminal": "Abrir una terminal",
+           "titol": "Empezar el apartado «{1}»", "text": "Añadir un párrafo al documento",
+           "context": "Tener en cuenta una nota de la práctica", "vm": "Pasar a la máquina «{1}»",
+           "xarxa_nat": "Crear en VirtualBox la red NAT «{0}»", "connecta_xarxa": "Conectar la máquina a la red NAT «{0}»",
+           "connecta_pont": "Poner el adaptador de red de la máquina en «Adaptador puente»",
+           "sessio": "Iniciar sesión con el usuario «{0}»", "sessio_alumne": "Volver a tu sesión con tu contraseña",
+           "executa": "Escribir en la terminal la orden «{0}» y pulsar Intro",
+           "executa_tot": "Escribir en la terminal la orden «{0}» y pasar sus páginas",
+           "repeteix_fins": "Repetir la orden «{0}» hasta que salga «{1}»",
+           "executa_error": "Escribir en la terminal la orden «{0}», que tiene que dar el error «{1}»",
+           "neteja": "Escribir en la terminal la orden de limpieza «{0}»", "fitxer": "Escribir el archivo «{0}»",
+           "linia": "Escribir un renglón del archivo", "fi_fitxer": "Comprobar que el archivo ha quedado bien escrito",
+           "escriu": "Contestar lo que pregunta la orden de la terminal", "tecleja": "Escribir el texto en el programa abierto",
+           "tecla": "Pulsar la tecla {0}", "llegeix": "Leer un dato en la pantalla",
+           "roda": "Girar la rueda del ratón", "roda_fins": "Girar la rueda del ratón hasta ver «{0}»",
+           "clic": "Hacer clic en un punto de la ventana", "doble_clic": "Hacer doble clic en un punto de la ventana",
+           "clic_dret": "Hacer clic derecho en un punto de la ventana", "mou": "Mover el ratón a un punto de la ventana",
+           "espera_text": "Esperar a que salga «{0}» en la pantalla", "espera_no_text": "Esperar a que deje de verse «{0}»",
+           "espera_calma": "Esperar a que la pantalla se quede quieta", "ha_de_sortir": "Comprobar que sale «{0}»",
+           "no_ha_de_sortir": "Comprobar que no sale «{0}»",
+           "ressalta": "Recuadrar «{0}» en la captura", "captura_vm": "Capturar la pantalla, donde tiene que verse «{0}»",
+           "captura": "Preparar la captura, donde tiene que salir «{0}»", "pc": "Pasar a la ventana «{0}» de Packet Tracer",
+           "pc_obre": "Abrir en Packet Tracer el aparato «{0}»", "pc_ip": "Poner la IP del PC «{0}»",
+           "manual": "Hacer a mano: {0}", "pregunta": "Contestar la pregunta: {1}",
+           "ip_de": "Buscar la IP de la máquina «{2}»", "espera": "Esperar {0} segundos", "final": "Acabar la práctica"}
+
+    def plain(self, st):
+        """El paso en llano para el alumno (`SAY`), con sus datos ya sustituidos y recortados. «A|B» se dice «A» o «B». Sin
+        frase (un paso nuevo que aún no la tenga): una genérica, nunca la línea del código."""
+        args = [str(self.subst(str(x if x is not None else ""))).replace("|", "» o «")[:200] for x in st.get("a") or ()]
+        what = self.SAY.get(st["fn"]) or "Hacer el paso {n} de la práctica"
+        try:
+            return what.format(*args, *[""] * 4, n=self.i + 1).replace("«»", "").strip()
+        except (IndexError, KeyError):
+            return "Hacer este paso de la práctica"
+
     def review_action(self, fn, a):
         """Después de abrir un programa, hacer clic, rellenar o teclear: el revisor mira cómo ha quedado la pantalla. Si
         nada más comprueba esa acción, además se pregunta ya a la IA si ha salido (`check_action`)."""

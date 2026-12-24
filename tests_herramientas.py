@@ -18,6 +18,7 @@ from pathlib import Path
 from unittest import mock
 
 import dsl
+import engine
 import herramientas as H
 import motores
 import peligro
@@ -1783,6 +1784,641 @@ class SeguridadZ6H(Base):
         self.assertEqual(self.ctx.negadas, set())
         self.assertEqual(plazos, [H.ESPERA_PERMISO, H.ESPERA_PERMISO])
         self.assertFalse(H._practica_ya_negada(self.ctx, self.tarea["doc_id"], 1))
+
+
+
+# ---------------------------------------------------------------- reparación RH (HALLAZGOS-REALES-2)
+
+DADES = """PRACTICA="ISO-DADES"
+TITOL="Carpeta dades"
+context "Ubuntu Server en consola. Se crea la carpeta /srv/dades y se comprueban sus permisos."
+vm srv "Ubuntu Server" ubuntu-server
+terminal
+titol "1" "Crear la carpeta"
+executa "sudo mkdir -p /srv/dades"
+titol "2" "Comprobar los permisos"
+executa "ls -ld /srv/dades"
+ha_de_sortir "drwxr-x---"
+captura_vm "la salida de ls -ld /srv/dades" "Compruebo los permisos de la carpeta."
+final
+"""
+PASO_CHECK = 8      # (de 1: el ha_de_sortir de DADES)
+SOLO_CHECK = DADES.replace('ha_de_sortir "drwxr-x---"', 'ha_de_sortir "drwxr-xr-x"')
+SIN_CHECK = DADES.replace('ha_de_sortir "drwxr-x---"\n', "")
+CON_CHMOD = DADES.replace('executa "ls -ld /srv/dades"\n', 'executa "ls -ld /srv/dades"\nexecuta "sudo chmod 750 /srv/dades"\n'
+                          'executa "ls -ld /srv/dades"\n')
+PIDE_750 = "Crea la carpeta /srv/dades con permisos 750 en Ubuntu Server y compruébalo."
+
+
+class ReparacionRH(Base):
+    """HR-6, HR-7, HR-3, HR-1 y los arreglos de la IA integrada: cada prueba falla con el código de antes."""
+
+    def fallo_en_la_comprobacion(self, codigo=DADES):
+        """Guarda y ejecuta `codigo` con el ha_de_sortir fallando, como en la prueba real (paso 8)."""
+        self.runs_falsos(pasos_mal={PASO_CHECK - 1: "no ha salido «drwxr-x---»"})
+        self.guardar(codigo)
+        res = H.ejecutar_practica(self.ctx)
+        self.assertEqual(res["primer_fallo"], PASO_CHECK)
+
+    def corregir(self, guion):
+        with tka.conversar_por_guion([bloque(c) for c in guion]) as llamadas:
+            e = H.escribir_codigo(self.ctx, "Crear /srv/dades y comprobar sus permisos", ["linux"], ["Ubuntu Server"],
+                                  corregir="x", no_tocar_antes_de=PASO_CHECK)
+        return e, llamadas
+
+    # ------------------------------------------------ HR-6: arreglar la orden, no la comprobación
+    def test_hr6_caso_real_solo_cambia_la_comprobacion_y_luego_pone_chmod(self):
+        self.fallo_en_la_comprobacion()
+        e, llamadas = self.corregir([SOLO_CHECK, CON_CHMOD])
+        self.assertEqual(len(llamadas), 2)      # una vuelta más, la de HR-6
+        self.assertIn(H.TEXTO_DAR_POR_BUENO[:60].format(n=PASO_CHECK), llamadas[1]["mensajes"][0]["content"])
+        self.assertIn("se esperaba «drwxr-x---» y ha salido «drwxr-xr-x»", llamadas[1]["mensajes"][0]["content"])
+        self.assertTrue(e["ok"] and e["mismo_inicio"], e)
+        self.assertIsNone(e["comprobacion_cambiada"])
+        self.assertNotIn("comprobaciones_cambiadas", self.tarea)
+        guardado = self.puesto.cargar_doc(self.tarea["doc_id"])
+        self.assertIn("sudo chmod 750 /srv/dades", [st["a"][0] for st in guardado["steps"] if st["fn"] == "executa"])
+        # y sigue desde el paso 8 hasta el final
+        self.runs_falsos()
+        self.puesto.run = None
+        r = H.ejecutar_practica(self.ctx, desde=PASO_CHECK, ronda=1)
+        self.assertTrue(r["ejecutada"])
+        self.assertIsNone(r.get("primer_fallo"))
+
+    def test_hr6_con_el_dato_en_la_peticion_la_vuelta_del_validador_pide_el_chmod(self):
+        self.ctx.peticion = PIDE_750
+        self.fallo_en_la_comprobacion()
+        e, llamadas = self.corregir([SOLO_CHECK, CON_CHMOD])
+        self.assertIn("El alumno pide «750»", llamadas[1]["mensajes"][0]["content"])
+        self.assertTrue(e["ok"], e)
+        self.assertEqual((e["sin_aplicar"], self.tarea["sin_aplicar"]), ([], []))
+
+    def test_hr6_si_insiste_se_acepta_y_se_apunta(self):
+        self.fallo_en_la_comprobacion()
+        e, llamadas = self.corregir([SOLO_CHECK, SOLO_CHECK])
+        self.assertEqual(len(llamadas), 2)
+        cambio = {"paso": PASO_CHECK, "antes": "drwxr-x---", "ahora": "drwxr-xr-x"}
+        self.assertTrue(e["ok"], e)
+        self.assertEqual(e["comprobacion_cambiada"], cambio)
+        self.assertEqual(self.tarea["comprobaciones_cambiadas"], [cambio])
+
+    def test_hr6_quitar_la_comprobacion_tambien_cuenta(self):
+        self.fallo_en_la_comprobacion()
+        e, llamadas = self.corregir([SIN_CHECK, SIN_CHECK])
+        self.assertEqual(len(llamadas), 2)
+        self.assertIn("se esperaba «drwxr-x---» y no ha salido", llamadas[1]["mensajes"][0]["content"])
+        self.assertEqual(e["comprobacion_cambiada"], {"paso": PASO_CHECK, "antes": "drwxr-x---", "ahora": ""})
+        self.assertEqual(self.tarea["comprobaciones_cambiadas"][-1]["ahora"], "")
+
+    def test_hr6_justificada_con_comprobacion_mal_no_gasta_otra_vuelta(self):
+        self.fallo_en_la_comprobacion()
+        justificada = SOLO_CHECK.replace('ha_de_sortir "drwxr-xr-x"', '# COMPROBACION MAL: no se pidió ningún permiso\n'
+                                                                       'ha_de_sortir "drwxr-xr-x"')
+        e, llamadas = self.corregir([justificada])
+        self.assertEqual(len(llamadas), 1)
+        self.assertTrue(e["ok"], e)
+        self.assertEqual(e["comprobacion_cambiada"]["ahora"], "drwxr-xr-x")
+
+    def test_hr6_nunca_si_lo_esperado_esta_en_hecho_si(self):
+        self.tarea["hecho_si"] = "ls -ld /srv/dades enseña drwxr-x---"
+        self.fallo_en_la_comprobacion()
+        version = self.tarea["version"]
+        e, _ = self.corregir([SOLO_CHECK, SOLO_CHECK])
+        self.assertFalse(e["ok"])
+        self.assertEqual(e["errores"][0], H.TEXTO_NO_DOY_POR_BUENO.format(
+            n=PASO_CHECK, antes="drwxr-x---", ahora="lo cambia por «drwxr-xr-x»"))
+        self.assertEqual(self.tarea["version"], version)      # no pisa la versión buena
+        self.assertNotIn("comprobaciones_cambiadas", self.tarea)
+
+    def test_hr6_nunca_si_el_paso_comprueba_un_dato_sin_aplicar(self):
+        self.ctx.peticion = PIDE_750
+        self.fallo_en_la_comprobacion()
+        e, llamadas = self.corregir([SOLO_CHECK, SOLO_CHECK, SIN_CHECK])
+        self.assertEqual(len(llamadas), 3)      # la del validador (HR-7) y la de HR-6
+        self.assertFalse(e["ok"])
+        self.assertTrue(e["errores"][0].startswith(f"No doy por bueno el paso {PASO_CHECK}"), e["errores"])
+        self.assertEqual(e["sin_aplicar"], ["750"])
+
+    def test_hr6_cambiar_una_orden_y_la_comprobacion_vale(self):
+        self.fallo_en_la_comprobacion()
+        otra = CON_CHMOD.replace('ha_de_sortir "drwxr-x---"', 'ha_de_sortir "rwxr-x---"')
+        e, llamadas = self.corregir([otra])
+        self.assertEqual(len(llamadas), 1)
+        self.assertTrue(e["ok"], e)
+        self.assertIsNone(e["comprobacion_cambiada"])
+
+    def test_hr6_comprobacion_cambiada_piezas(self):
+        viejo = nuevo_doc(DADES)
+        self.assertIsNone(H.comprobacion_cambiada(viejo, nuevo_doc(CON_CHMOD), PASO_CHECK))
+        self.assertEqual(H.comprobacion_cambiada(viejo, nuevo_doc(SOLO_CHECK), PASO_CHECK)["ahora"], "drwxr-xr-x")
+        # repetir una orden que ya se hizo antes del fallo no arregla nada
+        repite = SOLO_CHECK.replace('executa "ls -ld /srv/dades"\nha_de_sortir',
+                                    'executa "ls -ld /srv/dades"\nexecuta "sudo mkdir -p /srv/dades"\nha_de_sortir')
+        self.assertIsNotNone(H.comprobacion_cambiada(viejo, nuevo_doc(repite), PASO_CHECK))
+        # si el paso que falló no es una comprobación, no aplica
+        self.assertIsNone(H.comprobacion_cambiada(viejo, nuevo_doc(SOLO_CHECK), PASO_CHECK - 1))
+        self.assertTrue(H._pedido_tal_cual("drwxr-x---|rwxr-x---", "sale rwxr-x--- en ls"))
+        self.assertFalse(H._pedido_tal_cual("drwxr-x---", "permisos 750"))
+
+    # ------------------------------------------------ HR-7: lo pedido se aplica
+    def test_hr7_permisos_sin_chmod_es_error_y_con_chmod_pasa(self):
+        self.ctx.peticion = PIDE_750
+        with tka.conversar_por_guion([bloque(DADES), bloque(CON_CHMOD)]) as llamadas:
+            e = H.escribir_codigo(self.ctx, "Crear /srv/dades con permisos", ["linux"], ["Ubuntu Server"])
+        self.assertEqual(len(llamadas), 2)
+        self.assertIn("El alumno pide «750» y ninguna orden lo aplica", llamadas[1]["mensajes"][0]["content"])
+        self.assertIn("sudo chmod 750 /srv/dades", llamadas[1]["mensajes"][0]["content"])
+        self.assertTrue(e["ok"], e)
+        self.assertEqual((e["sin_aplicar"], self.tarea["sin_aplicar"]), ([], []))
+
+    def test_hr7_si_insiste_queda_como_aviso_y_en_la_tarea(self):
+        self.ctx.peticion = PIDE_750
+        with tka.conversar_por_guion([bloque(DADES), bloque(DADES)]):
+            e = H.escribir_codigo(self.ctx, "Crear /srv/dades con permisos", ["linux"], ["Ubuntu Server"])
+        self.assertTrue(e["ok"], e)      # no impide ejecutar
+        self.assertEqual((e["sin_aplicar"], self.tarea["sin_aplicar"]), (["750"], ["750"]))
+        self.assertTrue(any(a.startswith("El alumno pide «750»") for a in e["avisos"]), e["avisos"])
+        self.assertFalse(any(x.startswith(H.INICIO_SIN_APLICAR) for x in e["errores"]))
+        # y se recalcula en la escritura siguiente
+        with tka.conversar_por_guion([bloque(CON_CHMOD)]):
+            e = H.escribir_codigo(self.ctx, "Crear /srv/dades con permisos", ["linux"], ["Ubuntu Server"])
+        self.assertEqual(self.tarea["sin_aplicar"], [])
+
+    def test_hr7_formas_que_cuentan_y_las_que_no(self):
+        pedidos = H.datos_pedidos(PIDE_750)
+        self.assertIn({"tipo": "permisos", "dato": "750", "aplicar": True}, pedidos)
+        self.assertEqual([d["dato"] for d in H.sin_aplicar(DADES, pedidos)], ["750"])      # solo en ha_de_sortir
+        en_titulo = DADES.replace('"Crear la carpeta"', '"Crear la carpeta con permisos 750"')
+        self.assertEqual([d["dato"] for d in H.sin_aplicar(en_titulo, pedidos)], ["750"])
+        for orden in ("sudo mkdir -m 750 -p /srv/dades", "sudo install -d -m 750 /srv/dades",
+                      "sudo mkdir -p /srv/dades && sudo chmod 0750 /srv/dades"):
+            with self.subTest(orden=orden):
+                self.assertEqual(H.sin_aplicar(DADES.replace("sudo mkdir -p /srv/dades", orden), pedidos), [])
+        self.assertEqual(H.sin_aplicar(CON_CHMOD, pedidos), [])
+
+    def test_hr7_usuario_ip_y_ruta(self):
+        casos = [("Crea el usuario prova6", 'executa "id prova6"\nha_de_sortir "prova6"',
+                  'executa "sudo useradd -m prova6"\nexecuta "id prova6"'),
+                 ("Pon la IP 192.168.1.10 al servidor", 'executa "ip -4 a"\nha_de_sortir "192.168.1.10"',
+                  'executa "sudo ip addr add 192.168.1.10/24 dev enp0s3"\nexecuta "ip -4 a"'),
+                 ("Crea la carpeta /srv/web", 'executa "ls -ld /srv/web"', 'executa "sudo mkdir -p /srv/web"')]
+        cab = 'PRACTICA="P"\nTITOL="P"\nvm srv "Ubuntu Server" ubuntu-server\nterminal\ntitol "1" "Paso"\n'
+        for peticion, sin, con in casos:
+            with self.subTest(peticion=peticion):
+                pedidos = H.datos_pedidos(peticion)
+                self.assertEqual(len(H.sin_aplicar(cab + sin + "\nfinal\n", pedidos)), 1)
+                self.assertEqual(H.sin_aplicar(cab + con + "\nfinal\n", pedidos), [])
+
+    def test_hr7_sin_falsos_avisos(self):
+        for peticion in ("Documento en castellano, 2 capturas, para el 15/01/2027, apartado 3",
+                         "Hazlo en 3 pasos y entrega el 20 de enero", "Lo quiero en català, 1 captura"):
+            with self.subTest(peticion=peticion):
+                self.assertEqual(H.datos_pedidos(peticion), [])
+        # pedir MIRAR no es pedir aplicar: con la orden que mira, nada que avisar
+        mirar = H.datos_pedidos("¿Qué permisos tiene /srv/dades? Míralo con ls -ld")
+        self.assertFalse(any(d["aplicar"] for d in mirar))
+        self.assertEqual(H.sin_aplicar(DADES, mirar), [])
+        # un nombre suelto que no es del alumno, tampoco
+        self.assertEqual(H.datos_pedidos("Crea el usuario y comprueba que existe"), [])
+
+    # ------------------------------------------------ HR-3: el idioma lo decide el alumno
+    def test_hr3_idioma_del_documento(self):
+        self.assertEqual(H.idioma_documento("Fes la pràctica: crea la carpeta. Documento en castellano"), "es")
+        self.assertEqual(H.idioma_documento("Crea la carpeta /srv/dades i comprova-ho amb ls"), "ca")
+        self.assertEqual(H.idioma_documento("Create the folder /srv/dades and check it"), "en")
+        enunciat = [("enunciat.txt", "Activitat 3. Crea la carpeta de dades i comprova els permisos amb la comanda "
+                                     "ls. Fes una captura de pantalla de cada pas i explica què fa cada ordre. " * 3)]
+        self.assertEqual(H.idioma_documento("hazlo", enunciat), "ca")      # (2) el enunciado
+        self.assertEqual(H.idioma_documento("hazlo en castellano", enunciat), "es")      # (1) lo expreso manda
+        self.assertEqual(H.idioma_documento("no sé"), "")
+
+    def test_hr3_la_linea_va_al_final_y_la_red_reescribe_los_titulos(self):
+        self.ctx.peticion = "Crea la carpeta /srv/dades i comprova els permisos. Documento en castellano."
+        en_catalan = DADES.replace('"Crear la carpeta"', '"Crea la carpeta de dades"').replace(
+            '"Comprobar los permisos"', '"Comprova els permisos de la carpeta"')
+        with tka.conversar_por_guion([bloque(en_catalan), bloque(DADES)]) as llamadas:
+            e = H.escribir_codigo(self.ctx, "Crear /srv/dades", ["linux"], ["Ubuntu Server"])
+        linea = H.TEXTO_IDIOMA_DOC_LINEA.format(idioma="castellano")
+        self.assertTrue(llamadas[0]["mensajes"][0]["content"].rstrip().endswith(linea))
+        self.assertEqual(len(llamadas), 2)
+        self.assertIn("El documento va en castellano", llamadas[1]["mensajes"][0]["content"])
+        self.assertTrue(e["ok"], e)
+        titulos = [st["a"][1] for st in self.puesto.cargar_doc(self.tarea["doc_id"])["steps"] if st["fn"] == "titol"]
+        self.assertEqual(titulos, ["Crear la carpeta", "Comprobar los permisos"])
+
+    def test_hr3_sin_idioma_claro_no_hay_linea_ni_vuelta(self):
+        self.ctx.peticion = "no sé"
+        with tka.conversar_por_guion([bloque(DADES)]) as llamadas:
+            H.escribir_codigo(self.ctx, "Crear /srv/dades", ["linux"], ["Ubuntu Server"])
+        self.assertNotIn("IDIOMA DEL DOCUMENTO", llamadas[0]["mensajes"][0]["content"])
+        self.assertEqual(len(llamadas), 1)
+
+    # ------------------------------------------------ HR-1: la cuenta de la sesión y las creadas en la tarea
+    def test_hr1_cuentas_creadas(self):
+        self.assertEqual(H.cuentas_creadas("sudo useradd -m -s /bin/bash prova6"), {"prova6"})
+        self.assertEqual(H.cuentas_creadas("sudo adduser prova6 sudo"), set())      # (añade a un grupo)
+        self.assertEqual(H.cuentas_creadas("net user prova7 Hola1234 /add"), {"prova7"})
+        self.assertEqual(H.cuentas_creadas("net user prova7"), set())
+        self.assertEqual(H.cuentas_creadas("New-LocalUser -Name Prova8 -NoPassword"), {"prova8"})
+        self.assertEqual(H.cuentas_creadas("sudo useradd -m $NOM"), set())
+
+    def test_hr1_cuenta_sesion(self):
+        with mock.patch.object(H, "_usuario_conocido", lambda m: {"Ubuntu Server": "alumne", "Kali": "kali"}.get(m, "")):
+            self.assertEqual(H.cuenta_sesion(["Ubuntu Server"], {}), "alumne")
+            self.assertEqual(H.cuenta_sesion(["Ubuntu Server", "Kali"], {"USUARI": "usuari1"}), "usuari1")
+            self.assertEqual(H.cuenta_sesion(["Windows 10"], {}), "")
+
+    def con_peligro(self, nombre, fn):
+        p = mock.patch.object(peligro, nombre, fn)
+        p.start()
+        self.addCleanup(p.stop)
+        p = mock.patch.object(H, "_usuario_conocido", lambda m: "alumne")
+        p.start()
+        self.addCleanup(p.stop)
+
+    def test_hr1_orden_pasa_las_cuentas_si_peligro_las_acepta(self):
+        vistos = []
+
+        def nueva(orden, *, interactiva=True, cuenta_sesion="", cuentas_nuevas=frozenset()):
+            vistos.append((cuenta_sesion, set(cuentas_nuevas)))
+            return ""
+        self.con_peligro("peligrosa", nueva)
+        self.runs_falsos()
+        self.ctx.hechas.append(("Ubuntu Server", "sudo useradd -m prova6"))
+        self.ctx.hechas.append(("Ubuntu Server", "sudo useradd -m alumne"))      # (la de la sesión nunca es «nueva»)
+        H.orden(self.ctx, "Ubuntu Server", "sudo userdel -r prova6")
+        self.assertEqual(vistos[-1], ("alumne", {"prova6"}))
+
+    def test_hr1_practica_pasa_las_cuentas_si_peligro_las_acepta(self):
+        vistos = []
+
+        def nueva(doc, vars=None, desde=1, *, cuenta_sesion="", cuentas_nuevas=frozenset()):
+            vistos.append((cuenta_sesion, set(cuentas_nuevas)))
+            return []
+        self.con_peligro("peligros_en_doc", nueva)
+        self.runs_falsos()
+        self.guardar(CODIGO.replace('terminal\n', 'terminal\nneteja "sudo userdel -r prova1" 10\n'))
+        r = H.ejecutar_practica(self.ctx)
+        self.assertTrue(r["ejecutada"], r)
+        self.assertEqual(vistos[-1], ("alumne", {"prova1"}))
+
+    # ------------------------------------------------ HR-8: lo que la IA integrada hace mal a menudo, arreglado solo
+    CAB = 'PRACTICA="P"\nTITOL="P"\nvm srv "Ubuntu Server" ubuntu-server\nterminal\n'
+
+    def test_hr8_limpieza_de_lo_que_la_practica_no_crea(self):
+        c = (self.CAB + 'neteja "sudo userdel -r prova6" 10\nneteja "sudo groupdel profes" 10\n'
+             'neteja "sudo rm -f /tmp/hola.txt" 10\nneteja "sudo apt-get remove -y tree" 10\n'
+             'titol "1" "Paso"\nexecuta "sudo groupadd profes"\nexecuta "echo hola | sudo tee /tmp/hola.txt"\n'
+             'executa "sudo usermod -aG profes prova6"\nfinal\n')
+        netejas = [ws[1] for _, ws in H._pasos_de(H.neteja_ajena(c)) if ws[0] == "neteja"]
+        self.assertEqual(netejas, ["sudo groupdel profes", "sudo rm -f /tmp/hola.txt"])
+        # lo que sí crea, se limpia: el usuario de useradd y su /home
+        c2 = (self.CAB + 'neteja "sudo userdel -r prova6" 10\nneteja "sudo rm -rf /home/prova6/x" 10\n'
+              'titol "1" "Paso"\nexecuta "sudo useradd -m prova6"\nfinal\n')
+        self.assertEqual(H.neteja_ajena(c2), c2)
+
+    def test_hr8_esperas_que_nunca_salen(self):
+        c = (self.CAB + 'titol "1" "Paso"\nexecuta "sudo systemctl enable --now ssh"\nha_de_sortir "enabled"\n'
+             'executa "sudo sh -c \'echo hola > /tmp/x\'"\nha_de_sortir "hola"\n'
+             'executa "sudo apt-get install -y tree" 300\nha_de_sortir "install ok installed"\n'
+             'executa "systemctl is-active ssh"\nha_de_sortir "active"\nfinal\n')
+        esperas = [ws[1] for _, ws in H._pasos_de(H.sin_esperas_imposibles(c)) if ws[0] == "ha_de_sortir"]
+        self.assertEqual(esperas, ["active"])
+        # tras apt install, el nombre del paquete sí puede salir; y systemctl status escribe
+        c2 = (self.CAB + 'titol "1" "Paso"\nexecuta "sudo apt-get install -y tree" 300\nha_de_sortir "tree"\n'
+              'executa "systemctl status ssh"\nha_de_sortir "active"\nfinal\n')
+        self.assertEqual(H.sin_esperas_imposibles(c2), c2)
+
+    def test_hr8_formas_que_el_validador_rechaza(self):
+        c = (self.CAB + 'context="Abrir la calculadora"\ntitol "Abrir la calculadora" ""\n'
+             'executa "obre \\"gnome-calculator\\" \\"Calculadora\\""\ntitol "Cerrar"\nexecuta "tecla alt+F4"\nfinal\n')
+        arreglado = H.titol_numerado(H.ordenes_que_son_pasos(H.pasos_sin_igual(c)))
+        self.assertIn('context "Abrir la calculadora"', arreglado)
+        self.assertIn('titol "1" "Abrir la calculadora"', arreglado)
+        self.assertIn('obre "gnome-calculator" "Calculadora"', arreglado)
+        self.assertIn('titol "2" "Cerrar"', arreglado)
+        self.assertIn('tecla "alt+F4"', arreglado)
+        self.assertEqual(H.revisar_codigo(arreglado, INV)[0], [])
+        # una orden de verdad dentro de executa no se toca
+        self.assertEqual(H.ordenes_que_son_pasos('executa "echo obre"\n'), 'executa "echo obre"\n')
+
+    def test_hr8_mkdir_y_permisos_coherentes(self):
+        c = (self.CAB + 'titol "1" "Paso"\nexecuta "sudo useradd -m prova6"\nexecuta "sudo mkdir /home/prova6"\n'
+             'executa "sudo mkdir /srv/nueva"\nfinal\n')
+        r = H.mkdir_sin_repetir(c)
+        self.assertIn('executa "sudo mkdir -p /home/prova6"', r)
+        self.assertIn('executa "sudo mkdir /srv/nueva"', r)      # (no existía: se deja)
+        p = (self.CAB + 'titol "1" "Paso"\nexecuta "sudo mkdir -p /srv/dades"\nexecuta "sudo chmod 750 /srv/dades"\n'
+             'executa "ls -ld /srv/dades"\nha_de_sortir "drwxr-xr-x"\nfinal\n')
+        self.assertIn('ha_de_sortir "rwxr-x---"', H.permisos_coherentes(p))
+        self.assertEqual(H.permisos_coherentes(p.replace("drwxr-xr-x", "drwxr-x---")), p.replace("drwxr-xr-x", "drwxr-x---"))
+        eco = self.CAB + 'titol "1" "Paso"\nexecuta "ls -ld /srv/web"\nha_de_sortir "ls"\nfinal\n'
+        self.assertNotIn("ha_de_sortir", H.sin_esperas_eco(eco))
+
+
+# ---------------------------------------------------------------- reparador RD (HR-15, HR-21, HR-13/HR-22, HR-14, notas)
+
+PT_MEZCLA = """PRACTICA="PACKET-TRACER-PC1-S1"
+TITOL="Captures de Packet Tracer: ipconfig en PC1 i show vlan brief en S1"
+context "Objetivo: realizar y documentar en castellano dos capturas de Packet Tracer: ipconfig en PC1 y show vlan brief en el switch S1. Packet Tracer ya está abierto en el ordenador del alumno; no se usa ninguna máquina virtual de VirtualBox."
+vm srv "Ubuntu Server" ubuntu-server
+terminal
+captura_vm "La topologia amb PC1 i S1 connectats" "Aquesta és la topologia que he muntat a Packet Tracer."
+titol "1" "Abrir el Command Prompt en PC1 y ejecutar ipconfig"
+executa "ipconfig"
+captura_vm "El Command Prompt de PC1 amb el resultat d'ipconfig" "Aquí es veu l'adreça IP del PC1."
+titol "2" "Abrir la consola del switch S1 y ejecutar show vlan brief"
+executa "show vlan brief"
+captura_vm "La consola del switch S1 amb show vlan brief" "Es veuen les VLAN del switch."
+text "El document recull les dues captures: la del PC1 amb ipconfig i la del switch S1 amb show vlan brief."
+final
+"""
+PT_CASTELLANO = """PRACTICA="PACKET-TRACER-PC1-S1"
+TITOL="Capturas de Packet Tracer: ipconfig en PC1 y show vlan brief en S1"
+context "Objetivo: realizar y documentar en castellano dos capturas de Packet Tracer: ipconfig en PC1 y show vlan brief en el switch S1. Packet Tracer ya está abierto en el ordenador del alumno; no se usa ninguna máquina virtual de VirtualBox."
+vm srv "Ubuntu Server" ubuntu-server
+terminal
+captura_vm "La topología con PC1 y S1 conectados" "Esta es la topología que he montado en Packet Tracer."
+titol "1" "Abrir el Command Prompt en PC1 y ejecutar ipconfig"
+executa "ipconfig"
+captura_vm "El Command Prompt de PC1 con el resultado de ipconfig" "Aquí se ve la dirección IP del PC1."
+titol "2" "Abrir la consola del switch S1 y ejecutar show vlan brief"
+executa "show vlan brief"
+captura_vm "La consola del switch S1 con show vlan brief" "Se ven las VLAN del switch."
+text "El documento recoge las dos capturas: la del PC1 con ipconfig y la del switch S1 con show vlan brief."
+final
+"""
+PIDE_PT = ("En Packet Tracer (ya está abierto en este ordenador) hay un ordenador PC1 y un switch S1. En el PC1 abre el "
+           "Command Prompt, ejecuta ipconfig y haz una captura. Después, en la consola CLI del switch S1 ejecuta show vlan "
+           "brief y haz otra captura. Documento en castellano.")
+USUARIO_RELLENO = """PRACTICA="ISO-USUARIO-PROVA7"
+TITOL="Crear el usuario prova7"
+context "Ubuntu Server en consola. Se crea el usuario prova7 con su carpeta personal y se comprueba su id."
+vm srv "Ubuntu Server" ubuntu-server
+terminal
+neteja "sudo userdel -r prova7" 10
+titol "1" "Crear el usuario prova7"
+executa "sudo useradd -m -s /bin/bash prova7"
+titol "2" "Comprobar su id"
+executa "id prova7"
+ha_de_sortir "prova7"
+captura_vm "la salida de id prova7" "Compruebo que el usuario existe."
+titol "3" "Hacer una captura de la salida"
+text "La captura anterior ya muestra la salida de id prova7."
+titol "4" "Redactar el documento en castellano con la captura"
+text "El documento queda completo con los títulos, las órdenes y la captura."
+final
+"""
+CALC_REPETIDA = """PRACTICA="ISO-CALC"
+TITOL="Abrir la calculadora"
+context "Ubuntu Client con escritorio. Se abre la calculadora, se captura y se cierra."
+vm cli "Ubuntu Server" ubuntu-server
+titol "1" "Abrir la calculadora"
+obre "gnome-calculator" "Básico"
+captura_vm "la ventana de la calculadora abierta" "Abro la calculadora." "finestra"
+titol "2" "Capturar la ventana de la calculadora"
+captura_vm "la ventana de la calculadora" "Se ve la calculadora." "finestra"
+titol "3" "Cerrar la calculadora"
+si_veu "Básico" tecla "alt+F4"
+espera_no_text "Básico"
+final
+"""
+SSH_MIRAR = """PRACTICA="ISO-SSH"
+TITOL="Estado del servicio ssh"
+context "Ubuntu Server en consola. Se mira el estado del servicio ssh."
+vm srv "Ubuntu Server" ubuntu-server
+terminal
+titol "1" "Comprobar el estado del servicio ssh"
+executa "systemctl status ssh --no-pager"
+ha_de_sortir "active (running)"
+captura_vm "el estado de ssh" "Miro el estado del servicio ssh."
+final
+"""
+SSH_VISTO = SSH_MIRAR.replace('ha_de_sortir "active (running)"', 'ha_de_sortir "ssh.service"')
+PASO_SSH = 6      # (context, vm, terminal, titol, executa, ha_de_sortir)
+
+
+class ReparacionRD(Base):
+    """Reparador RD: cada prueba falla con el código de antes de esta tanda (las guardas pasan con los dos)."""
+
+    # ------------------------------------------------ HR-15 (regla 2): el Run del Asistente repara por su cuenta
+    def test_hr15_run_asistente_no_devuelve_el_paso_al_alumno(self):
+        self.assertIs(H.RunAsistente.__dict__.get("hazlo_tu"), False)
+        self.assertIs(getattr(H.RunAsistente, "autostart"), False)      # (lo de antes sigue)
+        self.assertTrue(getattr(engine.Run, "hazlo_tu", True))      # (la pestaña Código, como siempre)
+
+    def test_hr15_el_motivo_del_paso_fallado_llega_al_escritor_de_la_ronda(self):
+        motivo = ("Se esperaba «active (running)» y ha salido «Unit ssh.service could not be found.». La IA dice: "
+                  "instalar e iniciar el servicio")
+        self.runs_falsos(pasos_mal={PASO_SSH - 1: motivo})
+        self.guardar(SSH_MIRAR)
+        res = H.ejecutar_practica(self.ctx)
+        self.assertEqual(res["primer_fallo"], PASO_SSH)
+        self.assertIn("Unit ssh.service could not be found.", res["texto"])
+        with tka.conversar_por_guion([bloque(SSH_VISTO)]) as llamadas:
+            H.escribir_codigo(self.ctx, "Mirar el estado de ssh", ["linux"], ["Ubuntu Server"], corregir="x",
+                              no_tocar_antes_de=PASO_SSH)
+        pedido = llamadas[0]["mensajes"][0]["content"]
+        self.assertIn("QUÉ PASÓ AL EJECUTAR", pedido)
+        self.assertIn("Unit ssh.service could not be found.", pedido)
+
+    # ------------------------------------------------ HR-15 (regla 4): en una práctica de solo mirar, lo visto vale
+    def test_hr15_solo_mirar_cambiar_lo_esperado_es_lo_visto(self):
+        self.ctx.peticion = "En UbuntuServer comprueba el estado del servicio ssh y haz una captura."
+        self.runs_falsos(pasos_mal={PASO_SSH - 1: "no ha salido «active (running)»"})
+        self.guardar(SSH_MIRAR)
+        H.ejecutar_practica(self.ctx)
+        with tka.conversar_por_guion([bloque(SSH_VISTO)]) as llamadas:
+            e = H.escribir_codigo(self.ctx, "Mirar el estado de ssh", ["linux"], ["Ubuntu Server"], corregir="x",
+                                  no_tocar_antes_de=PASO_SSH)
+        self.assertEqual(len(llamadas), 1)      # (sin la vuelta de «no cambies la comprobación»)
+        self.assertTrue(e["ok"], e)
+        self.assertEqual(e["comprobacion_cambiada"],
+                         {"paso": PASO_SSH, "antes": "active (running)", "ahora": "ssh.service", "visto": True})
+        self.assertTrue(self.tarea["comprobaciones_cambiadas"][-1]["visto"])
+
+    def test_hr15_solo_mirar_con_lo_esperado_en_la_peticion_no_vale(self):
+        self.ctx.peticion = "Comprueba que ssh sale active (running) en UbuntuServer."
+        self.runs_falsos(pasos_mal={PASO_SSH - 1: "no ha salido «active (running)»"})
+        self.guardar(SSH_MIRAR)
+        H.ejecutar_practica(self.ctx)
+        with tka.conversar_por_guion([bloque(SSH_VISTO), bloque(SSH_VISTO)]):
+            e = H.escribir_codigo(self.ctx, "Mirar el estado de ssh", ["linux"], ["Ubuntu Server"], corregir="x",
+                                  no_tocar_antes_de=PASO_SSH)
+        self.assertFalse(e["ok"])
+        self.assertTrue(e["no_vale"].startswith("No doy por bueno el paso 6"), e)      # (nota: el campo `no_vale`)
+        self.assertEqual(e["errores"][0], e["no_vale"])
+
+    def test_hr15_guarda_una_practica_que_actua_sigue_pidiendo_la_orden(self):
+        self.runs_falsos(pasos_mal={PASO_CHECK - 1: "no ha salido «drwxr-x---»"})
+        self.guardar(DADES)
+        H.ejecutar_practica(self.ctx)
+        with tka.conversar_por_guion([bloque(SOLO_CHECK), bloque(SOLO_CHECK)]) as llamadas:
+            e = H.escribir_codigo(self.ctx, "Crear /srv/dades", ["linux"], ["Ubuntu Server"], corregir="x",
+                                  no_tocar_antes_de=PASO_CHECK)
+        self.assertEqual(len(llamadas), 2)
+        self.assertNotIn("visto", e["comprobacion_cambiada"])
+        self.assertEqual(e["no_vale"], "")
+
+    # ------------------------------------------------ HR-21 (= HR-3): el idioma, pieza a pieza
+    def test_hr21_caso_exacto_mezcla_que_antes_no_se_veia(self):
+        self.assertEqual(H.idioma_documento(PIDE_PT), "es")
+        donde = [d for _, d, _ in H.piezas_en_otro_idioma(PT_MEZCLA, "es")]
+        self.assertEqual(donde, ["el TITOL de la práctica", "la captura 1", "la captura 2", "la captura 3",
+                                 "un `text` del apartado 2"])
+        self.assertEqual(H.partes_en_otro_idioma(PT_MEZCLA, "es"), ["titol", "cuerpo"])
+        self.assertEqual(H.idioma_mal(PT_MEZCLA, "es")["visto"], "catalán")
+        self.assertEqual(H.partes_en_otro_idioma(PT_CASTELLANO, "es"), [])      # (bien escrito: nada)
+
+    def test_hr21_de_punta_a_punta_reescribe_cabecera_y_cuerpo(self):
+        self.ctx.peticion = PIDE_PT
+        with tka.conversar_por_guion([bloque(PT_MEZCLA), bloque(PT_CASTELLANO)]) as llamadas:
+            e = H.escribir_codigo(self.ctx, "Capturas de Packet Tracer", ["packet_tracer"], ["Ubuntu Server"])
+        linea = H.TEXTO_IDIOMA_DOC_LINEA.format(idioma="castellano")
+        primero = llamadas[0]["mensajes"][0]["content"]
+        self.assertTrue(primero.startswith(linea) and primero.rstrip().endswith(linea))      # (arriba y al final)
+        self.assertEqual(len(llamadas), 2)
+        self.assertIn("el TITOL de la práctica", llamadas[1]["mensajes"][0]["content"])
+        self.assertTrue(e["ok"], e)
+        self.assertIsNone(e["idioma_mal"])
+        doc = self.puesto.cargar_doc(self.tarea["doc_id"])
+        self.assertEqual(doc["titol"], "Capturas de Packet Tracer: ipconfig en PC1 y show vlan brief en S1")
+        self.assertEqual(H.piezas_en_otro_idioma(dsl.build_doc(doc)[2], "es"), [])
+
+    def test_hr21_si_insiste_aviso_y_campo_para_el_dudoso(self):
+        self.ctx.peticion = PIDE_PT
+        with tka.conversar_por_guion([bloque(PT_MEZCLA), bloque(PT_MEZCLA)]):
+            e = H.escribir_codigo(self.ctx, "Capturas de Packet Tracer", ["packet_tracer"], ["Ubuntu Server"])
+        aviso = H.TEXTO_IDIOMA_MAL.format(visto="catalán", pedido="castellano")
+        self.assertTrue(e["ok"], e)      # (no impide ejecutar)
+        self.assertIn(aviso, e["avisos"])
+        self.assertEqual((e["idioma_mal"]["pedido"], e["idioma_mal"]["visto"]), ("castellano", "catalán"))
+        self.assertEqual(self.tarea["idioma_mal"], e["idioma_mal"])
+
+    def test_hr21_las_otras_direcciones(self):
+        # pide catalán y sale castellano
+        self.assertEqual(H.idioma_documento("Crea l'usuari prova7 i fes una captura. Document en català."), "ca")
+        self.assertEqual(H.partes_en_otro_idioma(PT_CASTELLANO, "ca"), ["titol", "cuerpo"])
+        self.assertEqual(H.idioma_mal(PT_CASTELLANO, "ca"), {"pedido": "catalán", "visto": "castellano",
+                                                              "donde": H.idioma_mal(PT_CASTELLANO, "ca")["donde"]})
+        # pide inglés y sale castellano
+        self.assertEqual(H.idioma_documento("Create the user prova7 and take a screenshot. Document in English."), "en")
+        self.assertIn("cuerpo", H.partes_en_otro_idioma(PT_CASTELLANO, "en"))
+        en = ('TITOL="Check the user"\nvm srv "Ubuntu Server" ubuntu-server\ntitol "1" "Create the user prova7"\n'
+              'executa "sudo useradd -m prova7"\ncaptura_vm "the output of id prova7" "This is the user that I create '
+              'with the folder for the user."\nfinal\n')
+        self.assertEqual(H.piezas_en_otro_idioma(en, "en"), [])
+
+    def test_hr21_guarda_nombres_ordenes_y_salidas_no_son_otro_idioma(self):
+        bien = ('TITOL="Comprobar el servicio ssh"\nvm srv "Ubuntu Server" ubuntu-server\n'
+                'titol "1" "Comprobar el estado del servicio ssh"\n'
+                'executa "systemctl status ssh"\n'
+                'captura_vm "La salida de systemctl status ssh" "Sale «Unit ssh.service could not be found» y '
+                '«El fitxer no existeix»: el servicio no está."\n'
+                'captura_vm "Command Prompt de Packet Tracer" "show vlan brief"\nfinal\n')
+        self.assertEqual(H.piezas_en_otro_idioma(bien, "es"), [])
+        self.assertIsNone(H.idioma_mal(bien, "es"))
+        self.assertEqual(H.piezas_en_otro_idioma(PT_MEZCLA, ""), [])      # («no sé» nunca dispara nada)
+
+    # ------------------------------------------------ HR-13 / HR-22: apartados de relleno y capturas repetidas
+    def test_hr13_plan_sin_pasos_de_captura_ni_documento(self):
+        self.assertEqual(H.pasos_apartado(["Crear el usuario prova7 con su carpeta personal", "Comprobar su id",
+                                           "Hacer una captura de la salida",
+                                           "Redactar el documento en castellano con la captura"]),
+                         ["Crear el usuario prova7 con su carpeta personal", "Comprobar su id"])
+        self.assertEqual(H.pasos_apartado(["Comprovar l'estat del servei ssh", "Mirar el port d'escolta de ssh",
+                                           "Fes les captures", "Generar el document en català"]),
+                         ["Comprovar l'estat del servei ssh", "Mirar el port d'escolta de ssh"])
+        self.assertEqual(H.pasos_apartado(["Abrir Command Prompt en PC1 y ejecutar ipconfig",
+                                           "Hacer captura de ipconfig en PC1", "Comprobar que todo ha ido bien"]),
+                         ["Abrir Command Prompt en PC1 y ejecutar ipconfig"])
+        # guardas: una captura con su orden, una captura sola y el trabajo con documentos se quedan
+        for plan in (["Crear la carpeta /srv/dades", "Hacer una captura de cómo queda con ls -ld"],
+                     ["Hacer una captura de la pantalla de UbuntuServer"],
+                     ["Crear un documento de texto llamado notas.txt en el escritorio", "Comprobar que existe"]):
+            self.assertEqual(H.pasos_apartado(plan), plan)
+
+    def test_hr13_escritor_relleno_vuelta_y_si_insiste_se_quita(self):
+        self.tarea["plan"] = [{"texto": t, "estado": "pendiente"} for t in
+                              ("Crear el usuario prova7", "Comprobar su id", "Hacer una captura de la salida",
+                               "Redactar el documento en castellano con la captura")]
+        with tka.conversar_por_guion([bloque(USUARIO_RELLENO), bloque(USUARIO_RELLENO)]) as llamadas:
+            e = H.escribir_codigo(self.ctx, "Crear prova7", ["linux"], ["Ubuntu Server"])
+        self.assertEqual(len(llamadas), 2)
+        vuelta = llamadas[1]["mensajes"][0]["content"]
+        self.assertIn(H.TEXTO_APARTADO_RELLENO.format(n=3), vuelta)
+        self.assertIn(H.TEXTO_APARTADO_RELLENO.format(n=4), vuelta)
+        self.assertNotIn("Hacer una captura de la salida", llamadas[0]["mensajes"][0]["content"])
+        self.assertTrue(e["ok"], e)
+        doc = self.puesto.cargar_doc(self.tarea["doc_id"])
+        self.assertEqual([st["a"][:2] for st in doc["steps"] if st["fn"] == "titol"],
+                         [["1", "Crear el usuario prova7"], ["2", "Comprobar su id"]])
+        self.assertFalse([st for st in doc["steps"] if st["fn"] == "text"])
+
+    def test_hr22_captura_repetida_vuelta_y_si_insiste_se_quita(self):
+        self.assertEqual(H.capturas_repetidas(CALC_REPETIDA), [2])
+        with tka.conversar_por_guion([bloque(CALC_REPETIDA), bloque(CALC_REPETIDA)]) as llamadas:
+            e = H.escribir_codigo(self.ctx, "Abrir la calculadora", ["linux_escritorio"], ["Ubuntu Server"])
+        self.assertIn(H.TEXTO_CAPTURA_REPETIDA.format(k=2), llamadas[1]["mensajes"][0]["content"])
+        self.assertTrue(e["ok"], e)
+        doc = self.puesto.cargar_doc(self.tarea["doc_id"])
+        self.assertEqual(sum(st["fn"] == "captura_vm" for st in doc["steps"]), 1)
+        self.assertEqual([st["a"][:2] for st in doc["steps"] if st["fn"] == "titol"],
+                         [["1", "Abrir la calculadora"], ["2", "Cerrar la calculadora"]])
+
+    def test_hr13_guardas_teoria_pedida_sin_maquina_y_capturas_con_algo_en_medio(self):
+        teoria = USUARIO_RELLENO.replace('"Redactar el documento en castellano con la captura"', '"Qué es un UID"')
+        self.assertEqual(H.apartados_de_relleno(teoria, "Crea prova7 y explica qué es un UID"), ["3"])
+        sin_maquina = ('TITOL="Teoría"\ntitol "1" "Qué es un usuario"\ntext "Un usuario es una cuenta."\n'
+                       'titol "2" "Qué es un grupo"\ntext "Un grupo junta usuarios."\nfinal\n')
+        self.assertEqual(H.errores_relleno(sin_maquina), [])
+        con_orden = CALC_REPETIDA.replace('titol "2" "Capturar la ventana de la calculadora"\n',
+                                          'titol "2" "Pulsar 7"\nclic_text "7"\n')
+        self.assertEqual(H.capturas_repetidas(con_orden), [])
+        otro_modo = CALC_REPETIDA.replace('"Se ve la calculadora." "finestra"', '"Se ve la calculadora." "pantalla"')
+        self.assertEqual(H.capturas_repetidas(otro_modo), [])
+        self.assertEqual(H.errores_relleno(CODIGO), [])
+
+    # ------------------------------------------------ HR-14 y punto 1: de punta a punta con el peligro de verdad
+    def test_hr14_limpiar_y_crear_sin_tarjeta_si_se_sabe_la_sesion(self):
+        limpiar_crear = CODIGO.replace("terminal\n", 'terminal\nneteja "sudo userdel -r prova1" 10\n')
+        self.runs_falsos()
+        self.guardar(limpiar_crear)
+        with mock.patch.object(H, "_usuario_conocido", lambda m: "alumne"):
+            r = H.ejecutar_practica(self.ctx)
+        self.assertTrue(r["ejecutada"], r)
+        self.assertEqual(self.de_tipo("confirmar"), [])
+
+    def test_hr14_limpiar_y_crear_sin_saber_la_sesion_pide_permiso(self):
+        limpiar_crear = CODIGO.replace("terminal\n", 'terminal\nneteja "sudo userdel -r prova1" 10\n')
+        self.runs_falsos()
+        self.guardar(limpiar_crear)
+        self.contestar("confirmar", False)
+        with mock.patch.object(H, "_usuario_conocido", lambda m: ""), mock.patch("core.load_student", lambda: {}):
+            r = H.ejecutar_practica(self.ctx)
+        self.assertFalse(r["ejecutada"], r)
+        tarjeta = self.de_tipo("confirmar")[0]
+        self.assertEqual(tarjeta["texto"], "Esto puede borrar o bloquear una cuenta que puede ser la tuya. ¿Lo hago?")
+
+    def test_punto1_orden_con_la_cuenta_de_la_sesion_saca_su_tarjeta(self):
+        self.runs_falsos()
+        self.contestar("confirmar", False)
+        with mock.patch.object(H, "_usuario_conocido", lambda m: "alumne"):
+            r = H.orden(self.ctx, "Ubuntu Server", "sudo userdel -r alumne")
+        self.assertEqual(r["estado"], "sin_permiso")
+        self.assertEqual(self.de_tipo("confirmar")[0]["texto"],
+                         "Esto puede borrar o bloquear la cuenta con la que trabajas en esa máquina. ¿Lo hago?")
+        # y una cuenta corriente de prácticas, sin tarjeta (lo de siempre)
+        with mock.patch.object(H, "_usuario_conocido", lambda m: "alumne"):
+            self.assertTrue(H.orden(self.ctx, "Ubuntu Server", "sudo userdel -r prova4")["ejecutada"])
+
+    def test_punto1_fleet_usuario_recordado(self):
+        import fleet
+        self.assertTrue(callable(getattr(fleet, "usuario_recordado", None)))
+        with mock.patch.object(fleet, "_load", lambda f: {"usuarios": {"Ubuntu Server": "alumne"}}):
+            self.assertEqual(fleet.usuario_recordado("Ubuntu Server"), "alumne")
+            self.assertEqual(H._usuario_conocido("Ubuntu Server"), "alumne")
+            self.assertEqual(fleet.usuario_recordado("Kali"), "")
 
 
 if __name__ == "__main__":

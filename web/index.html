@@ -159,7 +159,8 @@
       <p class="aj-local-frase">Una IA que vive en tu PC: sin clave, sin cuenta y sin que nada salga de él.</p>
       <p id="aj-local-equipo" class="aj-local-equipo"></p>
       <progress id="aj-local-barra" class="aj-local-barra" max="100" aria-label="Progreso de la instalación de la IA integrada" hidden></progress>
-      <p id="aj-local-texto" class="aj-local-texto" aria-live="polite"></p>
+      <p id="aj-local-texto" class="aj-local-texto" aria-live="off"></p>
+      <span id="aj-local-anuncio" class="sr-solo" role="status" aria-live="polite"></span>
       <div class="aj-fila">
         <button type="button" id="aj-local-instalar" class="primary">Instalar</button>
         <button type="button" id="aj-local-cancelar" hidden>Cancelar</button>
@@ -213,7 +214,7 @@
     <h3>Uso y privacidad</h3>
     <p id="aj-uso" class="aj-nota"></p>
     <p id="aj-privacidad" class="aj-nota">Lo que escribes, los adjuntos y lo que el asistente lee en tus máquinas se envían al motor elegido (Google o NVIDIA) con tu propia clave. Las conversaciones se guardan solo en este PC, en ~/.local/share/scripts-asix/asistente. Con las claves gratuitas, Google puede usar lo que envías para mejorar sus productos, y NVIDIA las da para pruebas y prototipos. Al ejecutar una práctica, el motor de prácticas también puede enviar alguna captura de la máquina virtual para comprobar o desatascar un paso, igual que en la pestaña Código. Con la IA integrada, nada sale de este PC.</p>
-    <p id="aj-medidos" class="aj-nota">Aún sin medir en este PC: no hay cifras de qué tal trabaja cada modelo gratuito con el Asistente. NVIDIA tampoco se ha probado todavía con una clave real. Los modelos pequeños se equivocan más: revisa el código antes de empezar.</p>
+    <p id="aj-medidos" class="aj-nota">Aún sin medir en este PC: no hay cifras de qué tal trabaja cada modelo gratuito de clave con el Asistente. NVIDIA tampoco se ha probado todavía con una clave real. La IA integrada solo se ha probado en un portátil. Los modelos pequeños se equivocan más: revisa el código antes de empezar.</p>
   </div>
 </dialog>
 

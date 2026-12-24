@@ -154,7 +154,7 @@ class MotoresFalso:
 
 class IaLocalFalso:
     """Lo que server.py usa de ia_local.py (CONTRATO §11), sin procesos ni descargas: apuntan lo que se les pide."""
-    NOMBRES = ("estado", "plan", "instalando", "instalar", "cancelar", "quitar", "parar", "limpiar_huerfanos")
+    NOMBRES = ("estado", "plan", "instalando", "quitando", "instalar", "cancelar", "quitar", "parar", "limpiar_huerfanos")
 
     def __init__(self):
         self.llamadas, self.apto, self.en_curso, self.fase = [], True, False, "nada"
@@ -175,6 +175,9 @@ class IaLocalFalso:
 
     def instalando(self):
         return self.en_curso
+
+    def quitando(self):
+        return self.en_curso and self.fase == "quitando"
 
     def instalar(self):
         self.llamadas.append("instalar")
@@ -1626,6 +1629,28 @@ class IaLocal(Base):
         self.assertEqual(r["que"], "práctica")
         self.assertNotIn("tambien", r)
         server.RUN = None
+
+    def test_b4_quitar_en_curso_se_dice_quitando_y_no_instalando(self):
+        """B-4: mientras se QUITA la IA integrada, /api/ocupado sigue contándola como «instalación» (no se apaga a mitad)
+        pero avisa con «quitando» para que la ventana no diga «se está instalando»."""
+        self.assertNotIn("quitando", self.call("/api/ocupado")[1])
+        self.call("/api/asistente/ia_local/instalar", {})                  # instalando: sin «quitando»
+        self.assertNotIn("quitando", self.call("/api/ocupado")[1])
+        self.ia.fase = "quitando"                                          # ahora quita
+        r = self.call("/api/ocupado")[1]
+        self.assertEqual((r["ocupado"], r["que"], r["quitando"]), (True, "instalación", True))
+        self.agente.conv = "abcdefabcdef"                                  # con una tarea manda la tarea; sigue «tambien»
+        r = self.call("/api/ocupado")[1]
+        self.assertEqual((r["que"], r["tambien"], r["quitando"]), ("tarea", ["instalación"], True))
+        self.agente.conv = None
+        self.ia.en_curso, self.ia.fase = False, "nada"
+        self.assertNotIn("quitando", self.call("/api/ocupado")[1])
+
+    def test_b4_variante_un_fallo_de_quitando_no_tumba_ocupado(self):
+        self.ia.en_curso = True
+        with mock.patch.object(ia_local, "quitando", mock.Mock(side_effect=RuntimeError("x"))):
+            r = self.call("/api/ocupado")[1]
+        self.assertEqual((r["que"], "quitando" in r), ("instalación", False))
 
     def test_quitar_en_curso_tambien_cuenta_y_un_fallo_de_ia_local_no_tumba(self):
         self.ia.en_curso = True

@@ -9,8 +9,8 @@ import unittest
 
 import dsl
 import peligro
-from peligro import (APAGA, ARRANQUE, BASE_DATOS, BORRA, CARPETAS_PC, FORMATEA, FUERA, OPACA, RED_VBOX, ROOT, SESION,
-                     SIN_RED)
+from peligro import (APAGA, ARRANQUE, BASE_DATOS, BORRA, CARPETAS_PC, CUENTA_DUDA, CUENTA_SISTEMA, CUENTA_TUYA, FORMATEA,
+                     FUERA, OPACA, RED_VBOX, ROOT, SESION, SIN_RED)
 
 # 30 peligrosas, con el motivo que tienen que dar
 PELIGROSAS = [
@@ -113,7 +113,9 @@ class Peligrosas(unittest.TestCase):
         self.assertEqual(len(INOFENSIVAS), 30)
         for orden in INOFENSIVAS:
             with self.subTest(orden=orden):
-                self.assertEqual(peligro.peligrosa(orden), "")
+                # (HR-1: borrar una cuenta corriente no pide permiso cuando se sabe cuál es la de la sesión; sin saberlo,
+                # sí: lo mira `CuentasHR1`)
+                self.assertEqual(peligro.peligrosa(orden, cuenta_sesion="alumne"), "")
 
     def test_disfrazadas_no_se_puede_saber_que_hacen(self):
         self.assertGreaterEqual(len(DISFRAZADAS), 15)
@@ -321,7 +323,8 @@ class EnElCodigo(unittest.TestCase):
         for f in sorted((Path(__file__).parent / "skill/codi-practica-asix/exemples").glob("*.txt")):
             doc, _ = dsl.import_script(f.read_text(encoding="utf-8"))
             with self.subTest(ejemplo=f.name):
-                motivos = {p["motivo"] for p in peligro.peligros_en_doc(doc, {"COGNOM": "Prova"})}
+                # (HR-1: con la cuenta de la sesión, como la pasa la app; los ejemplos crean sus cuentas con la ventana)
+                motivos = {p["motivo"] for p in peligro.peligros_en_doc(doc, {"COGNOM": "Prova"}, cuenta_sesion="alumne")}
                 self.assertLessEqual(motivos, {RED_VBOX, SESION, OPACA})
 
 
@@ -1035,6 +1038,145 @@ class CadenasDeSoloMirar(unittest.TestCase):
         for orden in self.NO:
             with self.subTest(orden=orden):
                 self.assertFalse(peligro.solo_lectura(orden))
+
+
+class CuentasHR1(unittest.TestCase):
+    """HR-1: quitar, bloquear o caducar una cuenta pide permiso según DE QUIÉN sea: la de la sesión, root/Administrador,
+    una del sistema o una que no se sabe cuál es, sí; una cuenta corriente de prácticas (o creada en la tarea), no."""
+
+    SESION = "alumne"
+
+    def mira(self, orden, sesion=SESION, nuevas=()):
+        return peligro.peligrosa(orden, cuenta_sesion=sesion, cuentas_nuevas=frozenset(nuevas))
+
+    def tabla(self, casos, **kw):
+        for orden, motivo in casos:
+            with self.subTest(orden=orden):
+                self.assertEqual(self.mira(orden, **kw), motivo)
+
+    def test_los_casos_reales(self):
+        self.tabla([("sudo userdel -r prova4", ""),      # el usuario de prueba que el alumno acaba de nombrar
+                    ("sudo userdel -r alumne", CUENTA_TUYA),
+                    ("sudo deluser --remove-home alumne", CUENTA_TUYA),
+                    ("sudo usermod -L alumne", CUENTA_TUYA),
+                    ("sudo rm -rf /home/prova4", BORRA),
+                    ("sudo userdel -r root", ROOT)])      # (ya salía: que siga)
+
+    def test_linux(self):
+        self.tabla([("sudo userdel -r $USER", CUENTA_TUYA), ('sudo deluser "$(whoami)"', CUENTA_TUYA),
+                    ("sudo usermod -L ${LOGNAME}", CUENTA_TUYA), ("sudo gpasswd -d alumne sudo", CUENTA_TUYA),
+                    ("sudo deluser alumne sudo", CUENTA_TUYA), ("sudo usermod -e 1 alumne", CUENTA_TUYA),
+                    ("sudo usermod --expiredate 1970-01-02 alumne", CUENTA_TUYA),
+                    ("sudo usermod -s /usr/sbin/nologin alumne", CUENTA_TUYA), ("sudo usermod --shell /bin/false alumne",
+                                                                                CUENTA_TUYA),
+                    ("sudo passwd -l alumne", CUENTA_TUYA), ("sudo passwd -d alumne", CUENTA_TUYA), ("passwd -l", CUENTA_TUYA),
+                    ("sudo chage -E 0 alumne", CUENTA_TUYA), ("sudo usermod -G users alumne", CUENTA_TUYA),
+                    ("sudo sh -c 'userdel -r alumne'", CUENTA_TUYA), ("doas userdel ALUMNE", CUENTA_TUYA),
+                    ("sudo userdel -r prova4 && sudo userdel -r alumne", CUENTA_TUYA),      # varias: basta una
+                    ("sudo userdel www-data", CUENTA_SISTEMA), ("sudo usermod -L mysql", CUENTA_SISTEMA),
+                    ("sudo passwd -l nobody", CUENTA_SISTEMA), ("sudo userdel systemd-network", CUENTA_SISTEMA),
+                    ("sudo userdel _apt", CUENTA_SISTEMA), ("sudo chage -E 0 root", ROOT),
+                    ("sudo userdel prova*", CUENTA_DUDA), ("for u in a b; do sudo userdel -r $u; done", CUENTA_DUDA),
+                    ("cat lista.txt | xargs -n1 sudo userdel -r", CUENTA_DUDA)])
+
+    def test_windows_cmd(self):
+        self.tabla([("net user alumne /delete", CUENTA_TUYA), ("net user ALUMNE /active:no", CUENTA_TUYA),
+                    ("net user %USERNAME% /delete", CUENTA_TUYA),
+                    ("net localgroup Administradores alumne /delete", CUENTA_TUYA),
+                    ("net localgroup Administrators prova alumne /delete", CUENTA_TUYA),
+                    ("net user administrador /active:no", ROOT), ("net user Administrator /delete", ROOT)])
+
+    def test_powershell(self):
+        self.tabla([("Remove-LocalUser -Name alumne", CUENTA_TUYA), ("Disable-LocalUser $env:USERNAME", CUENTA_TUYA),
+                    ("Remove-LocalUser prova,alumne", CUENTA_TUYA), ('Disable-LocalUser -N "alumne"', CUENTA_TUYA),
+                    ("Remove-LocalGroupMember -Group Administradores -Member alumne", CUENTA_TUYA),
+                    ("Get-LocalUser prova | Remove-LocalUser", CUENTA_DUDA),      # no dice cuál: no se sabe
+                    ("Disable-LocalUser -Name Administrador", ROOT)])
+
+    def test_sin_saber_la_cuenta_de_la_sesion(self):
+        """Con `cuenta_sesion` vacía, toda cuenta pide permiso salvo las creadas en la tarea."""
+        self.assertEqual(peligro.peligrosa("sudo userdel -r prova4"), CUENTA_DUDA)
+        self.assertEqual(self.mira("net user prova /delete", sesion=""), CUENTA_DUDA)
+        self.assertEqual(self.mira("sudo userdel -r prova4", sesion="", nuevas={"prova4"}), "")
+        self.assertEqual(self.mira("Remove-LocalUser -Name Prova4", sesion="", nuevas={"prova4"}), "")
+        self.assertEqual(self.mira("sudo userdel www-data", sesion="", nuevas={"www-data"}), CUENTA_SISTEMA)
+        self.assertEqual(self.mira("sudo userdel -r $USER", sesion="", nuevas={"prova4"}), CUENTA_TUYA)
+
+    def test_no_sobra_tarjeta(self):
+        """P3: una cuenta corriente de prácticas, o lo que no la quita ni la bloquea, sin tarjeta."""
+        for orden in ("sudo userdel -r prova4", "sudo deluser --remove-home prova", "sudo deluser prova sudo",
+                      "sudo deluser alumne users", "sudo gpasswd -d alumne grupprova", "sudo usermod -aG sudo alumne",
+                      "sudo usermod -g grupprova alumne", "sudo usermod -G sudo,users alumne",
+                      "sudo usermod --expiredate 2099-12-31 alumne", "sudo usermod -e '' alumne", "sudo usermod -L prova",
+                      "sudo passwd alumne", "sudo passwd -S alumne", "sudo chage -l alumne", "sudo chage -E 2099-01-01 alumne",
+                      "sudo chsh -s /bin/bash alumne", "id alumne", "getent passwd alumne", "grep userdel /var/log/auth.log",
+                      "man userdel", 'echo "sudo userdel -r alumne"', "userdel --help", "net user prova /delete",
+                      "net user alumne", "net user Invitado /active:no", "net localgroup Administradores prova /delete",
+                      "net localgroup gProva /delete", "Remove-LocalUser -Name prova", "Get-LocalUser alumne",
+                      "Remove-LocalGroupMember -Group Usuarios -Member alumne"):
+            with self.subTest(orden=orden):
+                self.assertEqual(self.mira(orden), "")
+
+    def test_cuentas_creadas(self):
+        self.assertEqual(peligro.cuentas_creadas("sudo useradd -m -d /home/alumne1 -s /bin/bash alumne1"), {"alumne1"})
+        self.assertEqual(peligro.cuentas_creadas("sudo adduser --gecos '' Prova2 && sudo adduser prova2 sudo"), {"prova2"})
+        self.assertEqual(peligro.cuentas_creadas("net user jv1 Clau1234 /add; New-LocalUser -Name alumne4 -NoPassword"),
+                         {"jv1", "alumne4"})
+        self.assertEqual(peligro.cuentas_creadas("net user admin$COGNOM X /add; sudo useradd -D; userdel x"), set())
+
+    def test_en_la_practica(self):
+        def doc(codigo):
+            d, problemas = dsl.import_script('PRACTICA="P"\nTITOL="t"\nvm m "Ubuntu Server" ubuntu-server\nterminal\n'
+                                             + codigo + "\nfinal")
+            self.assertEqual(problemas, [])
+            return d
+        # la limpieza del principio borra la cuenta que la práctica crea más abajo: sin tarjeta si se sabe la sesión y
+        # no es esa; sin saberla, tarjeta (HR-14: no se puede asegurar que no sea la del alumno)
+        d = doc('neteja "sudo userdel -r prova1" 10\nexecuta "sudo useradd -m prova1"')
+        self.assertEqual([p["motivo"] for p in peligro.peligros_en_doc(d)], [CUENTA_DUDA])
+        self.assertEqual(peligro.peligros_en_doc(d, cuenta_sesion="alumne"), [])
+        d = doc('neteja "net user admin$COGNOM /delete" 10\nexecuta "net user admin$COGNOM Clau1234 /add"')
+        self.assertEqual(peligro.peligros_en_doc(d, {"COGNOM": "Prova"}, cuenta_sesion="alumne"), [])
+        # la de la sesión, aunque la práctica la «cree»
+        d = doc('executa "sudo useradd alumne"\nexecuta "sudo userdel -r alumne"')
+        self.assertEqual(peligro.peligros_en_doc(d, cuenta_sesion="alumne"),
+                         [{"paso": 4, "orden": "sudo userdel -r alumne", "motivo": CUENTA_TUYA}])
+        # una que la práctica no crea: sin saber la sesión, se pregunta; sabiéndola, no
+        d = doc('executa "sudo usermod -L prova9"')
+        self.assertEqual([p["motivo"] for p in peligro.peligros_en_doc(d)], [CUENTA_DUDA])
+        self.assertEqual(peligro.peligros_en_doc(d, cuenta_sesion="alumne"), [])
+        self.assertEqual(peligro.peligros_en_doc(d, cuentas_nuevas=frozenset({"prova9"})), [])
+
+
+
+class CuentasHR14(unittest.TestCase):
+    """HR-14: limpiar-y-crear (la forma normal de las prácticas de usuarios) no saca tarjeta cuando se sabe cuál es la
+    cuenta de la sesión y no es esa; si no se sabe, tarjeta (mejor una de más que borrar la carpeta del alumno)."""
+
+    CASO = ('PRACTICA="ISO-USUARIO-PROVA7"\nTITOL="Crear prova7"\nvm srv "Ubuntu Server" ubuntu-server\nterminal\n'
+            'neteja "sudo userdel -r {n}" 10\ntitol "1" "Crear el usuario"\nexecuta "sudo useradd -m -s /bin/bash {n}"\n'
+            'executa "id {n}"\ncaptura_vm "la salida de id" "Veo el id."\nfinal\n')
+
+    def doc(self, nombre="prova7"):
+        d, problemas = dsl.import_script(self.CASO.format(n=nombre))
+        self.assertEqual(problemas, [])
+        return d
+
+    def motivos(self, nombre="prova7", **kw):
+        return [p["motivo"] for p in peligro.peligros_en_doc(self.doc(nombre), **kw)]
+
+    def test_caso_exacto_con_la_sesion_sabida(self):
+        self.assertEqual(self.motivos(cuenta_sesion="alumne"), [])
+
+    def test_sin_saber_la_sesion_tarjeta_con_su_motivo(self):
+        self.assertEqual(self.motivos(), [CUENTA_DUDA])
+        # (lo creado de verdad en la tarea, por órdenes ya hechas, sí se sabe que no es la de la sesión)
+        self.assertEqual(self.motivos(cuentas_nuevas=frozenset({"prova7"})), [])
+
+    def test_lo_que_crea_la_practica_no_vale_para_la_sesion_root_ni_el_sistema(self):
+        self.assertEqual(self.motivos("alumne", cuenta_sesion="alumne"), [CUENTA_TUYA])
+        self.assertEqual(self.motivos("root", cuenta_sesion="alumne"), [peligro.ROOT])
+        self.assertEqual(self.motivos("www-data", cuenta_sesion="alumne"), [CUENTA_SISTEMA])
 
 
 if __name__ == "__main__":

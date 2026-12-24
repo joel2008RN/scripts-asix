@@ -81,11 +81,17 @@ TE_ESPERA_Y = ("La {que} está esperando a {pide}: sin ti no puede seguir. Vuelv
 TAMBIEN_SIGUE = "Además sigue en marcha la {otra}: la aplicación no se cerrará hasta que acabe."
 TAMBIEN_PARADA = "También he parado la {otra}."
 CERRAR_TITULO = {"tarea": "Hay una tarea en marcha", "práctica": "Hay una práctica en marcha",
-                 "instalación": "Se está instalando la IA integrada"}
+                 "instalación": "Se está instalando la IA integrada", "quitar": "Se está quitando la IA integrada"}
+# «Quitar» la IA integrada también cuenta como «instalación» para el servidor (lo ocupado es lo mismo: no se apaga a
+# mitad), pero al alumno no se le dice que se instala algo que se está borrando. La ventana lo distingue mirando la fase
+# de la IA integrada («quitando»); un servidor que ya mande «quitar» en «que» también vale.
+NOMBRE_COSA = {"instalación": "instalación", "quitar": "retirada de la IA integrada"}
 # Si se cierra Chrome a mitad de la instalación de la IA integrada: no espera nada del alumno, así que no se le habla de
 # preguntas ni de «Empezar». El servidor no se apaga solo hasta que acaba (cuenta como ocupado).
 INSTALACION_SIGUE = ("La instalación de la IA integrada sigue en marcha aunque hayas cerrado la ventana. Para verla, vuelve "
                      "a abrir Scripts ASIX. Cuando acabe, la aplicación se cerrará sola.")
+QUITAR_SIGUE = ("La IA integrada se sigue quitando aunque hayas cerrado la ventana. Cuando acabe, la aplicación se cerrará "
+                "sola.")
 CERRAR_TEXTO = "Si cierras ahora, se para."
 SEGUIR, PARAR = "Seguir aquí", "Parar y cerrar"
 
@@ -356,9 +362,19 @@ class Servidor:
             return ""
         return r.get("que") if r.get("que") in CERRAR_TITULO else "tarea"
 
+    def _afinar(self, cosa):
+        """«instalación» o «quitar»: el servidor llama «instalación» a las dos (instalar y quitar la IA integrada son lo
+        mismo para él: algo que no se debe cortar). Si la IA integrada está en la fase «quitando», es «quitar»: así el
+        diálogo y el aviso no dicen «se está instalando» de algo que se está borrando. Si no contesta, se queda como estaba."""
+        if cosa != "instalación":
+            return cosa
+        il = self.api("GET", "/api/asistente/ia_local")
+        return "quitar" if isinstance(il, dict) and il.get("fase") == "quitando" else cosa
+
     def ocupado(self):
-        """"tarea", "práctica", "instalación" o "" (también "" si el servidor no contesta o es uno viejo sin esa ruta)."""
-        return self._que(self._ocupado_json())
+        """"tarea", "práctica", "instalación", "quitar" o "" (también "" si el servidor no contesta o es uno viejo sin esa
+        ruta)."""
+        return self._afinar(self._que(self._ocupado_json()))
 
     def trabajo(self):
         """Lo que hace el servidor, para decidir al cerrarse Chrome: {"que": "tarea"|"práctica"|"", "esperando": bool,
@@ -379,11 +395,12 @@ class Servidor:
               solo si el servidor dice que también ve los clics que espera el Asistente («vigila_tarea»: true). Si no, una
               tarea que más tarde espere «Empezar» tampoco la pararía nadie."""
         r = self._ocupado_json()
-        que = self._que(r)
+        que = self._afinar(self._que(r))
         if not que:
             return {"que": "", "esperando": False, "espera_alumno": None, "empezar": False}
         tambien = r.get("tambien") if isinstance(r.get("tambien"), list) else []
-        tambien = [c for c in dict.fromkeys(tambien) if c in CERRAR_TITULO and c != que]      # (C1: lo demás en marcha)
+        tambien = [self._afinar(c) for c in dict.fromkeys(tambien) if c in CERRAR_TITULO]
+        tambien = [c for c in dict.fromkeys(tambien) if c != que]                              # (C1: lo demás en marcha)
         dice = r.get("esperando") if isinstance(r.get("esperando"), bool) else None
         tope = r.get("espera_alumno")
         if isinstance(tope, bool) or not isinstance(tope, (int, float)) or not 0 < tope < 10 ** 6:
@@ -718,7 +735,7 @@ def al_cerrar_chrome(servidor):
         servidor.apagar()
         return ""
     empezar = t.get("empezar") if que == "tarea" else False
-    otra = " y la ".join(t.get("tambien") or [])      # (C1: lo demás que sigue en marcha a la vez)
+    otra = " y la ".join(NOMBRE_COSA.get(c, c) for c in t.get("tambien") or [])      # (C1: lo demás que sigue en marcha a la vez)
     if t["esperando"]:
         if t["espera_alumno"]:
             servidor.adios()
@@ -731,8 +748,8 @@ def al_cerrar_chrome(servidor):
         return texto + (" " + TAMBIEN_PARADA.format(otra=otra) if otra else "")
     servidor.adios()
     extra = " " + TAMBIEN_SIGUE.format(otra=otra) if otra else ""
-    if que == "instalación":
-        return INSTALACION_SIGUE + extra
+    if que in ("instalación", "quitar"):
+        return (INSTALACION_SIGUE if que == "instalación" else QUITAR_SIGUE) + extra
     pide = PIDE.get(que, PIDE["tarea"])
     if t["espera_alumno"]:
         return (SIGUE_EN_MARCHA.format(que=que) + " "

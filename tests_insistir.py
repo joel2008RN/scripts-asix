@@ -17,6 +17,7 @@ from unittest import mock
 
 import ai
 import core
+import engine
 import recover
 from testkit import FakeAI, box, fake_fronts, fake_run, fake_screen, fake_services, loop
 
@@ -429,10 +430,12 @@ class Insistir(unittest.TestCase):
 
     def test_esperar_al_alumno_no_cuenta_para_el_tope_de_tiempo(self):
         # (MPR-9) la IA pide al alumno que acepte un permiso y el alumno tarda 5 minutos. Antes, al volver, «Llevo 4 minutos
-        # buscando con la IA…» y no se le preguntaba más (1 consulta de 6); ahora sigue y acierta
-        plan = [("pide_alumno", "acepta el permiso de administrador", "Mía"), ("clic_text", "Cinco", "Mía")]
+        # buscando con la IA…» y no se le preguntaba más (1 consulta de 6); ahora sigue y acierta.
+        # (HR-15) un `pide_alumno` sin nada del alumno en pantalla ya no abre la tarjeta a la primera: la IA insiste (la
+        # segunda vez sí la abre, en la pestaña «Código»)
+        plan = [("pide_alumno", "acepta el permiso de administrador", "Mía")] * 2 + [("clic_text", "Cinco", "Mía")]
         run, fake, got, calls = self.stuck(["amplio"], wait=5, plan=plan, student=300)
-        self.assertEqual((got, len(calls)), ([True, True], 2))
+        self.assertEqual((got, len(calls)), ([True, True], 3))
         self.assertIn("clic Cinco", fake.did)
         self.assertFalse([e for e in run.log if e["msg"].startswith("Llevo")])
         # lo que tarda la IA sí cuenta: 250 s en contestar (y el alumno, 300) → a la 2.ª vuelta lleva 250 s de IA y lo deja
@@ -726,6 +729,159 @@ class TarjetaFinal(unittest.TestCase):
         line = js[js.index('api("/api/spec")'):][:300]
         self.assertIn('$("tab-codigo")', line)
         self.assertNotIn("document.body.textContent =", js)
+
+
+# ---------------------------------------------------------------- HR-15: el paso no se le devuelve al alumno a la primera
+
+class AsistenteDePrueba(engine.Run):
+    """Como el `Run` del Asistente (acuerdo con RD: `hazlo_tu = False`): repara por su cuenta, sin tarjetas de «hazlo tú»."""
+    hazlo_tu = False
+
+
+HR15 = 'executa "systemctl status ssh --no-pager"\nha_de_sortir "active (running)"'
+SSH_OUT = {"cmd": "systemctl status ssh --no-pager", "text": "Unit ssh.service could not be found.", "back": True,
+           "rows": [{"text": "Unit ssh.service could not be found.", "x": 0.0, "y": 16.0, "h": 16.0, "w": 300.0}],
+           "errors": [], "last": "anna@srv:~$"}
+SSH_SAID = "Instalar e iniciar el servicio SSH (por ejemplo, openssh-server) para que esté active (running)"
+SSH_ERR = ("No ha salido «active (running)» en la salida de «systemctl status ssh --no-pager»; ha salido: «Unit "
+           "ssh.service could not be found.».")
+# pantallas que SÍ son del alumno (salen mientras la IA piensa): una contraseña de sudo, la de su, un permiso y un bloqueo
+STUDENT = {"sudo": [box("anna@srv:~$ sudo apt install x", 10, 700, 400), box("[sudo] password for anna:", 10, 720, 300)],
+           "su": [box("anna@srv:~$ su -", 10, 700, 300), box("Contraseña:", 10, 720, 200)],
+           "auth": [box("Se necesita autenticación", 300, 300, 300), box("Contraseña", 300, 340, 100),
+                    box("Cancelar", 300, 380), box("Autenticar", 500, 380)],
+           "lock": [box("Unlock", 400, 500, 100), box("Switch User", 400, 540, 100)]}
+
+
+def ask_ai(code, i, plan, flow=True, out=None, after=None, wait=0, calls_before=None, locked=False, room="amplio"):
+    """`ai_help` del paso `i` a mano, con una IA de mentira que contesta `plan` por orden (el último se repite). `flow`:
+    True = pestaña «Código» (`engine.Run`, sin `hazlo_tu`); False = el del Asistente. `out`: la salida de la última orden.
+    `after`: la pantalla que sale mientras la IA piensa. `locked`: la respuesta la ha cambiado el cerrojo de `ai`.
+    Devuelve (ejecutor, máquina, lo que devolvió, consultas, tried)."""
+    screens = {**SCREENS, **{k: BASE + v for k, v in STUDENT.items()}}
+    run, fake = fake_run(code, screens, MOVES, "ia")
+    if not flow:
+        run.__class__ = AsistenteDePrueba
+    run.doc, run.ctx_all, run.ctx_part = {"practica": "T", "titol": "Prova"}, "Practicar el rescate", ""
+    run.cards, run._dead, run._ended = {"vm": {"label": "Cliente", "system": "Ubuntu"}}, None, None
+    run.locate = lambda text, nth, timeout, **kw: next((it for it in screens[fake.now] if text.lower() in it["text"].lower()), None)
+    if out:
+        run.last_kind, run.last_out = "orden", dict(out)
+    if calls_before:
+        run._ai_calls = dict(calls_before)
+    c, calls, plan = testkit.Clock(), [], list(plan)
+
+    def advise(*a, **k):
+        calls.append(k)
+        c.now += wait
+        if after:
+            fake.now = after
+        ai.locked = locked
+        return plan.pop(0) if len(plan) > 1 else plan[0]
+    with mock.patch.object(recover, "time", c), mock.patch.object(ai, "ready", lambda: [{"name": "Mía"}]), \
+            mock.patch.object(ai, "resting", lambda *a, **k: ""), mock.patch.object(ai, "advise", advise), \
+            mock.patch.object(ai, "holgura", lambda: room), fake_screen(screens):
+        tried = ["(ia)"]
+        got = run.ai_help(i, "No sale.", tried)
+    return run, fake, got, calls, tried
+
+
+class PideAlumnoHR15(unittest.TestCase):
+    """HR-15, reglas 1 y 2: un `pide_alumno` de la IA solo abre la tarjeta de «hazlo tú» si en la pantalla hay algo del
+    alumno (o lo ha puesto el cerrojo). Si no: un paso que solo mira falla sin tarjeta; uno que hace algo se le devuelve a
+    la IA («prueba otro camino») y, si insiste o se acaba el rescate, tarjeta en «Código» y paso fallado en el Asistente."""
+
+    def test_el_caso_exacto_sin_espera_en_los_dos_flujos(self):
+        for flow in (True, False):
+            run, fake, got, calls, tried = ask_ai(HR15, 1, [("pide_alumno", SSH_SAID, "Gemini")], flow, out=SSH_OUT)
+            self.assertEqual((got, len(calls), run.asked), (False, 1, []), flow)
+            msg = run.fail_msg(1, SSH_ERR)
+            self.assertTrue(msg.startswith(SSH_ERR), msg)
+            self.assertIn("ha salido: «Unit ssh.service could not be found.»", msg)
+            self.assertIn("La IA dice: Instalar e iniciar el servicio SSH", msg)
+            self.assertNotIn("ha_de_sortir", msg)
+            self.assertNotIn("Esto tienes que hacerlo tú", json.dumps(run.log, ensure_ascii=False))
+
+    def test_otros_pasos_que_solo_miran_tampoco_dan_tarjeta(self):
+        for code, i in (('clic_text "Uno"\nespera_text "Hola" 5', 1), ('clic_text "Uno"\nespera_no_text "Ajustes" 5', 1),
+                        ('clic_text "Uno"\ncaptura_vm "Hola" "La ventana"', 1)):
+            for flow in (True, False):
+                run, fake, got, calls, tried = ask_ai(code, i, [("pide_alumno", "Abre tú la ventana Hola", "Mía")], flow)
+                self.assertEqual((got, len(calls), run.asked), (False, 1, []), (code, flow))
+                self.assertIn("La IA dice: Abre tú la ventana Hola", run.fail_msg(i, "No veo «Hola»."))
+
+    def test_paso_que_hace_prueba_otro_camino_y_la_segunda_consulta_se_hace(self):
+        plan = [("pide_alumno", "Pulsa tú en Cinco", "Mía"), ("clic_text", "Cinco", "Mía")]
+        for flow in (True, False):
+            run, fake, got, calls, tried = ask_ai(CODE, 0, plan, flow)
+            self.assertEqual((got, len(calls), run.asked), (True, 2, []), flow)
+            self.assertIn("clic Cinco", fake.did)
+            self.assertTrue(any(recover.NOT_YET in h for h in calls[1]["historia"]), calls[1]["historia"])
+            self.assertEqual(sum(run._ai_calls.values()), 2)      # (cuenta como consulta)
+
+    def test_si_insiste_tarjeta_en_codigo_y_fallo_en_el_asistente(self):
+        plan = [("pide_alumno", "Pulsa tú en Cinco", "Mía")]
+        run, fake, got, calls, tried = ask_ai(CODE, 0, plan, True)
+        self.assertEqual((got, len(calls), run.asked), (True, 2, ["espera"]))
+        run, fake, got, calls, tried = ask_ai(CODE, 0, plan, False)
+        self.assertEqual((got, len(calls), run.asked), (False, 2, []))
+        self.assertIn("La IA dice: Pulsa tú en Cinco", run.fail_msg(0, "No veo «Hola»."))
+
+    def test_sin_consultas_sin_tiempo_o_con_un_no_se_decide_el_flujo(self):
+        cases = [dict(calls_before={0: 5}),      # (amplio: 6 por paso) la del «todavía no» era la última
+                 dict(wait=250),      # la IA tarda más que el tope de tiempo del paso
+                 dict(plan=[("pide_alumno", "Hazlo tú", "Mía"), ("no_se", "", "Mía")])]
+        for case in cases:
+            plan = case.pop("plan", [("pide_alumno", "Hazlo tú", "Mía"), ("clic_text", "Cinco", "Mía")])
+            run, fake, got, calls, tried = ask_ai(CODE, 0, plan, True, **case)
+            self.assertEqual((got, run.asked), (True, ["espera"]), case)
+            self.assertNotIn("clic Cinco", fake.did)
+            run, fake, got, calls, tried = ask_ai(CODE, 0, plan, False, **case)
+            self.assertEqual((got, run.asked), (False, []), case)
+            self.assertNotIn("clic Cinco", fake.did)
+            self.assertFalse(run.ai_last(0, tried))      # una sola vez por paso
+
+    def test_la_decision_aplazada_tambien_cuando_el_motor_ya_no_pregunta(self):
+        # (engine.rescue_order) con las consultas del paso gastadas, el motor ya no llama a `ai_help`: `ai_last` decide
+        run, fake, got, calls, tried = ask_ai(CODE, 0, [("pide_alumno", "Hazlo tú", "Mía"), ("clic_text", "Cinco", "Mía")])
+        self.assertEqual((got, run.asked, tried.count(recover._ASKED)), (True, [], 1))
+        with fake_screen(SCREENS):
+            self.assertTrue(run.ai_last(0, tried))
+        self.assertEqual(run.asked, ["espera"])
+
+    def test_con_algo_del_alumno_en_pantalla_tarjeta_en_los_dos_flujos(self):
+        for name in STUDENT:
+            for code, i in ((CODE, 0), (HR15, 1)):
+                for flow in (True, False):
+                    run, fake, got, calls, tried = ask_ai(code, i, [("pide_alumno", "Escribe tu contraseña", "Mía")], flow,
+                                                          out=SSH_OUT, after=name)
+                    self.assertEqual((got, len(calls), run.asked), (True, 1, ["espera"]), (name, code, flow))
+
+    def test_el_cerrojo_sigue_igual_en_los_dos_flujos(self):
+        # el cerrojo de `ai` cambia la acción por `pide_alumno` (un «Aceptar» de riesgo, Intro sobre un aviso): tarjeta
+        for said in ("no pulso «Aceptar»: tienes que decidirlo tú", "la pantalla pide una contraseña o un permiso: lo "
+                     "tiene que hacer el alumno", "no pulso Intro: contestaría el aviso"):
+            for flow in (True, False):
+                run, fake, got, calls, tried = ask_ai(CODE, 0, [("pide_alumno", said, "Mía")], flow, locked=True)
+                self.assertEqual((got, len(calls), run.asked), (True, 1, ["espera"]), (said, flow))
+
+    def test_el_motivo_no_lleva_codigo_ni_datos_del_alumno(self):
+        run, fake, got, calls, tried = ask_ai(CODE, 0, [("pide_alumno", "x", "Mía")])
+        run.vars = {"ALUMNE": "Alumne Prova7"}
+        for said in ('ha_de_sortir "active (running)"', "usa clic_n 3", "escribe •••", 'pulsa "Aceptar"'):
+            run._ai_said = {0: said}
+            self.assertEqual(run.fail_msg(0, "No sale."), "No sale.", said)
+        run._ai_said = {0: "El servicio de alumne no está instalado"}
+        self.assertEqual(run.fail_msg(0, "No sale."), "No sale. La IA dice: El servicio de ••• no está instalado.")
+        run._ai_said = {}
+        self.assertEqual(run.fail_msg(0, "No sale."), "No sale.")
+
+    def test_el_paso_fallado_guarda_ese_motivo(self):
+        run, fake, got, calls, tried = ask_ai(HR15, 1, [("pide_alumno", SSH_SAID, "Gemini")], False, out=SSH_OUT)
+        run.failed, run._fails_row, run._fails_part, run.keep_fail = [], 0, 0, lambda i, png=None: None
+        run.give_up(1, core.NoRetry(SSH_ERR))
+        self.assertEqual(run.failed[0]["i"], 1)
+        self.assertIn("La IA dice: Instalar e iniciar", run.failed[0]["msg"])
 
 
 if __name__ == "__main__":

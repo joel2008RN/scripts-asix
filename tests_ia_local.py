@@ -13,6 +13,7 @@ if os.environ.get("SCRIPTS_ASIX_PROYECTO"):
     sys.path.insert(1, os.environ["SCRIPTS_ASIX_PROYECTO"])
 import testkit  # noqa: E402  (antes que cualquier módulo del programa: aísla la carpeta de datos)
 
+import errno  # noqa: E402
 import hashlib  # noqa: E402
 import http.server  # noqa: E402
 import json  # noqa: E402
@@ -105,6 +106,8 @@ class H(BaseHTTPRequestHandler):
         if self.path == "/api/tags":
             return self.envia(200, {"models": [{"name": MODELO, "model": MODELO, "size": 1}] if os.path.exists(HECHO) else []})
         if self.path == "/api/ps":
+            if conf().get("descargado"):        # (como el de verdad al pasar el keep_alive sin uso: suelta el modelo)
+                cargados.clear()
             return self.envia(200, {"models": [{"name": m, "model": m, "size_vram": 0} for m in cargados]})
         self.envia(404, {"error": "no"})
 
@@ -342,9 +345,9 @@ class Base(unittest.TestCase):
         self.assertTrue(self.esperar(lambda: not ia_local.instalando(), plazo), "la instalación no acaba")
         return ia_local.estado()
 
-    def preinstalar(self, modelo=True, estado=True):
+    def preinstalar(self, modelo=True, estado=True, libs=True):
         """Deja el programa (de mentira) puesto, sin bajarlo; con `estado`, el estado.json de una instalación entera;
-        con `modelo`, también el modelo «bajado»."""
+        con `modelo`, también el modelo «bajado»; `libs`: si el programa trae las librerías de la gráfica."""
         b = self.carpeta / "programa" / "bin" / "ollama"
         b.parent.mkdir(parents=True, exist_ok=True)
         b.write_text(FALSO)
@@ -352,7 +355,8 @@ class Base(unittest.TestCase):
         (self.carpeta / "programa" / "lib" / "ollama").mkdir(parents=True, exist_ok=True)
         if estado:
             ia_local._escribir_json(self.carpeta / "estado.json", {"version": ia_local.VERSION, "modelo": ia_local.MODELO,
-                                                                   "donde": "procesador", "fecha": "2026-12-24 10:00"})
+                                                                   "donde": "procesador", "fecha": "2026-12-24 10:00",
+                                                                   "grafica": libs})
         if modelo:
             (self.carpeta / "modelos").mkdir(parents=True, exist_ok=True)
             (self.carpeta / "modelos" / "falso-modelo.json").write_text("{}")
@@ -402,7 +406,7 @@ class TestPlan(Base):
         self.assertEqual((p["donde"], p["contexto"], p["hilos"], p["lenta"]), ("procesador", 16384, 4, True))
         self.assertEqual(p["aviso"], "Tu PC no tiene gráfica NVIDIA: la IA integrada funciona, pero va más lenta (una "
                                      "práctica puede tardar unos minutos).")
-        self.assertEqual(p["ocupa_mb"], 3900 + 200)
+        self.assertEqual(p["ocupa_mb"], 3900 + 100)      # (4,0 GB: lo que dicen el contrato y el README)
 
     def test_sin_grafica_10_gb_avisa_de_la_maquina_virtual(self):
         p = ia_local.plan(self.eq(ram_mb=10000))
@@ -450,7 +454,7 @@ class TestPlan(Base):
 
     def test_grafica_pequena_va_por_procesador(self):
         p = ia_local.plan(self.eq(grafica={"nombre": "MX150", "vram_mb": 2048, "libre_mb": 2000}))
-        self.assertEqual((p["donde"], p["ocupa_mb"]), ("procesador", 4100))
+        self.assertEqual((p["donde"], p["ocupa_mb"]), ("procesador", 4000))
         self.assertEqual(ia_local.plan(self.eq(grafica={"nombre": "x", "vram_mb": 3500, "libre_mb": 1}))["donde"], "grafica")
 
     def test_hilos_entre_2_y_6(self):
@@ -529,7 +533,7 @@ class TestEstado(Base):
         e = ia_local.estado()
         self.assertEqual((e["fase"], e["instalada"], e["paso"], e["texto"], e["error"], e["en_marcha"]),
                          ("nada", False, 0, "", "", False))
-        self.assertEqual((e["modelo"], e["version"], e["donde"], e["ocupa_mb"]), ("Nemotron 3.5 Bolt", "0.40.25", "procesador", 4100))
+        self.assertEqual((e["modelo"], e["version"], e["donde"], e["ocupa_mb"]), ("Nemotron 3.5 Bolt", "0.40.25", "procesador", 4000))
         self.assertTrue(e["plan"]["apto"])
 
     def test_instalada_al_abrir(self):
@@ -1133,6 +1137,279 @@ class TestHuerfanos(Base):
         ia_local.asegurar()
         self.assertFalse(ia_local.limpiar_huerfanos())
         self.assertTrue(ia_local.estado()["en_marcha"])
+
+
+class TestRevisionRF(Base):
+    """Lo que halló el revisor A (A-1…A-4) y B-6: cada caso exacto y sus variantes."""
+    GRAFICA_LIBRE = {"nombre": "RTX", "vram_mb": 8000, "libre_mb": 7000}
+    GRAFICA_LLENA = {"nombre": "RTX", "vram_mb": 8000, "libre_mb": 1000}
+
+    def soltar_modelo(self):
+        """Pasa el keep_alive sin uso: el proceso sigue vivo pero el modelo ya no está cargado."""
+        self.falso({"descargado": True})
+        self.assertFalse(ia_local._cargado())
+        self.falso({})
+
+    def ultima_carga(self):
+        cargas = [e for e in self.eventos("peticion") if e["ruta"] in ("/api/generate", "/api/chat")]
+        return cargas[-1]["cuerpo"]
+
+    def env_ultimo(self):
+        return self.eventos("arranque")[-1]["env"]
+
+    # ------------------------------------------------------------------------------------ A-1
+    def test_a1_proceso_nacido_sin_grafica_no_carga_en_ella(self):
+        """Primera carga con la gráfica ocupada: el proceso nace sin ver la gráfica. Luego se libera y la memoria se
+        llena: la guardia dice «gráfica» y NO mira la memoria; hay que relanzar el proceso (con la gráfica a la vista)
+        y no cargar «a ver si cabe» en uno que la va a llevar a la RAM."""
+        self.preinstalar()
+        self.grafica, self.ram = dict(self.GRAFICA_LLENA), (16000, 12000)
+        ia_local.asegurar(plazo=60)
+        self.assertEqual(self.env_ultimo()["CUDA_VISIBLE_DEVICES"], "-1")
+        self.soltar_modelo()
+        self.grafica, self.ram = dict(self.GRAFICA_LIBRE), (16000, 1000)
+        ia_local.asegurar(plazo=60)
+        self.assertEqual(len(self.eventos("arranque")), 2, "el proceso ciego se relanza")
+        self.assertIsNone(self.env_ultimo()["CUDA_VISIBLE_DEVICES"])
+        self.assertEqual(self.ultima_carga()["options"], {"num_ctx": 24576})
+        self.assertEqual((ia_local._donde, ia_local.mantener()), ("grafica", "5m"))
+        self.assertEqual(ia_local._donde_proc, "grafica")
+
+    def test_a1_variante_proceso_ciego_y_gpu_aun_ocupada_se_reaprovecha(self):
+        """Sin cambio en la gráfica (sigue ocupada) no hay motivo para relanzar: un solo arranque."""
+        self.preinstalar()
+        self.grafica = dict(self.GRAFICA_LLENA)
+        ia_local.asegurar(plazo=60)
+        self.soltar_modelo()
+        ia_local.asegurar(plazo=60)
+        self.assertEqual(len(self.eventos("arranque")), 1)
+        self.assertEqual(self.ultima_carga()["options"], {"num_ctx": 16384, "num_gpu": 0, "num_thread": 4})
+
+    def test_a1_variante_proceso_con_grafica_y_gpu_llena_va_al_procesador_sin_relanzar(self):
+        """Al revés: un proceso que SÍ ve la gráfica, ahora ocupada: se carga en el procesador con sus opciones (num_gpu 0)
+        en el mismo proceso, y con la guardia de memoria."""
+        self.preinstalar()
+        self.grafica = dict(self.GRAFICA_LIBRE)
+        ia_local.asegurar(plazo=60)
+        self.assertIsNone(self.env_ultimo()["CUDA_VISIBLE_DEVICES"])
+        self.soltar_modelo()
+        self.grafica = dict(self.GRAFICA_LLENA)
+        ia_local.asegurar(plazo=60)
+        self.assertEqual(len(self.eventos("arranque")), 1)
+        self.assertEqual(self.ultima_carga()["options"], {"num_ctx": 16384, "num_gpu": 0, "num_thread": 4})
+        self.soltar_modelo()
+        self.ram = (16000, 1000)
+        with self.assertRaises(ia_local.SinMemoria):
+            ia_local.asegurar(plazo=60)
+
+    def test_a1_variante_relanzar_no_deja_procesos(self):
+        """Tras el relanzado queda un solo proceso nuestro vivo (el viejo y su grupo se han ido)."""
+        self.preinstalar()
+        self.grafica = dict(self.GRAFICA_LLENA)
+        ia_local.asegurar(plazo=60)
+        viejo = self.eventos("arranque")[0]["pid"]
+        self.soltar_modelo()
+        self.grafica = dict(self.GRAFICA_LIBRE)
+        ia_local.asegurar(plazo=60)
+        self.assertFalse(ia_local._sigue_vivo(viejo))
+        nuevo = self.eventos("arranque")[-1]["pid"]
+        self.assertTrue(ia_local._sigue_vivo(nuevo))
+        self.assertEqual(ia_local._proc.pid, nuevo)
+
+    # ------------------------------------------------------------------------------------ A-2
+    @unittest.skipUnless(HAY_ZSTD, "hace falta zstd para fabricar el .tar.zst")
+    def test_a2_instalada_sin_librerias_de_la_grafica_va_por_el_procesador_y_instalar_las_coloca(self):
+        """Instalar con SCRIPTS_ASIX_IA_DONDE=procesador (lo que dice el README) no extrae cuda_*. Abrir luego la app sin
+        la variable: el plan es de procesador (con su guardia de memoria) y no se carga con 1 GB libre; pulsar Instalar
+        otra vez coloca las librerías que faltaban."""
+        self.servir(self.tar())
+        self.grafica = dict(self.GRAFICA_LIBRE)
+        os.environ["SCRIPTS_ASIX_IA_DONDE"] = "procesador"
+        try:
+            self.assertTrue(ia_local.instalar())
+            self.assertEqual(self.esperar_instalacion()["fase"], "lista")
+        finally:
+            os.environ.pop("SCRIPTS_ASIX_IA_DONDE", None)
+        lib = self.carpeta / "programa" / "lib" / "ollama"
+        self.assertEqual(sorted(p.name for p in lib.glob("cuda_*")), [])
+        self.assertIs(json.loads((self.carpeta / "estado.json").read_text())["grafica"], False)
+        ia_local.parar()
+        ia_local._olvidar()
+        pl = ia_local.plan()
+        self.assertEqual((pl["donde"], pl["ocupa_mb"], pl["contexto"]), ("procesador", 4000, 16384))
+        self.assertEqual(ia_local.estado()["donde"], "procesador")
+        self.ram = (16000, 1000)
+        with self.assertRaises(ia_local.SinMemoria):
+            ia_local.asegurar(plazo=60)
+        self.ram = (16000, 12000)
+        self.assertTrue(ia_local.instalar())
+        self.assertEqual(self.esperar_instalacion()["fase"], "lista")
+        self.assertTrue((lib / "cuda_v12").is_dir())
+        self.assertIs(json.loads((self.carpeta / "estado.json").read_text())["grafica"], True)
+        self.assertEqual(ia_local.plan()["donde"], "grafica")
+        ia_local.parar()
+        ia_local.asegurar(plazo=60)
+        self.assertEqual(self.ultima_carga()["options"], {"num_ctx": 24576})
+
+    def test_a2_variante_instalacion_antigua_sin_apuntar_se_mira_el_disco(self):
+        """Un estado.json de antes (sin «grafica»): sin carpetas cuda_* es procesador; con ellas, gráfica."""
+        self.grafica = dict(self.GRAFICA_LIBRE)
+        self.preinstalar()
+        datos = json.loads((self.carpeta / "estado.json").read_text())
+        datos.pop("grafica")
+        (self.carpeta / "estado.json").write_text(json.dumps(datos))
+        self.assertEqual(ia_local.plan()["donde"], "procesador")
+        (self.carpeta / "programa" / "lib" / "ollama" / "cuda_v12").mkdir()
+        self.assertEqual(ia_local.plan()["donde"], "grafica")
+
+    def test_a2_variante_lo_apuntado_manda_sobre_el_disco(self):
+        self.grafica = dict(self.GRAFICA_LIBRE)
+        self.preinstalar(libs=False)
+        (self.carpeta / "programa" / "lib" / "ollama" / "cuda_v12").mkdir()
+        self.assertEqual(ia_local.plan()["donde"], "procesador")      # (apuntado: se extrajo sin ellas)
+        self.preinstalar(libs=True)
+        self.assertEqual(ia_local.plan()["donde"], "grafica")
+
+    def test_a2_variante_el_plan_de_lo_que_se_va_a_instalar_no_mira_lo_puesto(self):
+        """Para extraer (o para saber cuánto sitio hace falta) se pregunta por la gráfica del PC, no por un programa viejo
+        que no la traía; y sin nada puesto, `puesto` da igual."""
+        eq = {"ram_mb": 16000, "libre_mb": 12000, "nucleos": 8, "disco_libre_mb": 500000, "arquitectura": "x86_64",
+              "zstd": True, "grafica": dict(self.GRAFICA_LIBRE)}
+        self.assertEqual(ia_local.plan(eq)["donde"], "grafica")                 # sin programa puesto
+        self.preinstalar(libs=False)
+        self.assertEqual(ia_local.plan(eq)["donde"], "procesador")
+        self.assertEqual(ia_local.plan(eq, puesto=False)["donde"], "grafica")
+        self.assertEqual(ia_local.plan(eq, puesto=False)["ocupa_mb"], 3900 + 2800)
+
+    def test_a2_variante_programa_listo_pide_las_librerias_si_hay_gpu(self):
+        eq = {"ram_mb": 16000, "libre_mb": 12000, "nucleos": 8, "disco_libre_mb": 500000, "arquitectura": "x86_64",
+              "zstd": True, "grafica": dict(self.GRAFICA_LIBRE)}
+        sin_gpu = {**eq, "grafica": None}
+        self.preinstalar(libs=False)
+        self.assertTrue(ia_local._programa_listo())                       # (sin mirar el PC: como siempre)
+        self.assertTrue(ia_local._programa_listo(sin_gpu))
+        self.assertFalse(ia_local._programa_listo(eq))
+        self.preinstalar(libs=True)
+        self.assertTrue(ia_local._programa_listo(eq))
+
+    @unittest.skipUnless(HAY_ZSTD, "hace falta zstd para fabricar el .tar.zst")
+    def test_a2_variante_la_instalacion_apunta_si_trae_las_librerias(self):
+        for grafica, quiere in ((dict(self.GRAFICA_LIBRE), True), (None, False)):
+            with self.subTest(grafica=bool(grafica)):
+                ia_local.parar()
+                shutil.rmtree(self.carpeta, ignore_errors=True)
+                ia_local._olvidar()
+                self.servir(self.tar())
+                self.grafica = grafica
+                self.assertTrue(ia_local.instalar())
+                self.assertEqual(self.esperar_instalacion()["fase"], "lista")
+                self.assertIs(json.loads((self.carpeta / "estado.json").read_text())["grafica"], quiere)
+
+    def test_b6_sin_grafica_ocupa_4_0_gb(self):
+        """B-6: sin gráfica NVIDIA la tarjeta dice 4,0 GB (3.900 + 100), como el contrato y el README; con gráfica, 6,7."""
+        eq = {"ram_mb": 16000, "libre_mb": 12000, "nucleos": 8, "grafica": None, "disco_libre_mb": 500000,
+              "arquitectura": "x86_64", "zstd": True}
+        self.assertEqual(ia_local._gb(ia_local.plan(eq)["ocupa_mb"]), "4,0 GB")
+        eq["grafica"] = dict(self.GRAFICA_LIBRE)
+        self.assertEqual(ia_local._gb(ia_local.plan(eq)["ocupa_mb"]), "6,7 GB")
+        eq["grafica"] = {"nombre": "MX", "vram_mb": 2048, "libre_mb": 2000}
+        self.assertEqual(ia_local._gb(ia_local.plan(eq)["ocupa_mb"]), "4,0 GB")
+
+    # ------------------------------------------------------------------------------------ A-3
+    def test_a3_el_hijo_del_proceso_caido_no_queda_huerfano(self):
+        """El jefe se cae (SIGKILL) y deja vivo un hijo de su grupo (el que carga el modelo): al volver a arrancar se
+        acaba también con él."""
+        self.preinstalar()
+        self.falso({"hijo": True})
+        ia_local.asegurar(plazo=60)
+        jefe = self.eventos("arranque")[0]["pid"]
+        hijo = self.eventos("hijo")[0]["pid"]
+        self.otros_pids.append(hijo)
+        self.falso({})
+        os.kill(jefe, signal.SIGKILL)
+        self.assertTrue(self.esperar(lambda: not ia_local._sigue_vivo(jefe), 10))
+        self.assertTrue(ia_local._sigue_vivo(hijo), "(el hijo sobrevive al jefe: es lo que se quiere cubrir)")
+        ia_local.asegurar(plazo=60)
+        self.assertEqual(len(self.eventos("arranque")), 2)
+        self.assertTrue(self.esperar(lambda: not ia_local._sigue_vivo(hijo), 10), "el hijo del proceso caído sigue vivo")
+
+    def test_a3_variante_tras_parar_y_limpiar_tampoco_queda(self):
+        self.preinstalar()
+        self.falso({"hijo": True})
+        ia_local.asegurar(plazo=60)
+        jefe, hijo = self.eventos("arranque")[0]["pid"], self.eventos("hijo")[0]["pid"]
+        self.otros_pids.append(hijo)
+        self.falso({})
+        os.kill(jefe, signal.SIGKILL)
+        self.assertTrue(self.esperar(lambda: not ia_local._sigue_vivo(jefe), 10))
+        ia_local.asegurar(plazo=60)
+        ia_local.parar()
+        ia_local._olvidar()
+        ia_local.limpiar_huerfanos()
+        self.assertFalse(ia_local._sigue_vivo(hijo))
+
+    def test_a3_variante_proceso_caido_sin_hijos_arranca_otro_sin_ruido(self):
+        """El caso de siempre (sin hijos) sigue igual: se cae, se vuelve a arrancar, un proceso vivo."""
+        self.preinstalar()
+        ia_local.asegurar(plazo=60)
+        jefe = self.eventos("arranque")[0]["pid"]
+        os.killpg(jefe, signal.SIGKILL)
+        self.assertTrue(self.esperar(lambda: not ia_local.estado()["en_marcha"], 5))
+        ia_local.asegurar(plazo=60)
+        self.assertEqual(len(self.eventos("arranque")), 2)
+        self.assertTrue(ia_local.estado()["en_marcha"])
+
+    # ------------------------------------------------------------------------------------ A-4
+    def instalar_con_disco_lleno(self, codigo, datos=None, **op):
+        """Baja el programa con un disco que se llena al escribir el .part."""
+        datos = datos or b"x" * (2 * MIB)
+        s = self.servir(datos, **op)
+        real_open = open
+
+        class Lleno:
+            def __init__(self, f):
+                self.f = f
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                self.f.close()
+
+            def write(self, b):
+                raise OSError(codigo, os.strerror(codigo))
+
+        def abrir(ruta, modo="r", *a, **k):
+            f = real_open(ruta, modo, *a, **k)
+            return Lleno(f) if str(ruta).endswith(".part") and ("w" in modo or "a" in modo) else f
+        ia_local.open = abrir
+        try:
+            self.assertTrue(ia_local.instalar())
+            return s, self.esperar_instalacion()
+        finally:
+            del ia_local.open
+
+    def test_a4_disco_lleno_al_bajar_el_programa_lo_dice_y_no_reintenta(self):
+        s, e = self.instalar_con_disco_lleno(errno.ENOSPC)
+        self.assertEqual((e["fase"], e["texto"]), ("error", ia_local.TXT_LLENO))
+        self.assertEqual(len(s.rangos), 1, "sin sitio no sirve reintentar")
+
+    def test_a4_variante_cuota_de_disco_agotada(self):
+        s, e = self.instalar_con_disco_lleno(errno.EDQUOT)
+        self.assertEqual(e["texto"], ia_local.TXT_LLENO)
+        self.assertEqual(len(s.rangos), 1)
+
+    def test_a4_variante_otro_fallo_de_escritura_sigue_siendo_corte(self):
+        """Un fallo de disco que no es «sin sitio» (EIO) sigue el camino de siempre: reintentos y «se ha cortado»."""
+        s, e = self.instalar_con_disco_lleno(errno.EIO)
+        self.assertEqual(e["texto"], ia_local.TXT_CORTE)
+        self.assertGreaterEqual(len(s.rangos), 4)
+
+    def test_a4_variante_un_corte_de_red_sigue_siendo_corte(self):
+        self.servir(b"y" * (2 * MIB), cortar_en=MIB // 2, cortes=99)
+        self.assertTrue(ia_local.instalar())
+        e = self.esperar_instalacion()
+        self.assertEqual(e["texto"], ia_local.TXT_CORTE)
 
 
 class DondeAMano(unittest.TestCase):

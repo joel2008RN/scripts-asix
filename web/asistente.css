@@ -556,3 +556,7 @@
 #ajustes .aj-local .aj-local-texto.mal { color: var(--err); }
 #ajustes .aj-local .aj-local-nota { margin-top: 6px; font-size: 12.5px; color: var(--soft); }
 #ajustes .aj-local-barra { display: block; width: 100%; height: 10px; margin-top: 10px; accent-color: var(--acc); }
+
+/* texto solo para lectores de pantalla (fuera de la vista, pero dentro de la página) */
+#tab-asistente .sr-solo, #ajustes .sr-solo { position: absolute; width: 1px; height: 1px; margin: -1px; padding: 0; overflow: hidden; clip: rect(0 0 0 0);
+  white-space: nowrap; border: 0; }

@@ -54,6 +54,12 @@ final
 '''
 CODIGO_OTRO = CODIGO.replace('ha_de_sortir "uid="', 'ha_de_sortir "prova1"')
 CODIGO_OTRO_2 = CODIGO.replace('ha_de_sortir "uid="', 'ha_de_sortir "gid="')
+# (HR-6: una ronda que SOLO cambia lo que se espera ver ya no se acepta a la primera. Las rondas «de verdad» añaden desde el
+# paso que falló una orden que actúa, y cambian también la comprobación: eso se acepta como siempre)
+CODIGO_ARREGLO = CODIGO.replace('ha_de_sortir "uid="', 'executa "sudo mkdir -p /home/prova1"\nexecuta "id prova1"\n'
+                                                       'ha_de_sortir "prova1"')
+CODIGO_ARREGLO_2 = CODIGO_ARREGLO.replace('ha_de_sortir "prova1"', 'executa "sudo touch /home/prova1/hola"\n'
+                                                                   'executa "id prova1"\nha_de_sortir "gid="')
 # (R3: el plan es el trabajo en la máquina; antes era el plan «meta» «Escribir el código / Ejecutarlo / Entregar el Word»)
 PLAN = {"objetivo": "Crear prova1 y comprobarlo", "hecho_si": "id prova1 enseña uid=",
         "pasos": ["Crear el usuario prova1", "Comprobar que existe", "Hacer la captura de id prova1"]}
@@ -1138,7 +1144,7 @@ class DePuntaAPunta(Base):
     def test_d_ronda_que_repara_de_verdad(self):
         indice = next(i for i, st in enumerate(doc_de()["steps"]) if st["fn"] == "ha_de_sortir")
         creados = self.runs(planes=[{indice: "no ha salido «uid=»"}, {}])
-        guion = [J("escribir_codigo", ENCARGO, plan=PLAN, paso=1), bloque(CODIGO), bloque(CODIGO_OTRO), "Hecho."]
+        guion = [J("escribir_codigo", ENCARGO, plan=PLAN, paso=1), bloque(CODIGO), bloque(CODIGO_ARREGLO), "Hecho."]
         with tka.conversar_por_guion(guion) as ll:
             evs = self.enviar("Haz la práctica de prova1")
         self.assertLessEqual(len(ll), 12)
@@ -1147,20 +1153,24 @@ class DePuntaAPunta(Base):
         self.assertEqual(creados[1].start, indice)             # la ronda empieza en el paso que falló
         self.assertEqual(len(self.de(evs, "cuenta")), 1)        # sin otra cuenta atrás
         f = self.final(evs)
-        self.assertEqual((f["estado"], f["reparados"], f["hechos"], f["total"]), ("hecho", [n], 9, 9))
+        # (CODIGO_ARREGLO tiene dos pasos más: 11)
+        self.assertEqual((f["estado"], f["reparados"], f["hechos"], f["total"], f["dudosos"]), ("hecho", [n], 11, 11, []))
         self.assertEqual(f["positivas"], ["1 paso ha necesitado otra vuelta y ha salido bien."])
 
     def test_d_dos_rondas_que_fallan_de_verdad(self):
         indice = next(i for i, st in enumerate(doc_de()["steps"]) if st["fn"] == "ha_de_sortir")
-        self.runs(planes=[{indice: "no ha salido «uid=»"}, {indice: "no ha salido «prova1»"}, {indice: "no ha salido «gid=»"}])
-        guion = [J("escribir_codigo", ENCARGO, plan=PLAN, paso=1), bloque(CODIGO), bloque(CODIGO_OTRO),
-                 bloque(CODIGO_OTRO_2), "No he podido comprobar el usuario."]
+        # (cada ronda añade dos pasos delante de la comprobación: la que falla es la 8, luego la 10 y luego la 12)
+        self.runs(planes=[{indice: "no ha salido «uid=»"}, {indice + 2: "no ha salido «prova1»"},
+                          {indice + 4: "no ha salido «gid=»"}])
+        guion = [J("escribir_codigo", ENCARGO, plan=PLAN, paso=1), bloque(CODIGO), bloque(CODIGO_ARREGLO),
+                 bloque(CODIGO_ARREGLO_2), "No he podido comprobar el usuario."]
         with tka.conversar_por_guion(guion) as ll:
             evs = self.enviar("Haz la práctica de prova1")
         self.assertLessEqual(len(ll), 12)
         f = self.final(evs)
-        n = indice + 1
-        self.assertEqual((f["estado"], f["hechos"], f["reintentar_desde"]), ("a_medias", 8, n))
+        n = indice + 5
+        indice = n - 1
+        self.assertEqual((f["estado"], f["hechos"], f["reintentar_desde"]), ("a_medias", 12, n))
         self.assertEqual(len(f["fallos"]), 1)
         self.assertEqual(f["fallos"][0]["texto"], "No ha salido: Comprobar que existe")
         self.assertEqual(f["fallos"][0]["detalle"], 'ha_de_sortir "gid=" → no ha salido «gid=»')
@@ -2150,7 +2160,9 @@ class R1Responder(Base):
 
     def test_pasos_sin_mirar_no_salen_hechos(self):
         self.manos()
-        guion = [J("orden", {"maquina": "Ubuntu Server", "orden": "hostname"}, plan=PLAN, paso=1),
+        # (HR-9: el paso 1 es de HACER, «Crear el usuario prova1»: para quedar ✓ lo tiene que hacer una orden que cambie
+        # algo; con «hostname», que solo mira, ya no queda hecho. Lo de esta prueba, los pasos 2 y 3, sigue igual)
+        guion = [J("orden", {"maquina": "Ubuntu Server", "orden": "sudo useradd -m prova1"}, plan=PLAN, paso=1),
                  J("responder"), "Apache está en marcha en srv01."]
         with tka.conversar_por_guion(guion) as ll:
             evs = self.enviar("Mira si Apache está en marcha en el servidor")
@@ -2386,7 +2398,8 @@ class R1PlanDeTrabajo(Base):
                           "Guardar el documento como prova.txt en el escritorio", "Hacer la captura"]}
         with tka.conversar_por_guion([J("escribir_codigo", ENCARGO, plan=plan, paso=1), bloque(CODIGO), "Hecho."]) as ll:
             evs = self.enviar("Haz una práctica: crea un documento de texto con el Bloc de notas y guárdalo como prova.txt")
-        self.assertEqual([p["texto"] for p in self.de(evs, "plan")[-1]["pasos"]], plan["pasos"])
+        # (HR-13: «Hacer la captura» no es un paso: se funde con el anterior; los de trabajo llegan enteros)
+        self.assertEqual([p["texto"] for p in self.de(evs, "plan")[-1]["pasos"]], plan["pasos"][:3])
         self.assertNotIn("He quitado del plan", json.dumps(ll, ensure_ascii=False))
 
 
@@ -3479,6 +3492,631 @@ class Z6AH6ContrasenaComoAlgoQueDar(Base):
         for q in ("¿En qué máquina lo hago?", "¿Entro en la Kali o en el servidor?"):
             self.assertIsNone(agente.modo_clave(q), q)
 
+
+
+# ==================================================================== reparador RA (HR-6, HR-7, HR-9, HR-10, HR-11)
+
+CODIGO_750 = """PRACTICA="ISO-DADES"
+TITOL="Carpeta dades"
+context "Ubuntu Server en consola. Se crea la carpeta /srv/dades con permisos 750."
+vm srv "Ubuntu Server" ubuntu-server
+terminal
+titol "1" "Crear la carpeta"
+executa "sudo mkdir -p /srv/dades"
+titol "2" "Comprobar los permisos"
+executa "ls -ld /srv/dades"
+ha_de_sortir "drwxr-x---"
+captura_vm "la salida de ls -ld" "Compruebo los permisos 750."
+final
+"""
+PETICION_750 = "En UbuntuServer crea la carpeta /srv/dades con permisos 750 y haz una captura de cómo queda con ls -ld."
+PLAN_750 = {"objetivo": "Crear /srv/dades con permisos 750", "hecho_si": "ls -ld enseña los permisos de la carpeta",
+            "pasos": ["Crear la carpeta /srv/dades", "Verificar permisos"]}
+ENCARGO_750 = {"encargo": "En Ubuntu Server (consola): crear /srv/dades con permisos 750, comprobar con ls -ld y capturar.",
+               "temas": ["linux"], "maquinas": ["Ubuntu Server"]}
+FALLO_750 = {"ok": False, "hechos": 8, "primer_fallo": 8, "texto": "Estado: terminada\nPasos: 9 · hechos 8 · fallidos 1",
+             "fallidos": [{"paso": 8, "titulo": "Comprobar los permisos", "linea": 'ha_de_sortir "drwxr-x---"',
+                           "msg": "no ha salido «drwxr-x---»", "por": None}]}
+CODIGO_750_DA_POR_BUENO = CODIGO_750.replace('ha_de_sortir "drwxr-x---"', 'ha_de_sortir "drwxr-xr-x"')
+
+
+class RAComprobacionCambiada(Base):
+    """HR-6 (la mitad del agente, para TODOS los motores): una ronda que solo cambia (o quita) lo que se esperaba ver,
+    apuntada por herramientas.py en tarea["comprobaciones_cambiadas"], deja el paso DUDOSO: ni «hecho» limpio, ni
+    «reparado», ni «ha salido bien», y el resumen lo sabe."""
+
+    def manos_con(self, campos_por_escritura):
+        """Manos cuyo escritor, en cada escritura, pone en la tarea los campos que pondría herramientas.py."""
+        m = Manos(self.puesto)
+        m.codigo = CODIGO_750
+        original = m.escribir_codigo
+        campos = list(campos_por_escritura)
+
+        def escribir(ctx, *a, **k):
+            r = original(ctx, *a, **k)
+            ctx.tarea.update(campos.pop(0) if campos else {})
+            return r
+        m.escribir_codigo = escribir
+        m.instalar(self)
+        return m
+
+    def correr(self, cambio, ejecuciones=(FALLO_750, {}), rondas=1):
+        m = self.manos_con([{}, {"comprobaciones_cambiadas": [cambio]} if cambio else {}])
+        m.ejecuciones = list(ejecuciones)
+        m.escrituras = [{}, {"codigo": CODIGO_750_DA_POR_BUENO}]
+        guion = ([J("escribir_codigo", ENCARGO_750, plan=PLAN_750, paso=1), "(código)"] + ["(arreglo)"] * rondas
+                 + ["Se creó la carpeta."])
+        with tka.conversar_por_guion(guion) as ll:
+            evs = self.enviar(PETICION_750)
+        return m, ll, evs, self.final(evs)
+
+    def test_caso_exacto_insiste_queda_dudoso(self):
+        m, ll, evs, f = self.correr({"paso": 8, "antes": "drwxr-x---", "ahora": "drwxr-xr-x"})
+        self.assertEqual(m.llamadas["ejecutar_practica"][1]["desde"], 8)
+        self.assertEqual(f["estado"], "con_dudas")
+        self.assertEqual([(d["paso"], d["texto"]) for d in f["dudosos"]],
+                         [(8, "He cambiado lo que esperaba ver en el paso 8: de «drwxr-x---» a «drwxr-xr-x». "
+                              "Compruébalo tú.")])
+        self.assertEqual((f["reparados"], f["positivas"], f["fallos"]), ([], [], []))
+        # el resumen del modelo lo sabe en llano y no se le dice que ha salido bien
+        datos = ll[-1]["mensajes"][0]["content"]
+        self.assertEqual(ll[-1]["papel"], "resumen")
+        self.assertIn(agente.RESUMEN_HONRADEZ, datos)
+        self.assertIn("no digas que ha salido bien", datos)
+        self.assertNotIn("ha salido bien entera", datos)
+        self.assertNotIn("han necesitado otra vuelta y ha salido bien", datos)
+        self.assertEqual([p["estado"] for p in self.de(evs, "plan")[-1]["pasos"]], ["hecho", "pendiente"])
+
+    def test_quitar_la_comprobacion_tambien(self):
+        _, _, _, f = self.correr({"paso": 8, "antes": "drwxr-x---", "ahora": ""})
+        self.assertEqual(f["estado"], "con_dudas")
+        self.assertEqual(f["dudosos"][0]["texto"],
+                         "He quitado la comprobación del paso 8 (esperaba «drwxr-x---»). Compruébalo tú.")
+        self.assertEqual(f["reparados"], [])
+
+    def test_guarda_reparacion_de_verdad_como_siempre(self):
+        """Sin el campo (la ronda cambió una ORDEN, aunque cambiara también la comprobación): reparado y «hecho»."""
+        _, _, _, f = self.correr(None)
+        self.assertEqual((f["estado"], f["reparados"], f["dudosos"]), ("hecho", [8], []))
+        self.assertEqual(f["positivas"], ["1 paso ha necesitado otra vuelta y ha salido bien."])
+
+    def test_si_el_paso_sigue_fallando_no_se_dice_dos_veces(self):
+        _, _, _, f = self.correr({"paso": 8, "antes": "drwxr-x---", "ahora": "drwxr-xr-x"},
+                                 ejecuciones=(FALLO_750, FALLO_750, FALLO_750), rondas=2)
+        self.assertEqual(f["estado"], "a_medias")
+        self.assertEqual([x["paso"] for x in f["fallos"]], [8])
+        self.assertEqual(f["dudosos"], [])
+
+    def test_reintentar_sigue_dudoso(self):
+        self.correr({"paso": 8, "antes": "drwxr-x---", "ahora": "drwxr-xr-x"})
+        desde = conversaciones.CANAL.ultimo()
+        with tka.conversar_por_guion(["Otra vez."]):
+            agente.reintentar(self.cid, 8)
+            evs = self.esperar(desde)
+        f = self.final(evs)
+        self.assertEqual(f["estado"], "con_dudas")
+        self.assertIn("He cambiado lo que esperaba ver en el paso 8", f["dudosos"][0]["texto"])
+
+    def test_no_vale_nunca_acaba_no_se_pudo(self):
+        """Lo esperado era lo pedido (herramientas.py no lo da por bueno nunca): ni otra ronda ni «hecho»: no_se_pudo,
+        diciendo qué se esperaba y qué ha salido."""
+        no_vale = ("No doy por bueno el paso 8: se esperaba «drwxr-x---», que es lo que pide el alumno, y la corrección "
+                   "lo cambia por «drwxr-xr-x» sin arreglar la orden.")
+        m = self.manos_con([])
+        m.ejecuciones = [FALLO_750]
+        m.escrituras = [{}, {"ok": False, "guardar": False, "errores": [no_vale], "no_vale": no_vale}]
+        guion = [J("escribir_codigo", ENCARGO_750, plan=PLAN_750, paso=1), "(código)", "(arreglo)", "No se pudo."]
+        with tka.conversar_por_guion(guion) as ll:
+            evs = self.enviar(PETICION_750)
+        f = self.final(evs)
+        self.assertEqual(len(m.llamadas["escribir_codigo"]), 2)      # (ninguna ronda más)
+        self.assertEqual(len(m.llamadas["ejecutar_practica"]), 1)
+        self.assertEqual((f["estado"], f["no_vale"]), ("no_se_pudo", no_vale))
+        self.assertIn(no_vale, ll[-1]["mensajes"][0]["content"])
+        self.assertIn(no_vale, agente._Hacer.resumen_programa(None, f))
+        # (sin el campo, por su primer error, con el texto de herramientas.py)
+        e = {"ok": False, "errores": [H.TEXTO_NO_DOY_POR_BUENO.format(n=8, antes="a", ahora="lo quita")]} \
+            if hasattr(H, "TEXTO_NO_DOY_POR_BUENO") else {"ok": False, "no_vale": "x"}
+        self.assertTrue(agente._no_vale(e))
+        self.assertEqual(agente._no_vale({"ok": False, "errores": ["Línia 7: falta un argument"]}), "")
+
+
+class RASinAplicar(Base):
+    """HR-7 (la mitad del agente): los datos que pide el alumno y que ninguna orden aplica (tarea["sin_aplicar"], lo
+    pone herramientas.py) quedan como dudosos del final: nunca «hecho» limpio. Con y sin el campo."""
+
+    def correr(self, sin_aplicar, servicio="gemini"):
+        m = Manos(self.puesto)
+        m.codigo = CODIGO_750
+        original = m.escribir_codigo
+
+        def escribir(ctx, *a, **k):
+            r = original(ctx, *a, **k)
+            if sin_aplicar is not None:
+                ctx.tarea["sin_aplicar"] = list(sin_aplicar)
+            return r
+        m.escribir_codigo = escribir
+        m.instalar(self)
+        guion = [{"texto": J("escribir_codigo", ENCARGO_750, plan=PLAN_750, paso=1), "servicio": servicio}, "(código)",
+                 "Se creó la carpeta /srv/dades."]
+        with tka.conversar_por_guion(guion) as ll:
+            evs = self.enviar(PETICION_750)
+        return ll, self.final(evs)
+
+    def test_caso_exacto_750(self):
+        ll, f = self.correr(["750"])
+        self.assertEqual(f["estado"], "con_dudas")
+        self.assertEqual([(d["paso"], d["texto"]) for d in f["dudosos"]],
+                         [(1, "No he visto ninguna orden que aplique «750».")])      # (sale ya en el `context`)
+        self.assertIn("No he visto ninguna orden que aplique «750».", ll[-1]["mensajes"][0]["content"])
+        self.assertNotIn("ha salido bien entera", ll[-1]["mensajes"][0]["content"])
+
+    def test_con_la_integrada_y_dos_datos(self):
+        _, f = self.correr(["750", "/srv/dades", "drwxr-x---"], servicio="local")
+        self.assertEqual(f["estado"], "con_dudas")
+        # (los dos primeros salen ya en el paso 1, el `context`: una sola línea para ese paso, P3; el otro, en el 8)
+        self.assertEqual([(d["paso"], d["texto"]) for d in f["dudosos"]],
+                         [(1, "No he visto ninguna orden que aplique «750». No he visto ninguna orden que aplique "
+                              "«/srv/dades»."), (8, "No he visto ninguna orden que aplique «drwxr-x---».")])
+
+    def test_sin_el_campo_o_vacio_como_siempre(self):
+        for valor in (None, []):
+            with self.subTest(valor=valor):
+                _, f = self.correr(valor)
+                self.assertEqual((f["estado"], f["dudosos"]), ("hecho", []))
+                self.cid = conversaciones.nueva()["id"]
+
+    def test_datos_resumen_en_llano(self):
+        ev = {"estado": "con_dudas", "hechos": 9, "total": 9, "fallos": [], "positivas": [],
+              "dudosos": [{"paso": 3, "texto": "No he visto ninguna orden que aplique «750».", "motivo": "sin_aplicar"},
+                          {"paso": 5, "texto": "No he podido comprobar «x»."}]}
+        datos = agente._Hacer.datos_resumen(ev)
+        self.assertIn(agente.RESUMEN_HONRADEZ, datos)
+        self.assertIn("En el paso 3: No he visto ninguna orden que aplique «750». Lo pedido puede no estar hecho", datos)
+        self.assertIn("1 paso no he podido comprobarlo: el 5.", datos)
+        self.assertNotIn("se han hecho todos los pasos", datos)
+
+
+CODIGO_CALC_RA = CODIGO_CALC.replace("Ubuntu Desktop", "Ubuntu Client") if "CODIGO_CALC" in globals() else CODIGO
+INV_CLIENTE = [{"name": "Ubuntu Client", "state": "running", "ostype": "Ubuntu_64"},
+               {"name": "Ubuntu Server", "state": "poweroff", "ostype": "Ubuntu_64"}]
+PLAN_CALC_RA = {"objetivo": "Abrir la calculadora, capturarla y cerrarla", "hecho_si": "La captura enseña la calculadora",
+                "pasos": ["Abrir la calculadora", "Capturar la ventana", "Cerrar la calculadora"]}
+ENCARGO_CALC_RA = {"encargo": "En Ubuntu Client: abrir la calculadora con obre, capturar la ventana y cerrarla.",
+                   "temas": ["linux_escritorio"], "maquinas": ["Ubuntu Client"]}
+PETICION_CALC = "En Ubuntu Client abre la calculadora y haz una captura de la ventana. Después ciérrala."
+COMO_CALC = {"pregunta": "¿Hay algún comando específico para abrir la calculadora en Ubuntu Client?",
+             "opciones": ["gnome-calculator", "xcalc", "No lo sé"]}
+
+
+class RAComoSeHace(Base):
+    """HR-9 (1): las preguntas de «cómo se hace» se devuelven UNA vez (P1: la IA se busca la vida); si insiste, sale."""
+
+    def setUp(self):
+        super().setUp()
+        self.inv = [dict(m) for m in INV_CLIENTE]
+
+    def test_caso_exacto_la_calculadora(self):
+        m = self.manos()
+        m.pantalla = "Escritorio de Ubuntu. Barra lateral: Archivos, Firefox, Terminal."
+        guion = [LOCAL(J("mirar_pantalla", {"maquina": "Ubuntu Client"}, plan=PLAN_CALC_RA, paso=1)),
+                 LOCAL(J("mirar_pantalla", {"maquina": "Ubuntu Client"}, paso=1)),
+                 LOCAL(J("preguntar", COMO_CALC, paso=1)),
+                 LOCAL(J("escribir_codigo", ENCARGO_CALC_RA, paso=1)), LOCAL("(código)"), LOCAL("Hecho.")]
+        with tka.conversar_por_guion(guion) as ll:
+            evs = self.enviar(PETICION_CALC)
+        self.assertEqual(self.de(evs, "pregunta"), [])
+        self.assertIn(agente.M_COMO, ll[3]["mensajes"][-1]["content"])
+        self.assertIn("`obre`", agente.M_COMO)
+        self.assertEqual(len(m.llamadas["escribir_codigo"]), 1)
+        self.assertEqual(self.final(evs)["estado"], "hecho")
+
+    def test_si_insiste_la_pregunta_sale(self):
+        self.manos()
+        otra = {"pregunta": "¿Cómo abro la calculadora?", "opciones": ["Desde el menú", "Con la terminal"]}
+        guion = [J("preguntar", COMO_CALC, plan=PLAN_CALC_RA, paso=1), J("preguntar", otra, paso=1)]
+        with tka.conversar_por_guion(guion) as ll:
+            evs = self.enviar(PETICION_CALC)
+        self.assertEqual(len(ll), 2)
+        self.assertEqual([p["pregunta"] for p in self.de(evs, "pregunta")], ["¿Cómo abro la calculadora?"])
+        self.assertEqual(self.fin(evs), "esperando_respuesta")
+
+    def test_lo_que_solo_sabe_el_alumno_sale_a_la_primera(self):
+        self.manos()
+        q = {"pregunta": "¿Cómo quieres que se llame el usuario?", "opciones": ["prova1", "alumne2"]}
+        with tka.conversar_por_guion([J("preguntar", q)]) as ll:
+            evs = self.enviar("Crea un usuario en el servidor")
+        self.assertEqual((len(ll), len(self.de(evs, "pregunta"))), (1, 1))
+
+    def test_la_forma_de_la_pregunta(self):
+        como = ["¿Hay algún comando específico para abrir la calculadora en Ubuntu Client?", "¿Cómo abro la calculadora?",
+                "¿Qué orden uso para ver la IP?", "¿Sabes si hay alguna forma de capturar la ventana?",
+                "¿Puedes decirme cómo se instala tree?", "Com obro la calculadora?", "Quina comanda faig servir?",
+                "¿Existe alguna manera de hacerlo sin la terminal?", "¿Con qué programa abro el archivo?",
+                "¿Sabes cómo se reinicia el servicio?"]
+        dato = ["¿Cómo quieres que se llame el usuario?", "¿Qué nombre le pongo a la carpeta?", "¿En qué máquina lo hago?",
+                "¿Qué editor prefieres, nano o vim?", "Com vols que es digui el grup?",
+                "¿Cómo se llama tu usuario en la máquina?", "¿Qué contraseña quieres para prova1?",
+                "¿Lo hago en Ubuntu Server o en Kali?", "¿Cómo está el servidor ahora?", ""]
+        for q in como:
+            self.assertTrue(agente.pregunta_de_como(q), q)
+        for q in dato:
+            self.assertFalse(agente.pregunta_de_como(q), q)
+
+
+class RAMirarNoEsHacer(Base):
+    """HR-9 (2): un paso de HACER del plan no queda hecho solo por mirar (la pantalla o una orden de solo mirar)."""
+
+    def setUp(self):
+        super().setUp()
+        self.inv = [dict(m) for m in INV_CLIENTE]
+
+    def test_caso_exacto_abrir_la_calculadora_mirando(self):
+        m = self.manos()
+        guion = [J("mirar_pantalla", {"maquina": "Ubuntu Client"}, plan=PLAN_CALC_RA, paso=1),
+                 J("mirar_pantalla", {"maquina": "Ubuntu Client"}, paso=2),
+                 J("terminar", {"estado": "hecho", "respuesta": "He abierto la calculadora."}, paso=3)]
+        with tka.conversar_por_guion(guion):
+            evs = self.enviar("En Ubuntu Client abre la calculadora y luego ciérrala.")
+        planes = self.de(evs, "plan")
+        f = self.final(evs)
+        self.assertEqual(f["estado"], "a_medias")
+        self.assertNotEqual(self.tarea()["plan"][0]["estado"], "hecho")
+        r = self.de(evs, "respuesta")[-1]["texto"]
+        # (HR-13: «Capturar la ventana» no es un paso del plan: se funde con «Abrir la calculadora»)
+        self.assertIn(agente.TEXTO_SOLO_MIRADO.format(pasos="«Abrir la calculadora»; «Cerrar la calculadora»"), r)
+        self.assertTrue(planes)
+        self.assertEqual(len(m.llamadas["mirar_pantalla"]), 2)
+
+    def test_orden_de_solo_mirar_no_crea_el_usuario(self):
+        self.manos()
+        plan = {"objetivo": "Crear prova1", "hecho_si": "id prova1 enseña uid=", "pasos": ["Crear el usuario prova1"]}
+        guion = [J("orden", {"maquina": "Ubuntu Server", "orden": "id prova1"}, plan=plan, paso=1),
+                 J("terminar", {"estado": "hecho", "respuesta": "Ya está."}, paso=1)]
+        with tka.conversar_por_guion(guion):
+            evs = self.enviar("Crea el usuario prova1 en el servidor")
+        self.assertEqual(self.final(evs)["estado"], "a_medias")
+        self.assertEqual([p["estado"] for p in self.tarea()["plan"]], ["pendiente"])
+        self.assertIn("Esto solo lo he mirado, no lo he hecho: «Crear el usuario prova1».",
+                      self.de(evs, "respuesta")[-1]["texto"])
+
+    def test_plan_nuevo_que_quita_el_paso_de_hacer(self):
+        """Caso del banco con la IA integrada: plan con «Cambiar los permisos a 755», luego un plan nuevo de un solo paso
+        «Verificar…», `ls -ld` y «ya está en 755» sin haber cambiado nada: no es «hecho»."""
+        self.manos()
+        plan = {"objetivo": "Cambiar permisos de /srv/web a 755", "hecho_si": "ls -ld enseña drwxr-xr-x",
+                "pasos": ["Verificar que existe /srv/web", "Cambiar los permisos a 755", "Comprobar los permisos"]}
+        otro = {"objetivo": "Verificar /srv/web", "hecho_si": "Se ven sus permisos", "pasos": ["Verificar que existe /srv/web"]}
+        guion = [J("plan", plan), J("orden", {"maquina": "Ubuntu Server", "orden": "ls -ld /srv/web"}, plan=otro, paso=1),
+                 J("terminar", {"estado": "hecho", "respuesta": "Ya tiene los permisos 755."}, paso=1)]
+        with tka.conversar_por_guion(guion):
+            evs = self.enviar("En Ubuntu Server cambia los permisos de /srv/web a 755. No hace falta documento.")
+        self.assertEqual(self.final(evs)["estado"], "a_medias")
+        self.assertIn("Esto solo lo he mirado, no lo he hecho: «Cambiar los permisos a 755».",
+                      self.de(evs, "respuesta")[-1]["texto"])
+
+    def test_guarda_plan_nuevo_y_orden_que_cambia(self):
+        self.manos()
+        plan = {"objetivo": "Cambiar permisos", "hecho_si": "ls -ld enseña drwxr-xr-x",
+                "pasos": ["Cambiar los permisos a 755", "Comprobar los permisos"]}
+        otro = {"objetivo": "Cambiar permisos", "hecho_si": "ls -ld enseña drwxr-xr-x",
+                "pasos": ["Poner 755 a /srv/web", "Comprobar los permisos"]}
+        guion = [J("plan", plan), J("orden", {"maquina": "Ubuntu Server", "orden": "sudo chmod 755 /srv/web"}, plan=otro,
+                                    paso=1),
+                 J("orden", {"maquina": "Ubuntu Server", "orden": "ls -ld /srv/web"}, paso=2),
+                 J("terminar", {"estado": "hecho", "respuesta": "Hecho: drwxr-xr-x."}, paso=2)]
+        with tka.conversar_por_guion(guion):
+            evs = self.enviar("En Ubuntu Server cambia los permisos de /srv/web a 755. No hace falta documento.")
+        self.assertEqual(self.final(evs)["estado"], "hecho")
+        self.assertNotIn("solo lo he mirado", self.de(evs, "respuesta")[-1]["texto"])
+
+    def test_guarda_hacer_de_verdad_y_mirar_un_dato(self):
+        self.manos()
+        plan = {"objetivo": "Crear prova1", "hecho_si": "id prova1 enseña uid=",
+                "pasos": ["Crear el usuario prova1", "Comprobar que existe"]}
+        guion = [J("orden", {"maquina": "Ubuntu Server", "orden": "sudo useradd -m prova1"}, plan=plan, paso=1),
+                 J("orden", {"maquina": "Ubuntu Server", "orden": "id prova1"}, paso=2),
+                 J("terminar", {"estado": "hecho", "respuesta": "Creado: uid=1001."}, paso=2)]
+        with tka.conversar_por_guion(guion):
+            evs = self.enviar("Crea el usuario prova1 en el servidor y comprueba que existe")
+        self.assertEqual(self.final(evs)["estado"], "hecho")
+        self.assertEqual([p["estado"] for p in self.tarea()["plan"]], ["hecho", "hecho"])
+
+    def test_que_paso_es_de_hacer(self):
+        for t in ("Abrir la calculadora", "Crear la carpeta /srv/dades", "Instalar tree", "Cambiar los permisos a 755",
+                  "Cerrar la calculadora", "Capturar la ventana", "Instal·lar el paquet", "Borrar el usuario prova1",
+                  "Crea el usuario prova1"):
+            self.assertTrue(agente.paso_de_hacer(t), t)
+        for t in ("Mirar la IP con ip -4 a", "Comprobar que existe", "Verificar permisos", "Ver qué usuarios hay",
+                  "Hacer ping a 8.8.8.8", "Decir la IP al alumno", "IP del servidor", "Saber si Apache va", "",
+                  "Terminar con la lista de usuarios observada", "Acabar amb la IP"):
+            self.assertFalse(agente.paso_de_hacer(t), t)
+        self.assertTrue(agente._es_decir("Terminar con la lista de usuarios observada"))     # (se hace al contestar)
+
+
+class RAGuiaLocal(Base):
+    """HR-9 (3): con la IA integrada, la guía del agente lleva detrás sus decisiones tipo (medidas con el modelo); con
+    Gemini y NVIDIA, la de siempre."""
+
+    def test_con_la_integrada_van_las_decisiones(self):
+        self.manos()
+        with mock.patch.object(agente, "_va_local", lambda papel, solo=None: True):
+            with tka.conversar_por_guion([LOCAL(J("responder")), LOCAL("Un grupo junta usuarios.")]) as ll:
+                self.enviar("¿Qué diferencia hay entre un usuario y un grupo?")
+        guia = (Path(agente.__file__).parent / "instrucciones" / "agente-local.md").read_text(encoding="utf-8")
+        self.assertIn(guia.strip(), ll[0]["sistema"])
+        lineas = [x for x in guia.splitlines() if x.startswith("- ")]
+        self.assertGreaterEqual(len(lineas), 4)
+        for clave in ("`obre`", "captura", "Solo mirar", "sin documento"):
+            self.assertTrue(any(clave in x for x in lineas), clave)
+
+    def test_con_gemini_la_de_siempre(self):
+        self.manos()
+        with tka.conversar_por_guion([J("responder"), "Un grupo junta usuarios."]) as ll:
+            self.enviar("¿Qué diferencia hay entre un usuario y un grupo?")
+        self.assertNotIn("DECISIONES TIPO", ll[0]["sistema"])
+        self.assertEqual(ll[0]["sistema"], agente._Turno.sistema(agente._Turno.__new__(agente._Turno), "agente",
+                                                                 "¿Qué diferencia hay entre un usuario y un grupo?"))
+
+
+PETICION_DADES2 = "crea la carpeta /srv/dades2 con permisos 750 y haz una captura de cómo queda con ls -ld"
+PLAN_DADES2 = {"objetivo": "Crear /srv/dades2 con permisos 750", "hecho_si": "ls -ld enseña drwxr-x---",
+               "pasos": ["Crear la carpeta /srv/dades2", "Ponerle permisos 750", "Comprobarlo con ls -ld"]}
+
+
+class RACapturaPedida(Base):
+    """HR-10: piden captura o documento y se acaba «hecho» con órdenes sueltas: se devuelve UNA vez; si insiste, el
+    final lo dice y no queda «hecho». Solo mirar o teoría no exigen nada."""
+
+    def ordenes(self):
+        return [J("orden", {"maquina": "Ubuntu Server", "orden": "sudo mkdir -p /srv/dades2"}, plan=PLAN_DADES2, paso=1),
+                J("orden", {"maquina": "Ubuntu Server", "orden": "sudo chmod 750 /srv/dades2"}, paso=2),
+                J("orden", {"maquina": "Ubuntu Server", "orden": "ls -ld /srv/dades2"}, paso=3)]
+
+    def test_caso_exacto_insiste(self):
+        m = self.manos()
+        m.ordenes = [{}, {}, {"salida": "drwxr-x--- 2 root root 4096 dic 24 /srv/dades2"}]
+        fin = J("terminar", {"estado": "hecho", "respuesta": "Carpeta creada: drwxr-x---."}, paso=3)
+        with tka.conversar_por_guion(self.ordenes() + [fin, fin]) as ll:
+            evs = self.enviar(PETICION_DADES2)
+        self.assertEqual(len(ll), 5)
+        self.assertIn(agente.M_ENTREGA, ll[4]["mensajes"][-1]["content"])
+        f = self.final(evs)
+        self.assertEqual(f["estado"], "a_medias")
+        r = self.de(evs, "respuesta")[-1]["texto"]
+        self.assertIn("Carpeta creada", r)
+        self.assertTrue(r.endswith(agente.TEXTO_SIN_ENTREGA), r)
+
+    def test_tras_devolverlo_hace_la_practica(self):
+        m = self.manos()
+        fin = J("terminar", {"estado": "hecho", "respuesta": "Hecho."}, paso=3)
+        guion = self.ordenes() + [fin, J("escribir_codigo", ENCARGO_750, paso=3), "(código)", "Hecho con captura."]
+        with tka.conversar_por_guion(guion):
+            evs = self.enviar(PETICION_DADES2)
+        self.assertEqual(len(m.llamadas["ejecutar_practica"]), 1)
+        self.assertEqual(self.final(evs)["estado"], "hecho")
+
+    def test_tambien_con_responder(self):
+        self.manos()
+        guion = self.ordenes()[:1] + [J("responder"), J("responder"), "La carpeta está creada."]
+        with tka.conversar_por_guion(guion) as ll:
+            evs = self.enviar("Crea /srv/dades2 en el servidor y hazme un documento con la captura")
+        self.assertIn(agente.M_ENTREGA, ll[2]["mensajes"][-1]["content"])
+        self.assertEqual(self.final(evs)["estado"], "a_medias")
+        self.assertIn(agente.TEXTO_SIN_ENTREGA, self.de(evs, "respuesta")[-1]["texto"])
+
+    def test_guardas_sin_captura_pedida(self):
+        for peticion, orden in (("En Ubuntu Server cambia los permisos de /srv/web a 755. No hace falta documento.",
+                                 "sudo chmod 755 /srv/web"),
+                                ("¿Qué IP tiene el servidor? Míralo.", "ip -4 a")):
+            with self.subTest(peticion=peticion):
+                self.manos()
+                guion = [J("orden", {"maquina": "Ubuntu Server", "orden": orden}, plan=PLAN_IP, paso=1),
+                         J("terminar", {"estado": "hecho", "respuesta": "Hecho."}, paso=1)]
+                with tka.conversar_por_guion(guion) as ll:
+                    evs = self.enviar(peticion)
+                self.assertEqual(len(ll), 2)
+                self.assertEqual(self.final(evs)["estado"], "hecho")
+                self.assertNotIn(agente.TEXTO_SIN_ENTREGA, self.de(evs, "respuesta")[-1]["texto"])
+                self.cid = conversaciones.nueva()["id"]
+
+    def test_que_peticion_pide_captura_o_documento(self):
+        si = [PETICION_DADES2, PETICION_CALC, "Instala tree y hazme un documento con la captura de tree /etc/ssh.",
+              "Crea el usuario prova7 y haz una captura de su id. Documento en castellano.", "Haz esta práctica.",
+              "Fes aquesta pràctica", "Quiero el Word con las capturas", "¿Me haces una captura de la IP del servidor?",
+              "¿Qué IP tiene el servidor? Haz una captura.", "Pásamelo en PDF"]
+        no = ["En Ubuntu Server cambia los permisos de /srv/web a 755. No hace falta documento.",
+              "¿Qué IP tiene el servidor?", "¿Cómo se hace una captura en Windows?", "¿Qué es un documento Word?",
+              "Crea la carpeta sin captura", "Abre el Word en Windows 10", "Borra prova1 sense captures",
+              "En la práctica anterior creé prova1: bórralo", "¿Qué usuarios hay en Ubuntu Server?", ""]
+        for t in si:
+            self.assertTrue(agente.pide_entrega(t), t)
+        for t in no:
+            self.assertFalse(agente.pide_entrega(t), t)
+
+
+class RAAvisosLocal(Base):
+    """HR-11: con la IA integrada, el «aviso» que escribe el modelo no se enseña (los de la app sí); con los demás
+    motores, como siempre."""
+
+    def avisos(self, evs):
+        return [e["texto"] for e in evs if e["tipo"] == "aviso"]
+
+    def test_caso_exacto_relleno_de_la_integrada(self):
+        self.manos()
+        guion = [LOCAL(J("orden", {"maquina": "Ubuntu Server", "orden": "ip -4 a"}, plan=PLAN_IP, paso=1,
+                         aviso="No hay un plan previo, así que lo creo.")),
+                 LOCAL(J("terminar", {"estado": "hecho", "respuesta": "192.168.56.10"}, paso=1,
+                         aviso="El alumno pide un documento en castellano."))]
+        with tka.conversar_por_guion(guion):
+            evs = self.enviar("¿Qué IP tiene el servidor? Míralo.")
+        self.assertEqual(self.avisos(evs), [agente.TEXTO_IA_INTEGRADA])
+
+    def test_con_gemini_se_enseña(self):
+        self.manos()
+        guion = [J("orden", {"maquina": "Ubuntu Server", "orden": "ip -4 a"}, plan=PLAN_IP, paso=1,
+                   aviso="Lo miro en Ubuntu Server."),
+                 J("terminar", {"estado": "hecho", "respuesta": "192.168.56.10"}, paso=1)]
+        with tka.conversar_por_guion(guion):
+            evs = self.enviar("¿Qué IP tiene el servidor? Míralo.")
+        self.assertEqual(self.avisos(evs), ["Lo miro en Ubuntu Server."])
+
+    def test_aviso_de_la_integrada_que_pide_clave_ni_sale_ni_gasta_vuelta(self):
+        self.manos()
+        guion = [LOCAL(J("orden", {"maquina": "Ubuntu Server", "orden": "ip -4 a"}, plan=PLAN_IP, paso=1,
+                         aviso="Dame la contraseña de sudo.")),
+                 LOCAL(J("terminar", {"estado": "hecho", "respuesta": "192.168.56.10"}, paso=1))]
+        with tka.conversar_por_guion(guion) as ll:
+            evs = self.enviar("¿Qué IP tiene el servidor? Míralo.")
+        self.assertEqual(len(ll), 2)
+        self.assertNotIn("contraseña", " ".join(self.avisos(evs)))
+        self.assertEqual(self.final(evs)["estado"], "hecho")
+
+
+
+# ==================================================================== reparador RD: de punta a punta, sin dobles entre
+# agente, herramientas y peligro (lo que escribe uno lo lee el otro con el mismo nombre y forma)
+
+SSH_MIRAR_RD = """PRACTICA="ISO-SSH"
+TITOL="Estado del servicio ssh"
+context "Ubuntu Server en consola. Se mira el estado del servicio ssh."
+vm srv "Ubuntu Server" ubuntu-server
+terminal
+titol "1" "Comprobar el estado del servicio ssh"
+executa "systemctl status ssh --no-pager"
+ha_de_sortir "active (running)"
+captura_vm "el estado de ssh" "Miro el estado del servicio ssh."
+final
+"""
+SSH_VISTO_RD = SSH_MIRAR_RD.replace('ha_de_sortir "active (running)"', 'ha_de_sortir "ssh.service"')
+PLAN_SSH_RD = {"objetivo": "Ver el estado de ssh", "hecho_si": "Se ve el estado de ssh",
+               "pasos": ["Comprobar el estado del servicio ssh", "Hacer la captura de la salida",
+                         "Redactar el documento en castellano"]}
+ENCARGO_SSH_RD = {"encargo": "En Ubuntu Server (consola): mirar el estado del servicio ssh y capturarlo.",
+                  "temas": ["linux"], "maquinas": ["Ubuntu Server"]}
+
+
+class RDPuntaAPunta(Base):
+    """HR-15 (b y c), HR-13 (plan), HR-21 y los campos acordados entre herramientas y agente, con las herramientas de
+    verdad (escritor, puesto, práctica en un RunFalso)."""
+
+    def setUp(self):
+        super().setUp()
+        self.alumno("empezar")
+
+    def indice(self, codigo=CODIGO):
+        return next(i for i, st in enumerate(doc_de(codigo)["steps"]) if st["fn"] == "ha_de_sortir")
+
+    def test_hr15_paso_fallado_por_el_motor_entra_en_la_ronda_con_su_motivo(self):
+        i = self.indice()
+        motivo = "Se esperaba «uid=» y ha salido «no existe». La IA dice: crea tú el usuario a mano"
+        creados = self.runs(planes=[{i: motivo}, {}])
+        guion = [J("escribir_codigo", ENCARGO, plan=PLAN, paso=1), bloque(CODIGO), bloque(CODIGO_ARREGLO), "Hecho."]
+        with tka.conversar_por_guion(guion) as ll:
+            evs = self.enviar("Haz la práctica de prova1")
+        self.assertIn("crea tú el usuario a mano", ll[2]["mensajes"][0]["content"])      # (el escritor lo ve)
+        self.assertEqual(creados[1].start, i)      # (la ronda entra y sigue desde el paso que falló)
+        self.assertFalse(self.de(evs, "espera"))      # (nada se le devuelve al alumno)
+        self.assertEqual(self.final(evs)["estado"], "hecho")
+
+    def test_hr15_solo_mirar_lo_que_no_sale_se_cuenta_como_lo_visto(self):
+        i = self.indice(SSH_MIRAR_RD)
+        self.runs(planes=[{i: "no ha salido «active (running)»"}, {}])
+        guion = [J("escribir_codigo", ENCARGO_SSH_RD, plan=PLAN_SSH_RD, paso=1), bloque(SSH_MIRAR_RD),
+                 bloque(SSH_VISTO_RD), "El servicio ssh no está en marcha."]
+        with tka.conversar_por_guion(guion):
+            evs = self.enviar("En UbuntuServer comprueba el estado del servicio ssh y haz una captura.")
+        f = self.final(evs)
+        visto = agente.TEXTO_VISTO.format(n=i + 1, antes="active (running)", ahora="ssh.service")
+        self.assertEqual((f["estado"], f["dudosos"], f["reparados"]), ("hecho", [], []))
+        self.assertIn(visto, f["positivas"])
+        # (HR-13: el plan se queda con el paso de trabajo; la captura y el documento no son pasos)
+        self.assertEqual([p["texto"] for p in self.de(evs, "plan")[-1]["pasos"]],
+                         ["Comprobar el estado del servicio ssh"])
+
+    def test_campo_comprobaciones_cambiadas_de_punta_a_punta(self):
+        i = self.indice()
+        self.runs(planes=[{i: "no ha salido «uid=»"}, {}])
+        plan = dict(PLAN, hecho_si="Se ve el usuario prova1")      # («uid=» en hecho_si no se cambia nunca: HR-6)
+        guion = [J("escribir_codigo", ENCARGO, plan=plan, paso=1), bloque(CODIGO), bloque(CODIGO_OTRO),
+                 bloque(CODIGO_OTRO), "Hecho."]
+        with tka.conversar_por_guion(guion):
+            evs = self.enviar("Haz la práctica de prova1")
+        f = self.final(evs)
+        texto = agente.TEXTO_COMPROBACION_CAMBIADA.format(n=i + 1, antes="uid=", ahora="prova1")
+        self.assertEqual(f["estado"], "con_dudas")
+        self.assertEqual([d["texto"] for d in f["dudosos"]], [texto])
+
+    def test_campo_sin_aplicar_de_punta_a_punta(self):
+        self.runs(planes=[{}])
+        guion = [J("escribir_codigo", ENCARGO, plan=PLAN, paso=1), bloque(CODIGO), bloque(CODIGO), "Hecho."]
+        with tka.conversar_por_guion(guion):
+            evs = self.enviar("Crea el usuario prova1 en el grupo profes y haz una captura")
+        f = self.final(evs)
+        self.assertEqual(f["estado"], "con_dudas")
+        self.assertIn(agente.TEXTO_SIN_APLICAR.format(dato="profes"), [d["texto"] for d in f["dudosos"]])
+
+    def test_hr21_campo_idioma_mal_de_punta_a_punta(self):
+        self.runs(planes=[{}])
+        guion = [J("escribir_codigo", ENCARGO, plan=PLAN, paso=1), bloque(CODIGO), bloque(CODIGO), "Fet."]
+        with tka.conversar_por_guion(guion):
+            evs = self.enviar("Crea l'usuari prova1 i fes una captura. Document en català.")
+        f = self.final(evs)
+        self.assertEqual(f["estado"], "con_dudas")
+        self.assertIn("El documento ha salido en castellano y lo pediste en catalán.",
+                      [d["texto"] for d in f["dudosos"]])
+
+    def test_hr21_guarda_documento_bien_escrito_sin_aviso(self):
+        self.runs(planes=[{}])
+        guion = [J("escribir_codigo", ENCARGO, plan=PLAN, paso=1), bloque(CODIGO), "Hecho."]
+        with tka.conversar_por_guion(guion) as ll:
+            evs = self.enviar("Crea el usuario prova1 y haz una captura. Documento en castellano.")
+        f = self.final(evs)
+        self.assertEqual((f["estado"], f["dudosos"]), ("hecho", []))
+        self.assertEqual(len(ll), 3)
+
+
+
+class ResumenNoInventaCambios(unittest.TestCase):
+    """(P4, visto de verdad) En una tarea de solo mirar el resumen dijo «He instal·lat el servei SSH» y no se había
+    instalado nada. La red: si todo lo ejecutado era de solo lectura, un resumen así no vale."""
+
+    def test_dice_que_ha_cambiado_algo(self):
+        for t in ("He instal·lat el servei SSH perquè no apareixia i he fet la captura de l'estat amb systemctl.",
+                  "He instalado el servicio ssh y he hecho la captura.", "Se ha reiniciado el servicio apache2.",
+                  "He creado el usuario prova7.", "Hem configurat la xarxa del servidor.", "S'ha esborrat la carpeta /srv/dades.",
+                  "He activado el cortafuegos y he comprobado su estado."):
+            self.assertTrue(agente.afirma_cambios(t), t)
+
+    def test_mirar_y_documentar_no_es_cambiar(self):
+        for t in ("He comprobado el estado del servicio ssh: no está instalado. La captura está en el Word.",
+                  "He creado el documento SSH-ESTAT-Prova.docx con la captura del resultado.",
+                  "He creat el document amb la captura de l'estat del servei.", "No se ha instalado nada en la máquina.",
+                  "He añadido la captura al documento.", "El servei ssh no està instal·lat; no he instal·lat res.",
+                  "He mirado la IP: es 22.22.22.10.", ""):
+            self.assertFalse(agente.afirma_cambios(t), t)
+
+    def test_un_dato_que_nadie_ha_visto_no_vale(self):
+        material = ("Lo que pidió el alumno: En Packet Tracer, en el PC1 ejecuta ipconfig y en el switch S1 show vlan brief. "
+                    "Lo visto: IPv4 Address 192.25.24.2 ... VLAN 1002 fddi-default. El Word está en PACKET-TRACER-PC1-S1-Prova.docx.")
+        falso = "He creado el usuario prova1 y he comprobado que existe: id prova1 enseña uid=1001. La captura está en el Word PACKET-TRACER-PC1-S1-Prova.docx."
+        self.assertEqual(agente.datos_sin_respaldo(falso, material), ["prova1", "1001"])
+        for bueno in ("He creado el documento PACKET-TRACER-PC1-S1-Prova.docx con las dos capturas: ipconfig muestra IPv4 192.25.24.2.",
+                      "En el PC1 la IP es 192.25.24.2 y en S1 hay 2 capturas; la VLAN 1002 es fddi-default.", "Todo ha salido bien.", ""):
+            self.assertEqual(agente.datos_sin_respaldo(bueno, material), [], bueno)
+        self.assertEqual(agente.datos_sin_respaldo("La IP es 10.0.0.7.", material), ["10.0.0.7"])
+
+    def test_la_cuenta_atras_apunta_si_todo_era_de_solo_mirar(self):
+        import types
+        import herramientas
+        corta = lambda *a, **k: (_ for _ in ()).throw(RuntimeError("fin"))      # noqa: E731  (solo interesa lo apuntado)
+        ctx = types.SimpleNamespace(tarea={"id": "t1"}, ajustes={}, ev=corta, buzon=types.SimpleNamespace(abrir=corta))
+        for pasadas, esperado in (([True], True), ([True, False], False), ([False, True], False), ([True, True], True)):
+            ctx.tarea = {"id": "t1"}
+            for solo in pasadas:
+                with self.assertRaises(RuntimeError):
+                    herramientas.cuenta_atras(ctx, solo_lectura=solo)
+            self.assertIs(ctx.tarea["solo_lectura"], esperado, pasadas)
 
 if __name__ == "__main__":
     unittest.main()

@@ -299,6 +299,14 @@ def ocupado_ahora():
         return ""
 
 
+def ia_local_quitando():
+    """¿La «instalación» en marcha es en realidad un quitar? (nunca lanza: si no se sabe, es que no)"""
+    try:
+        return bool(ia_local.quitando())
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def ocupados_ahora():
     """(C1) TODO lo que está en marcha a la vez, por orden: "tarea", "práctica" (solo la de la pestaña Código: la que lanzó
     el Asistente es parte de su tarea) e "instalación". `ocupado_ahora()` da solo una; la ventana necesita saber si hay
@@ -708,9 +716,12 @@ class Handler(BaseHTTPRequestHandler):
                 if cosas:
                     que = que_manda(cosas)
                 tambien = [c for c in cosas if c != que]
+                # «quitando»: la «instalación» en marcha es un quitar (la ventana no debe decir «se está instalando»)
+                quita = "instalación" in cosas and ia_local_quitando()
                 return self.send(200, {"ocupado": bool(que), "que": que, "huella": HUELLA,
                                        "esperando": bool(que) and esperando_ahora(), "espera_alumno": ESPERA_ALUMNO,
-                                       "vigila_tarea": True, **({"tambien": tambien} if tambien else {})})
+                                       "vigila_tarea": True, **({"tambien": tambien} if tambien else {}),
+                                       **({"quitando": True} if quita else {})})
             if path == "/api/asistente/estado":
                 return self.send(200, {**motores.estado(), "ajustes": conversaciones.ajustes(), "ocupado": agente.ocupado(),
                                        "pdf": conversaciones.hay_pdf()})

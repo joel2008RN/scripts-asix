@@ -5,6 +5,7 @@ import time
 
 import ai
 import core
+import dsl
 import eyes
 import gui
 import ocr
@@ -41,6 +42,17 @@ AI_TURNS = 8        # (R8) vueltas de rueda como mucho en cada sentido y en cada
 # programa; todos los demás hacen algo en la máquina y hay que hacerlos de verdad
 SEE_STEPS = ("espera_text", "ha_de_sortir")               # tiene que verse un texto
 UNSEEN_STEPS = ("espera_no_text", "no_ha_de_sortir")      # tiene que dejar de verse
+# (HR-15) los pasos que solo MIRAN (comprueban un texto, capturan, leen un dato): pedirle al alumno que los «haga» no tiene
+# sentido. Si la IA contesta `pide_alumno` en uno y no hay nada del alumno en la pantalla, no hay tarjeta: el paso falla
+# un nombre de paso del guion o de acción de la IA con guion bajo («ha_de_sortir», «clic_n»): eso es código, no una frase
+_CODE = re.compile(r"(?<![\w-])(?:%s)(?![\w-])" % "|".join(sorted(
+    (re.escape(n) for n in {*dsl.SPEC, *ai.ACTIONS} if "_" in n), key=len, reverse=True)))
+LOOK_STEPS = SEE_STEPS + UNSEEN_STEPS + ("captura_vm", "llegeix")
+# (HR-15) en un paso que HACE algo, el primer `pide_alumno` sin nada del alumno en pantalla no se acepta: se le dice a la IA
+# en la consulta siguiente (va en su historia) y queda apuntado en `tried`; `_ASKED_END`: ya se ha decidido qué hacer con él
+_ASKED, _ASKED_END = "(ia pide al alumno)", "(ia pide al alumno: decidido)"
+NOT_YET = ("todavía no vale: en la pantalla no hay nada que tenga que hacer el alumno (ni contraseña, ni inicio de sesión, "
+           "ni permiso); prueba OTRO camino distinto con las acciones que tienes")
 # (NUEVO-E1-3) el texto de A1 decía «(Intro o Ctrl+C)», pero Ctrl+C no está entre las teclas que puede pedir la IA
 # (`ai.SAFE_KEYS`: cortaría la orden que corre): si lo obedecía, perdía la consulta y la terminal seguía ocupada. Solo Intro,
 # que el cerrojo acepta también con ese nombre (`ai.KEY_SAME`)
@@ -393,9 +405,7 @@ class Recovery:
 
         def secret(items):
             """La pantalla pide una contraseña o un permiso: eso lo contesta el alumno, nunca el rescate."""
-            return (vmlib.is_locked(items) or vmlib.asks_admin(items) or rescue.asks_auth(items)
-                    or vmlib.asks_password(items, self.floor())
-                    or screen.needs_student(screen.state(self.screen, items, self.os_kind(), m.size())))
+            return self.students_screen(items, lambda: screen.state(self.screen, items, self.os_kind(), m.size()))
 
         text, items = look(first=True)
         if secret(items):
@@ -855,6 +865,16 @@ class Recovery:
         last = hs[-1][1] if hs else {}
         return bool(last.get("rep")) and last.get("k") == key and _near(last.get("p"), spot)
 
+    def students_screen(self, items, state):
+        """¿Hay en la pantalla algo que solo puede hacer el alumno: un bloqueo, un permiso de administrador, un inicio de
+        sesión, un campo o una terminal pidiendo una contraseña? Lo usan el rescate y la IA (HR-15: un `pide_alumno` solo se
+        acepta al momento con esto a la vista). `state`: el estado de `screen.state` o una función que lo calcula (solo si
+        hace falta: es lo más caro)."""
+        if (vmlib.is_locked(items) or vmlib.asks_admin(items) or rescue.asks_auth(items)
+                or vmlib.asks_password(items, self.floor())):
+            return True
+        return screen.needs_student(state() if callable(state) else state)
+
     def _student_wait(self, fn, *args):
         """(MPR-9) Espera al alumno (`wait_student`, `guard`) y suma lo esperado en `PAUSED`: el tope de tiempo de la IA
         (`_ai_late`) no lo cuenta. Es para que la IA no eternice la práctica, no para cortar por lo que tarda el alumno."""
@@ -940,6 +960,12 @@ class Recovery:
         return out
 
     def ai_help(self, i, error, tried):
+        """Pide a la IA una acción para desatascar el paso (`_ai_help`). True si hay que reintentar el paso. Un False es el
+        final de la IA en este intento del paso: si se le dijo «todavía no» a un `pide_alumno` suyo, ahora se decide
+        (`ai_last`)."""
+        return self._ai_help(i, error, tried) or self.ai_last(i, tried)
+
+    def _ai_help(self, i, error, tried):
         """Pide a la IA una acción para desatascar el paso. True si ha hecho algo y hay que reintentar el paso.
 
         Topes de `topes()` (P1): consultas por paso, por práctica y minutos de rescate por paso, según el motor que contesta.
@@ -1002,6 +1028,7 @@ class Recovery:
             first = False
             calls[i] = calls.get(i, 0) + 1
             self.say("Pregunto a la IA qué hacer…")
+            ai.locked = False      # (lo pone `advise` si el cerrojo cambia la acción por `pide_alumno`)
             fn, arg, who = self.cancellable(ai.advise, self.safe_line(self.steps[i]), error, nxt,
                                             [e["text"] for e in els if e["text"]], self.tried_text(i, tried) + extra, image, 0,
                                             self.hidden(), context=context, elements=els, seen=seen, objetivo=goal,
@@ -1038,6 +1065,11 @@ class Recovery:
                 if fn == "atras" and not any(t.startswith("(ia rechazada: atras") for t in tried[n:]):
                     return False      # (lo que no se ha podido cerrar ya lo ha dicho su tarjeta)
                 continue
+            if fn == "pide_alumno" and not ai.locked:      # (HR-15) lo pide la IA, no el cerrojo: ¿es del alumno de verdad?
+                got = self._ai_asks(i, arg or "", tried, lk, who)
+                if got is None:      # «todavía no: prueba otro camino» (cuenta como otra consulta)
+                    continue
+                return got
             if fn:
                 break
             rest = ai.resting()
@@ -1217,6 +1249,66 @@ class Recovery:
         self._student_wait(self.wait_student, msg, done, extra)
         return True
 
+    def _ai_asks(self, i, said, tried, lk, who):
+        """(HR-15, regla 1) La IA contesta `pide_alumno` por su cuenta. Solo se acepta al momento si en la pantalla hay algo
+        que solo puede hacer el alumno (`students_screen`, o lo que ya ve el cerrojo de `ai`): eso es suyo en los dos flujos.
+        Si no: un paso que solo mira (`LOOK_STEPS`) falla sin tarjeta (False); uno que hace algo, la primera vez, se le
+        devuelve a la IA con «todavía no, prueba otro camino» (None: se le pregunta otra vez); si insiste, `ai_last`.
+        Lo que dijo la IA se guarda para el motivo del fallo (`fail_msg`)."""
+        self.note(f'IA ({who}): pide_alumno "{said}"', interno=True)
+        try:
+            now = self.look(fresh=True)      # la pantalla de ahora: pudo cambiar mientras la IA pensaba
+        except core.Stopped:
+            raise
+        except Exception:  # noqa: BLE001
+            now = lk
+        items = now.get("items") or []
+        if self.students_screen(items, now.get("state") or {"who": ""}) or ai.needs_student([it["text"] for it in items]):
+            return self._ai_student(i, said, lk)
+        self.__dict__.setdefault("_ai_said", {})[i] = said
+        if self.steps[i]["fn"] in LOOK_STEPS:
+            self.note(f"La IA pide que el alumno haga el paso {i + 1}, pero ese paso solo comprueba y en la pantalla no hay "
+                      "nada suyo: no hay tarjeta, el paso queda fallado.", i, interno=True)
+            return False
+        if _ASKED not in tried:
+            tried.append(_ASKED)
+            _hist_put(tried, {"a": "pide_alumno", "hecho": False, "cerrada": True, "que": "pediste que lo hiciera el alumno",
+                              "luego": [NOT_YET]})
+            self.note(f"La IA pide que el alumno haga el paso {i + 1}, pero en la pantalla no hay nada suyo: le pido otro "
+                      "camino.", i, interno=True)
+            return None
+        return self.ai_last(i, tried, lk)
+
+    def ai_last(self, i, tried, lk=None):
+        """(HR-15, reglas 1 y 2) Se acaba la IA en este paso (insiste en `pide_alumno`, o no quedan consultas o tiempo) y
+        antes pidió al alumno algo que no estaba en la pantalla. Lo decide el flujo, una sola vez por paso: la pestaña
+        «Código» (`hazlo_tu` True, lo de siempre) enseña la tarjeta de «esto hazlo tú»; el Asistente (`hazlo_tu` False)
+        repara por su cuenta: el paso queda fallado, con su motivo, y la práctica sigue. True: repetir el paso."""
+        if _ASKED not in tried or _ASKED_END in tried:
+            return False
+        tried.append(_ASKED_END)
+        if not getattr(self, "hazlo_tu", True):
+            self.note(f"La IA no ha encontrado otro camino para el paso {i + 1}: lo dejo fallado para replantearlo.", i,
+                      interno=True)
+            return False
+        try:
+            lk = lk or self.look(fresh=True)
+        except core.Stopped:
+            raise
+        except Exception:  # noqa: BLE001  (sin mirada no se puede saber cuándo lo ha hecho el alumno)
+            return False
+        return self._ai_student(i, self.__dict__.get("_ai_said", {}).get(i, ""), lk)
+
+    def fail_msg(self, i, e):
+        """(HR-15, punto 3) El motivo de un paso fallado (`failed[].msg`, lo que lee el Asistente para replantearlo): el error
+        del paso (lo esperado y lo que salió) y, si la IA pidió algo al alumno que no se aceptó, lo que dijo, en llano y sin
+        datos del alumno ni código del guion."""
+        msg = str(e).strip()
+        said = ai._flat(str(self.__dict__.get("_ai_said", {}).get(i) or ""), 200).strip(" .")
+        if not said or "•••" in said or '"' in said or _CODE.search(said):      # (con «•••»: la IA rellena lo que no ve)
+            return msg
+        return f"{msg} La IA dice: {ai.mask(said, self.hidden())}."
+
     def _ai_firm(self, text):
         """¿Se ve ahora `text` suelto (un acierto firme, como lo buscaría un clic)?"""
         try:
@@ -1270,10 +1362,8 @@ class Recovery:
             word = cmd.split()[0]
             if cmd not in said and re.search(rf"(?<![\w-]){re.escape(word)}(?![\w-])", said):
                 said = ""      # la IA la ha copiado cambiada: la buena es la del recuadro
-        else:
-            fn = st["fn"]
-            what = (self.ACTIONS.get(fn) or "").format(self.subst(str(st["a"][0] if st["a"] else ""))[:200]).strip()
-            what = what or self.safe_line(st)
+        else:      # (HR-15, regla 3) en llano, nunca la línea del código («ha_de_sortir "…"»)
+            what = self.plain(st)
         if "•••" in said:
             said = ""
         msg = f"Esto tienes que hacerlo tú en «{where}»: {what}."

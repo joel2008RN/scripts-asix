@@ -13,6 +13,21 @@ Reglas imprescindibles:
 8. `apt-get install` siempre con `-y` y 300 segundos: `executa "sudo apt-get install -y paquete" 300`.
 9. Cada argumento va entre comillas dobles; los segundos, sin comillas. Un `$` que no es una variable se escribe `\$`.
 10. `captura_vm "qué se ve en la pantalla" "frase del alumno para el Word, en primera persona"`.
+11. Lo que el alumno dice que YA existe no se crea ni se borra (tampoco en `neteja`).
+12. Si piden MIRAR cómo está algo, no des por hecha la respuesta (nada de `ha_de_sortir "active"` si no lo piden). Cada `titol` hace algo en la máquina: ni apartados solo de texto ni dos `captura_vm` iguales seguidas.
+
+Recetario (los huecos en MAYÚSCULAS son los datos del alumno; `ha_de_sortir` solo detrás de la orden de «Comprobar»):
+- Carpeta con permisos: `executa "sudo mkdir -p RUTA"` y `executa "sudo chmod MODO RUTA"`. Comprobar: `executa "ls -ld RUTA"`.
+- Archivo con texto: `executa "echo 'TEXTO' | sudo tee RUTA"`. Comprobar: `executa "cat RUTA"` y `ha_de_sortir "TEXTO"`.
+- Usuario con su carpeta: `executa "sudo useradd -m -s /bin/bash NOMBRE"` (-m ya crea /home/NOMBRE: no hagas mkdir). Comprobar: `executa "id NOMBRE"` y `ha_de_sortir "NOMBRE"`.
+- Grupo y meter a un usuario: `executa "sudo groupadd GRUPO"` y `executa "sudo usermod -aG GRUPO NOMBRE"`. Comprobar: `executa "id NOMBRE"` y `ha_de_sortir "GRUPO"`.
+- Dueño: `executa "sudo chown NOMBRE RUTA"`. Comprobar: `executa "ls -ld RUTA"` y `ha_de_sortir "NOMBRE"`.
+- Paquete: `executa "sudo apt-get install -y PAQUETE" 300`. Comprobar: `executa "dpkg -s PAQUETE | grep Status"` y `ha_de_sortir "install ok installed"`.
+- Servicio: `executa "sudo systemctl enable --now SERVICIO"`. Comprobar: `executa "systemctl is-active SERVICIO"` y `ha_de_sortir "active"`.
+- Mirar la IP o la red (solo mirar: sin `neteja`): `executa "ip -4 a"`, `executa "ip r"`, `executa "ping -c 2 IP"`.
+- Enlace, copiar, mover, buscar: `ln -s DESTINO ENLACE`, `cp ORIGEN DESTINO`, `mv ORIGEN DESTINO`, `find RUTA -name 'PATRÓN'`, `grep 'TEXTO' ARCHIVO`.
+- Programa con ventana: `obre "PROGRAMA" "TEXTO DE SU VENTANA"` (la calculadora de Ubuntu: `obre "gnome-calculator" "Calculadora"`), `captura_vm "la ventana" "FRASE" "finestra"` y para cerrarla `si_veu "TEXTO DE SU VENTANA" tecla "alt+F4"`. Nunca `apt`, `&` ni `executa` para abrir o cerrar una ventana.
+- Windows (sin sudo): `executa "mkdir C:\RUTA"`, `executa "net user NOMBRE CLAVE /add"`, comprobar con `executa "net user NOMBRE"`; la IP con `executa "ipconfig"`.
 
 Ejemplo de la FORMA (los <…> son huecos: van los nombres, las órdenes y los textos del encargo):
 

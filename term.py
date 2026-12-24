@@ -443,13 +443,21 @@ def _marks(rows):
     return [bad for bad, _, _ in out]
 
 
+# El indicador de Windows: «C:\ruta>» (cmd) y, con «PS» delante, el de PowerShell. El lector puede pegar el «PS» a la
+# unidad («PSC:\…>») o leer más espacios (HR-5): entre «PS» y la unidad, cualquier número de espacios, también ninguno.
+# El «C:\>» pelado del Command Prompt de un PC de Packet Tracer (letra fina) se lee a menudo sin la barra o con otro signo
+# en su sitio («C:>», «C:(>»): la unidad, como mucho UN signo y el «>» también son un indicador (HR-19, visto de verdad).
+_PS = r"[Pp][Ss5]\s*"
+_WIN = r"[A-Za-z]: ?\\[^>]*>"
+_WIN_BARE = r"[A-Za-z]:\s?(?:[^\w\s>]|[1lIi])?>"      # «C:\>» leído sin la barra o con otro signo en su sitio (HR-19)
+_PS_PROMPT = re.compile(r"^" + _PS + _WIN)
 # los indicadores que se reconocen al principio de un renglón (el grupo 1 es el indicador; lo de detrás, lo tecleado)
 _PROMPTS = [re.compile(p) for p in (
     r"^((?:\([\w.-]+\)\s?)?[\w.@-]+(?: [\w.@-]+)?:[~/][^\s$#]*\s?[$#])(?=\s|$)",      # usuario@equipo:ruta$
     r"^([\w.@-]+(?: [\w.@-]+)?:[~/][^\s$#]*[sS5])(?=\s|$)",                          # … con el «$» leído S/5/s
     r"^(\[[\w.-]+@[\w.-]+ [^\]]+\][$#])",                                            # [usuario@equipo ruta]$
     r"^((?:ba|z)?sh-[\d.]+[$#])",                                                    # bash-5.2$
-    r"^((?:[Pp][Ss5] )?[A-Za-z]: ?\\[^>]*>)",                                            # C:\ruta>  PS C:\ruta>
+    r"^((?:" + _PS + r")?(?:" + _WIN + r"|" + _WIN_BARE + r"))",                          # C:\ruta>  PS C:\ruta>  C:>
     r"^(\S{0,3}\([^()]+\)-\[[^\]]*\]\s*\S{0,3}[$#])(?=\s|$)",                          # (kali㉿kali)-[~] + $
     r"^([└L|lT\\─—_-]{1,4}\s?[$#])(?=\s|$)",                                         # └─$  └─# («L$», «T$»)
     r"^(>>>)(?=\s|$)",                                                               # python
@@ -505,6 +513,12 @@ def shell(text):
     no por el de otro programa («mysql>», «>>>», «ftp>», un aparato Cisco)?"""
     t = unicodedata.normalize("NFKC", _bare(text)).strip()
     return any(rx.match(t) for rx in _PROMPTS[:7])
+
+
+def powershell(text):
+    """¿El renglón empieza por el indicador de PowerShell («PS C:\\…>», también leído pegado, «PSC:\\…>», o con espacios
+    de más) y no por el de la consola cmd («C:\\…>»)? La única regla para distinguirlas (HR-5)."""
+    return bool(_PS_PROMPT.match(unicodedata.normalize("NFKC", _bare(text)).strip()))
 
 
 def indicador(text):
@@ -960,13 +974,33 @@ ERRORS = (
     # la consola de los aparatos Cisco (Packet Tracer)
     "invalid input detected", "incomplete command", "ambiguous command", "unknown command or computer name",
     "bad mask", "overlaps with")
+# Los fallos de los coreutils (los de siempre y los nuevos, uutils, que dicen algunos con otras palabras: «El archivo
+# existe», sin «ya»), cada uno con sus tres idiomas en la misma fila (inglés, castellano, catalán; sin acentos, como los
+# deja `ocr.norm`), para que no vuelva a faltar uno (HR-12).
+_COREUTILS = (
+    ("file exists", "el archivo existe", "el fitxer existeix"),
+    ("already exists", "el archivo ya existe", "el fitxer ja existeix"),
+    ("cannot create", "no se puede crear", "no es pot crear"),
+    ("directory not empty", "el directorio no esta vacio", "el directori no es buit"),
+    ("not a directory", "no es un directorio", "no es un directori"),
+    ("is a directory", "es un directorio", "es un directori"),
+    ("invalid argument", "argumento invalido", "argument no valid"),
+    ("invalid option", "opcion invalida", "opcio no valida"),
+    ("unrecognized option", "opcion no reconocida", "opcio no reconeguda"),
+    ("missing operand", "falta un operando", "falta un operand"),
+)
+ERRORS = tuple(dict.fromkeys(ERRORS + tuple(e for fila in _COREUTILS for e in fila)))
 _ERR_RX = [(e, re.compile(".{0,40}?".join(re.escape(p.replace(" ", "")) for p in e.split("…")))) for e in ERRORS]
 
 
 def errors_in(text):
-    """Los mensajes de `ERRORS` que salen en un texto (tolerando espacios perdidos o de más)."""
+    """Los mensajes de `ERRORS` que salen en un texto (tolerando espacios perdidos o de más). Uno que sale DENTRO de otro
+    más largo no se repite («ya existe» dentro de «el archivo ya existe», «es un directorio» dentro de «no es un
+    directorio»): el aviso dice cada fallo una vez."""
     flat = ocr.norm(text).replace(" ", "")
-    return [e for e, rx in _ERR_RX if rx.search(flat)]
+    vistos = [(e, m.span()) for e, rx in _ERR_RX for m in [rx.search(flat)] if m]
+    return [e for e, (a, b) in vistos
+            if not any(a2 <= a and b <= b2 and b2 - a2 > b - a for _, (a2, b2) in vistos)]
 
 
 def _merge(exact, seen):

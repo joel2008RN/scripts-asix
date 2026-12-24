@@ -1445,6 +1445,9 @@ número: para hacer clic en él usa clic_n, doble_clic_n o clic_dret_n con ese n
 
 thought = ""      # lo que pensó la IA en la última consulta de `advise` (para enseñarlo en la app)
 refused = ""      # por qué no valía la última respuesta de `parse` ("" si valía): se le cuenta a la IA en la consulta siguiente
+# (HR-15) True si el `pide_alumno` de la última respuesta lo ha puesto el cerrojo (una contraseña, un permiso o un botón de
+# riesgo en la pantalla), no la IA: ese se enseña al alumno siempre; uno que pide la IA por su cuenta lo decide `recover`
+locked = False
 
 
 def _thought(reply):
@@ -1470,7 +1473,7 @@ def _no(why):
 def _accept(fn, arg, texts, marks, elements):
     """Da por buena (acción, argumento) o la rechaza (None, con el motivo en `ai.refused`). Es el cerrojo: solo pasa lo
     permitido y nada de riesgo."""
-    global refused
+    global refused, locked
     if fn not in ACTIONS:
         return _no(f"no existe la acción «{_flat(fn, 40)}»")
     refused = ""
@@ -1497,6 +1500,7 @@ def _accept(fn, arg, texts, marks, elements):
     shown = elements or texts
     if fn == "tecla":
         if safe_key(arg) and answers_dialog(arg, shown):      # (MPR-1) Intro contestaría el aviso: como un clic en «Sí»
+            locked = True
             return "pide_alumno", key_refusal(arg)
         if safe_key(arg):
             return fn, KEY_SAME.get(arg.strip().lower().replace(" ", ""), arg)      # («Intro» se pulsa como Return)
@@ -1529,6 +1533,7 @@ def _accept(fn, arg, texts, marks, elements):
         return _no(f"«{_flat(label, 60)}» cerraría a la fuerza un programa que no responde y el alumno perdería lo que "
                    "tenía abierto: eso no se pulsa nunca; si un programa no responde, contesta espera")
     if risky(label) or risky_accept(label, shown):      # (MPR-1) «Aceptar» de un «¿Seguro que quieres eliminar…?» también
+        locked = True
         return "pide_alumno", f"no pulso «{_flat(label, 60)}»: tienes que decidirlo tú"
     return fn, str(int(arg)) if fn.endswith("_n") else arg
 
@@ -1536,8 +1541,8 @@ def _accept(fn, arg, texts, marks, elements):
 def parse(reply, screen_texts, marks=0, elements=None):
     """Convierte la respuesta en (acción, argumento) o None si no es una acción permitida (el motivo queda en
     `ai.refused`). Entiende el JSON pedido y, si el modelo no lo da, las líneas de siempre (la acción es la última)."""
-    global refused
-    refused = ""
+    global refused, locked
+    refused, locked = "", False
     reply = re.sub(r"<think>.*?</think>", "", reply or "", flags=re.S)
     elements = _elements(elements)
     texts = list(screen_texts or ()) or [e["text"] for e in elements if e["text"]]
@@ -1596,8 +1601,9 @@ def advise(step_line, error, next_lines, screen_texts, tried, image=None, marks=
     programa con el guion: va fuera de las marcas, como `context`). `historia` = lo intentado en ESTE paso y lo que pasó
     cada vez («clic en «X» → se abrió un diálogo → el programa lo cerró»): lleva textos de la pantalla y acciones de la
     propia IA, así que va DENTRO de las marcas. Siempre se le pide que no repita lo que ya falló (`AGAIN`)."""
-    global thought, refused, _replied
+    global thought, refused, _replied, locked
     thought = refused = ""
+    locked = False
     ready_now = ready()
     if not ready_now:
         return None, None, "no hay ninguna IA configurada"
@@ -1638,6 +1644,7 @@ def advise(step_line, error, next_lines, screen_texts, tried, image=None, marks=
             got = parse(reply, texts, marks if see else 0, elements)
             if got and got[0] not in CALM and needs_student(texts):      # el cerrojo de las pantallas del alumno
                 got = "pide_alumno", "la pantalla pide una contraseña o un permiso: lo tiene que hacer el alumno"
+                locked = True
             thought = mask(_thought(reply), hide)
         except Exception as e:  # noqa: BLE001  (una respuesta rara de un servicio no tumba la práctica: se prueba el siguiente)
             last = _why(s, e)

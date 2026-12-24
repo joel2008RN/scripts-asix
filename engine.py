@@ -1485,6 +1485,8 @@ class Run(TermSteps, GuiSteps, PcSteps, Recovery, Review, Rectify):
                 tried.append("(ia)")
                 if self.ai_help(i, str(e), tried):
                     return "retry"
+            elif self.onfail == "ia" and self.ai_last(i, tried):      # (HR-15) sin más consultas: el «hazlo tú» aplazado
+                return "retry"
         self.rect_ai_left(i, tried)      # (M87) lo que dejó abierto la IA al intentarlo no se queda delante (rectify.py)
         if manual_b:
             self.say(f"{e} Queda el plan B: lo haces tú.", "warn")
@@ -1500,9 +1502,10 @@ class Run(TermSteps, GuiSteps, PcSteps, Recovery, Review, Rectify):
         """El paso se da por fallado y se sigue. FRENO: si fallan 3 pasos de acción seguidos (o 6 en el mismo apartado),
         se para y se pregunta al alumno qué hacer. Devuelve el paso por el que seguir. `png`: lo que se guarda como foto del
         fallo en vez de la pantalla de ahora (al rectificar, lo que abrió la acción: la pantalla ya está como antes)."""
-        self.say(f"{e} Sigo sin este paso.", "error")
+        msg = self.fail_msg(i, e)      # (HR-15) con lo que dijo la IA, si pidió al alumno algo que no se aceptó
+        self.say(f"{msg} Sigo sin este paso.", "error")
         self.keep_fail(i, png)
-        self.failed.append({"i": i, "msg": str(e)})
+        self.failed.append({"i": i, "msg": msg})
         if self.steps[i]["fn"] in NOT_ACTIONS + ("neteja",) or self.left_off():
             return i + 1
         self._fails_row += 1

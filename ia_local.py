@@ -10,6 +10,7 @@ cada uso); hilos daemon; un cerrojo para el estado; `estado()` nunca bloquea ni 
 """
 import atexit
 import ctypes
+import errno
 import hashlib
 import http.client
 import json
@@ -130,6 +131,7 @@ _quitando = False
 _proc = None
 _puerto = None
 _donde = None                       # dónde está cargado el modelo ahora (la guardia puede elegir procesador)
+_donde_proc = None                  # con qué «donde» nació el proceso: uno que no ve la gráfica no vale para cargar en ella
 _atexit_puesto = False
 _cache_grafica = None               # (instante, lectura) para estado()
 _refrescando = False
@@ -138,9 +140,10 @@ _lanzador_cola = None
 
 def _olvidar():
     """Deja la memoria como recién importado (para las pruebas: «cerrar y volver a abrir la app»)."""
-    global _est, _hilo, _quitando, _puerto, _donde, _cache_grafica
+    global _est, _hilo, _quitando, _puerto, _donde, _donde_proc, _cache_grafica
     with _cerrojo:
         _est, _hilo, _quitando, _puerto, _donde, _cache_grafica = _vacio(), None, False, None, None, None
+        _donde_proc = None
         _cancelar.clear()
 
 
@@ -341,15 +344,30 @@ def _ocupado_ya_mb():
     return _mb(total)
 
 
-def plan(eq=None):
+def _libs_grafica():
+    """¿El programa que hay puesto trae las librerías de la gráfica? Se apunta en estado.json al extraerlo (`grafica`);
+    en una instalación anterior, que no lo apuntaba, se mira el disco. Sin programa puesto no hay nada que mirar: el plan
+    es el de lo que se va a instalar."""
+    if not _binario().is_file():
+        return True
+    dato = _leer_json(carpeta() / "estado.json").get("grafica")
+    if isinstance(dato, bool):
+        return dato
+    return any((carpeta() / "programa" / "lib" / "ollama").glob("cuda_*"))
+
+
+def plan(eq=None, puesto=True):
     """Si este PC puede llevar la IA integrada y cómo (gráfica o procesador, hilos, contexto, cuánto baja y ocupa).
 
-    Los campos de «cómo» se rellenan siempre, aunque no sea apta: asegurar() los usa con la IA ya instalada."""
+    Los campos de «cómo» se rellenan siempre, aunque no sea apta: asegurar() los usa con la IA ya instalada. Un programa
+    instalado SIN las librerías de la gráfica (con SCRIPTS_ASIX_IA_DONDE=procesador, o antes de poner el controlador de
+    NVIDIA) solo puede ir por el procesador, con su guardia de memoria: `puesto=False` da el plan de lo que se va a
+    instalar, sin mirar lo que haya puesto."""
     eq = equipo() if eq is None else eq
     prog = PROGRAMAS.get(eq.get("arquitectura") or "")
-    grafica = _grafica_buena(eq)
+    grafica = _grafica_buena(eq) and (not puesto or _libs_grafica())
     baja = (_mb(prog["bytes"]) if prog else _mb(PROGRAMAS["x86_64"]["bytes"])) + MODELO_MB
-    ocupa = MODELO_MB + (2800 if grafica else 200)     # (medido: 6,7 GB con las librerías de NVIDIA; 4,0 sin ellas)
+    ocupa = MODELO_MB + (2800 if grafica else 100)     # (medido: 6,7 GB con las librerías de NVIDIA; 4,0 sin ellas)
     if grafica:
         p = {"donde": "grafica", "hilos": 0, "contexto": CONTEXTO_GRAFICA, "lenta": False, "aviso": TXT_AVISO_GRAFICA}
     else:
@@ -433,10 +451,13 @@ def _a_medias():
     return False
 
 
-def _programa_listo():
-    """¿El programa ya está y es de esta VERSION? Así instalar otra vez no lo vuelve a bajar."""
+def _programa_listo(eq=None):
+    """¿El programa ya está y es de esta VERSION? Así instalar otra vez no lo vuelve a bajar. Con `eq`, también debe traer
+    las librerías de la gráfica si este PC la va a usar: si se instaló sin ellas, Instalar lo coloca otra vez."""
     b = _binario()
     if not b.is_file():
+        return False
+    if eq is not None and _grafica_buena(eq) and not _libs_grafica():
         return False
     if _leer_json(carpeta() / "estado.json").get("version") == VERSION:
         return True
@@ -474,6 +495,12 @@ def instalando():
         return _ocupado()
 
 
+def quitando():
+    """¿Se está QUITANDO (no instalando)? El servidor lo usa para que, al cerrar la ventana, no se hable de «instalar»."""
+    with _cerrojo:
+        return _quitando
+
+
 def estado():
     """Todo lo que la página enseña. Nunca bloquea (no espera al hilo de instalar) y nunca lanza."""
     try:
@@ -509,7 +536,7 @@ def instalar():
 
     Devuelve True si ha empezado. Con el plan no apto no empieza y deja el motivo como error."""
     global _hilo
-    pl = plan()
+    pl = plan(puesto=False)         # (lo que se va a instalar: si faltan las librerías de la gráfica, se colocan)
     with _cerrojo:
         if _ocupado():
             return False
@@ -584,11 +611,11 @@ def _instalar():
     try:
         ya_estaba = instalada()     # (para el texto: la puesta a punto larga solo pasa la primera vez)
         eq = equipo()
-        pl = plan(eq)
         _limpiar_restos()
-        if not _programa_listo():
+        if not _programa_listo(eq):
             final = _bajar_programa(eq, corta)
-            _extraer(final, pl, corta)
+            _extraer(final, plan(eq, puesto=False), corta)
+        pl = plan(eq)               # (ya con el programa que hay de verdad: lo de la gráfica sale de lo extraído)
         _mirar(corta)
         _poner("arrancando", paso=2, hecho_mb=0, total_mb=0, texto="Poniendo en marcha la IA integrada…")
         with _tomar(_arranque, corta, None):
@@ -723,6 +750,8 @@ def _descargar(url, parte, total, corta, aviso):
                 raise ErrorIA(TXT_CORTE) from e
             error = e
         except (OSError, http.client.HTTPException, _Corte) as e:
+            if getattr(e, "errno", None) in (errno.ENOSPC, errno.EDQUOT):
+                raise ErrorIA(TXT_LLENO) from e      # sin sitio no sirve reintentar: se dice la causa de verdad
             error = e
         ahora = parte.stat().st_size if parte.exists() else 0
         fallos = 1 if ahora > tengo else fallos + 1
@@ -810,7 +839,7 @@ def _extraer(final, pl, corta):
     final.unlink(missing_ok=True)
     datos = _leer_json(c / "estado.json")
     datos.pop("modelo", None)
-    datos["version"] = VERSION
+    datos.update(version=VERSION, grafica=pl["donde"] == "grafica")     # (con o sin las librerías de la gráfica)
     _escribir_json(c / "estado.json", datos)
 
 
@@ -1016,6 +1045,13 @@ def _vivo():
     return bool(p is not None and p.poll() is None)
 
 
+def _proc_caido():
+    """¿Hubo un proceso nuestro que ya no corre? (su grupo aún puede tener hijos vivos)"""
+    with _cerrojo:
+        p = _proc
+    return p is not None and p.poll() is not None
+
+
 def _libre(numero):
     """¿Se puede escuchar en 127.0.0.1:numero? (con SO_REUSEADDR, como hará el programa)."""
     s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -1125,11 +1161,13 @@ def _cola_log():
 def _arrancar(corta, fin, donde):
     """Pone el proceso en marcha si no lo está y espera a que conteste. Quien llama tiene `_arranque`.
     Si el puerto está ocupado por otro programa, prueba los 5 siguientes y recuerda el elegido."""
-    global _proc, _puerto
+    global _proc, _puerto, _donde_proc
     if _vivo():
-        if _contesta():
+        if _contesta() and (donde != "grafica" or _donde_proc == "grafica"):
             return direccion()
-        parar()                     # vivo pero mudo: colgado
+        parar()                     # colgado, o nacido sin ver la gráfica cuando ahora se va a cargar en ella
+    elif _proc_caido():
+        parar()                     # se cayó: lo que dejara vivo en su grupo (el que carga el modelo) se acaba con él
     if not _binario().is_file():
         raise NoInstalada(TXT_NO_INSTALADA)
     base = _puerto_base()
@@ -1142,7 +1180,7 @@ def _arrancar(corta, fin, donde):
             continue
         proc = _lanzar(numero, donde)
         with _cerrojo:
-            _proc, _puerto = proc, numero
+            _proc, _puerto, _donde_proc = proc, numero, donde
         _escribir_pid(proc.pid)
         if _esperar_listo(proc, corta, fin):
             return direccion()
@@ -1193,9 +1231,9 @@ def _matar_grupo(pgid, sig):
 def parar():
     """SIGTERM al grupo del hijo, espera, SIGKILL al grupo; borra el pid. Idempotente.
     (Linux no reutiliza un número mientras sea el de un grupo vivo: matar el grupo tras morir el jefe es seguro.)"""
-    global _proc, _donde
+    global _proc, _donde, _donde_proc
     with _cerrojo:
-        p, _proc, _donde = _proc, None, None
+        p, _proc, _donde, _donde_proc = _proc, None, None, None
     if p is not None:
         grupo = p.pid               # start_new_session: el hijo es jefe de su grupo
         if p.poll() is None or _grupo_vivo(grupo):

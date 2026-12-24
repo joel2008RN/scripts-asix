@@ -5,7 +5,9 @@
 import testkit  # noqa: F401
 import contextlib
 import io
+import os
 import unittest
+from unittest import mock
 
 from PIL import Image, ImageDraw
 
@@ -17,6 +19,40 @@ import steps_pc
 import term
 import vm
 from testkit import FakeDesk, fake_run
+
+
+def _no_lanzar():
+    raise AssertionError("una prueba ha intentado abrir Packet Tracer de verdad: las pruebas nunca lo lanzan")
+
+
+def setUpModule():
+    """Ninguna prueba de este archivo puede abrir Packet Tracer de verdad (se probó sin querer: abrió dos). Solo
+    `AbrirPacketTracer` usa la función real, y con `subprocess.Popen` sustituido por un registro."""
+    import host
+    global _LANZAR_DE_VERDAD, _GUARDIA
+    _LANZAR_DE_VERDAD = host.launch_pt
+    _GUARDIA = mock.patch.object(host, "launch_pt", _no_lanzar)
+    _GUARDIA.start()
+
+
+def tearDownModule():
+    _GUARDIA.stop()
+
+
+@contextlib.contextmanager
+def pt_abierto():
+    """Packet Tracer «ya abierto» para las pruebas que llegan a `open_pc` sin querer hablar de abrirlo: hay una ventana suya y,
+    si algo intentara lanzarlo, la prueba falla (nunca se lanza de verdad)."""
+    import host
+
+    def lanzar():
+        raise AssertionError("no se debe abrir Packet Tracer: ya hay una ventana suya")
+    old = host.windows, host.launch_pt
+    host.windows, host.launch_pt = (lambda only=None: [{"id": 1, "title": "Cisco Packet Tracer"}]), lanzar
+    try:
+        yield
+    finally:
+        host.windows, host.launch_pt = old
 
 
 class PantallaDelPC(unittest.TestCase):
@@ -144,13 +180,14 @@ class PantallaDelPC(unittest.TestCase):
             raise (host.Unavailable("sin imagen") if title == "R1" else vm.VMError("No encuentro la ventana"))
         host.Window = window
         try:
-            run, _ = fake_run('pc "R1"', {"a": []}, {})
-            with self.assertRaises(engine.NoRetry):       # no se puede ver la pantalla: ni una pregunta, se deja al alumno
-                run.open_pc("R1")
-            self.assertEqual((calls, run.asked), (["R1"], ["manual"]))      # (la única pregunta es el permiso)
-            with self.assertRaises(engine.NoRetry):       # la ventana no aparece: se pregunta tres veces y basta
-                run.open_pc("PC0")
-            self.assertEqual((len(calls), len(run.asked)), (5, 4))
+            with pt_abierto():
+                run, _ = fake_run('pc "R1"', {"a": []}, {})
+                with self.assertRaises(engine.NoRetry):       # no se puede ver la pantalla: ni una pregunta, se deja al alumno
+                    run.open_pc("R1")
+                self.assertEqual((calls, run.asked), (["R1"], ["manual"]))      # (la única pregunta es el permiso)
+                with self.assertRaises(engine.NoRetry):       # la ventana no aparece: se pregunta tres veces y basta
+                    run.open_pc("PC0")
+                self.assertEqual((len(calls), len(run.asked)), (5, 4))
         finally:
             host.Window = old
 
@@ -166,7 +203,7 @@ class PantallaDelPC(unittest.TestCase):
             run, _ = fake_run('pc "PC0"', {"a": []}, {})
             run._pc_ok = True
             run.wait_student = lambda msg, check=None, extra=None: (tarjetas.append((msg, check)), run.asked.append("espera"))[0]
-            with self.assertRaises(engine.NoRetry):
+            with pt_abierto(), self.assertRaises(engine.NoRetry):
                 run.open_pc("PC0")
             self.assertEqual(run.asked, ["espera"] * 3)      # ninguna tarjeta manual
             self.assertTrue(all("Continuar" not in msg for msg, _ in tarjetas))
@@ -285,6 +322,200 @@ class SeguridadDelPC(unittest.TestCase):
         finally:
             host.Session, host._session = old
             ai.NO_IMAGES.clear()
+
+
+class AbrirPacketTracer(unittest.TestCase):
+    """HR-17: si no hay ninguna ventana de Packet Tracer, la app lo abre ella (y solo a él). Nunca se lanza nada de verdad:
+    `subprocess.Popen` es un registro, los ejecutables son archivos de mentira de la carpeta temporal y las ventanas las da
+    una lista."""
+
+    def setUp(self):
+        import host
+        self.host = host
+        self.dir = os.path.join(testkit.TMP, f"pt-{self.id().split('.')[-1]}")
+        os.makedirs(self.dir, exist_ok=True)
+        self.popen, self.eventos, self.vistazos = [], [], 0
+        self.ventanas_desde = None      # a partir de qué vistazo hay ventana (None: nunca)
+        self.PATH = {"wmctrl": "/usr/bin/wmctrl"}      # lo que «encuentra» shutil.which
+        parches = [mock.patch.object(host, "launch_pt", _LANZAR_DE_VERDAD),
+                   mock.patch.object(host.subprocess, "Popen", self.lanzar), mock.patch.object(host, "windows", self.windows),
+                   mock.patch.object(host.shutil, "which", lambda name, *a, **k: self.PATH.get(name)),
+                   mock.patch.object(host, "PT_PATHS", ()),
+                   mock.patch.object(host, "Window", self.Window)]
+        for p in parches:
+            p.start()
+            self.addCleanup(p.stop)
+
+    def lanzar(self, *args, **kw):
+        self.popen.append((args, kw))
+        self.eventos.append("popen")
+        return mock.Mock()
+
+    def windows(self, only=None):
+        self.vistazos += 1
+        if self.ventanas_desde is not None and self.vistazos >= self.ventanas_desde:
+            return [{"id": 1, "title": "Cisco Packet Tracer"}]
+        return []
+
+    def Window(self, title):
+        self.eventos.append(f"Window:{title}")
+        return type("W", (), {"title": title})()
+
+    def exe(self, nombre="packettracer", modo=0o755):
+        """Un ejecutable de mentira (un archivo vacío con permisos) y su ruta."""
+        ruta = os.path.join(self.dir, nombre)
+        with open(ruta, "w"):
+            pass
+        os.chmod(ruta, modo)
+        return ruta
+
+    def correr(self, title="Cisco Packet Tracer", permiso=True):
+        run, _ = fake_run('pc "Cisco Packet Tracer"', {"a": []}, {})
+        run._pc_ok = permiso
+        run.sleeps = []
+        run.sleep = lambda secs: (run.sleeps.append(secs), self.eventos.append("sleep"))[0]
+        run.ask = lambda kind, text, **extra: (run.asked.append(kind), run.cards.setdefault("texts", []).append(text),
+                                              self.eventos.append("ask"))[0]
+        run.wait_student = lambda msg, check=None, extra=None: (run.asked.append("espera"), self.eventos.append("espera"))[0]
+        return run
+
+    # ------------------------------------------------------------ lo que hace bien
+
+    def test_si_no_esta_abierto_se_lanza_su_ejecutable_y_sigue_cuando_sale_la_ventana(self):
+        host = self.host
+        for variante in ("path", "conocida-1", "conocida-2", "conocida-3"):
+            self.setUp()
+            ruta = self.exe(variante)
+            if variante == "path":
+                self.PATH["packettracer"] = ruta
+            else:
+                falsas = [os.path.join(self.dir, f"no-{variante}-{k}") for k in range(3)]
+                host.PT_PATHS = tuple(falsas[:int(variante[-1]) - 1]) + (ruta,)
+            self.ventanas_desde = 4      # el tercer vistazo del bucle (el primero, antes de lanzar, es el de «¿hay alguna?»)
+            run = self.correr()
+            w = run.open_pc("Cisco Packet Tracer")
+            self.assertEqual(self.popen, [(([ruta],), {"start_new_session": True, "stdin": host.subprocess.DEVNULL,
+                                                        "stdout": host.subprocess.DEVNULL, "stderr": host.subprocess.DEVNULL})], variante)
+            self.assertEqual(run.sleeps, [1.0, 1.0], variante)      # miró cada segundo hasta verla
+            self.assertEqual(self.eventos, ["popen", "sleep", "sleep", "ask", "Window:Cisco Packet Tracer"], variante)
+            self.assertEqual(run.asked, ["manual"], variante)      # una sola tarjeta (el permiso ya estaba dado)
+            card = run.cards["texts"][0]
+            self.assertIn("He abierto Packet Tracer", card)
+            self.assertIn("iniciar sesión", card)
+            self.assertIn("«Hecho, continuar»", card)
+            self.assertEqual(w.title, "Cisco Packet Tracer")
+
+    def test_el_permiso_va_antes_de_abrir_nada(self):
+        ruta = self.exe()
+        self.PATH["packettracer"] = ruta
+        self.ventanas_desde = 2
+        run = self.correr(permiso=False)
+        run.open_pc("Cisco Packet Tracer")
+        self.assertEqual(self.eventos[:3], ["ask", "popen", "ask"])      # permiso, Packet Tracer, la tarjeta de «he abierto»
+        self.assertEqual(run.asked, ["manual", "manual"])
+        self.assertIn("lo abre ella", run.cards["texts"][0])      # y el permiso dice que lo abrirá
+        self.assertIn("ESTE ordenador", run.cards["texts"][0])
+
+    def test_si_la_ventana_no_sale_en_el_plazo_falla_en_llano(self):
+        ruta = self.exe()
+        self.PATH["packettracer"] = ruta
+        for desde, sale in ((None, False), (92, False), (91, True)):      # 1 de «¿hay alguna?» + 90 vistazos al esperar
+            self.vistazos, self.eventos, self.popen = 0, [], []
+            self.ventanas_desde = desde
+            run = self.correr()
+            if sale:
+                run.open_pc("Cisco Packet Tracer")
+                self.assertEqual(len(run.sleeps), 89, desde)
+                continue
+            with self.assertRaises(engine.NoRetry) as cm:
+                run.open_pc("Cisco Packet Tracer")
+            self.assertEqual((len(run.sleeps), run.asked, len(self.popen)), (90, [], 1), desde)      # ni la tarjeta de «he abierto»
+            msg = str(cm.exception)
+            self.assertIn("90 segundos", msg)
+            self.assertIn("Ábrelo tú", msg)
+            self.assertNotIn("Traceback", msg)
+            self.assertNotIn(ruta, msg)
+            self.assertNotIn("/", msg)
+
+    def test_si_no_esta_instalado_se_dice_y_no_se_lanza_nada(self):
+        host = self.host
+        casos = {"nada": lambda: None,
+                 "sin permiso de ejecutar": lambda: setattr(host, "PT_PATHS", (self.exe("a", 0o644),)),
+                 "es una carpeta": lambda: (os.makedirs(os.path.join(self.dir, "b"), exist_ok=True),
+                                            setattr(host, "PT_PATHS", (os.path.join(self.dir, "b"),))),
+                 "el PATH apunta a algo que no existe": lambda: self.PATH.update(packettracer=os.path.join(self.dir, "fantasma"))}
+        for nombre, prepara in casos.items():
+            self.setUp()
+            prepara()
+            run = self.correr()
+            with self.assertRaises(engine.NoRetry) as cm:
+                run.open_pc("Cisco Packet Tracer")
+            msg = str(cm.exception)
+            self.assertIn("no está instalado en este ordenador", msg, nombre)
+            self.assertIn("Ábrelo tú", msg, nombre)
+            self.assertEqual((self.popen, run.sleeps, run.asked), ([], [], []), nombre)
+
+    def test_con_una_ventana_ya_abierta_no_se_lanza_nada(self):
+        ruta = self.exe()
+        self.PATH["packettracer"] = ruta
+        for ventanas in ([{"id": 1, "title": "Cisco Packet Tracer - red.pkt"}], [{"id": 1, "title": "Router0"}],
+                         [{"id": 1, "title": "R1"}, {"id": 2, "title": "R2"}]):      # cualquier ventana de Packet Tracer vale
+            self.vistazos, self.eventos = 0, []
+            with mock.patch.object(self.host, "windows", lambda only=None, v=ventanas: v):
+                run = self.correr()
+                run.open_pc("Cisco Packet Tracer")
+            self.assertEqual((self.popen, run.sleeps, run.asked), ([], [], []), ventanas)
+            self.assertEqual(self.eventos, ["Window:Cisco Packet Tracer"])
+
+    def test_nada_del_guion_llega_a_la_orden(self):
+        host = self.host
+        ruta = self.exe()
+        self.PATH["packettracer"] = ruta
+        for title in ("Router0; reboot", "$(touch /tmp/x)", "R1 --no-sandbox -e /bin/sh", "`id`", "../../bin/sh", "x\nrm -rf ~"):
+            self.setUp()
+            self.PATH["packettracer"] = ruta
+            self.ventanas_desde = 2
+            self.correr().open_pc(title)
+            (args, kw), = self.popen
+            self.assertEqual(args, ([ruta],), title)      # la lista de la orden es solo el ejecutable
+            self.assertNotIn("shell", kw, title)
+            self.assertNotIn("env", kw)
+            self.assertNotIn("cwd", kw)
+            self.assertEqual(kw, {"start_new_session": True, "stdin": host.subprocess.DEVNULL, "stdout": host.subprocess.DEVNULL,
+                                  "stderr": host.subprocess.DEVNULL}, title)
+
+    def test_solo_se_lanza_una_vez_por_practica_y_sin_wmctrl_no_se_lanza(self):
+        ruta = self.exe()
+        self.PATH["packettracer"] = ruta
+        self.ventanas_desde = 2
+        run = self.correr()
+        run.open_pc("Cisco Packet Tracer")
+        self.vistazos, self.ventanas_desde = 0, None      # lo cierra el alumno a mitad: no se vuelve a lanzar
+        run.open_pc("Cisco Packet Tracer")      # (sigue como siempre: lo pide al alumno)
+        self.assertEqual(len(self.popen), 1)
+        self.setUp()
+        self.PATH.pop("wmctrl")      # sin la herramienta de ventanas «no hay ninguna» sería mentira: no se abre nada
+        self.PATH["packettracer"] = ruta
+        self.correr().open_pc("Cisco Packet Tracer")
+        self.assertEqual(self.popen, [])
+
+    def test_si_el_sistema_no_lo_deja_arrancar_se_dice_en_llano(self):
+        ruta = self.exe()
+        self.PATH["packettracer"] = ruta
+
+        def mal(*a, **k):
+            raise PermissionError(13, "Permission denied")
+        with mock.patch.object(self.host.subprocess, "Popen", mal):
+            run = self.correr()
+            with self.assertRaises(engine.NoRetry) as cm:
+                run.open_pc("Cisco Packet Tracer")
+        self.assertIn("No he podido abrir Packet Tracer", str(cm.exception))
+        self.assertNotIn("Permission", str(cm.exception))
+        self.assertEqual(run.asked, [])
+
+    def test_la_cabecera_dice_la_verdad(self):
+        self.assertNotIn("No abre programas", self.host.__doc__)
+        self.assertIn("launch_pt", self.host.__doc__)
 
 
 class MundoPT:
@@ -534,7 +765,8 @@ class PasosDePacketTracer(unittest.TestCase):
     def test_packet_tracer_cerrado_se_pregunta_y_se_para(self):
         w = MundoPT(RED)
         w.titles = lambda: []                                        # no hay ninguna ventana de Packet Tracer
-        run, err = hace(w, 'pc_obre "R1" "CLI"')
+        # (la app ya lo abrió una vez en esta práctica y el alumno lo ha cerrado: no se vuelve a abrir, se espera)
+        run, err = hace(w, 'pc_obre "R1" "CLI"', lambda run: setattr(run, "_pt_launched", True))
         self.assertIsInstance(err, core.NoRetry)
         self.assertEqual(run.asked, ["espera"] * 3)      # espera sola a ver la ventana (ni una tarjeta de «pulsa Continuar»)
         self.assertIn("Haz tú este apartado", str(err))
@@ -579,6 +811,7 @@ class PasosDePacketTracer(unittest.TestCase):
         msgs = []
 
         def espera(run):
+            run._pt_launched = True      # (ya lo abrió la app y el alumno lo ha cerrado: no se vuelve a abrir, se espera)
             run.wait_student = lambda msg, check=None, extra=None: (msgs.append(msg), run.asked.append("espera"))[0]
         run, err = hace(w, 'pc "Cisco Packet Tracer"', espera)
         self.assertIsInstance(err, core.NoRetry)
@@ -652,9 +885,38 @@ class FigurasDeLaConsola(unittest.TestCase):
         w.state["R1"] = {"tab": "CLI", "util": None, "lines": []}
         self.assertEqual(steps_pc.console_box(w.render("R1")), (27, 112, 914, 699))
         w.state["PC0"] = {"tab": "Desktop", "util": "Command Prompt", "lines": []}
-        self.assertEqual(steps_pc.console_box(w.render("PC0")), (27, 93, 914, 699))
+        # (el fondo negro empieza en y=88: antes se recortaba a ciegas el 12 % de arriba y la zona empezaba 3 px tarde)
+        self.assertEqual(steps_pc.console_box(w.render("PC0")), (27, 90, 914, 699))
         w.state["PC-F"] = {"tab": "Config", "util": None, "lines": []}
         self.assertIsNone(steps_pc.console_box(w.render("PC-F")))      # sin consola no se inventa una zona
+
+    def _ventana(self, size, caja, grosor, barra=None):
+        """Una ventana de aparato dibujada a mano: fondo blanco, el recuadro de la consola y, si se pide, una barra de título."""
+        img = Image.new("RGB", size, "white")
+        d = ImageDraw.Draw(img)
+        if barra:
+            d.rectangle(barra, fill="#333333")
+        d.rectangle(caja, outline="black", width=grosor)
+        buf = io.BytesIO()
+        img.save(buf, "PNG")
+        return buf.getvalue()
+
+    def test_recuadro_pegado_a_las_pestanas_como_en_packet_tracer_9(self):
+        """Visto de verdad con Packet Tracer 9.0.1: la ventana del router mide 940x760 y el recuadro de la CLI empieza en
+        y=71 (menos del 12 % de la altura, que era lo que se saltaba por arriba): no se encontraba la consola."""
+        self.assertEqual(steps_pc.console_box(self._ventana((940, 760), (24, 71, 915, 663), 2)), (27, 73, 915, 662))
+        self.assertEqual(steps_pc.console_box(self._ventana((940, 760), (24, 71, 915, 663), 1)), (27, 73, 915, 662))
+        # con otra medida de ventana y el recuadro aún más arriba
+        self.assertEqual(steps_pc.console_box(self._ventana((800, 600), (20, 40, 780, 520), 1)), (23, 42, 780, 519))
+
+    def test_recuadro_bajo_una_barra_de_titulo_oscura(self):
+        """Si la captura trae la barra de título (oscura y de lado a lado), el recuadro es el de debajo, no la barra."""
+        png = self._ventana((940, 790), (24, 101, 915, 693), 2, barra=(0, 0, 940, 28))
+        self.assertEqual(steps_pc.console_box(png), (27, 103, 915, 692))
+
+    def test_un_recuadro_bajito_no_es_la_consola(self):
+        """Una caja de texto de un renglón (menos de la cuarta parte de la ventana) no se toma por la consola."""
+        self.assertIsNone(steps_pc.console_box(self._ventana((940, 760), (24, 300, 915, 340), 1)))
 
     def test_la_barra_de_titulo_oscura_no_se_toma_por_la_consola(self):
         img = Image.new("RGB", (700, 700), "white")

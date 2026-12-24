@@ -49,6 +49,11 @@ TO_WINDOW = ("obre", "obre_admin", "clic", "doble_clic", "clic_dret", "clic_text
              "clic_icona", "doble_clic_icona", "clic_dret_icona", "tria", "marca", "desmarca", "marca_cella", "desmarca_cella", "omple")
 KEEP_KEYS = ("titol", "text", "context", "espera", "captura_vm", "captura", "espera_text", "espera_no_text", "espera_calma",
              "ressalta", "ha_de_sortir", "llegeix", "pregunta", "ip_de", "tecleja", "tecla", "escriu", "roda", "roda_fins", "mou")
+# (HR-4) los pasos que no cambian nada en la máquina: si entre dos capturas solo hay de estos, que la segunda salga igual
+# es cosa del código (la ha pedido dos veces), no que un paso de en medio «no hiciera nada». Un paso que no está aquí
+# cuenta como que actúa (con la duda, el aviso sale como siempre).
+NO_CHANGE = ("titol", "text", "context", "espera", "captura_vm", "captura", "espera_text", "espera_no_text", "espera_calma",
+             "ressalta", "ha_de_sortir", "llegeix", "pregunta", "ip_de", "vm", "pc", "final")
 
 
 def _arg(a, k, default=""):
@@ -1591,15 +1596,27 @@ class GuiSteps:
         if vmlib.is_blank(png):
             self.note(f"La captura {self.n + 1} ha salido en negro o vacía.")
         elif self.last_png and vmlib.same_screen(self.last_png, png):
-            self.note(f"La captura {self.n + 1} es igual que la anterior: puede que el paso de en medio no hiciera nada.")
+            if self._acted_since_shot():
+                self.note(f"La captura {self.n + 1} es igual que la anterior: puede que el paso de en medio no hiciera nada.")
+            else:      # (HR-4) sin ningún paso que actúe en medio: solo al registro, no es un aviso ni una duda
+                self.say(f"La captura {self.n + 1} repite la anterior.")
         self.outdir.mkdir(parents=True, exist_ok=True)
         path = self.outdir / f"captura-{self.n + 1}.png"
         path.write_bytes(png)      # (si no se puede guardar, ni se numera ni cuenta como la anterior)
-        self.last_png = png
+        self.last_png, self._shot_at = png, self.i
         self.n += 1
         self.add("p", text)
         self.add("img", str(path))
         self.say(f"Captura {self.n} guardada", "ok")
+
+    def _acted_since_shot(self):
+        """¿Desde la captura anterior ha habido algún paso que actúa en la máquina (no está en `NO_CHANGE`)? Si no se sabe
+        dónde fue la anterior, si es del mismo paso (las páginas de `executa_tot`) o se ha vuelto atrás, sí: el aviso de
+        siempre."""
+        k = getattr(self, "_shot_at", None)
+        if k is None or not k < self.i <= len(self.steps):
+            return True
+        return any(st.get("fn") not in NO_CHANGE for st in self.steps[k + 1:self.i])
 
     def _grab(self, crop):
         """La captura limpia: pantalla quieta, sin cartelitos del ratón, sin bloqueo delante, con los recuadros de `ressalta`
@@ -1621,7 +1638,9 @@ class GuiSteps:
         if boxes:
             png = report.highlight(png, boxes)
         box = None
-        if crop == "finestra":
+        if crop == "finestra" and not self.on_pc():
+            # (en este ordenador la «máquina» ya es solo la ventana del aparato: no hay pantalla entera ni ventana de
+            # delante que distinguir, así que ni se intenta ni se avisa de algo que no es verdad)
             front = self._front(lk)
             box = front["box"] if front else None
             if not box:

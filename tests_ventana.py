@@ -63,13 +63,14 @@ class ServidorFalso:
     """Un servidor HTTP de mentira que se hace pasar por el de Scripts ASIX y apunta cada petición."""
 
     def __init__(self, ocupado=None, token="tok-de-prueba", viejo=False, apagable=False, run=None, asistente=None,
-                 conversaciones=None):
+                 conversaciones=None, ia_local=None):
         self.peticiones = []
         self.ocupado = ocupado if ocupado is not None else {"ocupado": False, "que": ""}
         self.run = run if run is not None else {"status": "idle"}          # lo que contesta /api/run
         # /api/asistente/estado → {"ocupado": asistente} (lo de agente.ocupado()); None: esa ruta no existe (404)
         self.asistente = asistente
         self.conversaciones = conversaciones or {}     # /api/asistente/conversacion?id=X → {"conv": conversaciones[X]}
+        self.ia_local = ia_local                       # /api/asistente/ia_local → su estado (None: esa ruta no existe, 404)
         falso = self
 
         class H(BaseHTTPRequestHandler):
@@ -101,6 +102,8 @@ class ServidorFalso:
                     return self._responder(200, json.dumps(falso.ocupado))
                 if self.path == "/api/run":
                     return self._responder(200, json.dumps(falso.run))
+                if self.path == "/api/asistente/ia_local" and falso.ia_local is not None:
+                    return self._responder(200, json.dumps(falso.ia_local))
                 if self.path == "/api/asistente/estado" and falso.asistente is not None:
                     return self._responder(200, json.dumps({"hay_motor": True, "ocupado": falso.asistente}))
                 if self.path.startswith("/api/asistente/conversacion?id="):
@@ -1061,6 +1064,64 @@ class InstalacionAlCerrarChrome(unittest.TestCase):
             self.assertNotIn(no, aviso)
 
 
+class QuitarLaIAIntegrada(unittest.TestCase):
+    """B-4: para el servidor, quitar la IA integrada también es «instalación» (no se debe cortar a mitad), pero a quien cierra
+    la ventana no se le dice «se está instalando» de algo que se está borrando."""
+
+    def _servidor(self, ocupado, ia_local=None):
+        falso = ServidorFalso(ocupado=ocupado, ia_local=ia_local)
+        self.addCleanup(falso.cerrar)
+        s = ventana.Servidor(falso.puerto)
+        self.assertEqual(s.arrancar(), "")
+        return s, falso
+
+    def test_quitando_es_quitar_y_instalando_sigue_siendo_instalacion(self):
+        ocupado = {"ocupado": True, "que": "instalación"}
+        for fase, esperado in (("quitando", "quitar"), ("bajando_modelo", "instalación"), ("bajando_programa", "instalación"),
+                               ("preparando", "instalación"), ("cancelando", "instalación"), ("lista", "instalación")):
+            s, _ = self._servidor(ocupado, {"fase": fase, "instalada": fase == "quitando"})
+            self.assertEqual(s.ocupado(), esperado, fase)
+            self.assertEqual(s.trabajo()["que"], esperado, fase)
+
+    def test_sin_esa_ruta_o_con_basura_se_queda_como_estaba(self):
+        ocupado = {"ocupado": True, "que": "instalación"}
+        for ia in (None, [], "quitando", {"fase": 5}, {}):
+            s, _ = self._servidor(ocupado, ia)
+            self.assertEqual(s.ocupado(), "instalación", ia)
+
+    def test_un_servidor_que_ya_dice_quitar_se_entiende_y_no_se_pregunta_nada_mas(self):
+        s, falso = self._servidor({"ocupado": True, "que": "quitar"}, {"fase": "bajando_modelo"})
+        self.assertEqual(s.ocupado(), "quitar")
+        self.assertNotIn("/api/asistente/ia_local", falso.rutas("GET"))
+
+    def test_no_se_pregunta_por_la_ia_si_lo_que_trabaja_es_otra_cosa(self):
+        s, falso = self._servidor({"ocupado": True, "que": "tarea"}, {"fase": "quitando"})
+        self.assertEqual(s.ocupado(), "tarea")
+        self.assertNotIn("/api/asistente/ia_local", falso.rutas("GET"))
+
+    def test_con_otra_cosa_a_la_vez_tambien_se_distingue(self):
+        s, _ = self._servidor({"ocupado": True, "que": "tarea", "tambien": ["instalación"], "esperando": False}, {"fase": "quitando"})
+        self.assertEqual(s.trabajo()["tambien"], ["quitar"])
+        s, _ = self._servidor({"ocupado": True, "que": "tarea", "tambien": ["instalación"], "esperando": False}, {"fase": "preparando"})
+        self.assertEqual(s.trabajo()["tambien"], ["instalación"])
+
+    def test_el_dialogo_y_el_aviso_dicen_quitando(self):
+        self.assertEqual(ventana.CERRAR_TITULO["quitar"], "Se está quitando la IA integrada")
+        s = ServidorApuntado("quitar")
+        aviso = ventana.al_cerrar_chrome(s)
+        self.assertEqual(s.pedido, ["ocupado", "adios"], "no se apaga: se sigue quitando")
+        self.assertEqual(aviso, ventana.QUITAR_SIGUE)
+        self.assertIn("quitando", aviso)
+        for no in ("instal", "Empezar", "pregunta", "se parará"):
+            self.assertNotIn(no, aviso)
+        # y la de siempre no cambia
+        self.assertEqual(ventana.al_cerrar_chrome(ServidorApuntado("instalación")), ventana.INSTALACION_SIGUE)
+        # con una tarea a la vez, la otra se nombra como lo que es
+        aviso = ventana.al_cerrar_chrome(ServidorApuntado("tarea", esperando=False, tope=900, tambien=["quitar"]))
+        self.assertTrue(aviso.endswith(ventana.TAMBIEN_SIGUE.format(otra="retirada de la IA integrada")), aviso)
+        self.assertNotIn("sigue en marcha la quitar", aviso)
+
+
 class DosCosasALaVez(unittest.TestCase):
     """C1: con dos cosas en marcha a la vez (/api/ocupado «tambien»), el aviso al cerrar Chrome no promete que la
     aplicación se cerrará cuando aún seguirá la otra, y dice las dos."""
@@ -1276,6 +1337,17 @@ class VentanaNativa(unittest.TestCase):
         dialogo.run.return_value = 1
         self.assertFalse(self.v.preguntar("instalación"))
         self.assertEqual(self.Gtk.MessageDialog.call_args.kwargs["text"], "Se está instalando la IA integrada")
+
+    def test_b4_cerrar_a_mitad_de_quitar_la_ia_integrada_no_dice_que_se_instala(self):
+        self.servidor.que = "quitar"
+        with mock.patch.object(self.v, "preguntar", return_value=False) as pregunta:
+            self.v.al_cerrar_ventana(self.win, None)
+        pregunta.assert_called_once_with("quitar")
+        self.assertEqual(self.servidor.pedido, ["ocupado"])
+        dialogo = self.Gtk.MessageDialog.return_value
+        dialogo.run.return_value = 1
+        self.assertFalse(self.v.preguntar("quitar"))
+        self.assertEqual(self.Gtk.MessageDialog.call_args.kwargs["text"], "Se está quitando la IA integrada")
 
     def test_el_dialogo(self):
         dialogo = self.Gtk.MessageDialog.return_value
@@ -1618,6 +1690,28 @@ class Instalador(unittest.TestCase):
         for descarga in ("ollama", "nemotron"):
             self.assertNotIn(descarga, texto.lower(), "el instalador no baja la IA")
 
+    def test_b11_zstd_tiene_su_propio_aviso_y_no_se_mezcla_con_packet_tracer(self):
+        """B-11: si fallaba zstd, el aviso decía «sin ellos no funciona Packet Tracer» y no que sin él no hay IA integrada."""
+        ZSTD = "Sin él la aplicación no ofrece la IA integrada"
+        PT = "Sin ellos no funciona la parte de Packet Tracer"
+        r, *_ = self._corre(faltan="zstd")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn(ZSTD, r.stdout)
+        self.assertIn("zstd", r.stdout.split(ZSTD)[0].splitlines()[-1])
+        self.assertNotIn("Packet Tracer", r.stdout)
+        r, *_ = self._corre(faltan="wmctrl x11-utils")
+        self.assertIn(PT, r.stdout)
+        self.assertIn("wmctrl x11-utils", r.stdout)           # (el nombre, tal cual, en lo que sigue sin instalar)
+        self.assertNotIn("zstd", r.stdout)
+        self.assertNotIn(ZSTD, r.stdout)
+        r, *_ = self._corre(faltan="wmctrl zstd")
+        self.assertIn(PT, r.stdout)
+        self.assertIn(ZSTD, r.stdout)
+        # guarda: si no falta nada, ningún aviso de esos
+        r, *_ = self._corre()
+        for aviso in (PT, ZSTD, "Siguen sin instalar", "Sigue sin instalar"):
+            self.assertNotIn(aviso, r.stdout)
+
     def test_el_final_nombra_las_dos_salidas(self):
         r, *_ = self._corre()
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
@@ -1754,22 +1848,41 @@ class Readme(unittest.TestCase):
         readme = (RAIZ / "README.md").read_text(encoding="utf-8")
         self.assertIn("### La IA integrada (sin clave)", readme)
         tramo = readme.split("### La IA integrada (sin clave)", 1)[1].split("\n### ", 1)[0]
-        for frase in ("Nemotron 3.5 Bolt", "Ollama", "Ajustes → IA integrada → Instalar", "5,6 GB", "6,7 GB", "4,0 GB",
+        for frase in ("Nemotron 3.5 Bolt", "Ollama", "Ajustes → IA integrada → Instalar", "5,6 GB", "6,7 GB", "4 GB de memoria",
                       "No hace falta clave ni cuenta",
                       "no gasta cupo", "nada de lo que escribes sale de tu PC", "gráfica NVIDIA", "menos de 8 GB",
-                      "2 minutos y 48 segundos", "un solo portátil", "no arrancan solas", "No ve imágenes",
+                      "un solo portátil", "no arrancan solas", "No ve imágenes",
                       "sigue necesitando una clave", "Quitar", "SCRIPTS_ASIX_IA_DONDE=procesador"):
             self.assertIn(frase, tramo)
         for promesa in ("igual de buena", "perfecta", "sin errores", "como las de pago", "siempre acierta"):
             self.assertNotIn(promesa, tramo.lower())
         # solo cifras de GB/segundos que están en el contrato: nada de GB sueltos inventados
-        permitidas = {"5,6", "1,7", "3,9", "6,7", "4,0", "1,8", "4,3", "4,6", "8", "3.5"}
+        # (el dueño dio como únicas cifras medidas: 6,7 GB en disco, 5,6 GB de descarga y unos 4 GB de memoria; ni 4,0 ni 1,8 ni
+        # 4,3-4,6 ni tiempos en segundos)
+        permitidas = {"5,6", "6,7", "4", "8"}
         for n in re.findall(r"(\d+(?:,\d+)?) GB", tramo):
             self.assertIn(n, permitidas, n)
+        self.assertNotRegex(tramo, r"\d+ (segundos|minutos)", "ningún tiempo medido que no esté en la lista")
         # y los sitios que decían «clave sí o sí» cuentan las dos salidas
         self.assertIn("instalar la IA integrada", readme.split("### Qué necesita", 1)[1].split("\n### ", 1)[0])
         self.assertIn("o instalar la IA integrada", readme.split("## Qué necesitas", 1)[1])
         self.assertNotIn("Para el Asistente: una clave gratuita de Gemini o de NVIDIA (ver arriba).", readme)
+
+    def test_la_ia_integrada_dice_lo_que_hace_bien_y_lo_que_no(self):
+        """Honradez: contestar y mirar datos, bien; prácticas largas, se deja órdenes (por eso no arrancan solas)."""
+        readme = (RAIZ / "README.md").read_text(encoding="utf-8")
+        tramo = readme.split("### La IA integrada (sin clave)", 1)[1].split("\n### ", 1)[0]
+        for frase in ("Qué hace bien y qué no", "contestar preguntas", "mirar datos en una máquina", "tareas sencillas",
+                      "las prácticas largas", "se deja órdenes", "Revisa lo que escribe", "revises el código",
+                      "contesta una pregunta corta en pocos segundos", "Solo con el procesador va más lenta"):
+            self.assertIn(frase, tramo)
+
+    def test_packet_tracer_dice_que_version_que_toca_y_que_no_sale_ninguna_imagen(self):
+        readme = (RAIZ / "README.md").read_text(encoding="utf-8")
+        tramo = readme.split("## Packet Tracer", 1)[1].split("\n## ", 1)[0]
+        for frase in ("Packet Tracer 9", "te pide permiso la primera vez", "solo toca las ventanas de Packet Tracer",
+                      "Ninguna imagen de la pantalla sale hacia la IA", "el texto leído de esa ventana"):
+            self.assertIn(frase, tramo)
 
     def test_app7_actualizar_empieza_por_cerrar_la_aplicacion(self):
         readme = (RAIZ / "README.md").read_text(encoding="utf-8")

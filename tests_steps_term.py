@@ -2187,3 +2187,105 @@ class VentanaEncima(unittest.TestCase):
         self.assertEqual(term.waiting(rows), "prompt")
         self.assertTrue(term.noise("(zenity:5636): Gtk-WARNING **: 10:20:11.512: x") and term.noise("Gtk-Message: x"))
         self.assertFalse(term.noise("Libro de warning"))
+
+
+class SegundaLecturaHR20(unittest.TestCase):
+    """(HR-20, visto de verdad en Packet Tracer 9) El cursor de sus consolas es una barra pegada a la última letra: el
+    renglón suelto se leía «enablem» y la orden no se ejecutaba. La zona entera leída al doble sale bien y decide."""
+
+    class _Run:
+        def __init__(self, rows, boom=False):
+            self.rows, self.boom = rows, boom
+
+        def pc_rows(self, png, n=8):
+            if self.boom:
+                raise RuntimeError("sin zona")
+            return [{"text": r} for r in self.rows][-n:]
+
+    DUDA = {"verdict": "duda", "score": 0.923, "seen": "enablem", "front": "swltch>", "exact": False, "short": False}
+
+    def zona(self, rows, text, res=None, boom=False):
+        return steps_term.TermSteps._typed_zone(self._Run(rows, boom), dict(res or self.DUDA), b"", text)
+
+    def test_la_zona_lee_la_orden_tal_cual(self):
+        for rows, text in ((["Switch>enable"], "enable"), (["%LINK-5", "Switch#show vlan brlef"], "show vlan brief"),
+                           (["C:>ipconfig"], "ipconfig"), (["R1(config-if)#ip address 10.0.0.1 255.255.255.0"],
+                                                           "ip address 10.0.0.1 255.255.255.0")):
+            out = self.zona(rows, text)
+            self.assertEqual((out["verdict"], out["seen"], out["exact"]), ("ok", text, False), rows)
+
+    def test_la_barra_del_cursor_leida_como_una_raya_se_perdona(self):
+        self.assertEqual(self.zona(["Switch>enable|"], "enable")["verdict"], "ok")
+        self.assertEqual(self.zona(["Switch>enablel"], "enable")["verdict"], "ok")
+
+    def test_lo_que_no_es_la_orden_sigue_en_duda(self):
+        for rows, text in ((["Switch>enablem"], "enable"), (["Switch>enabl"], "enable"), (["Switch>"], "enable"),
+                           (["Switch>enable extra"], "enable"), (["una frase cualquiera enable"], "enable"), ([], "enable"),
+                           (["Switch>enable"], "   ")):
+            self.assertEqual(self.zona(rows, text)["verdict"], "duda", rows)
+
+    def test_si_no_se_puede_leer_la_zona_vale_la_primera_lectura(self):
+        self.assertEqual(self.zona(["Switch>enable"], "enable", boom=True), self.DUDA)
+
+
+class MotivoDeHaDeSortirHR15(unittest.TestCase):
+    """HR-15, punto 3: un `ha_de_sortir` que no se cumple dice en su motivo lo que se esperaba Y lo que salió de verdad
+    (recortado y sin los datos del alumno), que es lo que luego lee el Asistente para replantear el paso."""
+
+    def fails(self, lines, vars_=None):
+        cons = Consola(answers={"systemctl status ssh --no-pager": (lines, "anna@srv:~$")})
+        with ready('executa "systemctl status ssh --no-pager"\nha_de_sortir "active (running)" 2', cons) as (run, go):
+            run.vars.update(vars_ or {})
+            errors = go()
+        self.assertEqual(len(errors), 1)
+        return str(errors[0])
+
+    def test_el_caso_exacto(self):
+        msg = self.fails(["Unit ssh.service could not be found."])
+        self.assertIn("«active (running)»", msg)
+        self.assertIn("ha salido: «Unit ssh.service could not be found.»", msg)
+
+    def test_sin_salida_lo_dice(self):
+        self.assertIn("no ha salido nada", self.fails([]))
+
+    def test_una_salida_larga_se_recorta(self):
+        msg = self.fails(["Loaded: loaded (/lib/systemd/system/ssh.service; enabled)", "Active: inactive (dead)",
+                          "Docs: man:sshd(8) man:sshd_config(5)", "Process: 811 ExecStartPre=/usr/sbin/sshd -t",
+                          "Main PID: 812 (code=exited, status=0/SUCCESS)"])
+        self.assertIn("ha salido: «Loaded: loaded", msg)
+        self.assertIn("…»", msg)
+        self.assertLess(len(msg), 330)
+
+    def test_sin_datos_del_alumno(self):
+        msg = self.fails(["Unit ssh.service could not be found for alumne prova7"],
+                         {"ALUMNE": "Alumne", "COGNOM": "Prova7"})
+        self.assertNotIn("prova7", msg.lower())
+        self.assertIn("•••", msg)
+
+
+class IndicadorPowerShellPegadoNotaRP4(unittest.TestCase):
+    """(nota 4 de RP) «PSC:\\…>» (PowerShell leído pegado) es PowerShell también para `_who` y `_wrong_kind`: la única
+    regla es `term.powershell`."""
+
+    def test_who_con_el_indicador_pegado_o_con_espacios_de_mas(self):
+        for text, user in (("PSC:\\Users\\anna>", "anna"), ("PS  C:\\Users\\prova7>", "prova7"),
+                           ("P5C:\\Users\\alumne>", "alumne"), ("PS C:\\Users\\Ana>", "Ana")):
+            self.assertEqual(steps_term._who([{"text": text}]), (user, ""), text)
+
+    def test_wrong_kind_con_el_indicador_pegado(self):
+        class Fake:
+            def __init__(self, prompt):
+                self.prompt = prompt
+
+            def ts(self):
+                return {"prompt": self.prompt, "photo": "algo"}
+
+            def os_kind(self):
+                return "windows"
+        with mock.patch.object(steps_term.ocr, "read", lambda *a, **k: [{"text": "Administrador: Windows PowerShell"}]):
+            for prompt in ("PSC:\\Users\\anna>", "PSC:\\Windows\\system32>", "psc:\\users\\prova7>"):
+                self.assertFalse(steps_term.TermSteps._wrong_kind(Fake(prompt), None, (0, 0, 10, 10), "powershell"), prompt)
+                self.assertFalse(steps_term.TermSteps._wrong_kind(Fake(prompt), None, (0, 50, 10, 60), "powershell admin"),
+                                 prompt)
+                self.assertTrue(steps_term.TermSteps._wrong_kind(Fake(prompt), None, (0, 50, 10, 60), "admin"), prompt)
+            self.assertTrue(steps_term.TermSteps._wrong_kind(Fake("C:\\Users\\anna>"), None, (0, 0, 10, 10), "powershell"))

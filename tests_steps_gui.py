@@ -848,6 +848,47 @@ class Capturas(unittest.TestCase):
         self.assertTrue(any("Texto inexistente" in n["msg"] for n in run.notes))
 
 
+class CapturaRepetida(unittest.TestCase):
+    """HR-4: «La captura N es igual que la anterior: puede que el paso de en medio no hiciera nada» solo cuando entre las
+    dos capturas hay un paso que ACTÚA; si solo hay títulos, textos o comprobaciones, la segunda repite la primera por el
+    código: una nota suave en el registro, que no es un aviso ni cuenta como duda."""
+
+    AVISO, SUAVE = "es igual que la anterior", "repite la anterior"
+
+    def correr_todo(self, codigo):
+        m = Maquina({"a": dialogo()}, "a")      # (la pantalla no cambia nunca)
+        with correr(codigo, m) as run:
+            for k in range(len(run.steps)):
+                paso(run, k)
+        avisos = [n["msg"] for n in run.notes if self.AVISO in n["msg"]]
+        suaves = [x["msg"] for x in run.log if self.SUAVE in x["msg"]]
+        return run, avisos, suaves
+
+    def test_el_caso_real_sin_paso_en_medio(self):
+        run, avisos, suaves = self.correr_todo('titol "1" "Uno"\ncaptura_vm "La ventana" "Al final del 1"\n'
+                                               'titol "2" "Dos"\ncontext "Se ve igual."\ncaptura_vm "La ventana" "Sola en el 2"')
+        self.assertEqual(run.n, 2)
+        self.assertEqual(avisos, [])
+        self.assertEqual(suaves, ["La captura 2 repite la anterior."])
+        self.assertEqual(getattr(run, "dudosos", None) or [], [])
+
+    def test_solo_comprobaciones_en_medio(self):
+        for medio in ('espera_text "Propiedades"', 'espera_no_text "Inexistente"', 'espera_calma',
+                      'text "Explico la ventana."\nespera "1"'):
+            with self.subTest(medio=medio):
+                run, avisos, suaves = self.correr_todo(f'captura_vm "A" "a"\n{medio}\ncaptura_vm "B" "b"')
+                self.assertEqual(avisos, [])
+                self.assertEqual(len(suaves), 1)
+
+    def test_con_un_paso_que_actua_en_medio_sigue_el_aviso(self):
+        for medio in ('clic_text "Recordar"', 'titol "2" "Dos"\nclic_text "Manual"\ncontext "c"'):
+            with self.subTest(medio=medio):
+                run, avisos, suaves = self.correr_todo(f'captura_vm "A" "a"\n{medio}\ncaptura_vm "B" "b"')
+                self.assertEqual(avisos, ["La captura 2 es igual que la anterior: puede que el paso de en medio no hiciera "
+                                          "nada."])
+                self.assertEqual(suaves, [])
+
+
 class Sesion(unittest.TestCase):
     def inicio(self, mensaje="", campo=False, elegido="adminanna"):
         """El inicio de sesión de Windows: la lista de usuarios a la izquierda y el elegido en grande con su campo."""
@@ -1226,6 +1267,49 @@ class CerrarVentana(unittest.TestCase):
             paso(run)
         self.assertEqual(m.sent("key"), [])
         self.assertIn("«Otra ventana»", run.notes[-1]["msg"])
+
+
+class CapturaEnElPC(unittest.TestCase):
+    """HR-18: en este ordenador la «máquina» es la propia ventana del aparato: la captura ya es solo esa ventana y el aviso
+    «No distingo la ventana de delante» (pensado para las máquinas virtuales) asustaba sin ser verdad."""
+
+    AVISO = "No distingo la ventana de delante"
+
+    def escenas(self):
+        """Tres pantallas en las que no hay ninguna ventana «de delante» que distinguir: lisa con un texto, solo texto y
+        una consola oscura a pantalla completa."""
+        return [Escena().text("Router0", (60, 40)), Escena(back=(255, 255, 255)).text("Physical  Config  CLI", (20, 10)),
+                Escena(back=(10, 10, 10)).text("Router#", (20, 20), fill=(220, 220, 220))]
+
+    def captura(self, escena, donde, crop="finestra"):
+        m = Maquina({"a": escena}, "a")
+        with correr(f'captura_vm "La ventana" "Ventana" "{crop}"', m) as run:
+            if donde != "vm":
+                run.cur, run.vms = donde, {donde: m}
+            paso(run)
+            with Image.open(Path(testkit.TMP) / "caps" / f"captura-{run.n}.png") as got:
+                return [n["msg"] for n in run.notes], got.size, escena.img.size
+
+    def test_en_el_pc_no_sale_el_aviso_y_la_captura_es_la_ventana_entera(self):
+        for k, escena in enumerate(self.escenas()):
+            for donde in ("pc:Router0", "pc:Cisco Packet Tracer", "pc:PC0"):
+                notas, size, entera = self.captura(escena, donde)
+                self.assertFalse([n for n in notas if self.AVISO in n], (k, donde, notas))
+                self.assertEqual(size, entera)
+
+    def test_en_el_pc_con_la_ventana_de_delante_tampoco_se_recorta_ni_se_avisa(self):
+        e = dialogo()      # aquí SÍ se distingue un diálogo delante, pero en el PC la captura es la ventana del aparato entera
+        notas, size, entera = self.captura(e, "pc:Router0")
+        self.assertEqual((notas, size), ([], entera))
+
+    def test_en_una_maquina_virtual_el_aviso_sigue_saliendo_cuando_toca(self):
+        for escena in self.escenas():
+            notas, size, entera = self.captura(escena, "vm")
+            self.assertTrue([n for n in notas if self.AVISO in n], notas)
+            self.assertEqual(size, entera)
+        notas, size, entera = self.captura(dialogo(), "vm")      # y con un diálogo delante se recorta, sin aviso
+        self.assertFalse([n for n in notas if self.AVISO in n])
+        self.assertLess(size[0], entera[0])
 
 
 class CapturaJusta(unittest.TestCase):

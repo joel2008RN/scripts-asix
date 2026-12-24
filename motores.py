@@ -166,7 +166,7 @@ POR_QUE_LOCAL = {"red": "La IA integrada no contesta: prueba otra vez en un mome
                              "clave gratuita"),
                  "sin_instalar": ia_local.TXT_SIN_MODELO.rstrip("."),
                  "vacia": "La IA integrada ha contestado en blanco: prueba otra vez",
-                 "corte": "La IA integrada ha cortado la respuesta: prueba otra vez",
+                 "corte": "La IA integrada ha cortado la respuesta: prueba otra vez en un momento",
                  "apagado": "La IA integrada está apagada en Ajustes"}
 # NVIDIA no tiene un cupo «del día» que se renueve a las 09:00: su 429 es que está saturado o que se ha pasado del
 # ritmo, y se le vuelve a probar a los 15 minutos.
@@ -295,11 +295,10 @@ def _preferido(data):
     """El elegido en Ajustes. Si no hay ninguno elegido, sin ninguna clave y con la IA integrada instalada, ella sola
     (no se escribe nada: en cuanto el alumno elija, manda lo suyo)."""
     p = data.get("preferido")
-    if p in SERVICIOS:
-        return p
-    if _instalada() and not any(_servicio(serv, data)["key"] for serv in SERVICIOS if serv != "local"):
-        return "local"
-    return "nvidia"
+    solo_local = _instalada() and not any(_servicio(serv, data)["key"] for serv in SERVICIOS if serv != "local")
+    if p in SERVICIOS and not (solo_local and p != "local"):
+        return p        # (un servicio de la nube al que ya se le quitó la clave no manda si solo queda la IA integrada)
+    return "local" if solo_local else "nvidia"
 
 
 def _orden(data):
@@ -1214,8 +1213,9 @@ def _preparar_local(s, sistema, mensajes, cancelar, ctx):
 
 
 def _intentar_local(s, modelo, papel, mensajes, sistema, json_mode, max_tokens, al_trozo, cancelar, ctx):
-    """Una consulta a la IA integrada. Si su conexión se rehúsa (el proceso se ha ido), se pone en marcha otra vez y se
-    repite UNA vez; si sigue igual, el error sube (y `_conversar` la aparta un minuto)."""
+    """Una consulta a la IA integrada. Si su conexión se rehúsa o la respuesta se corta sin dar nada (el proceso se ha
+    ido), se pone en marcha otra vez y se repite UNA vez; si sigue igual, el error sube (y `_conversar` la aparta un
+    minuto). Una respuesta cortada con texto ya enseñado no se repite: lo enseñado se queda."""
     for vez in (1, 2):
         sl = _preparar_local(s, sistema, mensajes, cancelar, ctx)
         ctx["t0"] = time.time()      # el tiempo apuntado es el de contestar, sin el de ponerla en marcha
@@ -1225,6 +1225,10 @@ def _intentar_local(s, modelo, papel, mensajes, sistema, json_mode, max_tokens, 
             if not e.todo or vez == 2:
                 raise
             _registrar("IA integrada: conexión rehusada; se pone en marcha otra vez")
+        except _Corte as e:
+            if e.texto or e.eventos or vez == 2:
+                raise
+            _registrar("IA integrada: respuesta cortada sin dar nada; se pone en marcha otra vez")
     raise AssertionError("no se llega aquí")
 
 

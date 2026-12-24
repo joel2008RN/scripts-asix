@@ -59,21 +59,20 @@ También se puede poner desde una terminal, en la carpeta de la aplicación: `.v
 
 Es la tercera salida del Asistente: una IA que vive **dentro de tu PC**. Es Nemotron 3.5 Bolt, una IA de NVIDIA de pesos abiertos (licencia OpenMDW, que permite usarla y redistribuirla). Funciona con Ollama, un programa libre. La aplicación lo instala **en su carpeta de datos** (`~/.local/share/scripts-asix`), sin tocar el sistema y sin pedirte la contraseña de administrador.
 
-**Cómo se instala.** En Scripts ASIX: **Ajustes → IA integrada → Instalar**. El botón dice cuánto baja. Se baja una sola vez: **5,6 GB** (el programa, 1,7 GB, y la IA, 3,9 GB). Puedes cancelar y seguir luego, y se continúa donde se quedó. Mientras se instala, si cierras la ventana la aplicación te pregunta antes. `instalar.sh` no la descarga: lo haces tú desde la aplicación.
+**Cómo se instala.** En Scripts ASIX: **Ajustes → IA integrada → Instalar**. El botón dice cuánto baja. Se baja una sola vez: **5,6 GB** (el programa y la IA). Puedes cancelar y seguir luego, y se continúa donde se quedó. Mientras se instala, si cierras la ventana la aplicación te pregunta antes. `instalar.sh` no la descarga: lo haces tú desde la aplicación.
 
-**Cuánto ocupa.** Ya instalada, **6,7 GB** en un PC con gráfica NVIDIA y **4,0 GB** en uno sin ella. Funcionando usa unos 1,8 GB de la memoria de la gráfica, o de 4,3 a 4,6 GB de memoria del PC si trabaja con el procesador.
+**Cuánto ocupa.** Ya instalada ocupa unos **6,7 GB** en el disco en un PC con gráfica NVIDIA; sin ella, menos (la tarjeta te dice cuánto antes de instalar). Mientras trabaja usa unos **4 GB de memoria**: por eso, con una máquina virtual encendida, un PC justo de memoria puede quedarse corto.
 
 **Qué ganas.** No hace falta clave ni cuenta, no gasta cupo y **nada de lo que escribes sale de tu PC**.
 
 **Qué PC hace falta.** Con gráfica NVIDIA va rápida. Sin ella funciona, pero más lenta. Con menos de 8 GB de memoria, la aplicación no te la ofrece. Si tu gráfica da problemas, o quieres probar el camino lento, arranca con `SCRIPTS_ASIX_IA_DONDE=procesador ./abrir.sh` y la aplicación ignora la gráfica.
 
-**Cuánto tarda.** Son medidas de **un solo portátil** (gráfica NVIDIA RTX 5060 de 8 GB y procesador Ryzen 7), con una conexión rápida de fibra; en el tuyo puede salir distinto:
-- Instalarla entera: 2 minutos y 48 segundos. La primera vez, ponerla a punto lleva más de un minuto (unos 94 segundos); después, de cerrada a lista tarda unos 6 segundos.
-- En una prueba de tres tareas del Asistente: 2, 6 y 9 segundos con la gráfica; 10, 13 y 113 segundos solo con el procesador.
+**Cuánto tarda.** Se ha probado en **un solo portátil** con gráfica NVIDIA, y en el tuyo puede salir distinto. Con gráfica NVIDIA contesta una pregunta corta en pocos segundos. Solo con el procesador va más lenta, y las tareas largas tardan bastante más. La primera vez que se enciende, ponerla a punto lleva más de un minuto.
 
-**Sus límites.** Es una IA pequeña y más sencilla que las de clave, y se nota:
-- A veces se equivoca en una explicación o arrastra cosas de un ejemplo. **Revisa lo que escribe.**
-- Por eso las prácticas que escribe ella **no arrancan solas**: esperan a que las revises y pulses «Empezar».
+**Qué hace bien y qué no.** Es una IA pequeña y más sencilla que las de clave, y se nota:
+- **Bien:** contestar preguntas, mirar datos en una máquina (una IP, si un servicio está en marcha, qué usuarios hay) y hacer tareas sencillas.
+- **Peor:** las prácticas largas. A veces **se deja órdenes por el camino** o arrastra cosas de un ejemplo, y también puede equivocarse en una explicación. **Revisa lo que escribe.**
+- Por eso las prácticas que escribe ella **no arrancan solas**: esperan a que revises el código y pulses «Empezar». Con una práctica larga, mira el código con calma antes de pulsarlo; si prefieres más seguridad, usa una clave gratuita.
 - No ve imágenes.
 - Está pensada sobre todo para inglés y castellano. En catalán, no está confirmado que lo haga bien.
 - **El revisor de las prácticas** (el de la pestaña «Código») sigue necesitando una clave.
@@ -280,6 +279,8 @@ Con la versión gratuita de Gemini, Google puede usar lo que le envías para mej
 Packet Tracer no va dentro de una máquina virtual: está en tu ordenador. La aplicación solo ve y maneja **sus ventanas**, y solo si están delante.
 
 Qué hace sola: abrir la ventana de cada aparato y su pestaña, escribir en la consola del router y en el Command Prompt de los PC, poner la IP de un PC, pasar las páginas de `--More--` y sacar capturas de esa ventana (nunca del escritorio entero).
+
+En este ordenador funciona con **Packet Tracer 9**. La aplicación te pide permiso la primera vez (el aviso de GNOME para compartir pantalla, que aceptas tú) y **solo toca las ventanas de Packet Tracer**. **Ninguna imagen de la pantalla sale hacia la IA**: lo único que le llega es el texto leído de esa ventana. Manejar la terminal del propio PC u otros programas, todavía no.
 
 Qué te toca:
 

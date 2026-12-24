@@ -266,6 +266,15 @@ def remember_user(name, user):
     _save("usuarios", name, user)
 
 
+def usuario_recordado(maquina) -> str:
+    """Con qué usuario se entra en esa máquina, si ya se ha visto (lo que apuntó remember_user); "" si no se sabe. Es
+    la forma pública de leerlo: el Asistente lo usa para saber de quién es una cuenta antes de borrarla (HR-1)."""
+    try:
+        return str(_part(_load("maquinas.json"), "usuarios").get(str(maquina or "")) or "")
+    except Exception:  # noqa: BLE001  (sin memoria de máquinas: no se sabe)
+        return ""
+
+
 # ---------------------------------------------------------------- encender
 
 RESERVE = 2048      # MB que se le dejan libres al ordenador

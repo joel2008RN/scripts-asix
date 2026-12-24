@@ -118,6 +118,42 @@ class TestIndicadorPublico(unittest.TestCase):
                 self.assertFalse(term.indicador(t))
 
 
+class TestPowerShellPegado(unittest.TestCase):
+    """HR-5: el lector pega «PS» a la unidad («PSC:\\Users\\alumne>») o lee espacios de más: sigue siendo el indicador
+    libre de PowerShell. Sin romper la consola cmd ni tomar por indicador un renglón de salida que empiece por «PS»."""
+
+    def test_el_caso_real(self):
+        rows = ["PS C:\\Users\\alumne> Get-Date -Format yyyy", "2026", "", "PSC:\\Users\\alumne>"]
+        self.assertEqual(term.waiting(rows, "Get-Date -Format yyyy"), "prompt")
+        self.assertTrue(term.is_prompt("PSC:\\Users\\alumne>"))
+        self.assertTrue(term.powershell("PSC:\\Users\\alumne>"))
+        self.assertEqual(term.prompt_row(rows), "PSC:\\Users\\alumne>")
+
+    def test_cualquier_numero_de_espacios(self):
+        for t in ("PSC:\\>", "PS C:\\Windows\\system32>", "PS   C:\\Users\\alumne>", "ps c:\\users\\alumne>",
+                  "P5C:\\Users\\alumne>_", "PSD:\\datos>"):
+            with self.subTest(t=t):
+                self.assertTrue(term.is_prompt(t))
+                self.assertTrue(term.shell(t))
+                self.assertTrue(term.powershell(t))
+                self.assertEqual(term.waiting(["algo de antes", t]), "prompt")
+        self.assertEqual(term.waiting(["PSC:\\Users\\alumne>dir"]), "leftover")      # con algo tecleado detrás
+
+    def test_la_consola_cmd_sigue_igual(self):
+        for t in ("C:\\Users\\alumne>", "C: \\Users\\Anna>.", "C:\\Windows\\system32>"):
+            with self.subTest(t=t):
+                self.assertTrue(term.is_prompt(t))
+                self.assertFalse(term.powershell(t))
+
+    def test_salida_que_empieza_por_ps_no_es_indicador(self):
+        for t in ("PSComputerName : PC01", "PSVersion 5.1.19041.1", "PS C:\\Users\\alumne", "PSC:\\Users\\alumne",
+                  "PSReadLine 2.0.0", "PSDrive C: 40,2 GB", "PS C:\\temp tiene 3 archivos"):
+            with self.subTest(t=t):
+                self.assertFalse(term.is_prompt(t))
+                self.assertFalse(term.powershell(t))
+                self.assertNotEqual(term.waiting(["algo de antes", t]), "prompt")
+
+
 class TestQueEspera(unittest.TestCase):
     def test_cada_caso(self):
         cases = {
@@ -698,6 +734,89 @@ class TestMarcaDeAgua(unittest.TestCase):
         self.assertIsNone(term.waiting(rows), [r["text"] for r in rows])
 
 
+class TestErroresCoreutils(unittest.TestCase):
+    """HR-12: los coreutils nuevos (uutils) dicen algunos fallos con otras palabras («mkdir: /home: El archivo existe»).
+    Cada fallo, en inglés, castellano y catalán; y ninguna frase nueva sale en la salida normal de las órdenes de siempre."""
+
+    def test_el_caso_real(self):
+        self.assertEqual(term.errors_in("mkdir: /home: El archivo existe"), ["el archivo existe"])
+
+    def test_cada_fallo_en_los_tres_idiomas(self):
+        salidas = {
+            "file exists": ["mkdir: cannot create directory '/home': File exists", "mkdir: /home: File exists"],
+            "el archivo existe": ["mkdir: /home: El archivo existe"],
+            "el fitxer existeix": ["mkdir: /home: El fitxer existeix"],
+            "el archivo ya existe": ["mkdir: no se puede crear el directorio «/home»: El archivo ya existe"],
+            "el fitxer ja existeix": ["mkdir: no es pot crear el directori «/home»: El fitxer ja existeix"],
+            "no se puede crear": ["touch: no se puede crear '/x/y': No existe el archivo o el directorio"],
+            "no es pot crear": ["touch: no es pot crear '/x/y'"], "cannot create": ["bash: /etc/x: cannot create"],
+            "directory not empty": ["rmdir: failed to remove 'd': Directory not empty"],
+            "el directorio no esta vacio": ["rmdir: d: El directorio no está vacío"],
+            "el directori no es buit": ["rmdir: d: El directori no és buit"],
+            "not a directory": ["cd: notas.txt: Not a directory"], "no es un directorio": ["cd: notas.txt: No es un directorio"],
+            "no es un directori": ["cd: notas.txt: No és un directori"],
+            "is a directory": ["cat: /etc: Is a directory"], "es un directorio": ["cat: /etc: Es un directorio"],
+            "es un directori": ["cat: /etc: És un directori"],
+            "invalid argument": ["chmod: /x: Invalid argument"], "argumento invalido": ["ln: x: Argumento inválido"],
+            "argument no valid": ["ln: x: Argument no vàlid"],
+            "invalid option": ["ls: invalid option -- 'z'"], "opcion invalida": ["ls: opción inválida -- «z»"],
+            "opcio no valida": ["ls: opció no vàlida -- «z»"],
+            "unrecognized option": ["ls: unrecognized option '--zz'"], "opcion no reconocida": ["ls: opción no reconocida «--zz»"],
+            "opcio no reconeguda": ["ls: opció no reconeguda «--zz»"],
+            "missing operand": ["mkdir: missing operand"], "falta un operando": ["mkdir: falta un operando"],
+            "falta un operand": ["mkdir: falta un operand"],
+        }
+        for error, textos in salidas.items():
+            for t in textos:
+                with self.subTest(t=t):
+                    self.assertIn(error, term.errors_in(t))
+        for fila in term._COREUTILS:
+            self.assertEqual(len(fila), 3)
+            self.assertTrue(set(fila) <= set(term.ERRORS))
+
+    def test_cada_fallo_una_vez(self):
+        """Uno que sale dentro de otro más largo no se repite en el aviso."""
+        self.assertEqual(term.errors_in("cd: x: No es un directorio"), ["no es un directorio"])
+        self.assertEqual(term.errors_in("mkdir: x: El archivo ya existe"), ["el archivo ya existe"])
+        self.assertEqual(sorted(term.errors_in("rmdir: d: El directorio no está vacío\ncat: x: Permiso denegado")),
+                         ["el directorio no esta vacio", "permiso denegado"])
+
+    def test_sin_falsos_avisos(self):
+        normales = [
+            # ls -l
+            "total 12\ndrwxr-xr-x 2 alumne alumne 4096 dic 24 10:00 Documentos\n-rw-r--r-- 1 alumne alumne 220 dic 24 "
+            "10:00 notas.txt\nlrwxrwxrwx 1 root root 7 abr 22 bin -> usr/bin",
+            # ip a
+            "1: lo: <LOOPBACK,UP,LOWER_UP> mtu 65536 qdisc noqueue state UNKNOWN group default qlen 1000\n"
+            "    inet 127.0.0.1/8 scope host lo\n2: enp0s3: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc fq_codel "
+            "state UP\n    link/ether 08:00:27:ab:cd:ef brd ff:ff:ff:ff:ff:ff\n    inet 10.0.2.15/24 brd 10.0.2.255 scope "
+            "global dynamic enp0s3\n       valid_lft 86393sec preferred_lft 86393sec",
+            # systemctl status
+            "● ssh.service - OpenBSD Secure Shell server\n     Loaded: loaded (/usr/lib/systemd/system/ssh.service; enabled; "
+            "preset: enabled)\n     Active: active (running) since Tue 2026-12-24 10:00:00 CET; 5min ago\n       Docs: "
+            "man:sshd(8)\n   Main PID: 812 (sshd)\n      Tasks: 1 (limit: 4608)\n     CGroup: /system.slice/ssh.service\n"
+            "dic 24 10:00:00 srv sshd[812]: Server listening on 0.0.0.0 port 22.",
+            # apt-get install (castellano, catalán, inglés)
+            "Leyendo lista de paquetes... Hecho\nCreando árbol de dependencias... Hecho\nLeyendo la información de estado... "
+            "Hecho\ntree ya está en su versión más reciente (2.1.1-2).\nSe instalarán los siguientes paquetes NUEVOS:\n  "
+            "tree\n0 actualizados, 1 nuevos se instalarán, 0 para eliminar y 0 no actualizados.\n(Leyendo la base de datos "
+            "... 74263 ficheros o directorios instalados actualmente.)\nDesempaquetando tree (2.1.1-2) ...\nConfigurando "
+            "tree (2.1.1-2) ...\nProcesando disparadores para man-db (2.12.0-4build2) ...",
+            "S'està llegint la llista de paquets… Fet\nS'està construint l'arbre de dependències… Fet\nS'instal·laran els "
+            "paquets NOUS següents:\n  tree\nS'està configurant tree (2.1.1-2)…",
+            "Reading package lists... Done\nBuilding dependency tree... Done\nThe following NEW packages will be installed:\n"
+            "  tree\n(Reading database ... 74263 files and directories currently installed.)\nSetting up tree (2.1.1-2) ...",
+            # df -h (castellano, catalán, inglés)
+            "S.ficheros     Tamaño Usados  Disp Uso% Montado en\ntmpfs            197M   1,1M  196M   1% /run\n/dev/sda2"
+            "         24G   9,8G   13G  44% /",
+            "Sistema de fitxers Mida En ús Lliure Ús% Muntat a\n/dev/sda2 24G 9,8G 13G 44% /",
+            "Filesystem      Size  Used Avail Use% Mounted on\n/dev/sda2        24G  9.8G   13G  44% /",
+        ]
+        for t in normales:
+            with self.subTest(t=t[:30]):
+                self.assertEqual(term.errors_in(t), [])
+
+
 class TestDato(unittest.TestCase):
     def test_ip_mac_y_puerta_de_enlace(self):
         ip_a = ["2: enp0s3: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc fq_codel state UP",
@@ -882,6 +1001,23 @@ class TestPocasSinConfirmar(unittest.TestCase):
     def test_minuscula_sin_confirmar_leida_tal_cual_si_vale(self):
         self.assertTrue(term._few_unsure({"unsure": [0]}, "videos", "es", "videos"))
 
+
+
+class TestIndicadorPeladoHR19(unittest.TestCase):
+    """(HR-19, visto de verdad) El «C:\\>» del Command Prompt de un PC de Packet Tracer se lee «C:>» o «C:(>»: con eso la
+    terminal «seguía ocupada» y la orden no se escribía nunca."""
+
+    def test_el_indicador_sin_la_barra_es_un_indicador(self):
+        for t in ("C:>", "C:(>", "C:|>", "C: >", "C:\\>", "c:>", "C:1>", "C:l>"):
+            self.assertTrue(term.is_prompt(t), t)
+
+    def test_con_la_orden_detras_no_esta_libre(self):
+        for t in ("C:>ipconfig", "C:(>ping 192.168.1.1"):
+            self.assertFalse(term.is_prompt(t), t)
+
+    def test_no_se_toma_por_indicador_un_renglon_cualquiera(self):
+        for t in ("Nota: mira >", "C:ab>", "IP: 1>2", "Reply from 10.0.0.1: bytes=32 time<1ms TTL=128", "a: b: c >"):
+            self.assertFalse(term.is_prompt(t), t)
 
 if __name__ == "__main__":
     unittest.main()

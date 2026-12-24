@@ -8,7 +8,10 @@ que se toca es el ordenador de verdad, las reglas son más estrictas que con una
     ese momento el sistema pinta algo encima, como el aviso de un mensaje, sale también: conviene «No molestar»).
   · Antes de cada tecla y de cada clic se comprueba que esa ventana es la que está delante; si deja de estarlo a
     media frase, se para en vez de seguir escribiendo en otro sitio.
-  · No abre programas ni pulsa combinaciones del sistema (Super, Alt+Tab, Alt+F4 y cualquier Alt+tecla de función).
+  · No pulsa combinaciones del sistema (Super, Alt+Tab, Alt+F4 y cualquier Alt+tecla de función).
+  · Solo abre un programa: Packet Tracer, y solo si no hay ninguna ventana suya abierta y el alumno ha dado el permiso
+    (`launch_pt`). Lanza únicamente su ejecutable (el que `pt_executable` encuentra), sin intérprete de órdenes y sin ningún
+    argumento (ni del guion ni de la IA), desligado de la app, y no lo cierra al acabar. Ningún otro programa.
   · Mientras se comparte la pantalla, ninguna imagen sale hacia la IA (`ai.NO_IMAGES`): ni de esta ventana ni de otra.
   · Si la pantalla está ampliada (escala distinta del 100 %) y las posiciones no cuadran, no se toca nada.
 
@@ -16,6 +19,7 @@ Funciona en el escritorio GNOME (el de Ubuntu) por su vía oficial de «comparti
 que instalar nada y, mientras está en marcha, GNOME lo indica en la barra de arriba.
 """
 import io
+import os
 import re
 import shutil
 import subprocess
@@ -27,6 +31,8 @@ import core
 from vm import VMError
 
 ALLOWED = ("packettracer",)      # clase de ventana de los programas permitidos, en minúsculas y sin número de versión
+# Dónde está Packet Tracer en este ordenador si no sale en el PATH (la ruta del lanzador de siempre y la de la AppImage)
+PT_PATHS = ("/usr/local/bin/packettracer", "/opt/pt/packettracer", "/opt/pt/packettracer.AppImage", "/opt/pt/bin/PacketTracer")
 GONE = ("Se ha dejado de compartir la pantalla de este ordenador (se ha parado desde la barra de arriba, o la pantalla "
         "se ha bloqueado).")
 BUTTON = {1: 0x110, 2: 0x111, 4: 0x112}      # izquierdo, derecho, central (códigos de Linux)
@@ -79,6 +85,44 @@ def windows(only=None):
         if (only is None or matches(only, [{"title": title}])) and allowed(wid):
             found.append({"id": wid, "title": title})
     return found
+
+
+def pt_executable():
+    """La ruta del ejecutable de Packet Tracer en este ordenador, o None si no se encuentra. Primero lo que dé el PATH y
+    luego las rutas conocidas (`PT_PATHS`); solo vale un archivo que se pueda ejecutar."""
+    found = shutil.which("packettracer")
+    for path in ((found,) if found else ()) + PT_PATHS:
+        if os.path.isfile(path) and os.access(path, os.X_OK):
+            return path
+    return None
+
+
+def can_launch():
+    """True si se puede lanzar Packet Tracer con sentido: hay una herramienta con la que ver sus ventanas (`wmctrl`). Sin
+    ella `windows()` siempre sale vacía y se abriría Packet Tracer aunque ya estuviera abierto."""
+    return bool(shutil.which("wmctrl"))
+
+
+_POPEN = subprocess.Popen      # la de verdad, para saber en las pruebas si alguien la ha cambiado por un doble
+
+
+def launch_pt():
+    """Abre Packet Tracer. Es lo único que esta app abre en este ordenador, y por eso es tan estrecho: se lanza SOLO el
+    ejecutable que encuentra `pt_executable`, sin intérprete de órdenes, SIN argumentos (nada que venga de un guion ni de
+    la IA puede llegar a la orden), en su propia sesión para que no dependa de esta app, y sin ligar su entrada ni su salida.
+    No se cierra después. VMError, con un texto llano para el alumno, si no se encuentra o no arranca."""
+    path = pt_executable()
+    if not path:
+        raise VMError("Packet Tracer no está instalado en este ordenador (o no lo encuentro).")
+    if os.environ.get("SCRIPTS_ASIX_PRUEBAS") and subprocess.Popen is _POPEN:
+        # (pasó de verdad: unas pruebas abrieron dos Packet Tracer en el ordenador del dueño) bajo las pruebas solo se
+        # llega a lanzar si `subprocess.Popen` es un doble; la de verdad, nunca, la llame quien la llame
+        raise AssertionError("una prueba ha intentado abrir el Packet Tracer de verdad de este ordenador")
+    try:
+        subprocess.Popen([path], start_new_session=True, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL)
+    except OSError as e:
+        raise VMError("No he podido abrir Packet Tracer en este ordenador.") from e
 
 
 def matches(title, wins):

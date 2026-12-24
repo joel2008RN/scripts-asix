@@ -119,6 +119,9 @@ NO_APTA = dict(PLAN_GRAFICA, apto=False, motivo="Este PC tiene poca memoria para
                                                 "(es gratis y va mejor).")
 A_MEDIAS = "Instalación a medias: pulsa Instalar para seguir."
 PROBANDO_LOCAL = "Probando… la primera vez puede tardar un par de minutos"
+HONRADEZ = "Es más sencilla que las de clave: revisa lo que escribe."          # B-7: la tarjeta lo dice
+NOTA_APTA = "Ocupará unos 6,7 GB en el disco. " + HONRADEZ
+SIN_APP = "La aplicación no contesta. Prueba otra vez en un momento."          # B-2
 
 
 def il(fase="nada", **k):
@@ -218,7 +221,10 @@ class Html(unittest.TestCase):
         por_id = {a.get("id"): (t, a) for t, a, _ in tags if "id" in a}
         self.assertEqual(por_id["aj-local-barra"][0], "progress")
         self.assertTrue(por_id["aj-local-barra"][1].get("aria-label"))
-        self.assertEqual(por_id["aj-local-texto"][1].get("aria-live"), "polite")
+        # B-10: el texto del progreso cambia cada segundo y no se anuncia; lo que se anuncia es una zona aparte, solo al cambiar de fase
+        self.assertEqual(por_id["aj-local-texto"][1].get("aria-live"), "off")
+        self.assertEqual(por_id["aj-local-anuncio"][1].get("role"), "status")
+        self.assertEqual(por_id["aj-local-anuncio"][1].get("aria-live"), "polite")
         self.assertEqual(por_id["aj-local-usar"][1].get("type"), "checkbox")
         html = leer("index.html")
         self.assertIn("<b>IA integrada (sin clave)</b>", html)
@@ -578,7 +584,7 @@ class ConNode(unittest.TestCase):
         # sin instalar y apta: frase, aviso del plan, «Instalar (baja 5,6 GB)», «Ocupará unos 6,7 GB…» y nada más
         s = v["sin_instalar"]
         self.assertEqual((s["caso"], s["estado"], s["frase"], s["equipo"], s["texto"], s["nota"]),
-                         ("sin_instalar", "Sin instalar", True, PLAN_GRAFICA["aviso"], "", "Ocupará unos 6,7 GB en el disco."))
+                         ("sin_instalar", "Sin instalar", True, PLAN_GRAFICA["aviso"], "", NOTA_APTA))
         self.assertEqual(s["instalar"], {"texto": "Instalar (baja 5,6 GB)", "activo": True})
         self.assertEqual([s[k] for k in ("cancelar", "usar", "probar", "quitar", "barra")], [None] * 5)
         self.assertFalse(s["sondear"])
@@ -610,7 +616,7 @@ class ConNode(unittest.TestCase):
                          ("instalada", "Instalada · Nemotron 3.5 Bolt · en la gráfica", "bien", ""))
         self.assertEqual((s["usar"], s["probar"], s["quitar"]), ({"marcado": True, "activo": True}, {"texto": "Probar", "activo": True},
                                                                  {"texto": "Quitar (libera 6,7 GB)", "armado": False, "activo": True}))
-        self.assertEqual((s["instalar"], s["cancelar"], s["barra"], s["frase"], s["nota"], s["sondear"]), (None, None, None, False, "", False))
+        self.assertEqual((s["instalar"], s["cancelar"], s["barra"], s["frase"], s["nota"], s["sondear"]), (None, None, None, False, HONRADEZ, False))
         s = v["procesador"]
         self.assertEqual((s["estado"], s["usar"]["marcado"], s["quitar"]["texto"], s["texto"]),
                          ("Instalada · Nemotron 3.5 Bolt · en el procesador", False, "Quitar (libera 4,1 GB)", ""))
@@ -620,7 +626,7 @@ class ConNode(unittest.TestCase):
         s = v["error"]
         self.assertEqual((s["caso"], s["texto"], s["textoMal"], s["instalar"], s["nota"], s["sondear"]),
                          ("error", "Se ha cortado la descarga. Pulsa Instalar y sigue por donde iba.", True,
-                          {"texto": "Instalar", "activo": True}, "Ocupará unos 6,7 GB en el disco.", False))
+                          {"texto": "Instalar", "activo": True}, NOTA_APTA, False))
         self.assertEqual(v["error_no_apta"]["instalar"], {"texto": "Instalar", "activo": False})
         # mientras llega la respuesta, el botón no se puede pulsar otra vez; el 409 se enseña tal cual (solo en su fase)
         self.assertFalse(v["pidiendo"]["instalar"]["activo"])
@@ -628,6 +634,34 @@ class ConNode(unittest.TestCase):
         self.assertEqual(v["aviso_viejo"]["texto"], "")
         # servidor sin IA integrada: no se pinta nada
         self.assertEqual((v["sin_ia_local"]["caso"], v["servidor_viejo"]["caso"]), ("", ""))
+
+    def test_b7_b9_b10_honradez_primer_uso_sin_boton_y_lo_que_se_anuncia(self):
+        serv_on = {"puesta": True, "final": "", "usar": True, "listo": True, "por_que": ""}
+        error = il("error", error="Se ha cortado la descarga. Pulsa Instalar y sigue por donde iba.")
+        bajando = il("bajando_modelo", paso=2, hecho_mb=1950, total_mb=3900, texto="Bajando el modelo (2 de 2): 1.950 de 3.900 MB")
+        casos = [(il(), None, None), (il(texto=A_MEDIAS), None, None), (error, None, None),
+                 (il("lista", instalada=True, texto="Lista"), serv_on, None),           # 0-3: la tarjeta lo dice (B-7)
+                 (il(plan=NO_APTA), None, None), (il(plan=NO_APTA), None, {"primerUso": True}),
+                 (dict(error, plan=NO_APTA), None, {"primerUso": True}), (il(), None, {"primerUso": True}),   # 4-7 (B-9)
+                 (bajando, None, None), (bajando, None, {"aviso": {"fase": "bajando_modelo", "texto": "Algo ha fallado."}}),
+                 (il("lista", instalada=True, texto="Lista"), serv_on, None)]          # 8-10 (B-10)
+        v = self.vistas(casos)
+        for k in (0, 1, 2, 3):
+            self.assertTrue(v[k]["nota"].endswith(HONRADEZ), (k, v[k]["nota"]))
+        self.assertEqual(v[0]["nota"], NOTA_APTA)
+        self.assertEqual(v[3]["nota"], HONRADEZ)                  # instalada: ya no hay «ocupará»; la honradez queda
+        self.assertNotIn(HONRADEZ, v[4]["nota"])                  # un PC que no la admite no la va a usar
+        self.assertEqual(v[4]["instalar"], {"texto": "Instalar (baja 5,6 GB)", "activo": False})     # Ajustes: desactivado
+        self.assertIsNone(v[5]["instalar"])                       # primer uso: sin botón que no se puede pulsar
+        self.assertIsNone(v[6]["instalar"])
+        self.assertEqual(v[7]["instalar"], {"texto": "Instalar (baja 5,6 GB)", "activo": True})      # (guarda) apta: como siempre
+        # lo que se anuncia: la fase sin los megas; un fallo entero; nada al estar lista (lo dice la tarjeta al acabar de instalar)
+        self.assertEqual(v[8]["anuncio"], "Bajando el modelo (2 de 2)")
+        self.assertEqual(v[9]["anuncio"], "Algo ha fallado.")
+        self.assertEqual(v[10]["anuncio"], "")
+        r = node(bloque_ia_local() + "process.stdout.write(JSON.stringify([%s].map(puedeLocal)));" % ", ".join(
+            json.dumps(x) for x in (il(), il(plan=NO_APTA), il("lista", instalada=True), il("bajando_modelo", plan=NO_APTA), None, {})))
+        self.assertEqual(r, [True, False, True, True, False, False])
 
     def test_ia_integrada_probar_e_insignia(self):
         r = node(bloque_ia_local() + "process.stdout.write(JSON.stringify(["
@@ -1041,6 +1075,8 @@ class ServidorGuion(BaseHTTPRequestHandler):
                                        "por_que": "" if usar else "Sin instalar." if not inst else "Apagado."}
             if usar and not gem:
                 e.update(hay_motor=True, en_uso="local", preferido="local")
+        if g.get("preferido_guardado"):          # lo que el servidor recuerda como motor principal (aunque ya no se pueda usar)
+            e["preferido"] = g["preferido_guardado"]
         return e
 
     def do_POST(self):
@@ -1078,6 +1114,8 @@ class ServidorGuion(BaseHTTPRequestHandler):
             if g.get("fases"):
                 g["ia_local"] = g["fases"].pop(0)
             return self.manda(200, {"ok": True, "estado": g.get("ia_local")})
+        if ruta == "/api/asistente/ia_local/quitar" and g.get("quitar_409"):
+            return self.manda(409, {"error": g["quitar_409"]})
         if ruta in ("/api/asistente/ia_local/cancelar", "/api/asistente/ia_local/quitar"):
             g["ia_local"] = g.get("tras_" + ruta.rsplit("/", 1)[1]) or g.get("ia_local")
             return self.manda(200, {"ok": True, "estado": g.get("ia_local")})
@@ -1725,7 +1763,7 @@ class PaginaConGuion(unittest.TestCase):
         time.sleep(0.5)
         self.assertFalse(self.ch.js(guia))
         self.assertTrue(self.ch.js("[...document.querySelectorAll('#a-mensajes .a-error button')].some((b) => b.textContent === "
-                                   "'Poner una clave')"))
+                                   "'Abrir Ajustes')"))
         # en vivo, con una clave puesta, tampoco (el estado lo confirma)
         self.abrir({"conv": {"mensajes": [self.HOLA[0]], "tarea": None}, "ocupada": True, "vivos": [dict(error, seq=3)]})
         self.ch.esperar("!!document.querySelector('#a-mensajes .a-error')")
@@ -1997,7 +2035,7 @@ class PaginaIaIntegrada(unittest.TestCase):
         c = self.ch.js(lee_local(AJ_LOCAL))
         self.assertEqual((c["estado"], c["frase"], c["equipo"], c["texto"], c["nota"], c["barra"], c["usar"]),
                          ("Sin instalar", "Una IA que vive en tu PC: sin clave, sin cuenta y sin que nada salga de él.",
-                          PLAN_GRAFICA["aviso"], "", "Ocupará unos 6,7 GB en el disco.", None, None))
+                          PLAN_GRAFICA["aviso"], "", NOTA_APTA, None, None))
         self.assertEqual(c["botones"], [["Instalar (baja 5,6 GB)", False]])
         primera = self.ch.js("document.querySelector('#ajustes .aj-servicio:not([hidden])').dataset.servicio")
         self.assertEqual(primera, "local")
@@ -2035,7 +2073,7 @@ class PaginaIaIntegrada(unittest.TestCase):
                       self.ch.js("document.querySelector('#a-sinclaves .a-sk-pie').textContent"))
         c = self.ch.js(lee_local(PU_LOCAL))
         self.assertEqual((c["equipo"], c["nota"], c["botones"]),
-                         (PLAN_GRAFICA["aviso"], "Ocupará unos 6,7 GB en el disco.", [["Instalar (baja 5,6 GB)", False]]))
+                         (PLAN_GRAFICA["aviso"], NOTA_APTA, [["Instalar (baja 5,6 GB)", False]]))
         self.ch.tam(360, 760)
         self.assertTrue(self.ch.js(f"(() => {{ const r = document.querySelector('{PU_LOCAL}'); return r.scrollWidth <= r.clientWidth; }})()"))
         self.ch.tam(1360, 860)
@@ -2105,7 +2143,7 @@ class PaginaIaIntegrada(unittest.TestCase):
         self.abrir_ajustes()
         c = self.ch.js(lee_local(AJ_LOCAL))
         self.assertEqual((c["estado"], c["frase"], c["nota"], c["barra"], c["usar"]),
-                         ("Instalada · Nemotron 3.5 Bolt · en la gráfica", None, None, None, [True, False]))
+                         ("Instalada · Nemotron 3.5 Bolt · en la gráfica", None, HONRADEZ, None, [True, False]))
         self.assertEqual(c["botones"], [["Probar", False], ["Quitar (libera 6,7 GB)", False]])
         self.assertFalse(self.ch.js("document.querySelector('#aj-preferido option[value=local]').disabled"))
         self.assertEqual(self.ch.js("document.getElementById('aj-preferido').value"), "local")
@@ -2151,6 +2189,211 @@ class PaginaIaIntegrada(unittest.TestCase):
         self.assertEqual(subs, ["La ha escrito la IA integrada: échale un vistazo antes de empezar."])
         self.assertEqual(self.ch.js("document.querySelector('#a-mensajes .a-motor').textContent"), "IA integrada · Nemotron 3.5 Bolt")
         self.assertEqual(self.errores(), [])
+
+    # ---------------------------------------------------------------- reparador RW: hallazgos B-1 … B-12 del revisor B
+
+    LEE_CHIP = ("(() => ({clase: document.getElementById('motorchip').className, nombre: document.querySelector('#motorchip .nombre')"
+                ".textContent, uso: document.getElementById('usochip').textContent, aj_uso: document.getElementById('aj-uso')"
+                ".textContent, principal: document.getElementById('aj-preferido').value}))()")
+
+    def test_b1_b12_el_motor_principal_que_ya_no_se_puede_usar_no_se_enseña_como_principal(self):
+        """B-1: la clave de NVIDIA se quitó y solo contesta la IA integrada, pero el servidor aún recuerda «nvidia» como
+        principal: la pastilla no dice «de reserva» y Ajustes no enseña «NVIDIA» sin clave. B-12: lo mismo con la IA integrada
+        recordada como principal después de quitarla."""
+        # B-1: solo la IA integrada (sin claves), principal guardado = nvidia
+        self.abrir({"sin_claves": True, "ia_local": il("lista", instalada=True), "local_usar": True, "preferido_guardado": "nvidia"})
+        self.ch.esperar("document.querySelector('#motorchip .nombre').textContent === 'IA integrada'")
+        self.abrir_ajustes()
+        c = self.ch.js(self.LEE_CHIP)
+        self.assertIn("ok", c["clase"].split())
+        self.assertNotIn("reserva", c["clase"].split())
+        self.assertEqual(c["principal"], "local")
+        self.assertNotIn("de reserva", self.ch.js("document.getElementById('motorchip').title"))
+        # B-12: IA quitada, principal guardado = local, y hay una clave de Gemini
+        self.abrir({"ia_local": il(), "preferido_guardado": "local"})
+        self.ch.esperar("document.querySelector('#motorchip .nombre').textContent === 'Gemini'")
+        self.abrir_ajustes()
+        c = self.ch.js(self.LEE_CHIP)
+        self.assertEqual(c["principal"], "gemini")
+        self.assertIn("ok", c["clase"].split())
+        # guarda 1: con el principal bien puesto (clave de Gemini) y la IA integrada de reserva, nada cambia
+        self.abrir({"ia_local": il("lista", instalada=True), "local_usar": True, "preferido_guardado": "gemini"})
+        self.ch.esperar("document.querySelector('#motorchip .nombre').textContent === 'Gemini'")
+        self.abrir_ajustes()
+        c = self.ch.js(self.LEE_CHIP)
+        self.assertEqual((c["principal"], "ok" in c["clase"].split()), ("gemini", True))
+        # guarda 2: la IA integrada es el principal de verdad (instalada, apagada) y contesta Gemini: sí es «de reserva»
+        self.abrir({"ia_local": il("lista", instalada=True), "local_usar": False, "preferido_guardado": "local"})
+        self.ch.esperar("document.querySelector('#motorchip .nombre').textContent === 'Gemini'")
+        self.abrir_ajustes()
+        c = self.ch.js(self.LEE_CHIP)
+        self.assertEqual((c["principal"], "reserva" in c["clase"].split()), ("local", True))
+        self.assertEqual(self.errores(), [])
+
+    def test_b2_sin_la_aplicacion_los_botones_dicen_una_frase_llana(self):
+        """B-2: con el servidor parado, Instalar / Probar / el interruptor enseñaban «Failed to fetch» (en inglés)."""
+        self.abrir({"ia_local": il()})
+        self.ch.esperar(f"!document.querySelector('{AJ_LOCAL}').hidden")
+        self.abrir_ajustes()
+        ServidorGuion.guion["caida"] = True
+        self.assertTrue(self.ch.js(pulsa_local(AJ_LOCAL, "Instalar (baja 5,6 GB)")))
+        self.ch.esperar(f"({lee_local(AJ_LOCAL)}).texto === {json.dumps(SIN_APP)}")
+        # instalada: Probar y el interruptor (res = la línea de resultado de la tarjeta)
+        ServidorGuion.guion["caida"] = False
+        self.abrir({"ia_local": il("lista", instalada=True, texto="Lista"), "local_usar": True})
+        self.ch.esperar(f"!document.querySelector('{AJ_LOCAL}').hidden")
+        self.abrir_ajustes()
+        ServidorGuion.guion["caida"] = True
+        res = f"document.querySelector('{AJ_LOCAL} .aj-res').textContent"
+        self.assertTrue(self.ch.js(pulsa_local(AJ_LOCAL, "Probar")))
+        self.ch.esperar(f"{res} === {json.dumps('⚠ ' + SIN_APP)}")
+        self.ch.js("document.getElementById('aj-local-usar').click(); 1")
+        self.ch.esperar(f"{res} === {json.dumps('⚠ ' + SIN_APP)}")
+        # y la clave de Gemini (su propia fila): lo mismo
+        self.ch.js("document.getElementById('aj-gemini-probar').click(); 1")
+        self.ch.esperar("document.querySelector('#ajustes [data-servicio=gemini] .aj-res').textContent === "
+                        + json.dumps("⚠ " + SIN_APP))
+        self.assertNotIn("Failed", self.ch.js("document.getElementById('ajustes').textContent"))
+
+    def test_b3_el_aviso_rojo_de_quitar_se_va_solo(self):
+        """B-3: «Ahora mismo el Asistente está trabajando…» se quedaba para siempre (la fase no cambia)."""
+        import time
+        frase = "Ahora mismo el Asistente está trabajando. Espera a que acabe."
+        self.abrir({"ia_local": il("lista", instalada=True, texto="Lista"), "local_usar": True, "quitar_409": frase})
+        self.ch.esperar(f"!document.querySelector('{AJ_LOCAL}').hidden")
+        self.abrir_ajustes()
+        self.assertTrue(self.ch.js(pulsa_local(AJ_LOCAL, "Quitar (libera 6,7 GB)")))
+        self.assertTrue(self.ch.js(pulsa_local(AJ_LOCAL, "¿Seguro? Pulsa otra vez")))
+        self.ch.esperar(f"({lee_local(AJ_LOCAL)}).texto === {json.dumps(frase)}")
+        time.sleep(3)
+        self.assertEqual(self.ch.js(lee_local(AJ_LOCAL))["texto"], frase)          # se lee un rato
+        self.ch.esperar(f"({lee_local(AJ_LOCAL)}).texto === null || ({lee_local(AJ_LOCAL)}).texto === ''", 12)
+        self.assertFalse(self.ch.js(f"document.querySelector('{AJ_LOCAL} .aj-local-texto').classList.contains('mal')"))
+        # guarda: otra pulsación que sí sale borra el aviso en el acto (no espera al reloj)
+        self.abrir({"ia_local": il(), "instalar_409": "Ya se está quitando la IA integrada. Espera un momento."})
+        self.ch.esperar(f"!document.querySelector('{AJ_LOCAL}').hidden")
+        self.abrir_ajustes()
+        self.assertTrue(self.ch.js(pulsa_local(AJ_LOCAL, "Instalar (baja 5,6 GB)")))
+        self.ch.esperar(f"({lee_local(AJ_LOCAL)}).texto === 'Ya se está quitando la IA integrada. Espera un momento.'")
+        ServidorGuion.guion["instalar_409"] = ""
+        ServidorGuion.guion["fases"] = [il("bajando_programa", paso=1, hecho_mb=10, total_mb=1676, texto="Bajando el programa (1 de 2): 10 de 1.676 MB")]
+        self.assertTrue(self.ch.js(pulsa_local(AJ_LOCAL, "Instalar (baja 5,6 GB)")))
+        self.ch.esperar(f"({lee_local(AJ_LOCAL)}).texto === 'Bajando el programa (1 de 2): 10 de 1.676 MB'")
+        self.assertFalse(self.ch.js(f"document.querySelector('{AJ_LOCAL} .aj-local-texto').classList.contains('mal')"))
+
+    def test_b5_sin_claves_no_hay_contador_de_consultas(self):
+        """B-5: con solo la IA integrada la pastilla enseñaba «0 / 1.500 hoy», un cupo que nunca se mueve."""
+        self.abrir({"sin_claves": True, "ia_local": il("lista", instalada=True), "local_usar": True})
+        self.ch.esperar("document.querySelector('#motorchip .nombre').textContent === 'IA integrada'")
+        self.abrir_ajustes()
+        c = self.ch.js(self.LEE_CHIP)
+        self.assertEqual(c["uso"], "")
+        self.assertNotIn("1.500", c["aj_uso"])
+        self.assertIn("La IA integrada no gasta ninguna", c["aj_uso"])
+        # sin ningún motor tampoco
+        self.abrir({"sin_claves": True})
+        self.ch.esperar("document.querySelector('#motorchip .nombre').textContent === 'Sin motor'")
+        self.assertEqual(self.ch.js(self.LEE_CHIP)["uso"], "")
+        # guarda: con una clave, el contador sigue donde estaba (también con la IA integrada de reserva)
+        for guion in ({}, {"ia_local": il("lista", instalada=True), "local_usar": True}):
+            self.abrir(guion)
+            self.ch.esperar("document.querySelector('#motorchip .nombre').textContent === 'Gemini'")
+            self.abrir_ajustes()
+            c = self.ch.js(self.LEE_CHIP)
+            self.assertEqual(c["uso"], "3 / 1.500 hoy")
+            self.assertTrue(c["aj_uso"].startswith("Uso de hoy: 3 de 1.500 consultas"), c["aj_uso"])
+
+    def test_b8_los_errores_que_mandan_a_ajustes_traen_el_boton(self):
+        """B-8: «Poner una clave» cuando también se puede instalar la IA integrada; y el error de «apagada en Ajustes» no
+        traía ningún botón a Ajustes."""
+        alumno = {"seq": 1, "tipo": "alumno", "id": "m-000000000001", "texto": "hola", "modo": "preguntar", "adjuntos": []}
+        casos = [("No tienes ningún motor de IA: instala la IA integrada o pon una clave gratuita en Ajustes.",
+                  {"sin_claves": True, "reintentable": False}, ["Abrir Ajustes"]),
+                 ("La IA integrada está apagada en Ajustes.", {"reintentable": True}, ["Volver a intentarlo", "Abrir Ajustes"]),
+                 ("Ahora no hay memoria libre para la IA integrada. Cierra alguna máquina virtual o usa una clave gratuita.",
+                  {"reintentable": True}, ["Volver a intentarlo"])]            # (guarda: no manda a Ajustes)
+        for texto, campos, esperados in casos:
+            error = dict({"seq": 2, "tipo": "error", "id": "e-000000000002", "texto": texto}, **campos)
+            self.abrir({"conv": {"mensajes": [alumno, error], "tarea": None}})
+            botones = self.ch.esperar("(() => { const e = document.querySelector('#a-mensajes .a-error'); return e && "
+                                      "[...e.querySelectorAll('button')].map((b) => b.textContent); })()")
+            self.assertEqual(botones, esperados, texto)
+        # y el botón abre Ajustes de verdad
+        error = {"seq": 2, "tipo": "error", "id": "e-000000000002", "texto": "La IA integrada está apagada en Ajustes.",
+                 "reintentable": True}
+        self.abrir({"conv": {"mensajes": [alumno, error], "tarea": None}})
+        self.ch.esperar("!!document.querySelector('#a-mensajes .a-error button')")
+        self.ch.js("[...document.querySelectorAll('#a-mensajes .a-error button')].find((b) => b.textContent === 'Abrir Ajustes').click(); 1")
+        self.ch.esperar("document.getElementById('ajustes').open")
+
+    def test_b9_en_un_pc_que_no_la_admite_el_primer_uso_no_la_ofrece(self):
+        """B-9: el titular decía «Instala la IA integrada…» y salía un botón desactivado. Ahora la tarjeta solo dice por qué."""
+        self.abrir({"sin_claves": True, "ia_local": il(plan=NO_APTA)})
+        self.ch.esperar(f"!!document.querySelector('{PU_LOCAL}')")
+        self.assertEqual(self.ch.js("document.querySelector('#a-sinclaves h2').textContent"),
+                         "Para hablar conmigo necesitas una clave gratuita")
+        self.assertNotIn("Instala la IA integrada", self.ch.js("document.querySelector('#a-sinclaves .a-sub').textContent"))
+        c = self.ch.js(lee_local(PU_LOCAL))
+        self.assertEqual((c["estado"], c["equipo"], c["botones"]), ("No se puede en este PC", NO_APTA["motivo"], []))
+        self.assertNotIn("Con la IA integrada, nada sale de él", self.ch.js("document.querySelector('#a-sinclaves .a-sk-pie').textContent"))
+        # en Ajustes sigue el botón, desactivado (contrato §7)
+        self.abrir_ajustes()
+        self.assertEqual(self.ch.js(lee_local(AJ_LOCAL))["botones"], [["Instalar (baja 5,6 GB)", True]])
+        # guarda: un PC que sí la admite la ofrece como siempre
+        self.abrir({"sin_claves": True, "ia_local": il()})
+        self.ch.esperar(f"!!document.querySelector('{PU_LOCAL}')")
+        self.assertEqual(self.ch.js("document.querySelector('#a-sinclaves h2').textContent"), "Para hablar conmigo necesitas un motor de IA")
+        self.assertEqual(self.ch.js(lee_local(PU_LOCAL))["botones"], [["Instalar (baja 5,6 GB)", False]])
+        self.assertEqual(self.errores(), [])
+
+    def test_b10_el_lector_de_pantalla_oye_la_fase_no_los_megas(self):
+        """B-10: el texto «…1.500 de 3.900 MB» era una zona viva y cambiaba cada segundo. Ahora solo se anuncia al cambiar de fase."""
+        def paso(f, hecho, total, texto):
+            return il(f, paso=1 if f == "bajando_programa" else 2, hecho_mb=hecho, total_mb=total, texto=texto)
+        fases = ([paso("bajando_programa", m, 1676, f"Bajando el programa (1 de 2): {m} de 1.676 MB") for m in (100, 600, 1200)]
+                 + [paso("bajando_modelo", m, 3900, f"Bajando el modelo (2 de 2): {m} de 3.900 MB") for m in (300, 1500, 3000)]
+                 + [il("preparando", paso=2, texto="Preparándola por primera vez (puede tardar un par de minutos)…"),
+                    il("lista", instalada=True, texto="Lista")])
+        self.abrir({"sin_claves": True, "ia_local": il(), "local_usar": False, "fases": fases})
+        self.ch.esperar(f"!!document.querySelector('{PU_LOCAL}')")
+        # estáticamente: el texto del progreso no es zona viva (la de #a-sinclaves no cuenta: él lleva aria-live="off")
+        self.assertEqual(self.ch.js(f"document.querySelector('{PU_LOCAL} .a-sk-local-texto').getAttribute('aria-live')"), "off")
+        self.ch.js("window.__m = {anuncios: [], texto: 0};"
+                   "new MutationObserver((rs) => { for (const r of rs) {"
+                   " const el = r.target.nodeType === 3 ? r.target.parentElement : r.target; if (!el) continue;"
+                   " const zona = el.closest('.sr-solo');"
+                   " if (zona) { window.__m.anuncios.push(zona.textContent); continue; }"
+                   " const t = el.closest('.a-sk-local-texto');"
+                   " if (t) { const vivo = t.closest('[aria-live]'); if (!vivo || vivo.getAttribute('aria-live') !== 'off') window.__m.texto++; }"
+                   " } }).observe(document.getElementById('a-sinclaves'), {subtree: true, childList: true, characterData: true}); 1")
+        self.assertTrue(self.ch.js(pulsa_local(PU_LOCAL, "Instalar (baja 5,6 GB)")))
+        self.ch.esperar("document.getElementById('a-sinclaves').hidden", 25)
+        m = self.ch.js("window.__m")
+        self.assertEqual(m["texto"], 0)                                     # el progreso en sí no se anuncia nunca
+        self.assertEqual([a for a in m["anuncios"] if a],
+                         ["Bajando el programa (1 de 2)", "Bajando el modelo (2 de 2)",
+                          "Preparándola por primera vez (puede tardar un par de minutos)…", "La IA integrada está instalada y lista."])
+        self.assertEqual(self.errores(), [])
+
+    def test_ra_el_paso_no_se_dice_dos_veces_en_los_dudosos(self):
+        """Nota de RA: «Paso 3: He cambiado lo que esperaba ver en el paso 3…» se leía dos veces."""
+        d = [{"paso": 3, "texto": "He cambiado lo que esperaba ver en el paso 3: de «uid=0» a «uid=1000». Compruébalo tú.",
+              "motivo": "comprobacion"},
+             {"paso": 4, "texto": "He quitado la comprobación del paso 4 (esperaba «ok»). Compruébalo tú.", "motivo": "comprobacion"},
+             {"paso": 5, "texto": "No he visto ninguna orden que aplique «750».", "motivo": "sin_aplicar"},
+             {"paso": 6, "texto": "No he podido comprobar «pkill»: la IA dice que ya está."},
+             {"paso": 1, "texto": "Mira también el paso 13 por si acaso."},             # «paso 13» no es el paso 1
+             {"paso": 8, "texto": "Paso 8: ya traía su prefijo."}]
+        self.abrir({"conv": {"mensajes": [final(T1, seq=2, estado="con_dudas", hechos=8, total=8, dudosos=d)],
+                             "tarea": {"id": T1, "estado": "terminada"}}})
+        f = self.ch.esperar("(() => { const f = " + LEE_FINALES + "; return f.length && f[0]; })()")
+        self.assertEqual(f["dudas"], [
+            "He cambiado lo que esperaba ver en el paso 3: de «uid=0» a «uid=1000». Compruébalo tú.",
+            "He quitado la comprobación del paso 4 (esperaba «ok»). Compruébalo tú.",
+            "Paso 5: No he visto ninguna orden que aplique «750».",
+            "Paso 6: No he podido comprobar «pkill»: la IA dice que ya está.",
+            "Paso 1: Mira también el paso 13 por si acaso.",
+            "Paso 8: ya traía su prefijo."])
 
 
 if __name__ == "__main__":
