@@ -14,12 +14,41 @@ import term
 import undo
 import vm as vmlib
 
-AI_STEP, AI_RUN = 2, 12      # consultas a la IA como mucho por paso y por práctica
+# (P1, «que se busquen la vida») cuánto insiste la IA en un paso que no sale: (consultas por paso, consultas por práctica,
+# segundos de rescate con la IA por paso). Con NVIDIA o un modelo de este ordenador no hay tope diario conocido (solo por
+# minuto): «amplio». Con Gemini gratis cada consulta gasta de un cupo diario pequeño: «justo». El contador diario de `ai.py`
+# sigue mandando por encima de esto. Lo elige `topes()` según el servicio que contestaría ahora (`ai.holgura`).
+TOPES = {"amplio": (6, 60, 240), "justo": (4, 30, 240)}
+# (MPR-5, NUEVO-E1-2) «no se le pregunta más por este paso» (R9, o un bucle que ya repite solo): el paso se apunta como
+# cerrado en el ejecutor (`CLOSED`, un conjunto de índices) y no se vuelve a abrir aunque a mitad de práctica se pase de los
+# topes justos a los amplios. Su cuenta de consultas (`_ai_calls`) se queda con las que se han hecho de verdad: antes subía
+# al tope más alto (6) y esas consultas fantasma gastaban el tope por práctica y el R2 de rectify.py
+CLOSED = "_ai_closed"
 UNSAVED_KEYS = {"alt+tab", "return", "enter", "space"}      # teclas que se prueban pero no se recuerdan (cambian de ventana o confirman)
 RUNGS = {"mismo": "otro nombre del botón", "ventana": "la ventana de detrás (Alt+Tab)", "espera": "esperar un rato más",
          "lista": "subir y bajar por la lista", "menu": "abrir los menús", "escape": "Escape"}
 CMD_STEPS = ("executa", "executa_error", "repeteix_fins")      # pasos cuyo primer dato es una orden de la terminal
 CLICKS = {"clic_n": 1, "doble_clic_n": 1, "clic_dret_n": 2, "clic_text": 1, "doble_clic_text": 1, "clic_dret_text": 2}
+TEXT_CLICKS = ("clic_text", "doble_clic_text", "clic_dret_text")      # los clics de la IA que buscan su texto en la pantalla
+# (MPR-2) los nombres de una misma tecla: pedir «enter» después de «Return» es repetir la misma acción
+KEY_ALIAS = {"enter": "return", "intro": "return", "kp_enter": "return", "esc": "escape", "pageup": "page_up",
+             "pagedown": "page_down"}
+# (MPR-3) dos clics de la IA caen en el mismo elemento si sus centros están a menos de esto (px; lo que baila el lector
+# entre dos miradas). Menos que la altura de una fila: el «Editar» de la fila de abajo es otro elemento
+NEAR = 12
+AI_TURNS = 8        # (R8) vueltas de rueda como mucho en cada sentido y en cada lista al buscar el texto de un clic de la IA
+# (A1) un «ya_esta» de la IA: los pasos que solo MIRAN (la pantalla o la salida de la terminal) los vuelve a comprobar el
+# programa; todos los demás hacen algo en la máquina y hay que hacerlos de verdad
+SEE_STEPS = ("espera_text", "ha_de_sortir")               # tiene que verse un texto
+UNSEEN_STEPS = ("espera_no_text", "no_ha_de_sortir")      # tiene que dejar de verse
+# (NUEVO-E1-3) el texto de A1 decía «(Intro o Ctrl+C)», pero Ctrl+C no está entre las teclas que puede pedir la IA
+# (`ai.SAFE_KEYS`: cortaría la orden que corre): si lo obedecía, perdía la consulta y la terminal seguía ocupada. Solo Intro,
+# que el cerrojo acepta también con ese nombre (`ai.KEY_SAME`)
+MUST_DO = "ese paso hay que hacerlo de verdad: no vale darlo por hecho; si la terminal está ocupada, libérala (Intro) y vuelve a intentarlo"
+STILL_SEEN = "no lo doy por hecho: «{0}» sigue a la vista en la pantalla"
+UNCHECKED = "No he podido comprobar «{0}»: la IA dice que ya está."
+ROLL_HINT = ('si está más arriba o más abajo en una lista, prueba roda_n "N amunt" o roda_n "N avall" (N, un elemento de '
+             'esa lista)')
 LIST_TIME = 15      # segundos como mucho girando una lista en un sentido (el rescate entero, 75): que las demás se prueben
 # (M75) lo que cerraría el Escape del rescate, si se pulsara: (lo que se le dice al alumno, el pronombre). A la IA, lo mismo
 # salvo el título del `dins` (`SHUT_AI`)
@@ -30,6 +59,53 @@ SHUT = {"dins": ("delante está la ventana «{win}» del paso", "la"),
 SHUT_AI = {"dins": "delante está la ventana del paso, la de su «dins»"}
 # los botones de un diálogo (aceptar, cancelar, una pregunta): con uno a la vista, Escape lo cancelaría o contestaría
 _ANSWERS = {re.sub(r"[^a-z0-9]", "", ocr.fold(c)) for c in undo.CANCEL + undo.OK_WORDS + ("sí", "yes", "no")}
+
+
+def topes():
+    """(consultas por paso, consultas por práctica, segundos de rescate con la IA por paso) para el servicio que contestaría
+    ahora: amplio (6, 60, 240) con NVIDIA o uno de este ordenador; justo (4, 30, 240) con Gemini o sin ninguno. Se mira cada
+    vez: si a mitad de práctica NVIDIA se queda sin cupo y contesta Gemini, se pasa a los topes justos."""
+    return TOPES["amplio" if ai.holgura() == "amplio" else "justo"]
+
+
+# lo que la IA hizo en un paso, para contárselo en la consulta siguiente (P1): «hice clic en «X» → la pantalla cambió → el
+# programa lo cerró → el paso siguió fallando». Se guarda en la propia lista `tried` del paso (así empieza de cero con cada
+# paso, y la de una rectificación sigue entre sus vueltas), como «(hist {json})»: empieza por «(», así que ni la memoria ni
+# `tried_text` lo toman por una solución o por algo ya probado.
+_HIST = "(hist "
+# cuándo empezó la IA con este paso (el tope de tiempo) y cuánto se había esperado ya al alumno en la práctica
+# («(ia desde <hora> <segundos de espera>)»): lo que se espere al alumno desde entonces no cuenta (MPR-9)
+_SINCE = "(ia desde "
+PAUSED = "_ai_paused"      # (en el ejecutor) segundos que la práctica ha esperado al alumno desde recover.py y rectify.py
+_VERBS = {"clic": "clic", "doble_clic": "doble clic", "clic_dret": "clic derecho"}
+
+
+def _hists(tried):
+    """[(posición en `tried`, entrada)] de lo que hizo la IA en este paso, por orden."""
+    out = []
+    for n, t in enumerate(tried):
+        if isinstance(t, str) and t.startswith(_HIST):
+            try:
+                out.append((n, json.loads(t[len(_HIST):-1])))
+            except ValueError:
+                continue
+    return out
+
+
+def _hist_put(tried, entry, at=None):
+    """Apunta (o, con `at`, cambia) una entrada de lo que hizo la IA en este paso."""
+    text = _HIST + json.dumps(entry, ensure_ascii=False) + ")"
+    if at is None:
+        tried.append(text)
+    else:
+        tried[at] = text
+
+
+def _near(a, b):
+    """(MPR-3) ¿Dos sitios [x, y] son el mismo elemento? Si de alguno no se sabe el sitio, sí (manda el texto)."""
+    if not a or not b:
+        return True
+    return abs(a[0] - b[0]) <= NEAR and abs(a[1] - b[1]) <= NEAR
 
 
 def _banned(text):
@@ -212,7 +288,7 @@ class Recovery:
         if not actions:
             return False
         tried.append("(memoria)")
-        self.note("Aplico la solución que funcionó la otra vez: " + ", ".join(actions))
+        self.note("Aplico la solución que funcionó la otra vez: " + ", ".join(actions), interno=True)
         for a in actions:
             try:
                 self.run_action(a)
@@ -246,7 +322,7 @@ class Recovery:
             traps = self._traps_file()
             if traps.pop(key, None) is not None:
                 self.write_mem("evitar.json", traps)
-            self.note("La solución que recordaba para este paso ha fallado dos veces: la olvido.")
+            self.note("La solución que recordaba para este paso ha fallado dos veces: la olvido.", interno=True)
         else:
             fails[key] = {"actions": actions, "n": n}
         self.write_mem("soluciones-fallos.json", fails)
@@ -327,13 +403,14 @@ class Recovery:
                 return False
             self._secret_asked = i
             if vmlib.is_locked(items) or vmlib.asks_admin(items):
-                self.guard()
+                self._student_wait(self.guard)
             else:      # la escribe el alumno: se le espera mirando, sin que tenga que pulsar nada
 
                 def gone():
                     self.screen = self.awake()
                     return not secret(ocr.read(self.screen))
-                self.wait_student("La máquina está pidiendo una contraseña: escríbela tú en ella (o cancela). Sigo sola.", gone)
+                self._student_wait(self.wait_student, "La máquina está pidiendo una contraseña: escríbela tú en ella (o "
+                                   "cancela). Sigo sola.", gone)
             tried.remove("(rescate)")      # resuelto eso, el paso se repite y, si hace falta, se puede rescatar de verdad
             return True
         if text == wanted:      # ya está a la vista (la pantalla tardó): basta con repetir el paso
@@ -551,7 +628,7 @@ class Recovery:
         except core.Stopped:
             raise
         except _Blocked:
-            self.guard()      # ha salido algo del alumno en mitad del rescate: se le espera y se repite el paso
+            self._student_wait(self.guard)      # ha salido algo del alumno en mitad del rescate: se le espera y se repite el paso
             return True
         except Exception as e:  # noqa: BLE001
             self.say(f"No he podido probar otras maneras: {e}", "warn")
@@ -615,6 +692,10 @@ class Recovery:
                 out.append(t[1:-1])
             elif t.startswith("(sin escape: "):      # (M75: lo de delante es de la práctica; el título va en lo visto)
                 out.append(f"el rescate NO ha pulsado Escape: {t[13:-1]}, que Escape podría cerrar (si sobra, pide atras)")
+        if "(ia repetida)" in tried:      # (P1: cuál era va en lo intentado, dentro de la valla, con todo lo ya probado)
+            out.append("propusiste una acción que ya había fallado en este paso y el programa no la ha hecho: elige otra "
+                       "distinta de las que hay en lo intentado en este paso; si vuelves a proponer la misma, el programa "
+                       "deja de preguntarte por este paso")
         if "(rescate)" in tried:
             no_esc = any(t.startswith("(sin escape: ") for t in tried)
             rungs = [RUNGS[r] for r in rescue.ladder(self.steps[i]["fn"]) if r in RUNGS and not (no_esc and r == "escape")]
@@ -651,22 +732,237 @@ class Recovery:
             rows.append(f"Título de la ventana de delante (leído por el programa, puede estar mal): «{front['title'][:60]}»")
         return "\n".join(r for r in rows if r)
 
+    # ---------------------------------------------------------------- insistir (P1): objetivo, historia y lo repetido
+
+    PLAIN = {"executa": "Escribir en la terminal la orden «{0}» y esperar a que acabe",
+             "executa_error": "Escribir en la terminal la orden «{0}» (tiene que dar un error a propósito)",
+             "executa_tot": "Escribir en la terminal varias órdenes seguidas", "neteja": "Limpiar la terminal",
+             "repeteix_fins": "Repetir la orden «{0}» hasta que salga lo esperado",
+             "espera_text": "Esperar a que salga «{0}» en la pantalla", "ha_de_sortir": "Comprobar que sale «{0}»",
+             "captura_vm": "Capturar la pantalla de la máquina (tiene que verse «{0}»)", "tecla": "Pulsar la tecla {0}",
+             "roda": "Girar la rueda del ratón", "roda_fins": "Girar la rueda del ratón hasta ver «{0}»",
+             "escriu": "Contestar lo que pregunta el programa de la terminal", "llegeix": "Leer un dato de la pantalla",
+             "tecleja": "Escribir dentro del programa abierto", "omple": "Rellenar el campo «{0}»",
+             "terminal": "Abrir una terminal", "clic": "Hacer clic en un punto de la pantalla"}
+
+    def plain_step(self, st):
+        """El paso dicho en llano para la IA («Hacer clic en «Red»»), sin lo que se teclea (puede ser una contraseña)."""
+        fn, a = st["fn"], st.get("a") or []
+        arg = str(a[0] if a and a[0] is not None else "")[:150]
+        what = self.PLAIN.get(fn) or (self.ACTIONS.get(fn) if fn not in ("tecleja", "omple") else None)
+        return what.format(arg).strip() if what else self.safe_line(st)[:150]
+
+    def ai_goal(self, i):
+        """El OBJETIVO del paso para la IA (P1): para qué sirve en llano, qué tiene que verse para darlo por bueno y los 3
+        pasos siguientes. Sale del guion, no de la pantalla: va fuera de la valla, como la ficha (que ya lleva el contexto)."""
+        st, want = self.steps[i], self.expect(i)
+        rows = [f"Paso {i + 1} de {len(self.steps)}: {self.plain_step(st)}."]
+        if want["goal"]:
+            rows.append(f"Para qué sirve: {want['goal'][:300]}")
+        seen = want["expect"]
+        if not seen and st["fn"] in rescue.TEXT_STEPS and st.get("a"):
+            seen = str(st["a"][0])      # lo que busca el propio paso, tal como está en el guion (no lo leído en la pantalla)
+        if seen:
+            rows.append(f"Para darlo por bueno tiene que verse: «{str(seen)[:150]}»")
+        if want["must_fail"]:
+            rows.append(f"El error «{want['must_fail'][:100]}» se busca a propósito: que salga es lo correcto")
+        nxt = [(k, s) for k, s in enumerate(self.steps[i + 1:], i + 1) if s["fn"] not in ("titol", "text", "context")][:3]
+        if nxt:
+            rows.append("Después vienen: " + " · ".join(f"{k + 1}. {self.plain_step(s)}" for k, s in nxt))
+        return "\n".join(rows)
+
+    def _ai_element(self, fn, arg, by_n):
+        """(MPR-2, MPR-3) El elemento de lo que vio la IA que de verdad pulsaría (o sobre cuya lista giraría) esa acción, o
+        None: por número, el suyo; por texto, el del mejor acierto firme de ese texto (el que buscaría el clic: un trozo
+        como «Cuatr» es el elemento «Cuatro»; si hay varios igual de buenos, primero los de la ventana de delante)."""
+        n = arg.split(" ")[0] if fn == "roda_n" else arg
+        if fn.endswith("_n"):
+            return by_n.get(int(n)) if n.isdigit() else None
+        if fn not in TEXT_CLICKS or not arg.strip():
+            return None
+        texts = [e for e in by_n.values() if e.get("kind") == "text" and str(e.get("text") or "").strip()]
+        try:
+            hits = [h for h in ocr.find_all(texts, arg) if h["rank"] < 5 and not h.get("loose")]
+        except Exception:  # noqa: BLE001  (sin lo leído no hay elemento: se compara por el texto)
+            return None
+        owners = [(h, e) for h, e in ((h, self._ai_owner(h, texts)) for h in hits) if e]
+        front = [e for h, e in owners if h["rank"] <= 2 and str(e.get("where", "")).startswith("ventana")]
+        return (front or [e for _, e in owners] or [None])[0]
+
+    @staticmethod
+    def _ai_owner(hit, els):
+        """El elemento donde cae un acierto de `ocr.find_all` ({} si ninguno)."""
+        return next((e for e in els if e["x"] <= hit["x"] <= e["x"] + e["w"] and e["y"] <= hit["y"] <= e["y"] + e["h"]), {})
+
+    def _ai_target(self, fn, arg, by_n):
+        """(el destino de la acción para compararla, lo que se le cuenta) de un clic o una rueda de la IA: el elemento que
+        de verdad se pulsaría (`_ai_element`), no lo que escribió la IA."""
+        n = arg.split(" ")[0] if fn == "roda_n" else arg
+        el = self._ai_element(fn, arg, by_n)
+        if el:
+            text = str(el.get("text") or "").strip()
+            spot = f"icono {round(el['x'] / 20)},{round(el['y'] / 20)}"      # un icono sin texto: por su sitio
+            return (ocr.fold(text) if text else spot), (f"«{text}»" if text else "un icono")
+        return ocr.fold(n), f"«{n}»"
+
+    def _ai_spot(self, fn, arg, by_n):
+        """(MPR-3) Dónde cae un clic o una rueda de la IA (el centro del elemento que se pulsaría), o None si no se sabe:
+        dos «Red» distintos (el de la lista de la izquierda y el del panel) no son el mismo destino."""
+        if fn not in CLICKS and fn != "roda_n":
+            return None
+        el = self._ai_element(fn, arg, by_n)
+        return [round(el["x"] + el.get("w", 0) / 2), round(el["y"] + el.get("h", 0) / 2)] if el else None
+
+    def _ai_key(self, fn, arg, by_n, tried):
+        """Lo que identifica una acción de la IA para no repetirla en el paso (misma acción y mismo destino): un clic en el
+        número 2 y un clic en el texto de ese 2 son lo mismo, y el sitio va aparte (`_ai_spot`). `atras` solo se repite si
+        desde el último no se ha hecho nada más (lo que haya abierto otra acción después sí se puede cerrar). Las teclas,
+        por su nombre de siempre (`KEY_ALIAS`). None: acciones que no se comparan."""
+        if fn == "atras":
+            done = sum(1 for _, h in _hists(tried) if h.get("hecho") and not str(h.get("k", "")).startswith("atras"))
+            return f"atras#{done}"
+        if fn in ("clic_n", "doble_clic_n", "clic_dret_n", "clic_text", "doble_clic_text", "clic_dret_text", "roda_n"):
+            base = "roda" if fn == "roda_n" else fn.replace("_text", "").replace("_n", "")
+            return f"{base} {self._ai_target(fn, arg, by_n)[0]}" + (f" {arg.split(' ')[-1]}" if fn == "roda_n" else "")
+        if fn == "tecla":
+            key = arg.strip().lower().replace(" ", "")
+            return "tecla " + KEY_ALIAS.get(key, key)
+        if fn in ("espera", "reintenta", "clic_marca", "ya_esta"):
+            return f"{fn} {arg}".strip()
+        return None
+
+    def _ai_desc(self, fn, arg, by_n):
+        """La acción de la IA dicha en llano, para la historia del paso («clic en «Más tarde»»)."""
+        if fn in ("clic_n", "doble_clic_n", "clic_dret_n", "clic_text", "doble_clic_text", "clic_dret_text"):
+            return f"{_VERBS[fn.replace('_text', '').replace('_n', '')]} en {self._ai_target(fn, arg, by_n)[1]}"
+        if fn == "roda_n":
+            way = "abajo" if arg.endswith("avall") else "arriba"
+            return f"girar la rueda hacia {way} sobre la lista de {self._ai_target(fn, arg, by_n)[1]}"
+        return {"tecla": f"la tecla {arg}", "espera": f"esperar {arg} s", "reintenta": "repetir el paso tal cual",
+                "atras": "atras (cerrar lo último que abrió el programa)", "ya_esta": "decir que ya estaba hecho",
+                "clic_marca": f"clic en el icono {arg}"}.get(fn, f"{fn} {arg}".strip())
+
+    def _ai_repeated(self, key, tried, spot=None):
+        """¿Esa acción ya se hizo en este paso? Si se está consultando otra vez es que no lo arregló. Un clic (o una rueda)
+        solo es el mismo si además cae en el mismo sitio (`spot`, MPR-3); si de alguno de los dos no se sabe el sitio, basta
+        con el texto."""
+        return bool(key) and any(h.get("hecho") and h.get("k") == key and _near(h.get("p"), spot) for _, h in _hists(tried))
+
+    def _ai_again(self, key, tried, spot):
+        """(R9) ¿La última cosa que propuso la IA en este paso ya fue repetir ESTA misma acción (y no se hizo)? Entonces
+        esta es la segunda vez seguida."""
+        hs = _hists(tried)
+        last = hs[-1][1] if hs else {}
+        return bool(last.get("rep")) and last.get("k") == key and _near(last.get("p"), spot)
+
+    def _student_wait(self, fn, *args):
+        """(MPR-9) Espera al alumno (`wait_student`, `guard`) y suma lo esperado en `PAUSED`: el tope de tiempo de la IA
+        (`_ai_late`) no lo cuenta. Es para que la IA no eternice la práctica, no para cortar por lo que tarda el alumno."""
+        t0 = time.time()
+        try:
+            return fn(*args)
+        finally:
+            self.__dict__[PAUSED] = self.__dict__.get(PAUSED, 0.0) + max(0.0, time.time() - t0)
+
+    def _ai_late(self, i, tried, secs):
+        """¿Ya se ha pasado el tope de tiempo de rescate con la IA en este intento del paso? Empieza a contar en la primera
+        consulta (lo de antes, la escalera sin IA, tiene sus propios límites) y no cuenta lo que se ha esperado al alumno
+        desde entonces (MPR-9: `_student_wait`). Lo dice una vez, en el registro."""
+        t0 = next((t for t in tried if isinstance(t, str) and t.startswith(_SINCE)), None)
+        paused = self.__dict__.get(PAUSED, 0.0)
+        if t0 is None:
+            tried.append(f"{_SINCE}{time.time():.3f} {paused:.3f})")
+            return False
+        try:
+            start, _, before = t0[len(_SINCE):-1].partition(" ")
+            late = time.time() - float(start) - max(0.0, paused - float(before or paused)) >= secs
+        except ValueError:
+            return False
+        if late and "(ia sin tiempo)" not in tried:
+            tried.append("(ia sin tiempo)")
+            self.note(f"Llevo {int(secs // 60)} minutos buscando con la IA cómo hacer el paso {i + 1}: lo dejo aquí.", i,
+                      interno=True)
+        return late
+
+    def _hist_close(self, tried, error, front, png=None):
+        """Al consultar otra vez: lo que hizo la IA antes y no lo arregló se completa con lo que pasó después (si la
+        pantalla cambió, lo que rectificar cerró, qué quedó delante y el error del nuevo intento).
+
+        (MPR-10) Si rectificar cerró lo que abrió la acción, no se compara la pantalla: la de ahora ya está como antes y
+        diría «siguió igual», que no es lo que pasó (la historia ya cuenta que se abrió algo y el programa lo cerró).
+        (MPR-8) Un clic, una tecla o una rueda que no cambió la pantalla (o que no se sabe si la cambió, o que se deshizo)
+        y tras el cual el paso siguió fallando no es parte de la solución: su `keep` sale de `tried` (el motor guarda en
+        la memoria lo que queda en `tried` cuando el paso sale). Uno que cambió la pantalla se queda: puede ser el paso de
+        en medio (abrir el menú donde está lo bueno)."""
+        title = str((front or {}).get("title") or "")[:60]
+        shots = self.__dict__.get("_ai_before") or {}
+        hists, drop = _hists(tried), []
+        for k, (n, h) in enumerate(hists):
+            if not h.get("hecho") or h.get("cerrada"):
+                continue
+            before = shots.pop(h.get("id"), None)
+            mark = f"(ia deshecha: {h.get('a')} | "
+            undone = next((t[len(mark):-1] for t in tried if isinstance(t, str) and t.startswith(mark)), None)
+            screen_act = bool(h.get("k")) and not str(h["k"]).startswith(("espera", "reintenta", "ya_esta"))
+            moved = None
+            if undone is not None:
+                h["deshecho"] = undone or "algo"
+            elif before and png and screen_act:
+                try:
+                    moved = _moved(before, png)
+                    h["luego"] = [*(h.get("luego") or []), "la pantalla cambió" if moved else "la pantalla siguió igual"]
+                except Exception:  # noqa: BLE001  (contarlo es un extra)
+                    moved = None
+            if screen_act and moved is not True and h.get("keep"):      # (su `keep` va detrás de él y antes del siguiente)
+                end = hists[k + 1][0] if k + 1 < len(hists) else len(tried)
+                drop += [j for j in range(n + 1, end) if tried[j] == h["keep"]][:1]
+            if title and title != h.get("antes"):
+                h["delante"] = title
+            h["fallo"], h["cerrada"] = ai._flat(error, 160), True
+            _hist_put(tried, h, n)
+        for j in sorted(drop, reverse=True):      # (al final y de atrás adelante: quitar uno mueve los de detrás)
+            del tried[j]
+
+    def ai_story(self, tried):
+        """La HISTORIA del paso para la IA (P1): una línea por cosa intentada, con lo que pasó. Lleva textos de la pantalla
+        y de la propia IA: `advise` la pone dentro de la valla."""
+        out = []
+        for _, h in _hists(tried):
+            parts = [h.get("que") or "?"]
+            parts += h.get("luego") or []
+            if h.get("deshecho"):
+                parts.append(f"se abrió {h['deshecho']}, que no tocaba, y el programa lo cerró sin aceptar nada")
+            if h.get("delante"):
+                parts.append(f"delante quedó «{h['delante']}»")
+            if h.get("fallo"):
+                parts.append(f"el paso siguió fallando: {h['fallo']}")
+            out.append(" → ".join(parts))
+        return out
+
     def ai_help(self, i, error, tried):
         """Pide a la IA una acción para desatascar el paso. True si ha hecho algo y hay que reintentar el paso.
 
-        Máximo 2 consultas por paso y 12 por práctica. Con todos los cerrojos: se mira de nuevo la pantalla antes de ejecutar
-        nada (si es del alumno, se le espera); solo teclas seguras; ningún clic en un texto de riesgo; ante una contraseña
-        o un permiso, `pide_alumno`. Mientras se ejecuta lo que propone, `by_ai` es True (así no se acepta ningún aviso
-        de administrador). En este ordenador no decide nada la IA."""
+        Topes de `topes()` (P1): consultas por paso, por práctica y minutos de rescate por paso, según el motor que contesta.
+        Cada consulta lleva el OBJETIVO del paso (`ai_goal`) y la HISTORIA de lo intentado en él con lo que pasó
+        (`ai_story`). Una acción que ya se hizo en este paso y no lo arregló (misma acción y mismo destino) no se repite: se
+        le dice en la consulta siguiente, que cuenta como otra. Con todos los cerrojos: se mira de nuevo la pantalla antes de
+        ejecutar nada (si es del alumno, se le espera); solo teclas seguras; ningún clic en un texto de riesgo; ante una
+        contraseña o un permiso, `pide_alumno`. Mientras se ejecuta lo que propone, `by_ai` es True (así no se acepta ningún
+        aviso de administrador). Lo que abra pasa por rectificar como siempre. En este ordenador no decide nada la IA."""
         if self.on_pc() or not ai.ready():
             return False      # una IA no decide teclas ni clics en este ordenador, ni recibe su pantalla: solo en las máquinas
+        per_step, per_run, secs = topes()
         calls = self.__dict__.setdefault("_ai_calls", {})
-        if calls.get(i, 0) >= AI_STEP:
+        closed = self.__dict__.setdefault(CLOSED, set())
+        if i in closed or calls.get(i, 0) >= per_step:
             return False
-        if sum(calls.values()) >= AI_RUN:
+        if sum(calls.values()) >= per_run:
             if not self.__dict__.get("_ai_full"):
                 self._ai_full = True
-                self.note(f"Ya he consultado a la IA {AI_RUN} veces en esta práctica: no la llamo más (si no, se acaba el cupo del día).")
+                self.note(f"Ya he consultado a la IA {per_run} veces en esta práctica: no la llamo más (si no, se acaba el cupo "
+                          "del día).", interno=True)
+            return False
+        if self._ai_late(i, tried, secs):
             return False
         rest = ai.resting()      # sin cupo: ni se mira la pantalla ni se pregunta, y se dice una sola vez
         if rest:
@@ -674,7 +970,7 @@ class Recovery:
         try:
             lk = self.look(fresh=True)
             if screen.needs_student(lk["state"]):      # no se le pregunta a la IA por lo que tiene que hacer el alumno
-                self.wait_student(lk["state"].get("why") or "La máquina necesita que hagas algo en ella.")
+                self._student_wait(self.wait_student, lk["state"].get("why") or "La máquina necesita que hagas algo en ella.")
                 return True
             els, image, front = self.elements(lk)
         except core.Stopped:
@@ -694,26 +990,52 @@ class Recovery:
         undone = self.__dict__.pop("_undone_seen", "")
         if undone and any(t.startswith(("(ia deshecha: ", "(ia atras: ", "(memoria deshecha: ")) for t in tried):      # el título de lo que abrió, DENTRO de la valla
             seen = f"{ai.mask(undone, self.hidden())}\n{seen}".strip()
+        self._hist_close(tried, error, front, lk.get("png"))
+        goal, title = self.ai_goal(i), str((front or {}).get("title") or "")[:60]
+        self._ai_title = title      # (lo que había delante antes de la acción, para la historia: `ai_do`)
+        first = True
         while True:      # una respuesta que no se puede hacer se le cuenta (con su motivo) en la consulta siguiente del paso
+            if not first:      # (MPR-5) los topes, otra vez: quien contesta puede haber cambiado (NVIDIA → Gemini)
+                per_step, per_run, secs = topes()
+                if i in closed or calls[i] >= per_step or sum(calls.values()) >= per_run or self._ai_late(i, tried, secs):
+                    return False
+            first = False
             calls[i] = calls.get(i, 0) + 1
             self.say("Pregunto a la IA qué hacer…")
             fn, arg, who = self.cancellable(ai.advise, self.safe_line(self.steps[i]), error, nxt,
                                             [e["text"] for e in els if e["text"]], self.tried_text(i, tried) + extra, image, 0,
-                                            self.hidden(), context=context, elements=els, seen=seen)
+                                            self.hidden(), context=context, elements=els, seen=seen, objetivo=goal,
+                                            historia=self.ai_story(tried))
             if ai.small and not self.__dict__.get("_ai_small_said"):      # los listos sin cupo hoy: una vez por práctica
                 self._ai_small_said = True
                 self.say("Hoy ya se ha gastado el cupo gratis de los modelos más listos de Gemini; sigo con el pequeño "
                          "(acierta menos). Se renueva a las 09:00.", "info")
             if ai.thought:
                 self.say(f"La IA piensa: {ai.thought}", "ia")
-            if fn == "atras":      # (revisión 3) si no hay nada que cerrar sin riesgo, se le cuenta en otra consulta del paso
-                action = fn + (f' "{arg}"' if arg else "")
-                self.note(f"IA ({who}): {action}")
+            key = self._ai_key(fn, arg or "", by_n, tried) if fn else None
+            spot = self._ai_spot(fn, arg or "", by_n) if fn else None
+            if key and self._ai_repeated(key, tried, spot):      # (P1) lo mismo que ya falló en este paso: no se hace
+                desc = self._ai_desc(fn, arg or "", by_n)
+                if self._ai_again(key, tried, spot):      # (R9) la segunda vez seguida: preguntarle más no sirve
+                    self.note(f"IA ({who}): vuelve a repetir «{desc}», que ya falló en este paso: dejo de preguntarle por "
+                              "este paso.", interno=True)
+                    closed.add(i)      # (NUEVO-E1-2: sin inflar su cuenta; solo cuentan las consultas hechas)
+                    return False
+                self.note(f"IA ({who}): repite «{desc}», que ya falló en este paso: no lo hago y le pido otro camino.",
+                          interno=True)
+                _hist_put(tried, {"a": fn + (f' "{arg}"' if arg else ""), "k": key, "p": spot, "hecho": False, "rep": True,
+                                  "antes": title, "que": "propuesto otra vez: " + desc,
+                                  "luego": ["no lo he hecho: ya había fallado en este paso"]})
+                if "(ia repetida)" not in tried:
+                    tried.append("(ia repetida)")
+                continue
+            if fn in ("atras", "ya_esta"):      # si no se ha podido (nada que cerrar sin riesgo, o el paso no está hecho), se
+                action = fn + (f' "{arg}"' if arg else "")      # le cuenta en otra consulta del paso (revisión 3; A1)
+                self.note(f"IA ({who}): {action}", interno=True)
                 n = len(tried)
                 if self.ai_do(i, fn, arg, action, tried, lk, by_n, who):
                     return True
-                if not any(t.startswith("(ia rechazada: atras") for t in tried[n:]) \
-                        or calls[i] >= AI_STEP or sum(calls.values()) >= AI_RUN:
+                if fn == "atras" and not any(t.startswith("(ia rechazada: atras") for t in tried[n:]):
                     return False      # (lo que no se ha podido cerrar ya lo ha dicho su tarjeta)
                 continue
             if fn:
@@ -726,15 +1048,14 @@ class Recovery:
             if not why:
                 return False
             tried.append(f"(ia rechazada: {why})")
-            if calls[i] >= AI_STEP or sum(calls.values()) >= AI_RUN:
-                return False
         if fn in ("reintenta", "espera") and self.steps[i]["fn"] == "repeteix_fins":
-            calls[i] = max(calls[i], AI_STEP)      # el paso ya lo ha repetido solo: como un «no sé», y no se vuelve a preguntar
+            closed.add(i)      # el paso ya lo ha repetido solo: como un «no sé», y no se vuelve a preguntar (NUEVO-E1-2)
             self.say("La IA solo propone repetirlo, y el paso ya lo ha repetido varias veces: sigo sin ella.", "info")
             return False
         el = by_n.get(int(arg)) if fn.endswith("_n") and arg.isdigit() else None
         action = fn + (f' "{arg}"' if arg else "")
-        self.note(f"IA ({who}): " + (f"{fn.replace('_n', '').replace('_', ' ')} en «{el['text'] or 'un icono'}»" if el else action))
+        self.note(f"IA ({who}): " + (f"{fn.replace('_n', '').replace('_', ' ')} en «{el['text'] or 'un icono'}»" if el else action),
+                  interno=True)
         return self.ai_do(i, fn, arg, action, tried, lk, by_n, who)
 
     def ai_rest(self, why):
@@ -745,28 +1066,59 @@ class Recovery:
         return False
 
     def ai_do(self, i, fn, arg, action, tried, lk, by_n, who):
-        """Lo que propone la IA, pasado por el cerrojo y ejecutado. True si hay que repetir el paso."""
+        """Lo que propone la IA, pasado por el cerrojo y ejecutado. True si hay que repetir el paso. Mientras se hace (también
+        `atras` y la rueda de un clic que no veía su texto), `by_ai` es True, y se quita siempre al acabar (A9)."""
         if fn in ("no_se", "salta"):
             return False
         if fn == "pide_alumno":
-            # el programa no ve nada del alumno en esta pantalla (si no, no habría preguntado): se sigue cuando el alumno
-            # la cambie de verdad respecto a la que vio la IA, no porque «ya no necesita al alumno» (eso ya era así)
-            def done():
-                now = self.look(fresh=True)
-                return _shift(lk["png"], now["png"]) > 0.05 and not screen.needs_student(now["state"])
-            msg, extra = self.yours(i, arg)
-            self.wait_student(msg, done, extra)
-            return True
-        if f"(ia: {action})" in tried:
-            return False      # ya se probó: otra vez lo mismo no arregla nada
-        tried.append(f"(ia: {action})")
-        if fn == "ya_esta":
-            return self.done_by_ai(i)
+            return self._ai_student(i, arg, lk)
+        same = ai.KEY_SAME.get(str(arg or "").strip().lower().replace(" ", "")) if fn == "tecla" else None
+        if same:      # («Intro» se pulsa como Return: el resto del programa solo conoce ese nombre)
+            arg, action = same, f'tecla "{same}"'
+        key, spot = self._ai_key(fn, arg or "", by_n, tried), self._ai_spot(fn, arg or "", by_n)
+        if self._ai_repeated(key, tried, spot) if key else f"(ia: {action})" in tried:
+            return False      # ya se hizo en este paso y no lo arregló: otra vez lo mismo no arregla nada
+        if f"(ia: {action})" not in tried:
+            tried.append(f"(ia: {action})")
+        # (P1) la historia del paso: qué hizo la IA; lo que pasó se completa en la consulta siguiente (`_hist_close`)
+        seq = self.__dict__["_ai_seq"] = self.__dict__.get("_ai_seq", 0) + 1
+        entry = {"a": action, "k": key, "p": spot, "que": "hecho: " + self._ai_desc(fn, arg or "", by_n), "hecho": False,
+                 "id": seq, "luego": [], "antes": self.__dict__.get("_ai_title", "")}
+        _hist_put(tried, entry)
+
+        def put():      # (por su número: rectificar puede haber quitado algo de `tried` entre medias)
+            for n, h in _hists(tried):
+                if h.get("id") == seq:
+                    _hist_put(tried, entry, n)
+
+        def did(*luego):      # se ha hecho de verdad (si no, la misma acción podrá proponerse otra vez)
+            entry.update(hecho=True, luego=[*entry["luego"], *luego])
+            put()
+            if isinstance(lk, dict) and lk.get("png"):
+                self.__dict__.setdefault("_ai_before", {})[seq] = lk["png"]
+
+        if fn == "ya_esta":      # (A1) solo vale para lo que el programa puede comprobar; si no, es una acción fallida
+            ok, why = self.ai_done(i)
+            entry["que"] = "dijiste que ya estaba hecho"
+            if ok:
+                did()
+                return True
+            did(why)      # (contado en la historia: «dijiste que ya estaba hecho → ese paso hay que hacerlo de verdad…»)
+            self.note(f"La IA dice que el paso {i + 1} ya estaba hecho, pero no lo doy por bueno: {why}.", i, interno=True)
+            return False
         if fn == "atras":      # lo deshace el programa con su lista cerrada (rectify.py); si no hay nada, lo dice
-            return self.back_last(tried)
+            self.by_ai = True
+            try:
+                done = self.back_last(tried)      # (si no ha podido cerrar nada, pedirlo otra vez tampoco: cuenta como fallado)
+            finally:
+                self.by_ai = False
+            did("el programa cerró lo último que se abrió, sin aceptar nada" if done else
+                "no se ha podido cerrar nada sin riesgo")
+            return done
         if fn == "reintenta":
             if arg:      # el indicador que la IA ve libre: lo comprueba `term_ready` (steps_term) en el reintento de ESTE paso
                 self._ai_prompt = (i, arg)
+            did()
             self.sleep(1.5)
             return True
         if fn == "tecla" and not ai.safe_key(arg):
@@ -778,46 +1130,127 @@ class Recovery:
         except Exception:  # noqa: BLE001
             return False
         if screen.needs_student(now["state"]):
-            self.wait_student(now["state"].get("why") or "La máquina necesita que hagas algo en ella.")
+            self._student_wait(self.wait_student, now["state"].get("why") or "La máquina necesita que hagas algo en ella.")
             return True
+        # (MPR-1, NUEVO-E1-1) el aviso se busca en la ventana de delante de la mirada nueva (con el sitio de cada texto),
+        # no en toda la pantalla: un renglón «OK» de la terminal o un «Desinstalar» de la ventana de detrás no son un aviso
+        items = now.get("items") or []
+        try:
+            fr = gui.front(now["png"], items)
+        except Exception:  # noqa: BLE001  (sin ventana clara delante: toda la pantalla)
+            fr = None
+        fbox = tuple(fr["box"]) if fr and fr.get("box") else None
+        if fn == "tecla" and ai.answers_dialog(arg, items, fbox):      # (MPR-1) Intro contestaría el aviso que hay ahora delante
+            return self._ai_student(i, ai.key_refusal(arg), lk)
         if fn in CLICKS or fn == "roda_n":
             n = arg.split(" ")[0] if fn == "roda_n" else arg
             el = by_n.get(int(n)) if fn.endswith("_n") and n.isdigit() else None
             if (fn.endswith("_n") and not el) or (fn != "roda_n" and _banned((el or {}).get("text") if el else arg)):
                 return False      # (girar la rueda no pulsa nada: no pasa por `risky`)
-            if not el and any(_banned(h["text"]) for h in ocr.find_all(now["items"], arg) if h["rank"] < 5):
+            hits = [h for h in ocr.find_all(now["items"], arg) if h["rank"] < 5] if not el else []
+            if any(_banned(h["text"]) for h in hits):
                 return False      # el texto que se pulsaría de verdad, en la pantalla de ahora, es de riesgo
+            label = (el or {}).get("text") or (hits[0]["text"] if hits else arg)
+            if fn != "roda_n" and ai.risky_accept(label, items, fbox):      # (MPR-1) «Aceptar» de un aviso de riesgo
+                return self._ai_student(i, f"no pulso «{label}»: tienes que decidirlo tú", lk)
             # un aviso pequeño que sale encima del elemento cambia poco la pantalla entera: se mira también su sitio
             spot = el and (max(0, int(el["x"]) - 10), max(0, int(el["y"]) - 10),
                            int(el["x"] + el["w"]) + 10, int(el["y"] + el["h"]) + 10)
             if _shift(lk["png"], now["png"]) > 0.10 or (spot and _shift(lk["png"], now["png"], spot) > 0.02):
                 self.note("La pantalla ha cambiado mientras la IA pensaba: no hago " + ("girar la rueda" if fn == "roda_n" else
-                          "clic") + " a ciegas, vuelvo a mirar.")
+                          "clic") + " a ciegas, vuelvo a mirar.", interno=True)
                 return True
         elif fn == "tecla" and _moved(lk["png"], now["png"]):      # una tecla (Intro) confirmaría un aviso nuevo
-            self.note("La pantalla ha cambiado mientras la IA pensaba: no pulso ninguna tecla a ciegas, vuelvo a mirar.")
+            self.note("La pantalla ha cambiado mientras la IA pensaba: no pulso ninguna tecla a ciegas, vuelvo a mirar.",
+                      interno=True)
             return True
         keep = self.stable(action, by_n)
         # la foto de antes (rectify.py): si abre algo que no tocaba y el paso sigue fallando, se deshace (añadido D)
         photo = (fn in CLICKS or fn in ("roda_n", "tecla")) and self.snap_begin("ia", [action], by_ai=True)
-        self.by_ai = True
+        self.by_ai, hint = True, None
         try:
-            self.run_action(action)
+            try:
+                self.run_action(action)
+                did()
+            except vmlib.VMError as e:      # (R8) un clic en un texto que no se ve suelto: antes, girar las listas
+                if fn not in TEXT_CLICKS or isinstance(e, (core.Vetoed, core.NoRetry, core.Misstep)) or self._ai_firm(arg):
+                    raise
+                rolled = self._ai_roll_find(arg)
+                if not rolled:      # (a la IA, la acción exacta que puede pedir; delante, que la historia se corta)
+                    hint = ("no lo veía suelto; he girado las listas de la ventana y tampoco sale: " if rolled is False
+                            else "no lo veía suelto; ") + ROLL_HINT
+                    raise
+                keep = None      # (lo que ha funcionado es girar y pulsar: no es una sola acción que se pueda recordar)
+                self.run_action(action)
+                did("no se veía suelto: lo he encontrado girando la lista de la ventana y lo he pulsado")
         except core.Stopped:
             raise
         except Exception as e:  # noqa: BLE001
             self.say(f"La acción de la IA no ha salido: {e}", "warn")
+            did(*([hint] if hint else []), f"no ha salido: {ai._flat(str(e), 120)}")
         finally:
             self.by_ai = False
             if photo:
                 self.snap_end()
         if keep:
             tried.append(keep)      # (si el paso sale, el motor lo recuerda para la próxima vez)
+            entry["keep"] = keep      # (MPR-8: si el paso sigue fallando y no cambió la pantalla, `_hist_close` lo quita)
+            put()
             snap = self.__dict__.get("_snap", {}).get(self.cur) if photo else None
             if snap and snap.get("by_ai") and snap.get("i") == self.i:
                 snap["keep"] = keep      # (si hay que deshacerla, se quita de ahí: rectify._forget_keep)
         self.sleep(1.5)
         return True
+
+    def _ai_student(self, i, said, lk):
+        """La IA contesta (o el cerrojo cambia su acción por) `pide_alumno`: la tarjeta de «esto hazlo tú». El programa no ve
+        nada del alumno en esta pantalla (si no, no habría preguntado): se sigue cuando el alumno la cambie de verdad
+        respecto a la que vio la IA, no porque «ya no necesita al alumno» (eso ya era así). True: repetir el paso."""
+        def done():
+            now = self.look(fresh=True)
+            return _shift(lk["png"], now["png"]) > 0.05 and not screen.needs_student(now["state"])
+        msg, extra = self.yours(i, said)
+        self._student_wait(self.wait_student, msg, done, extra)
+        return True
+
+    def _ai_firm(self, text):
+        """¿Se ve ahora `text` suelto (un acierto firme, como lo buscaría un clic)?"""
+        try:
+            return bool(self._pick(text, 1, 0.5, firm=True))
+        except vmlib.VMError:
+            return False
+
+    def _ai_roll_find(self, text):
+        """(R8) Un clic de la IA en «text» no lo ve suelto (no está, o solo dentro de otra frase): antes de darlo por fallado,
+        se gira la rueda sobre las listas de la ventana con la que se trabaja (la del `dins` o, si no, la de delante; como
+        `_look_inside`, con `_wheel` y `_list_spots`), hacia arriba y hacia abajo, hasta verlo suelto. True si sale;
+        False si se ha girado y no sale; None si no se ha girado (no se sabe cuál es la ventana de delante: girar a ciegas
+        podría mover la terminal de detrás)."""
+        try:
+            st = self.steps[self.i] if 0 <= self.i < len(self.steps) else {}
+            win = self.subst(st.get("w") or "").strip() or None
+            lk = self.look(fresh=True)
+            box = _work_box(lk["png"], lk["items"], win)
+            box = box if box is not False else _work_box(lk["png"], lk["items"], None)
+            if not box:
+                return None
+            self.say(f"No veo «{text}» suelto: lo busco girando las listas de la ventana…")
+            end = time.time() + 2 * LIST_TIME
+            for spot in self._list_spots(box):
+                for way in (-1, 1):
+                    for _ in range(AI_TURNS):
+                        if time.time() > end:
+                            return False
+                        moved = self._wheel(way, 5, spot)
+                        if self._pick(text, 1, 0.5 if moved else 1.0, firm=True):
+                            return True
+                        if not moved:      # al final de la lista (o no hay lista ahí)
+                            break
+        except (core.Stopped, _Blocked):
+            raise
+        except vmlib.VMError:      # (la ventana del `dins` ha dejado de verse: no se sigue girando)
+            return False
+        return False
 
     def yours(self, i, said):
         """La tarjeta de «esto hazlo tú» (la IA contestó `pide_alumno`): la escribe el programa con el paso REAL (la orden
@@ -843,16 +1276,43 @@ class Recovery:
         return (f"{msg} La IA dice: {said}" if said else msg), extra
 
     def done_by_ai(self, i):
-        """La IA dice que lo que pedía el paso ya estaba hecho: se da por bueno con un aviso. Si el paso tenía algo que
-        tenía que verse y no se ve, no se da por bueno."""
-        if i in self.__dict__.get("not_done", ()):      # el programa sabe que no está hecho (lo canceló él: steps_term)
-            self.say("La IA dice que ya estaba hecho, pero lo había cancelado yo y no se ha hecho: sigo tratándolo como fallo.",
-                     "warn")
-            return False
-        want = self.expect(i)
-        if want["expect"] and not self.locate(want["expect"], 1, 2):
-            self.say(f"La IA dice que ya estaba hecho, pero no veo «{want['expect'][:60]}»: sigo tratándolo como fallo.", "warn")
-            return False
+        """La IA dice que lo que pedía el paso ya estaba hecho: True si se acepta (ver `ai_done`)."""
+        return self.ai_done(i)[0]
+
+    def ai_done(self, i):
+        """(A1, R12) La IA contesta `ya_esta`: (se acepta, por qué no, para la historia de la IA).
+        - Un paso que HACE algo (teclear, pulsar, abrir, escribir un archivo…: todo lo que no sea solo mirar) no se da nunca
+          por hecho: hay que hacerlo de verdad (`MUST_DO`). Tampoco uno que el programa sabe que no se hizo (lo canceló él).
+        - Un paso que solo COMPRUEBA lo vuelve a comprobar el programa. Que deje de verse un texto que sigue a la vista: no
+          (`STILL_SEEN`). Si ahora se cumple (sale lo que tenía que salir, o ya no se ve lo que tenía que irse), se repite
+          el paso, que lo comprueba él con sus propias reglas. Si el texto que tiene que salir no se lee, puede ser el
+          lector: se acepta, pero como «sin comprobar» (`doubt` del ejecutor), nunca como hecho ni como ayudado."""
+        st = self.steps[i]
+        fn = st["fn"]
+        if fn not in SEE_STEPS + UNSEEN_STEPS or i in self.__dict__.get("not_done", ()):
+            return False, MUST_DO
+        text = self._filled(str(st["a"][0] if st.get("a") else "")).strip()
+        seen = self._done_seen(st, text)
+        if fn in UNSEEN_STEPS:
+            return (False, STILL_SEEN.format(text[:80])) if seen else (True, "")
+        if seen:
+            return True, ""
         self.__dict__.setdefault("skip", set()).add(i)
-        self.note(f"La IA dice que ya estaba hecho: {self.safe_line(self.steps[i])[:80]}. Compruébalo en la máquina.")
-        return True
+        getattr(self, "doubt", self.note)(UNCHECKED.format(text[:80]), i=i)
+        return True, ""
+
+    def _done_seen(self, st, text):
+        """¿Se ve ahora el texto de un paso que comprueba? En la salida de la última orden (`ha_de_sortir` tras un
+        `executa`) o en la pantalla; para «que deje de verse», sin contar las órdenes que ha tecleado la app (como el paso)."""
+        if not text:
+            return False
+        if st["fn"] in ("ha_de_sortir", "no_ha_de_sortir") and self.last_kind == "orden" and self.last_out:
+            return bool(term.expected(self.last_out, text))
+        try:
+            if st["fn"] in UNSEEN_STEPS and hasattr(self, "_typed_cmds"):
+                return bool(self._seek(text, 1.0, typed=self._typed_cmds(), exact=True)[0])
+            return bool(self.locate(text, 1, 2))
+        except core.Stopped:
+            raise
+        except vmlib.VMError:
+            return False

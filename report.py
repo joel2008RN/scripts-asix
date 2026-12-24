@@ -16,6 +16,7 @@ número de página. Con plantilla (un .docx del alumno, por ejemplo el de su cen
 import datetime
 import io
 import itertools
+import os
 import re
 import unicodedata
 from pathlib import Path
@@ -59,11 +60,25 @@ def build(meta, entries, out_path, template=None):
     path = Path(out_path)
     path.parent.mkdir(parents=True, exist_ok=True)
     try:
-        d.save(str(path))
+        _save(d, path)
     except OSError:       # el documento anterior está abierto en otro programa
         path = path.with_name(path.stem + datetime.datetime.now().strftime("-%H%M%S") + path.suffix)
-        d.save(str(path))
+        _save(d, path)
     return str(path)
+
+
+def _save(d, path):
+    """Escribe el .docx en un temporal de la misma carpeta y luego lo pone en su sitio: si algo lo corta a medias (se
+    cierra la aplicación, se apaga el PC), no queda un Word roto que no abre (nota de C, reparación 2)."""
+    tmp = path.with_name(f".{path.stem}.{os.getpid()}.tmp{path.suffix}")
+    try:
+        d.save(str(tmp))
+        os.replace(tmp, path)
+    finally:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
 
 
 def template_ok(template):

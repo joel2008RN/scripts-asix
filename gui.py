@@ -18,6 +18,7 @@ import ocr
 FLAT = 6           # un píxel es «liso» si ninguno de sus vecinos se diferencia de él en más de esto (en algún canal)
 INK = 70           # distancia de color a partir de la cual un píxel es «tinta» (la marca de una casilla)
 DIFF = 24          # distancia de color a partir de la cual un píxel ha cambiado entre dos capturas
+FAINT = 6          # lo mismo para un cambio flojito (una fila que se resalta en gris claro): ver `stirred`
 
 # ---------------------------------------------------------------- píxeles
 
@@ -594,6 +595,19 @@ def effect(before, after, point=None, box=None):
     share = kept / (H * W)
     return {"changed": kept >= 12, "share": share,
             "near": any(k[4] for k in keep) if point is not None else False, "big": share > 0.03}
+
+
+def stirred(before, after, point, reach=80, least=600):
+    """(M89) ¿Ha cambiado algo, aunque sea flojito, a menos de `reach` px de `point`? Una fila que se resalta en gris muy
+    claro o un botón que se hunde: `effect` no los ve (colores casi iguales) y son la señal de que el clic llegó aunque el
+    programa tarde. Hacen falta `least` píxeles: el cursor que parpadea no llega."""
+    a, b = _img(before), _img(after)
+    if a.shape != b.shape:
+        return True
+    x, y = int(point[0]), int(point[1])
+    a = a[max(0, y - reach):y + reach + 1, max(0, x - reach):x + reach + 1]
+    b = b[max(0, y - reach):y + reach + 1, max(0, x - reach):x + reach + 1]
+    return int((np.abs(a.astype(np.int16) - b).max(axis=2) > FAINT).sum()) >= least
 
 
 # ---------------------------------------------------------------- rejillas y puntos junto a un texto

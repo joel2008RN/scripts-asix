@@ -448,6 +448,9 @@ class Version2(unittest.TestCase):
         for cut in (full[:49], full[:-3], full[:-1] + [full[-1][:3]]):
             problems = dsl.import_script("\n".join(cut))[1]
             self.assertTrue(any("cortado" in p and "final" in p for p in problems), problems)
+            for p in problems:      # el aviso no nombra ninguna marca: el código puede venir del Asistente o de quien sea
+                for marca in ("Claude", "Anthropic", "Cowork", "Gemini", "NVIDIA"):
+                    self.assertNotIn(marca, p)
         self.assertEqual(dsl.import_script("```\n" + HEAD + 'executa "ls"\nfinal\n# fi\n```\n')[1], [])
 
     def test_connecta_pont_pide_el_numero_de_adaptador(self):

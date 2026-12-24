@@ -12,7 +12,6 @@ import core
 import dsl
 import engine
 import review
-import server
 import vm
 from testkit import FakeAI, fake_run, fake_services
 
@@ -82,7 +81,7 @@ class Reparto(unittest.TestCase):
     """El motor está repartido en varios archivos: lo que eso no puede romper."""
 
     def test_cada_paso_del_validador_tiene_quien_lo_haga(self):
-        self.assertEqual([fn for fn in server.ARITY if not callable(getattr(engine.Run, "do_" + fn, None))], [])
+        self.assertEqual([fn for fn in dsl.ARITY if not callable(getattr(engine.Run, "do_" + fn, None))], [])
         # y al revés: todo do_<paso> del motor es un paso del lenguaje (`final` lo para el bucle antes de buscarle un do_)
         dos = {n[3:] for n in dir(engine.Run) if n.startswith("do_") and callable(getattr(engine.Run, n))}
         self.assertEqual(dos ^ set(dsl.SPEC), {"final"})
@@ -1098,3 +1097,204 @@ class PasosSueltos(unittest.TestCase):
             run._main()
             self.assertEqual((run.status, calls, [f["i"] for f in run.failed]), ("done", [1], [1]))
             self.assertIn("está bloqueada", run.failed[0]["msg"])
+
+
+class Dudosos(unittest.TestCase):
+    """(R12, acuerdo A1) Un paso que se da por bueno SOLO porque lo dice la IA va aparte («sin comprobar»): ni cuenta
+    como «ha salido bien con ayuda de la IA», ni se pierde. Caso real: «✓ Hecho · 14 de 14» con la calculadora abierta."""
+
+    def test_doubt_va_aparte_una_vez_por_paso_y_no_cuenta_como_ayudado(self):
+        with loop('text "Hola"\ntext "Adios"\ntext "Tres"', {}, onfail="ia") as run:
+            run.done_steps, run._ai_calls, run.status = [0, 1, 2], {1: 2, 2: 1}, "done"
+            self.assertEqual((run.state()["dudosos"], run.state()["ayudados"]), ([], [1, 2]))      # (sin dudas: lista vacía)
+            run.doubt("No he podido comprobar «pkill»: la IA dice que ya está.", i=1)
+            run.doubt("Otra vez lo mismo.", i=1)      # un solo apunte por paso
+            run.i = 2
+            run.doubt("No he podido comprobar «Calculadora»: la IA dice que ya está.")      # sin `i`: el paso de ahora
+            st = run.state()
+            self.assertEqual(st["dudosos"], [{"i": 1, "msg": "No he podido comprobar «pkill»: la IA dice que ya está."},
+                                             {"i": 2, "msg": "No he podido comprobar «Calculadora»: la IA dice que ya está."}])
+            self.assertEqual(st["ayudados"], [])
+            self.assertEqual(st["notes"], [])      # ni un aviso: va aparte
+            self.assertEqual([(e["i"], e["kind"]) for e in run.log], [(1, "dudoso"), (2, "dudoso")])
+            run.failed = [{"i": 2, "msg": "No ha salido."}]      # si al final no sale, ya no es una duda: es un fallo
+            self.assertEqual([d["i"] for d in run.state()["dudosos"]], [1])
+
+    def test_el_registro_acaba_con_los_pasos_sin_comprobar(self):
+        with loop('text "Hola"\ntext "Adios"', {}, onfail="ia") as run:
+            run.status = "done"
+            run.write_record()
+            self.assertNotIn("SIN COMPROBAR", (run.outdir / "registro.txt").read_text(encoding="utf-8"))
+            run.doubt("No he podido comprobar «x»: la IA dice que ya está.", i=1)
+            run.write_record()
+            text = (run.outdir / "registro.txt").read_text(encoding="utf-8")
+        self.assertIn("      dudoso: No he podido comprobar «x»: la IA dice que ya está.", text)
+        self.assertEqual(text.splitlines()[-1], "PASOS SIN COMPROBAR: 2")
+
+
+class AvisosDeLaIA(unittest.TestCase):
+    """(R7, MPR-6, acuerdo A9) Lo que pasa mientras se hace una acción que pidió la IA es interno: va al registro (y a
+    «Ver detalles»), no a «Avisos para repasar». Salvo que quien avisa lo pida (`interno=False`) o sea otro hilo."""
+
+    def test_aviso_durante_una_accion_de_la_ia_es_interno(self):
+        run, _ = fake_run('text "Hola"', {"a": DESK}, {}, "ia")
+        run.by_ai = True
+        run.note("He hecho clic pero la pantalla no ha cambiado.")
+        run.note("La máquina se ha quedado sin red: revísalo.", interno=False)      # (pide algo al alumno: sale)
+        run.by_ai = False
+        run.note("He hecho clic pero la pantalla no ha cambiado.")      # el mismo, en un clic del guion: sí sale
+        self.assertEqual([n["msg"] for n in run.notes], ["La máquina se ha quedado sin red: revísalo.",
+                                                        "He hecho clic pero la pantalla no ha cambiado."])
+        self.assertEqual([e["kind"] for e in run.log], ["ia", "warn", "warn"])
+
+    def test_el_aviso_de_otro_hilo_no_se_vuelve_interno(self):
+        # el revisor va en su propio hilo: su «La IA cree que no ha salido» es para el alumno aunque la IA esté actuando
+        run, _ = fake_run('text "Hola"', {"a": DESK}, {}, "ia")
+        run.by_ai = True
+        t = threading.Thread(target=lambda: run.note("La IA (Mía) cree que «Hola» no ha salido bien: no se ve."))
+        t.start()
+        t.join()
+        run.by_ai = False
+        self.assertEqual([n["msg"] for n in run.notes], ["La IA (Mía) cree que «Hola» no ha salido bien: no se ve."])
+
+
+class LoQueVeLaVentana(unittest.TestCase):
+    """(MPR-7) `state()`: lo interno va aparte (`internos`, las 80 últimas) y no se pierde en una práctica larga; y los
+    avisos no se recortan a 40 (la tarjeta dice «…y N más» con la cuenta buena)."""
+
+    def run_(self):
+        run, _ = fake_run('text "Hola"', {"a": DESK}, {}, "ia")
+        run.doc, run._mstate, run._ia_at, run._ia, run.verifier = {"id": "x"}, {}, 1e18, {}, None
+        run.status, run.result, run.prompt, run.done_steps, run.failed = "done", None, None, [0], []
+        return run
+
+    def test_lo_interno_aparte_aunque_el_registro_sea_largo(self):
+        run = self.run_()
+        for n in range(30):
+            run.note(f"IA (Mía): movimiento {n}", 0, interno=True)
+        for n in range(250):
+            run.say(f"linea {n}")
+        st = run.state()
+        self.assertEqual(sum(e["kind"] == "ia" for e in st["log"]), 0)      # el registro de la ventana va recortado…
+        self.assertEqual([e["msg"] for e in st["internos"]], [f"IA (Mía): movimiento {n}" for n in range(30)])      # …esto no
+        for n in range(100):
+            run.note(f"IA (Mía): otro {n}", 0, interno=True)
+        self.assertEqual(len(run.state()["internos"]), engine.INSIDE_MAX)
+        self.assertEqual(run.state()["internos"][-1]["msg"], "IA (Mía): otro 99")
+
+    def test_los_avisos_no_se_recortan_a_40(self):
+        run = self.run_()
+        for n in range(60):
+            run.note(f"Aviso {n}", 0)
+        self.assertEqual(len(run.state()["notes"]), 60)
+
+
+class SinMarcas(unittest.TestCase):
+    """(X1) La app no nombra ninguna marca: tras un fallo de la propia app, «Pásale registro.txt al Asistente»."""
+
+    def test_ni_claude_ni_anthropic_en_los_textos_del_motor(self):
+        for name in ("engine.py", "steps_term.py", "steps_gui.py", "web/app.js"):
+            text = (Path(__file__).parent / name).read_text(encoding="utf-8").lower()
+            for brand in ("claude", "anthropic", "cowork"):
+                self.assertNotIn(brand, text, name)
+
+    def test_un_fallo_de_la_app_manda_el_registro_al_asistente(self):
+        def odd():
+            if run.i == 1:
+                raise RuntimeError("algo raro")
+        with loop('text "Hola"\ntecla "a"', {"Kali": FakeVM({"a": DESK}, {}, name="Kali")}, ["Ana Pi"]) as run:
+            run.review_pause = odd
+            run._main()
+        err = [e["msg"] for e in run.log if e["kind"] == "error"]
+        self.assertTrue(any("Pásale registro.txt al Asistente (o a quien te ayude)." in m for m in err), err)
+
+
+import json  # noqa: E402
+import shutil  # noqa: E402
+import subprocess  # noqa: E402
+
+NODE = shutil.which("node")
+APP = Path(__file__).parent
+HARNESS = r"""
+function node(tag) { return { tag, className: "", textContent: "", kids: [], append(...k) { this.kids.push(...k); },
+  replaceChildren(...k) { this.kids = k; } }; }
+globalThis.document = { createElement: node };
+function el(tag, cls, text) {
+  const e = document.createElement(tag); if (cls) e.className = cls; if (text !== undefined) e.textContent = text; return e;
+}
+let doc = DOC;
+let run = RUN;
+const boxes = { log: node("div") };
+const $ = (id) => boxes[id];
+SRC
+const box = node("div");
+WHAT;
+const flat = (n) => ({ tag: n.tag, cls: n.className, text: n.textContent, kids: n.kids.map(flat) });
+console.log(JSON.stringify(flat(box).kids));
+"""
+
+
+@unittest.skipUnless(NODE, "sin node no se puede probar la tarjeta final de app.js")
+class TarjetaCodigo(unittest.TestCase):
+    """La tarjeta final y el registro de la pestaña Código (`finalCard` y `renderLog` de web/app.js, los de verdad), con
+    un DOM mínimo de mentira en node."""
+
+    def js(self, run, steps, what="finalCard(box, run)", start="// ---------------------------------------------------------------- tarjeta final",
+           end="function renderPrompt() {"):
+        js = (APP / "web" / "app.js").read_text(encoding="utf-8")
+        src = js[js.index(start):js.index(end)]
+        code = (HARNESS.replace("SRC", src).replace("DOC", json.dumps({"steps": steps})).replace("RUN", json.dumps(run))
+                .replace("WHAT", what))
+        p = subprocess.run([NODE, "-e", code], capture_output=True, text=True, timeout=60)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        return json.loads(p.stdout)
+
+    def texts(self, run, n=4):
+        return [k["text"] for k in self.js({"result": "/x.docx", "failed": [], "notes": [], "ayudados": [], "log": [], **run},
+                                           [{"fn": "executa", "a": ["x"]}] * n)]
+
+    def test_r12_pasos_sin_comprobar_la_cabecera_no_es_verde(self):
+        dud = [{"i": 12, "msg": "No he podido comprobar «pkill gnome-calculator»: la IA dice que ya está."}]
+        t = self.texts({"dudosos": dud, "ayudados": [8, 10, 12]}, 14)
+        self.assertEqual(t[0], "◐ Terminada, con 1 paso sin comprobar")
+        self.assertIn("Paso 13: No he podido comprobar «pkill gnome-calculator»: la IA dice que ya está.", t)
+        self.assertIn("Revisa esos pasos en la VM y las capturas del documento.", t)
+        self.assertIn("2 pasos han necesitado ayuda de la IA y han salido bien", t)      # (el 13 no: no se sabe)
+        dud.append({"i": 13, "msg": "No he podido comprobar «Calculadora»: la IA dice que ya está."})
+        t = self.texts({"dudosos": dud, "failed": [{"i": 3, "msg": "no sale"}]}, 14)
+        self.assertEqual(t[0], "◐ Terminada, con 1 paso(s) que no han salido y 2 pasos sin comprobar")
+        self.assertEqual(self.texts({})[0], "✅ Práctica terminada")
+
+    def test_x4_la_cabecera_cuenta_solo_los_que_fallaron_por_si_mismos(self):
+        failed = [{"i": 1, "msg": "no sale"}, {"i": 2, "msg": "dependía del paso 2", "por": 1},
+                  {"i": 3, "msg": "dependía del paso 2", "por": 1}]
+        t = self.texts({"failed": failed})
+        self.assertEqual(t[0], "✅ Práctica terminada, con 1 paso(s) que no han salido")
+        self.assertIn("Paso 2: no sale, y por eso tampoco los pasos 3 y 4", t)      # los que dependían, aparte
+
+    def test_mpr7_avisos_repetidos_por_paso_y_texto_y_de_un_paso_fallado_solo_lo_repetido(self):
+        same = "He hecho clic pero la pantalla no ha cambiado."
+        t = self.texts({"ayudados": [0], "notes": [{"i": 0, "msg": same}, {"i": 1, "msg": same}, {"i": 1, "msg": same}]})
+        self.assertEqual([x for x in t if x.startswith(("Avisos", "·"))],
+                         ["Avisos para repasar (2):", f"· Paso 1: {same}", f"· Paso 2: {same}"])      # el del paso 2 no se pierde
+        uac = "He aceptado el aviso de administrador de Windows («Símbolo del sistema»)."
+        t = self.texts({"failed": [{"i": 0, "msg": "No veo la terminal de administrador."}],
+                        "notes": [{"i": 0, "msg": uac}, {"i": 0, "msg": "No veo la terminal de administrador."},
+                                  {"i": 0, "msg": "La IA (Mía) cree que «cmd» no ha salido bien: no se ve."}]})
+        self.assertEqual([x for x in t if x.startswith(("Avisos", "·"))], ["Avisos para repasar (1):", f"· Paso 1: {uac}"])
+
+    def test_mpr7_mas_de_12_avisos_dice_cuantos_faltan_y_detalles_de_internos(self):
+        notes = [{"i": n, "msg": f"Aviso distinto {n}"} for n in range(15)]
+        kids = self.js({"result": "/x.docx", "failed": [], "notes": notes, "ayudados": [], "log": [],
+                        "internos": [{"i": 0, "msg": "IA (Mía): clic en «Uno»", "kind": "ia"}]}, [{"fn": "executa", "a": ["x"]}] * 15)
+        t = [k["text"] for k in kids]
+        self.assertIn("Avisos para repasar (15):", t)
+        self.assertEqual(sum(x.startswith("· Paso") for x in t), 12)
+        self.assertIn("…y 3 más", t)
+        self.assertEqual([k["text"] for k in kids[-1]["kids"]], ["Ver detalles", "Paso 1: IA (Mía): clic en «Uno»"])
+
+    def test_x4_el_registro_de_codigo_no_pinta_las_ordenes_sueltas_del_asistente(self):
+        log = [{"i": 3, "msg": "He ejecutado «ls».", "kind": "info"}]
+        cut = dict(what="renderLog(); box.append(...boxes.log.kids)", start="function renderLog() {", end="async function pollRun() {")
+        self.assertEqual(self.js({"doc": None, "log": log}, [], **cut), [])      # la mini-práctica de una orden: sin id
+        self.assertEqual([k["text"] for k in self.js({"doc": "ISO-1", "log": log}, [], **cut)], ["4. He ejecutado «ls»."])

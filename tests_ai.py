@@ -15,7 +15,7 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 import ai
-from testkit import FakeAI, fake_services
+from testkit import FakeAI, box, fake_services
 
 GEMINI = ["models/gemini-3.8-flash", "models/gemini-3.6-flash", "models/gemini-3.5-flash-lite", "models/gemini-3.1-flash-lite",
           "models/gemini-helium", "models/gemini-4-hydrogen", "models/gemini-4-carbon", "models/gemini-4-neon",
@@ -128,6 +128,274 @@ class RespuestasIA(unittest.TestCase):
         for bad in ('clic_n "4"', 'clic_n "0"', 'clic_n "dos"', 'clic_n'):
             self.assertIsNone(ai.parse(bad, [], 0, els), bad)
         self.assertIsNone(ai.parse('clic_n "2"', ["algo"], 0))      # sin lista numerada no hay número que valga
+
+    def test_intro_o_espacio_ante_un_aviso_con_botones_pasan_al_alumno(self):
+        # (MPR-1) el clic en «Sí» ya pasaba a pide_alumno, pero Intro (o «enter», o el espacio) contestaba el aviso con su
+        # botón por defecto sin el alumno. Ahora, con un botón de responder a la vista, tampoco se pulsa
+        yes_no = ["Guardar", "¿Quieres reemplazar el archivo existente?", "Sí", "No"]
+        delete = ["Usuarios", "¿Seguro que quieres eliminar el usuario «alumne» y su carpeta?", "Aceptar", "Cancelar"]
+        later = ["Hay actualizaciones disponibles", "Más tarde", "Instalar ahora"]
+        for texts in (yes_no, delete, later):
+            for key in ("Return", "enter", "space", "Enter", "Space", "Intro", "KP_Enter"):
+                got = ai.parse(json.dumps({"accion": "tecla", "arg": key}), texts)
+                self.assertEqual(got[0], "pide_alumno", (key, texts))
+                # (NUEVO-E1-1) al alumno, el nombre llano de la tecla: ni «Return» ni «space»
+                said = "la barra espaciadora" if key.lower() == "space" else "Intro"
+                self.assertTrue(got[1].startswith(f"no pulso {said}: contestaría el aviso"), (key, got[1]))
+                self.assertFalse({"Return", "return", "space", "Space", "enter", "Enter"} & set(got[1].replace(":", " ").split()))
+        for key in ("Escape", "Tab", "Down", "alt+Tab"):      # las que no contestan nada siguen valiendo
+            self.assertEqual(ai.parse(json.dumps({"accion": "tecla", "arg": key}), yes_no), ("tecla", key))
+        # sin botones de responder a la vista (una terminal, una ventana normal), Intro sí. (NUEVO-E1-1) Tampoco es un
+        # aviso un texto suelto «OK» o «Sí» (el renglón «OK» de `apt-key add`): un aviso son DOS botones en una fila
+        for texts in (["alumne@srv:~$ sudo apt update", "Leyendo lista de paquetes... Hecho"], self.T,
+                      ["Nota: no hay nada", "Okular", "Sistema"], ["Algo", "S1"], ["OK"]):
+            self.assertEqual(ai.parse('{"accion": "tecla", "arg": "Return"}', texts), ("tecla", "Return"), texts)
+
+    def test_un_renglon_suelto_o_lo_de_detras_no_es_un_aviso(self):
+        # (NUEVO-E1-1) el cerrojo de MPR-1 miraba TODOS los textos de la pantalla. Un renglón «OK» (lo que escribe
+        # `apt-key add`) o «No» en una terminal convertía el Intro de la IA en una tarjeta «no pulso…: contestaría el aviso»
+        # sin que hubiera aviso; y un «Desinstalar» de la ventana de detrás hacía arriesgado el «Aceptar» del diálogo IPv4
+        term = ["Terminal", "alumne@ubuntu:~$ wget -qO- https://x/key.asc | sudo apt-key add -", "OK", "alumne@ubuntu:~$"]
+        apt = ["alumne@ubuntu:~$ sudo apt install x", "¿Desea continuar? [S/n]", "No"]
+        for texts in (term, apt, ["alumne@ubuntu:~$ ls", "ok"], ["Si", "alumne@ubuntu:~$"], ["Cerrar", "C:\\Users\\Ana>"]):
+            for key in ("Return", "space", "Intro"):
+                self.assertEqual(ai.parse(json.dumps({"accion": "tecla", "arg": key}), texts)[0], "tecla", (key, texts))
+        ipv4 = ["Propiedades de Ethernet", "Instalar...", "Desinstalar", "Propiedades",
+                "Propiedades: Protocolo de Internet versión 4 (TCP/IPv4)", "Usar la siguiente dirección IP:", "Dirección IP:",
+                "192.168.1.10", "Aceptar", "Cancelar"]
+        self.assertEqual(ai.parse('{"accion": "clic_text", "arg": "Aceptar"}', ipv4), ("clic_text", "Aceptar"))
+        # con el sitio de cada cosa (la lista numerada), Intro ante Aceptar + Cancelar de ese diálogo es lo mismo que el clic
+        # en «Aceptar», que vale: la fila «Instalar… / Desinstalar» es otra
+        rows = [("Propiedades de Ethernet", 60, 60), ("Instalar...", 70, 500), ("Desinstalar", 170, 500), ("Propiedades", 280, 500),
+                ("Propiedades: Protocolo de Internet versión 4 (TCP/IPv4)", 300, 100), ("Dirección IP:", 320, 200),
+                ("192.168.1.10", 460, 200), ("Aceptar", 500, 600), ("Cancelar", 600, 600)]
+        els = [{"n": n, "kind": "text", "text": t, "where": "", "x": x, "y": y, "w": 80, "h": 16} for n, (t, x, y) in enumerate(rows, 1)]
+        self.assertEqual(ai.parse('{"accion": "tecla", "arg": "Return"}', [], 0, els), ("tecla", "Return"))
+        gnome = ["Configuración", "Usuarios", "Eliminar usuario...", "Red", "Eliminar perfil de conexión…", "Aplicar", "Cancelar"]
+        self.assertEqual(ai.parse('{"accion": "clic_text", "arg": "Aplicar"}', gnome), ("clic_text", "Aplicar"))
+        self.assertEqual(ai.parse('{"accion": "clic_text", "arg": "Eliminar usuario"}', gnome)[0], "pide_alumno")      # (ese no)
+        # un mensaje con un solo «Aceptar» no es una elección: aceptar lo cierra
+        msg = ["Propiedades del sistema", "Debe reiniciar el equipo para aplicar estos cambios", "Aceptar"]
+        self.assertEqual(ai.parse('{"accion": "clic_text", "arg": "Aceptar"}', msg), ("clic_text", "Aceptar"))
+        self.assertEqual(ai.parse('{"accion": "tecla", "arg": "Return"}', msg), ("tecla", "Return"))
+
+    def test_los_avisos_de_verdad_siguen_pasando_al_alumno(self):
+        # (NUEVO-E1-1) lo que sí es un aviso, en sus variantes: botones con atajo, sin «Cancelar», en inglés, un aviso de
+        # riesgo sin pregunta (el de formatear de Windows) y un aviso de la consola (debconf)
+        cases = (["¿Reemplazar?", "_Sí", "_No"], ["Ya existe un archivo llamado a.txt", "Reemplazar", "Saltar"],
+                 ["Delete user alumne and its files?", "OK", "Cancel"],
+                 ["Formatear disco local (E:)", "ADVERTENCIA: Formatear borrará TODOS los datos del disco.", "Aceptar", "Cancelar"],
+                 ["Configurando iptables-persistent", "¿Desea guardar las reglas IPv4 actuales?", "<Sí>", "<No>"],
+                 ["Software Updater", "Updated software is available for this computer.", "Remind Me Later", "Install Now"])
+        for texts in cases:
+            for key in ("Return", "space"):
+                self.assertEqual(ai.parse(json.dumps({"accion": "tecla", "arg": key}), texts)[0], "pide_alumno", (key, texts))
+        for texts, ok in ((cases[2], "OK"), (cases[3], "Aceptar")):
+            self.assertEqual(ai.parse(json.dumps({"accion": "clic_text", "arg": ok}), texts),
+                             ("pide_alumno", f"no pulso «{ok}»: tienes que decidirlo tú"), texts)
+
+    def test_el_aviso_es_el_de_la_ventana_de_delante_y_sus_botones_van_en_fila(self):
+        # (NUEVO-E1-1) con la lista numerada de `recover.elements`: lo de la ventana de delante lleva «ventana …» en su
+        # «where» y cada elemento su sitio. Un aviso de otra ventana no cuenta; y «Sí» y «No» en renglones distintos de una
+        # salida (`net user`) no son los botones de un aviso
+        def els(rows):
+            return [{"n": n, "kind": "text", "text": t, "where": w, "x": x, "y": y, "w": 60, "h": 16}
+                    for n, (t, w, x, y) in enumerate(rows, 1)]
+        front, back = "ventana «Terminal»", "escritorio o ventana de detrás"
+        behind = els([("¿Eliminar el archivo?", back, 600, 100), ("Sí", back, 600, 140), ("No", back, 680, 140),
+                      ("alumne@ubuntu:~$ sudo apt update", front, 60, 300), ("Hecho", front, 60, 320)])
+        self.assertEqual(ai.parse('{"accion": "tecla", "arg": "Return"}', [], 0, behind), ("tecla", "Return"))
+        table = els([("Cuenta activa", front, 60, 200), ("Sí", front, 400, 200), ("Se requiere contraseña", front, 60, 220),
+                     ("No", front, 400, 220), ("C:\\Users\\Ana>", front, 60, 260)])
+        self.assertEqual(ai.parse('{"accion": "tecla", "arg": "Return"}', [], 0, table), ("tecla", "Return"))
+        self.assertFalse(ai._row((400, 200, 60, 16), None))      # (con sitio y sin sitio: no se sabe si es la misma fila)
+        # «Eliminar» de una barra de herramientas y «Cerrar» en la otra punta de la misma altura no son un aviso
+        bar = els([("Eliminar", front, 60, 40), ("Cerrar", front, 900, 40), ("alumne@ubuntu:~$", front, 60, 300)])
+        self.assertEqual(ai.parse('{"accion": "tecla", "arg": "Return"}', [], 0, bar), ("tecla", "Return"))
+        dlg = "ventana «Reemplazar»"
+        real = els([("¿Quieres reemplazar el archivo existente?", dlg, 300, 300), ("Sí", dlg, 300, 360), ("No", dlg, 380, 360)])
+        self.assertEqual(ai.parse('{"accion": "tecla", "arg": "Return"}', [], 0, real)[0], "pide_alumno")
+        # el lector se ha comido el «Cancelar» de un aviso con los botones uno encima del otro: el «Eliminar» con su
+        # pregunta justo encima sigue siendo un aviso
+        stacked = els([("¿Eliminar la cuenta «alumne»?", dlg, 300, 300), ("Eliminar", dlg, 330, 360)])
+        self.assertEqual(ai.parse('{"accion": "tecla", "arg": "Return"}', [], 0, stacked)[0], "pide_alumno")
+        # «Aceptar» de un diálogo de delante, con un «¿Seguro que quieres borrar…?» en la ventana de detrás: vale
+        ipv4 = els([("¿Seguro que quieres borrar el historial?", back, 600, 100), ("Dirección IP:", dlg, 300, 300),
+                    ("Aceptar", dlg, 300, 400), ("Cancelar", dlg, 400, 400)])
+        self.assertEqual(ai.parse('{"accion": "clic_n", "arg": "3"}', [], 0, ipv4), ("clic_n", "3"))
+        # con la caja de `gui.front`, lo mismo (así lo mira `recover.ai_do` con la mirada nueva)
+        items = [{"text": t, "x": x, "y": y, "w": 60, "h": 16} for t, x, y in
+                 (("¿Seguro que quieres borrar el historial?", 600, 100), ("Aceptar", 300, 400), ("Cancelar", 400, 400))]
+        self.assertFalse(ai.risky_accept("Aceptar", items, (250, 250, 550, 450)))
+        self.assertTrue(ai.risky_accept("Aceptar", items, None))      # (sin saber cuál está delante: toda la pantalla)
+        self.assertFalse(ai.answers_dialog("Return", items, (250, 250, 550, 450)))
+        self.assertTrue(ai.answers_dialog("Return", items, None))
+
+    def test_una_frase_de_ayuda_de_una_ventana_grande_no_es_el_aviso(self):
+        # (NUEVO-E1-1) «Propiedades del sistema», pestaña «Protección del sistema»: una frase de ayuda habla de eliminar,
+        # lejos de los botones de la ventana. «Aceptar» y «Aplicar» valen, e Intro también. El mismo aviso de riesgo en un
+        # diálogo pequeño (la frase justo encima de sus botones), no
+        rows = [("Propiedades del sistema", 60, 40), ("Nombre de equipo", 70, 70), ("Hardware", 190, 70),
+                ("Opciones avanzadas", 290, 70), ("Protección del sistema", 420, 70), ("Acceso remoto", 560, 70),
+                ("Restaurar sistema", 70, 120), ("Restaurar sistema...", 450, 150), ("Configuración de protección", 70, 200),
+                ("Unidades disponibles", 70, 230), ("Protección", 400, 230), ("Disco local (C:) (Sistema)", 70, 260),
+                ("Activada", 400, 260), ("Configure las opciones de restauración, administre el espacio en disco y elimine "
+                                         "puntos de restauración.", 70, 330), ("Configurar...", 450, 330),
+                ("Crear ahora...", 450, 380), ("Aceptar", 300, 600), ("Cancelar", 400, 600), ("Aplicar", 500, 600)]
+        els = [{"n": n, "kind": "text", "text": t, "where": "ventana «Propiedades del sistema»", "x": x, "y": y, "w": 80, "h": 16}
+               for n, (t, x, y) in enumerate(rows, 1)]
+        for n in (17, 19):
+            self.assertEqual(ai.parse(json.dumps({"accion": "clic_n", "arg": str(n)}), [], 0, els), ("clic_n", str(n)))
+        self.assertEqual(ai.parse('{"accion": "tecla", "arg": "Return"}', [], 0, els), ("tecla", "Return"))
+        small = [{"n": n, "kind": "text", "text": t, "where": "ventana «Formatear»", "x": x, "y": y, "w": 80, "h": 16}
+                 for n, (t, x, y) in enumerate((("Formatear la partición borrará todos los datos que contiene.", 300, 300),
+                                                 ("Aceptar", 300, 360), ("Cancelar", 400, 360)), 1)]
+        self.assertEqual(ai.parse('{"accion": "clic_n", "arg": "2"}', [], 0, small)[0], "pide_alumno")
+        self.assertEqual(ai.parse('{"accion": "tecla", "arg": "Return"}', [], 0, small)[0], "pide_alumno")
+        # (y un botón que empieza por un verbo de riesgo no es una frase, aunque sea largo)
+        self.assertFalse(ai._statement("Eliminar perfil de conexión..."))
+        self.assertTrue(ai._statement("Formatear la partición borrará todos los datos"))
+
+    def test_las_casillas_titulos_y_etiquetas_de_un_formulario_no_son_el_aviso(self):
+        # (R2 de NUEVO-E1-1) «Aceptar» o Intro en unas propiedades de lusrmgr, una directiva de secpol o una de gpedit
+        # sacaban la tarjeta «no pulso «Aceptar»: tienes que decidirlo tú»: la casilla gris «La cuenta está bloqueada», el
+        # título «Propiedades: Umbral de bloqueo de cuenta» o «No mostrar la pantalla de bloqueo» contaban como el aviso
+        # de riesgo de ese botón (la raíz «bloque»). No avisan de nada: dicen cómo está algo o cómo se llama
+        def els(rows, where="ventana «Propiedades»"):
+            return [{"n": n, "kind": "text", "text": t, "where": where, "x": x, "y": y, "w": w, "h": h}
+                    for n, (t, x, y, w, h) in enumerate(rows, 1)]
+        ok3 = [("Aceptar", 420, 520, 75, 23), ("Cancelar", 505, 520, 75, 23), ("Aplicar", 590, 520, 75, 23)]
+        usr = [("Propiedades: pepe", 300, 110, 200, 18), ("General", 310, 140, 60, 16), ("Nombre completo:", 310, 230, 120, 16),
+               ("Descripción:", 310, 260, 100, 16), ("La contraseña nunca expira", 330, 350, 180, 16),
+               ("La cuenta está deshabilitada", 330, 375, 190, 16), ("La cuenta está bloqueada", 330, 400, 170, 16)]
+        pol = [("Propiedades: Umbral de bloqueo de cuenta", 300, 110, 300, 18), ("Explicación", 540, 140, 80, 16),
+               ("Umbral de bloqueo de cuenta", 330, 190, 200, 16), ("La cuenta se bloqueará después de:", 330, 240, 240, 16),
+               ("3", 330, 270, 30, 16), ("intentos de inicio de sesión no válidos", 380, 270, 260, 16)]
+        gp = [("No mostrar la pantalla de bloqueo", 300, 110, 260, 18), ("No configurada", 320, 160, 120, 16),
+              ("Habilitada", 320, 185, 90, 16), ("Deshabilitada", 320, 210, 100, 16)]
+        shut = [("Apagado: permitir apagar el sistema sin tener que iniciar sesión", 330, 190, 420, 16),
+                ("Habilitada", 330, 240, 90, 16), ("Deshabilitada", 330, 265, 100, 16)]
+        for name, rows in (("lusrmgr", usr), ("secpol", pol), ("gpedit", gp), ("opción de secpol", shut)):
+            for buttons in (ok3, ok3[:2]):      # (con «Aplicar» y sin él: el lector puede no leerlo)
+                e = els(rows + buttons)
+                n = next(x["n"] for x in e if x["text"] == "Aceptar")
+                self.assertEqual(ai.parse(json.dumps({"accion": "clic_n", "arg": str(n)}), [], 0, e), ("clic_n", str(n)), name)
+                self.assertEqual(ai.parse('{"accion": "tecla", "arg": "Return"}', [], 0, e), ("tecla", "Return"), name)
+                # (y con la caja de `gui.front`, como lo mira `recover.ai_do` con la mirada nueva)
+                items = [{"text": t, "x": x, "y": y, "w": w, "h": h} for t, x, y, w, h in rows + buttons]
+                self.assertFalse(ai.risky_accept("Aceptar", items, (290, 100, 770, 560)), name)
+                self.assertFalse(ai.answers_dialog("Return", items, (290, 100, 770, 560)), name)
+        # lo mínimo: la casilla sola con Aceptar y Cancelar (sin nada que diga que es un formulario) tampoco avisa
+        self.assertEqual(ai.parse('{"accion": "clic_text", "arg": "Aceptar"}', ["La cuenta está bloqueada", "Aceptar", "Cancelar"]),
+                         ("clic_text", "Aceptar"))
+        # cada señal de formulario: «Aceptar» con «Aplicar» (un aviso nunca los lleva juntos); y el título «Propiedades…»
+        # con el valor suelto de un campo, aunque el lector no haya leído ni «Aplicar» ni los dos puntos
+        self.assertFalse(ai.risky_accept("Aceptar", ["Apagado: permitir apagar el sistema sin tener que iniciar sesión",
+                                                     "Aceptar", "Cancelar", "Aplicar"]))
+        bare = [t.rstrip(":") for t, *_ in pol] + ["Aceptar", "Cancelar"]
+        self.assertFalse(ai.risky_accept("Aceptar", bare))
+        self.assertFalse(ai.risky_accept("OK", ["Account lockout threshold Properties", "Account lockout threshold",
+                                                "Account will be locked out after", "3", "invalid logon attempts", "OK", "Cancel"]))
+        # (y las etiquetas de sus campos: una directiva de gpedit cuyo nombre manda quitar y apagar, sin las opciones leídas)
+        self.assertFalse(ai.risky_accept("Aceptar", ["Quitar y evitar el acceso a los comandos Apagar, Reiniciar, Suspender e "
+                                                     "Hibernar", "Comentario:", "Compatible con:", "Aceptar", "Cancelar"]))
+        # (el título solo no hace un formulario: Windows pone a sus avisos el título de la ventana que los abre)
+        self.assertTrue(ai.risky_accept("Aceptar", ["Propiedades del sistema", "Se eliminarán todos los puntos de restauración "
+                                                    "de esta unidad.", "Aceptar", "Cancelar"]))
+        # qué avisa y qué no: la palabra de riesgo tiene que mandar hacer algo
+        for text in ("La cuenta está bloqueada", "Umbral de bloqueo de cuenta", "No mostrar la pantalla de bloqueo",
+                     "Propiedades: Umbral de bloqueo de cuenta", "La cuenta se bloqueará después de:", "Eliminando archivos ...",
+                     "El compte està bloquejat", "Account is locked out", "Account lockout threshold",
+                     "Do not display the lock screen", "Confirmar la eliminación", "Reinicio pendiente"):
+            self.assertFalse(ai._warns(text), text)
+        for text in ("ADVERTENCIA: Formatear borrará TODOS los datos del disco.", "Se eliminarán todos los datos",
+                     "Todos los archivos serán eliminados", "Esta acción bloqueará la cuenta de pepe.",
+                     "Si continúa, la cuenta quedará bloqueada", "This will permanently delete the account.",
+                     "All files will be deleted", "S'esborraran totes les dades.", "Antes de eliminarlo, haga una copia",
+                     "Debe reiniciar el equipo para aplicar estos cambios", "Se va a cerrar sesión", "Cerrarsesión ahora",
+                     "This will format the disk."):
+            self.assertTrue(ai._warns(text), text)
+
+    def test_los_avisos_sin_pregunta_y_las_preguntas_de_riesgo_siguen_pasando_al_alumno(self):
+        # (R2 de NUEVO-E1-1) lo que sí avisa, aunque no pregunte; y una pregunta de riesgo aunque esté dentro de unas
+        # propiedades (la caja de delante es la grande y el aviso, su hijo)
+        for warning in ("Se eliminarán todos los datos de la partición.", "Todos los archivos serán eliminados",
+                        "Esta acción bloqueará la cuenta de pepe.", "Si continúa, la cuenta quedará bloqueada"):
+            texts = ["Administración de discos", warning, "Aceptar", "Cancelar"]
+            self.assertEqual(ai.parse('{"accion": "clic_text", "arg": "Aceptar"}', texts)[0], "pide_alumno", warning)
+            self.assertEqual(ai.parse('{"accion": "tecla", "arg": "Return"}', texts)[0], "pide_alumno", warning)
+        for texts in (["Delete account", "This will permanently delete the account.", "OK", "Cancel"],
+                      ["Esborrar", "S'esborraran totes les dades.", "D'acord", "Cancel·la"]):
+            self.assertEqual(ai.parse(json.dumps({"accion": "clic_text", "arg": texts[2]}), texts)[0], "pide_alumno", texts)
+        props = ["Propiedades: pepe", "Nombre completo:", "Descripción:", "La cuenta está bloqueada", "Cancelar", "Aplicar",
+                 "¿Seguro que quiere eliminar el usuario pepe?", "Aceptar"]
+        self.assertEqual(ai.parse('{"accion": "clic_text", "arg": "Aceptar"}', props)[0], "pide_alumno")
+        self.assertEqual(ai.parse('{"accion": "clic_text", "arg": "Aceptar"}',
+                                  ["¿Confirma la eliminación del usuario pepe?", "Aceptar", "Cancelar"])[0], "pide_alumno")
+
+    def test_un_renglon_de_la_terminal_debajo_de_una_pregunta_no_es_un_boton(self):
+        # (NUEVO-E1-r1-1) la rama «botón que decide con su pregunta encima» tomaba «Eliminando archivos ...» (lo que escribe
+        # `deluser --remove-home`) por el botón de un aviso, y la pregunta de adduser de más arriba por su pregunta: la IA
+        # pulsaba Intro, que es lo que le pide MUST_DO, y salía la tarjeta «no pulso Intro: contestaría el aviso…» sin aviso
+        def els(rows, where="ventana «alumne@ubuntu: ~»"):
+            return [{"n": n, "kind": "text", "text": t, "where": where, "x": 60, "y": 100 + 18 * k, "w": 8 * len(t), "h": 17}
+                    for n, (k, t) in enumerate(enumerate(rows), 1)]
+        q = "¿Es correcta la información? [S/n] s"
+        self.assertFalse(ai.answers_dialog("Return", [box(q, 60, 154, 300, 17), box("Eliminando archivos ...", 60, 208, 190, 17)]))
+        for rows in ([q, "alumne@ubuntu:~$ sudo deluser --remove-home pepe", "Buscando archivos para guardar/eliminar ...",
+                      "Eliminando archivos ...", "Eliminando al usuario «pepe» ...", "Hecho.", "alumne@ubuntu:~$"],
+                     [q, "Eliminando archivos"], [q, "Usuario eliminado"], ["¿Desea continuar? (s/n) s", "Eliminado."],
+                     ["¿Qué quieres hacer?", "1) Eliminar usuario", "2) Salir"],
+                     ["alumne@ubuntu:~$ ./pregunta.sh", "¿Borro la copia?", "Sí", "alumne@ubuntu:~$"],
+                     ["PS C:\\Users\\Ana> .\\menu.ps1", "¿Qué opción quieres?", "Eliminar"],
+                     ["¿Desea continuar? [S/n]", "Sí"]):      # (la pregunta de la consola, sin el indicador a la vista)
+            for key in ("Return", "Intro"):
+                self.assertEqual(ai.parse(json.dumps({"accion": "tecla", "arg": key}), [], 0, els(rows)), ("tecla", "Return"),
+                                 (key, rows))
+        # un aviso de verdad con un solo botón leído sigue siéndolo: con su atajo, con los ángulos de debconf o con dos palabras
+        for question, button in (("¿Eliminar la cuenta «alumne»?", "_Eliminar"), ("¿Desea guardar las reglas IPv4 actuales?", "<Sí>"),
+                                 ("¿Eliminar los archivos de pepe?", "Sí, eliminar"), ("¿Quiere cerrar la sesión ahora?", "Cerrar sesión"),
+                                 ("¿Reiniciar el equipo ahora?", "Reiniciar ahora")):
+            stacked = [{"n": 1, "kind": "text", "text": question, "where": "ventana «Aviso»", "x": 300, "y": 300, "w": 250, "h": 16},
+                       {"n": 2, "kind": "text", "text": button, "where": "ventana «Aviso»", "x": 330, "y": 360, "w": 90, "h": 23}]
+            self.assertEqual(ai.parse('{"accion": "tecla", "arg": "Return"}', [], 0, stacked)[0], "pide_alumno", button)
+        # qué tiene forma de botón y qué es un renglón de una salida
+        for text in ("Eliminar", "_Sí", "<Sí>", "Sí, eliminar", "Instalar ahora", "Cerrar sesión", "Delete"):
+            self.assertTrue(ai._decider(text), text)
+        for text in ("Eliminando archivos ...", "Eliminando archivos", "Usuario eliminado", "Eliminado.", "1) Eliminar usuario",
+                     "Eliminar...", "Eliminar usuario…", "Borrando copia", "Hecho.", "- Eliminar", "* Borrar todo"):
+            self.assertFalse(ai._decider(text), text)
+
+    def test_intro_con_otro_nombre_y_las_teclas_que_cortan_la_orden(self):
+        # (NUEVO-E1-3) «Intro» (como lo dice MUST_DO) y el Intro del teclado numérico se aceptan y se pulsan como Return;
+        # Ctrl+C sigue sin estar permitido (cortaría la orden que corre), y el motivo dice qué hacer en su lugar
+        term = ["alumne@ubuntu:~$ ping 8.8.8.8", "64 bytes from 8.8.8.8: icmp_seq=1 ttl=117 time=12.3 ms"]
+        for key in ("Intro", "intro", "KP_Enter"):
+            self.assertTrue(ai.safe_key(key), key)
+            self.assertEqual(ai.parse(json.dumps({"accion": "tecla", "arg": key}), term), ("tecla", "Return"), key)
+        for key in ("ctrl+c", "Ctrl+C", "ctrl+z", "ctrl+d"):
+            self.assertIsNone(ai.parse(json.dumps({"accion": "tecla", "arg": key}), term), key)
+            self.assertIn('si la terminal está ocupada, contesta espera o tecla "Return"', ai.refused, key)
+
+    def test_aceptar_de_un_aviso_de_riesgo_pasa_al_alumno(self):
+        # (MPR-1) «Eliminar» ya estaba vetado, pero «Aceptar» (u «OK») del mismo «¿Seguro que quieres eliminar…?» pasaba
+        delete = ["Usuarios", "¿Seguro que quieres eliminar el usuario «alumne» y su carpeta?", "Aceptar", "Cancelar"]
+        for reply in ('{"accion": "clic_text", "arg": "Aceptar"}', '{"accion": "doble_clic_text", "arg": "Aceptar"}'):
+            got = ai.parse(reply, delete)
+            self.assertEqual(got, ("pide_alumno", "no pulso «Aceptar»: tienes que decidirlo tú"), reply)
+        els = [{"n": 1, "kind": "text", "text": "¿Formatear la unidad E:? Se borrarán todos los datos"},
+               {"n": 2, "kind": "text", "text": "OK"}, {"n": 3, "kind": "text", "text": "Cancelar"}]
+        self.assertEqual(ai.parse('clic_n "2"', [], 0, els)[0], "pide_alumno")
+        self.assertEqual(ai.parse('clic_n "3"', [], 0, els), ("clic_n", "3"))      # cancelar siempre vale
+        # un «Aceptar» de algo que no es de riesgo sigue valiendo
+        props = ["Propiedades de Red", "Obtener una dirección IP automáticamente", "Aceptar", "Cancelar"]
+        self.assertEqual(ai.parse('clic_text "Aceptar"', props), ("clic_text", "Aceptar"))
+
+    def test_los_botones_de_responder_son_los_de_undo(self):
+        import undo      # (los mismos que mira `recover._ANSWERS`: ai.py no puede importar undo, que lo importa a él)
+        self.assertTrue(set(undo.CANCEL + undo.OK_WORDS) <= set(ai.ANSWER_BUTTONS))
+        self.assertEqual(set(undo.OK_WORDS), set(ai.OK_BUTTONS))
+        self.assertTrue(ai.ANSWER_KEYS <= ai.SAFE_KEYS)
 
     def test_acciones_nuevas(self):
         self.assertEqual(ai.parse('pide_alumno "Escribe tu contraseña"', self.T), ("pide_alumno", "Escribe tu contraseña"))

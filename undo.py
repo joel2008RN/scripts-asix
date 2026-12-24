@@ -139,21 +139,24 @@ def new_texts(items0, items1):
 
 
 def _reread(it, items0):
-    """¿Es un texto de antes, en el mismo sitio, que el lector ha leído un poco distinto («|etc» → «=|etc», «Escribe aquí
-    para buscar» → «O Escribe aquf para buscar»)? No es nada nuevo: estiraría la caja de lo nuevo hasta el título de la
-    ventana o la barra de tareas (V4 de verdad: el menú de un clic derecho salía como «nada»)."""
+    """¿Es un texto de antes, en el mismo sitio, que el lector ha leído un poco distinto («|etc» → «=|etc» o «etc», «Escribe
+    aquí para buscar» → «O Escribe aquf para buscar»)? No es nada nuevo: estiraría la caja de lo nuevo hasta el título de la
+    ventana o la barra de tareas (V4 de verdad: el menú de un clic derecho salía como «nada»; M88: el título «etc» de detrás
+    pasaba por el de «File Association Helper»). Un signo de más o de menos en un extremo cuenta como leído distinto."""
     k, cy = _key(it["text"]), it["y"] + it["h"] / 2
     for old in items0 or ():
         ko = _key(old["text"])
         if (ko and abs(old["y"] + old["h"] / 2 - cy) <= NEAR and old["x"] <= it["x"] + it["w"] and it["x"] <= old["x"] + old["w"]
-                and (k == ko or (min(len(k), len(ko)) >= 6 and difflib.SequenceMatcher(None, k, ko).ratio() >= 0.85))):
+                and (k == ko or (min(len(k), len(ko)) >= 6 and difflib.SequenceMatcher(None, k, ko).ratio() >= 0.85)
+                     or (min(len(k), len(ko)) >= 3 and abs(len(k) - len(ko)) == 1 and (k in ko or ko in k)))):
             return True
     return False
 
 
 def _gone(items0, items1, box):
-    """Los textos de antes (3 letras o más) con el centro dentro de `box` que ya no están ahora (ni a 12 px)."""
-    return [it for it in new_texts(items1, items0) if _inside(_centre(it) * 2, box, 0)]
+    """Los textos de antes (3 letras o más) con el centro dentro de `box` que ya no están ahora (ni a 12 px). Uno que el
+    lector lee ahora un poco distinto en su sitio («|etc» → «etc»: `_reread`) no se ha ido (M88)."""
+    return [it for it in new_texts(items1, items0) if _inside(_centre(it) * 2, box, 0) and not _reread(it, items1)]
 
 
 def _gone_outside(items0, items1, surf, win):
@@ -236,15 +239,20 @@ def _shaded(png0, png1, box, fbb):
     return steps_gui._changed(png0, png1, band) >= 0.5 and _changed_outside(png0, png1, fbb, box) >= 0.5
 
 
-def _titled(new, box):
+def _titled(new, box, items1=None, png1=None):
     """(M86) ¿Los textos nuevos son los de un diálogo con barra en `box`? Dentro cae la mayoría de los que tienen letras (y
-    hay otro además del título) y el título, el más alto de dentro, está en su franja de arriba, centrado y estrecho, como en
-    la barra de un diálogo de GNOME. Un menú empieza por su primera entrada, a la izquierda."""
+    hay otro además del título) y el título, el más alto de dentro, está en su franja de arriba, estrecho y centrado, como en
+    la barra de un diálogo de GNOME; o (M88) a la izquierda con su × a la derecha de la misma franja (`own_bar` con
+    `items1`, los textos de ahora, y `png1`), como en Windows. Un menú empieza por su primera entrada, a la izquierda, sin ×."""
     mine = [it for it in new if _letters(it["text"]) >= 3 and _inside(_centre(it) * 2, box, 0)]
     if len(mine) < 2 or 2 * len(mine) < len([it for it in new if _letters(it["text"]) >= 3]):
         return False
     t, width = _title_item(new, box), box[2] - box[0]
-    return bool(t) and _in_strip(t, box) and t["w"] <= 0.6 * width and abs(_centre(t)[0] - (box[0] + box[2]) / 2) <= 0.08 * width
+    if not t or not _in_strip(t, box) or t["w"] > 0.6 * width:
+        return False
+    if abs(_centre(t)[0] - (box[0] + box[2]) / 2) <= 0.08 * width:
+        return True
+    return t["x"] - box[0] <= 0.15 * width and own_bar(items1, png1, box)
 
 
 def own_bar(items1, png1, box):
@@ -297,9 +305,10 @@ def kind(fn, point, b, a, size, wanted=False):
     box, src = surface(fb, fa, png0, png1, new, size)
     # (M86) un diálogo de GNOME blanco sobre su ventana blanca cambia poco de sus píxeles (V1 de verdad: un 11 %) y salía como
     # unos textos sueltos junto al clic (un menú). Si `gui.front` da delante una caja nueva DENTRO de la ventana de antes con
-    # la barra de un diálogo (`_titled`), es esa caja, cambie lo que cambie. Un clic derecho abre un menú: ahí, lo de siempre
+    # la barra de un diálogo (`_titled`: la de GNOME o, M88, la de Windows), es esa caja, cambie lo que cambie. Un clic
+    # derecho abre un menú: ahí, lo de siempre
     titled = bool(src != "front" and _box(fa) and fbb and not steps_gui._same_box(_box(fa), fbb) and _inside(_box(fa), fbb)
-                  and not fn.startswith("clic_dret") and _titled(new, _box(fa)))
+                  and not fn.startswith("clic_dret") and _titled(new, _box(fa), items1, png1))
     if titled:
         box, src = _box(fa), "front"
     t_item = _title_item(new, box)

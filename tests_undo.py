@@ -484,6 +484,32 @@ class NuevaDeVerdad(unittest.TestCase):
         # el orden del diálogo: Escape, su «Cancelar», Alt+F4 (solo con su cerrojo) y Escape
         self.assertEqual(undo.MOVES["dialog"], ("escape", "cancel", "alt+f4", "escape"))
 
+    def test_m88_ventana_de_windows_que_gui_front_ve_delante_y_titulo_de_detras_releido(self):
+        # M88, Windows de verdad: con «File Association Helper» delante, `gui.front` YA da su caja (no la del Explorador), su
+        # título va a la IZQUIERDA y su × a la derecha, y el lector lee el título del Explorador «|etc» antes y «etc» después.
+        # Blanca sobre blanco, su sitio cambia poco (un 17 % en la de verdad). Es un diálogo con su título y su barra, nunca
+        # «unknown» (ni el «etc» de detrás como título)
+        fab = (409, 247, 871, 506)
+        items0 = [dict(it, text="|etc") if it["text"] == "etc" else it for it in etc_items()]
+        b = {"png": etc_png(), "items": items0, "front": front(EXPLORER, "|etc"), "toggle": None}
+        a = {"png": etc_png(True), "items": etc_items(True), "toggle": None, "state": None}
+        self.assertLess(undo.steps_gui._changed(b["png"], a["png"], fab), 0.25)      # (como la de verdad: casi no cambia)
+
+        def got(fa, items1=None):
+            a1 = dict(a, front=fa and front(fa, "File Association Helper"), items=items1 or a["items"])
+            return undo.kind("doble_clic_text", (490, 250), b, a1, BIG)
+        for fa in (fab, EXPLORER, None):
+            g = got(fa)
+            self.assertEqual((g["kind"], g["title"], g["bar"]), ("dialog", "File Association Helper", True), (fa, g))
+        self.assertEqual((got(fab)["box"], got(fab)["src"]), (fab, "front"))      # la caja de delante es la suya
+        self.assertEqual(undo.what(got(fab)), "el diálogo «File Association Helper»")
+        # el lector leyendo distinto un texto de antes en su sitio («|etc» → «etc») no es nada nuevo; otra palabra, sí
+        self.assertTrue(undo._reread(box("etc", 341, 100, 44, 14), [box("|etc", 341, 100, 44, 14)]))
+        self.assertFalse(undo._reread(box("Redes", 341, 100, 44, 14), [box("Red", 341, 100, 30, 14)]))
+        self.assertFalse(undo._reread(box("etc", 341, 100, 44, 14), [box("|etc", 341, 140, 44, 14)]))
+        # sin la × leída no hay barra propia medida: un título a la izquierda no basta (un menú también empieza así)
+        self.assertEqual(got(fab, [it for it in etc_items(True) if it["text"] != "×"])["kind"], "menu")
+
     def test_cerrojo_de_alt_f4_con_barra_propia(self):
         eff, b, a = self.kind_etc()
         items0, items1, fb = b["items"], a["items"], b["front"]

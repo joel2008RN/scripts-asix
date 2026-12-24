@@ -855,5 +855,18 @@ class TestKali(unittest.TestCase):
         self.assertEqual([r["text"].replace(" ", "") for r in term.tail(shot, box)][-1], "/etc/network/usr/share/doc")
 
 
+class TestPocasSinConfirmar(unittest.TestCase):
+    """`_few_unsure` (nota de E2, R2): una mayúscula o una tilde que el lector exacto aún no conoce no se da por vista
+    solo porque el otro lector, que compara sin mayúsculas ni tildes, lea lo mismo (y así `learn` no aprende «v» como «V»)."""
+
+    def test_mayuscula_o_tilde_sin_confirmar_no_vale(self):
+        for texto, visto in (("Videos", "videos"), ("vídeos", "videos")):
+            with self.subTest(texto=texto):
+                self.assertFalse(term._few_unsure({"unsure": [0, 1]}, texto, "es", visto))
+
+    def test_minuscula_sin_confirmar_leida_tal_cual_si_vale(self):
+        self.assertTrue(term._few_unsure({"unsure": [0]}, "videos", "es", "videos"))
+
+
 if __name__ == "__main__":
     unittest.main()

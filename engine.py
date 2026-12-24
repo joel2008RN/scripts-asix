@@ -29,6 +29,7 @@ import glyphs
 import gui
 import host
 import ocr
+import recover
 import report
 import screen
 import term
@@ -49,7 +50,9 @@ class AppError(Exception):
 
 STATUS_ES = {"done": "terminada", "stopped": "parada", "error": "con error", "running": "en marcha", "waiting": "esperándote"}
 ONFAIL_ES = {"ask": "parar y preguntarte", "auto": "reintentar y seguir", "ia": "que lo resuelva la IA"}      # (lo del registro.txt)
-KIND_ES = {"info": "nota", "warn": "aviso", "ok": "bien", "ia": "IA"}
+KIND_ES = {"info": "nota", "warn": "aviso", "ok": "bien", "ia": "IA", "dudoso": "dudoso"}
+INSIDE_MAX = 80           # las últimas líneas internas (clase «ia») que manda `state()` para «Ver detalles»
+CRASH = "Pásale registro.txt al Asistente (o a quien te ayude)."      # lo que se dice tras un fallo de la propia app
 SETTINGS = {"uac_auto": True, "latido": True, "plantilla": ""}      # lo que falte en los ajustes vale esto
 AUTO_VARS = ("NOM", "USUARI_VM", "HOST_VM")                          # las pone la app: no se preguntan
 DESK = {"kind": "desktop", "who": None, "why": "", "yes": None, "field": None, "detail": {}}
@@ -170,6 +173,7 @@ class Run(TermSteps, GuiSteps, PcSteps, Recovery, Review, Rectify):
         self.settings = {**SETTINGS, **{k: v for k, v in (settings or {}).items() if v is not None}}
         self.verify, self.verifier = verify, None
         self.failed, self.notes = [], []     # pasos que no han salido y avisos para repasar
+        self.dudosos = []                    # pasos dados por buenos solo porque lo dice la IA (sin poder comprobarlo)
         self.vm_real, self.last_png = {}, None
         self._dead = self._ended = None      # qué pasó con la última orden: no se abrió / ya había terminado
         self.steps = doc.get("steps") or []
@@ -216,8 +220,11 @@ class Run(TermSteps, GuiSteps, PcSteps, Recovery, Review, Rectify):
             if st["fn"] in dsl.VAR_FIRST and st["a"]:
                 known.add(st["a"][0].strip())
         self.known.append(set(known))
+        # el hilo de la práctica, guardado: el servidor espera a que acabe de pararse (Word a medias) antes de cerrarse
+        self.hilo = None
         if self.autostart:
-            threading.Thread(target=self._main, daemon=True).start()
+            self.hilo = threading.Thread(target=self._main, daemon=True)
+            self.hilo.start()
 
     def block_start(self, start):
         """Al retomar desde un paso que cae dentro de un bloque `fitxer`, el bloque entero se repite desde su `fitxer`."""
@@ -258,11 +265,39 @@ class Run(TermSteps, GuiSteps, PcSteps, Recovery, Review, Rectify):
     # ---------------------------------------------------------------- comunicación con la ventana
 
     def state(self):
+        """Lo que ve la ventana (`/api/run`). `log` lleva las 200 últimas líneas; lo interno (clase «ia») va además aparte, en
+        `internos` (las 80 últimas): si no, en una práctica larga «Ver detalles» se quedaba sin lo de los primeros pasos."""
         return {"status": self.status, "i": self.i, "log": self.log[-200:], "prompt": self.prompt,
-                "result": self.result, "done": self.done_steps, "failed": self.failed, "notes": self.notes[-40:], "doc": self.doc.get("id"),
+                "result": self.result, "done": self.done_steps, "failed": self.failed, "notes": self.notes[-200:], "doc": self.doc.get("id"),
+                "ayudados": self.helped(), "dudosos": self.doubts(), "internos": self.inside(),
                 "ai": dict(self.verifier.marks) if self.verifier else {}, "ai_summary": self.verifier.summary() if self.verifier else "",
                 "vm": self.vms[self.cur].name if self.cur in self.vms else None,
                 "machines": self.machines(), "ia": self.ia_use()}
+
+    def helped(self):
+        """(P3) Los pasos hechos (contando desde 0) que necesitaron alguna consulta de rescate a la IA y han salido bien: la
+        tarjeta final lo dice en positivo («1 paso ha necesitado ayuda de la IA y ha salido bien»). Un paso que solo se dio
+        por bueno porque lo dijo la IA (`dudosos`) no cuenta: no se sabe si ha salido."""
+        calls = self.__dict__.get("_ai_calls") or {}
+        failed = {f.get("i") for f in self.failed if isinstance(f, dict)}
+        doubt = {d["i"] for d in self.doubts()}
+        return sorted({k for k in self.done_steps if calls.get(k, 0) > 0 and k not in failed and k not in doubt})
+
+    def doubts(self):
+        """(A1) Los pasos «sin comprobar»: [{"i" (desde 0), "msg"}]. Uno que al final no ha salido ya no es una duda: es
+        un fallo, y va en `failed`."""
+        failed = {f.get("i") for f in self.__dict__.get("failed") or () if isinstance(f, dict)}
+        return [dict(d) for d in self.__dict__.get("dudosos") or () if d["i"] not in failed]
+
+    def inside(self):
+        """Las últimas `INSIDE_MAX` líneas internas del registro (clase «ia»), para «Ver detalles» de la tarjeta final."""
+        out = []
+        for e in reversed(self.log):
+            if e.get("kind") == "ia":
+                out.append(e)
+                if len(out) >= INSIDE_MAX:
+                    break
+        return out[::-1]
 
     def machines(self):
         """Las máquinas de la práctica para el panel de la ventana: [{"id", "name", "estado"}]."""
@@ -288,10 +323,36 @@ class Run(TermSteps, GuiSteps, PcSteps, Recovery, Review, Rectify):
     def say(self, msg, kind="info", i=None):
         self.log.append({"i": self.i if i is None else i, "msg": msg, "kind": kind})
 
-    def note(self, msg, i=None):
-        """Aviso que no para la práctica pero conviene repasar al final."""
+    def note(self, msg, i=None, interno=None):
+        """Aviso que no para la práctica pero conviene repasar al final. `interno` (P3): lo que el programa hace por dentro
+        (lo que eligió la IA, lo que recordaba, un paso que no se hace porque dependía de otro): va solo al registro, con la
+        clase «ia», y la tarjeta final lo enseña bajo «Ver detalles», no en la lista de avisos. Sin decirlo (A9): es interno
+        todo aviso que nace mientras se hace una acción que pidió la IA (`ai_acting`); quien quiera que el alumno lo vea
+        aunque sea así (porque le pide algo) pasa `interno=False`."""
+        if interno is None:
+            interno = self.ai_acting()
+        if interno:
+            self.say(msg, "ia", i)
+            return
         self.say(msg, "warn", i)
         self.notes.append({"i": self.i if i is None else i, "msg": msg})
+
+    def doubt(self, msg, i=None):
+        """(A1) Un paso que se da por bueno SOLO porque lo dice la IA, sin que el programa haya podido comprobarlo: va aparte
+        (`dudosos`, uno por paso), al registro como «dudoso» y a la tarjeta final como «sin comprobar». No cuenta como
+        «ha salido bien» (`helped`). `i` desde 0; por defecto, el paso de ahora."""
+        k = self.i if i is None else i
+        lst = self.__dict__.setdefault("dudosos", [])
+        if any(d["i"] == k for d in lst):
+            return
+        lst.append({"i": k, "msg": msg})
+        self.say(msg, "dudoso", k)
+
+    def ai_acting(self):
+        """¿Se está haciendo ahora, en ESTE hilo, una acción que pidió la IA? (el revisor, que va en su propio hilo, no lo
+        está aunque la IA esté actuando a la vez en el de la práctica)."""
+        d = self.__dict__
+        return bool(d.get("_by_ai")) and d.get("_ai_thread", threading.get_ident()) == threading.get_ident()
 
     def add(self, kind, *rest):
         self.entries.append((self.i, kind, *rest))
@@ -1056,6 +1117,7 @@ class Run(TermSteps, GuiSteps, PcSteps, Recovery, Review, Rectify):
         sent = getattr(m, "last_input", None) or 0
         if on and not d.get("_by_ai"):
             d["_ai_from"] = sent
+            d["_ai_thread"] = threading.get_ident()      # (los avisos de ese hilo son internos: `note`, `ai_acting`)
         elif not on and d.get("_by_ai") and sent != d.get("_ai_from"):
             d.setdefault("_ai_sent", {})[d.get("cur")] = sent
         d["_by_ai"] = bool(on)
@@ -1164,8 +1226,8 @@ class Run(TermSteps, GuiSteps, PcSteps, Recovery, Review, Rectify):
             png = m.screenshot()
             if vmlib.is_blank(png):
                 if getattr(self, "_blank_at", None) != self.i:
-                    self._blank_at = self.i
-                    self.note("La pantalla de la VM está en negro o apagada.")
+                    self._blank_at = self.i      # (lo ve el alumno aunque lo haya descubierto una acción de la IA)
+                    self.note("La pantalla de la VM está en negro o apagada.", interno=False)
         return png
 
     def floor(self):
@@ -1419,7 +1481,7 @@ class Run(TermSteps, GuiSteps, PcSteps, Recovery, Review, Rectify):
                 self.say(f"{e} Reintento.", "warn")
                 self.sleep(3)
                 return "retry"
-            if self.onfail == "ia" and tried.count("(ia)") < 2:
+            if self.onfail == "ia" and tried.count("(ia)") < recover.topes()[0]:      # (P1: tantas como consultas por paso)
                 tried.append("(ia)")
                 if self.ai_help(i, str(e), tried):
                     return "retry"
@@ -1524,7 +1586,7 @@ class Run(TermSteps, GuiSteps, PcSteps, Recovery, Review, Rectify):
                             e = NoRetry(f"No puedo guardar un archivo de la práctica en «{self.outdir}» (¿disco lleno o sin "
                                         f"permiso?): {e}")
                         elif isinstance(e, LookupError):
-                            e = AppError(f"Algo ha fallado dentro de la aplicación ({type(e).__name__}: {e}). Pasa registro.txt a Claude.")
+                            e = AppError(f"Algo ha fallado dentro de la aplicación ({type(e).__name__}: {e}). {CRASH}")
                         if isinstance(e, host.Unavailable) or (self.on_pc() and not isinstance(e, (vmlib.VMError, AppError))):
                             self.pc_lost()       # ya no se puede ver o manejar la pantalla de este ordenador
                         elif not isinstance(e, (vmlib.VMError, AppError)):
@@ -1595,7 +1657,7 @@ class Run(TermSteps, GuiSteps, PcSteps, Recovery, Review, Rectify):
             self.say(str(e), "error")
             self.status = "error"
         except Exception as e:  # noqa: BLE001
-            self.say(f"Algo ha fallado dentro de la aplicación ({type(e).__name__}: {e}). Pasa registro.txt a Claude.", "error")
+            self.say(f"Algo ha fallado dentro de la aplicación ({type(e).__name__}: {e}). {CRASH}", "error")
             self.status = "error"
             self.partial_docx()
         finally:
@@ -1640,6 +1702,9 @@ class Run(TermSteps, GuiSteps, PcSteps, Recovery, Review, Rectify):
                     rows.append(f"[{last + 1}] {self.line(self.steps[last])}")
                 rows.append(f"      {KIND_ES.get(e['kind'], e['kind'])}: {e['msg']}")
             rows += ["", "PASOS FALLIDOS: " + (", ".join(str(f["i"] + 1) for f in self.failed) or "ninguno")]
+            doubt = self.doubts()
+            if doubt:      # (A1) dados por buenos solo porque lo dijo la IA
+                rows.append("PASOS SIN COMPROBAR: " + ", ".join(str(d["i"] + 1) for d in doubt))
             self.outdir.mkdir(parents=True, exist_ok=True)
             (self.outdir / "registro.txt").write_text(ai.mask("\n".join(rows), self.secrets()), encoding="utf-8")
         except Exception:  # noqa: BLE001  (el registro es un extra)

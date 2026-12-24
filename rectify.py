@@ -709,9 +709,13 @@ class Rectify:
         return True
 
     def _wait_card(self, msg, check):
-        """Una tarjeta para el alumno (`wait_student`): sigue sola cuando `check()` da dos síes. Devuelve lo que ha esperado."""
+        """Una tarjeta para el alumno (`wait_student`): sigue sola cuando `check()` da dos síes. Devuelve lo que ha esperado.
+        Lo esperado tampoco cuenta para el tope de tiempo de la IA (MPR-9: `recover.PAUSED`)."""
         t = time.time()
-        self.wait_student(msg, check)
+        try:
+            self.wait_student(msg, check)
+        finally:
+            self.__dict__[recover.PAUSED] = self.__dict__.get(recover.PAUSED, 0.0) + max(0.0, time.time() - t)
         return time.time() - t
 
     def _where(self, s):
@@ -1052,7 +1056,7 @@ class Rectify:
                     return "skip"
                 else:      # (la rueda no tiene tarjeta: se avisa y no se toca más)
                     self.note("He girado la rueda al revés, pero la pantalla no ha vuelto a quedar como antes: repasa ese "
-                              "desplegable.", i=s["i"])
+                              "desplegable.", i=s["i"], interno=False)      # (le pide algo al alumno: nunca interno, A9)
         finally:
             self._undoing = False
         eff["how"] = how[-1] if how else ""
@@ -1108,7 +1112,13 @@ class Rectify:
         # título (va fuera de la valla), que no lo vuelva a pedir
         seen = self._seen_open(last)
         _trace("atras: no se cierra nada" + (f" (delante hay {seen['kind']}, caja {seen.get('box')})" if seen else ""))
-        self.note(NOTHING_BACK_SEEN.format(que=undo.what(seen)) if seen else NOTHING_BACK)
+        # (P3, MPR-6) no poder cerrar nada es un movimiento interno de la IA (va a «Ver detalles», no a la tarjeta); lo que
+        # se ve abierto y no se puede cerrar sí lo ve el alumno, porque le pide que lo cierre él (aunque nazca de una
+        # acción de la IA, A9)
+        if seen:
+            self.note(NOTHING_BACK_SEEN.format(que=undo.what(seen)), interno=False)
+        else:
+            self.note(NOTHING_BACK, interno=True)
         if tried is not None:      # (para que en la consulta siguiente no vuelva a pedir lo mismo)
             why = ("lo que hay abierto delante no se puede cerrar sin riesgo: el programa no puede asegurar que lo abriera él"
                    if seen else "no hay nada abierto por el programa que se pueda cerrar sin riesgo")
@@ -1304,7 +1314,7 @@ class Rectify:
             self.write_mem("soluciones-fallos.json", fails)
         while "(memoria)" in tried:
             tried.remove("(memoria)")
-        self.note("La solución que recordaba para este paso abre algo que no tocaba: la olvido.", i=k)
+        self.note("La solución que recordaba para este paso abre algo que no tocaba: la olvido.", i=k, interno=True)  # (P3)
 
     def avoided(self, i, hit):
         """¿Ese acierto es un sitio malo del paso `i` (a 20 px o menos de donde ya se pulsó y salió algo que no tocaba, o el
@@ -1487,8 +1497,11 @@ class Rectify:
         if self.onfail == "ia" and (r["tries"] == 2 or (r["tries"] == 1 and not again)):      # R2, con la IA
             calls = self.__dict__.get("_ai_calls") or {}
             # (sin consultas libres en la práctica, no se dice «Pregunto a la IA» para luego no preguntar)
-            ready = bool(ai.ready()) and not ai.resting() and sum(calls.values()) < recover.AI_RUN
-            if ready and calls.get(k, 0) < recover.AI_STEP:
+            per_step, per_run, _secs = recover.topes()      # (P1: el tope de tiempo lo lleva el propio `ai_help`)
+            ready = bool(ai.ready()) and not ai.resting() and sum(calls.values()) < per_run
+            # (NUEVO-E1-2) un paso por el que ya no se pregunta (R9, o un bucle que repite solo) está en `recover.CLOSED`,
+            # con su cuenta de consultas de verdad: no se le pregunta otra vez al rectificar
+            if ready and calls.get(k, 0) < per_step and k not in (self.__dict__.get(recover.CLOSED) or ()):
                 self.say(f"Pregunto a la IA cómo se hace bien el paso {k + 1}…", i=k)
                 with self.at(k):
                     ok = self.ai_help(k, str(e), r["tried"])
@@ -1651,8 +1664,9 @@ class Rectify:
                 continue
             if st.get("c") or st["fn"] == "context":
                 continue
-            self.failed.append({"i": j, "msg": f"dependía del paso {k + 1}"})
-            self.note(f"No hago el paso {j + 1}: dependía del paso {k + 1}, que no ha salido.", i=j)
+            # (P3) `por`: el paso que no salió; la tarjeta final los agrupa con él («y por eso tampoco los pasos 6 y 7»)
+            self.failed.append({"i": j, "msg": f"dependía del paso {k + 1}", "por": k})
+            self.note(f"No hago el paso {j + 1}: dependía del paso {k + 1}, que no ha salido.", i=j, interno=True)
             if st["fn"] in dsl.VAR_FIRST and st["a"]:
                 self.vars.pop(str(st["a"][0]).strip(), None)
         self.done_steps[:] = [j for j in self.done_steps if not k <= j <= last]

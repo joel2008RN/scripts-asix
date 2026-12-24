@@ -270,6 +270,21 @@ class Cambios(unittest.TestCase):
         self.assertFalse(gui.effect(png_of(a), png_of(b), box=(0, 620, 1280, 800))["changed"])      # fuera de la caja: nada
         self.assertTrue(gui.effect(png_of(a), png_of(b), box=(0, 500, 1280, 800))["changed"])
 
+    def test_una_fila_que_se_resalta_flojito_cuenta_como_movida_junto_al_punto(self):
+        """(M89) Una fila que pasa de blanco a gris muy claro: `effect` no la ve (colores muy parecidos), `stirred` sí, pero
+        solo cerca del punto pulsado; el cursor que parpadea no llega."""
+        a, _ = self.pantalla()
+        b, e = self.pantalla()
+        e.rectangle([80, 285, 700, 330], fill=(238, 238, 242))
+        put(e, (100, 300), "Terminal de pruebas")
+        self.assertFalse(gui.effect(png_of(a), png_of(b), (200, 307))["changed"])
+        self.assertTrue(gui.stirred(png_of(a), png_of(b), (200, 307)))
+        self.assertFalse(gui.stirred(png_of(a), png_of(b), (1000, 700)))      # lejos del punto: no
+        self.assertFalse(gui.stirred(png_of(a), png_of(a), (200, 307)))
+        c, e = self.pantalla()
+        e.rectangle([300, 300, 315, 329], fill=(0, 0, 0))                     # un cursor (aunque sea grande)
+        self.assertFalse(gui.stirred(png_of(a), png_of(c), (305, 310)))
+
     def test_nada_cambia_si_son_iguales_o_cambia_todo_si_el_tamano_no(self):
         a, _ = self.pantalla()
         same = gui.effect(png_of(a), png_of(a))

@@ -72,6 +72,66 @@ def _is_image(png):
         return False
 
 
+QUIET_TRIES = 3          # (R14) sitios donde se prueba a dejar el ratón antes de una captura limpia, como mucho
+QUIET_EDGE = (0.12, 0.88, 0.12, 0.86)      # (R14) dónde puede quedarse el ratón (fracción del ancho y del alto): nunca en
+#                          las esquinas activas ni en la barra de arriba de GNOME, ni en el dock, ni en la barra de tareas
+
+
+def _calm_spots(png, keep_out=()):
+    """(R14) Sitios donde dejar el ratón, del mejor al peor: primero los que quedan fuera de `keep_out` (la ventana que se
+    va a capturar y la de delante, con 40 px de margen) y fuera de las superficies lisas y grandes que parecen ventanas o
+    paneles (`gui._groups`: sus zonas lisas pueden ser botones planos, y el de la calculadora sacó su cartelito «Modo
+    subíndice» en medio de la captura); entre ellos, los más lisos (sin iconos ni letras debajo). Nunca en los bordes
+    (`QUIET_EDGE`). [] si la captura no es una imagen."""
+    try:
+        img = gui._img(png)
+    except (ValueError, cv2.error):
+        return []
+    gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY).astype(float)
+    h, w = gray.shape
+    r = max(16, w // 64)
+    keep = [(b[0] - 40, b[1] - 40, b[2] + 40, b[3] + 40) for b in keep_out if b]
+    try:
+        flat = [(b[0] - 24, b[1] - 24, b[2] + 24, b[3] + 24) for b in (g["box"] for g in gui._groups(img)[0])
+                if b[2] - b[0] >= 200 and b[3] - b[1] >= 100 and (b[2] - b[0]) * (b[3] - b[1]) < 0.85 * w * h]   # (no el fondo)
+    except Exception:  # noqa: BLE001      (`gui._groups` es interna de gui.py: si cambia, solo se pierde esta pista)
+        flat = []
+
+    def inside(x, y, boxes):
+        return any(b[0] <= x <= b[2] and b[1] <= y <= b[3] for b in boxes)
+
+    def shades(x, y):      # ¿un cartelito que saliera ahí (debajo del ratón, sobre todo a la derecha) taparía lo capturado?
+        return any(x - 100 <= b[2] and b[0] <= x + 260 and y <= b[3] and b[1] <= y + 70 for b in keep_out if b)
+
+    def steps(a, b):
+        return sorted({round(a + k * 0.04, 2) for k in range(int((b - a) / 0.04) + 1)} | {b})
+    x0, x1, y0, y1 = QUIET_EDGE
+    found = []
+    for fy in steps(y0, y1):
+        for fx in steps(x0, x1):
+            x, y = int(w * fx), int(h * fy)
+            rough = float(gray[max(0, y - r):y + r, max(0, x - r):x + r].std())
+            found.append((inside(x, y, keep), inside(x, y, flat), shades(x, y), round(rough / 4),
+                          round(abs(fx - 0.5) + abs(fy - 0.62), 3), (x, y)))
+    return [spot for *_, spot in sorted(found)]
+
+
+def _stirs(before, first, later, point, box=None):
+    """(R14) ¿Ha salido algo en lo que se va a capturar (`box`; None: la pantalla entera) por dejar el ratón en `point`?
+    Algo que cambia junto a él nada más dejarlo (`before` → `first`: un botón que se resalta) o un poco después (`first`
+    → `later`, ~1 s: el cartelito, que tarda medio segundo en salir), y que llega dentro de `box` (un cartelito que
+    sale fuera no molesta). No cuentan el cursor que parpadea ni el reloj (`gui.effect`), ni lo que cambia lejos del
+    ratón (una ventana que se mueve sola no es cosa suya)."""
+    try:
+        for a, b in ((first, later), (before, first)):
+            e = gui.effect(a, b, point)
+            if e["changed"] and e["near"] and (box is None or gui.effect(a, b, None, box)["changed"]):
+                return True
+        return False
+    except (ValueError, cv2.error):
+        return first != later
+
+
 def _effect(before, after, point=None):
     """`gui.effect`; con las máquinas de mentira (que no dan imágenes) solo se sabe si las dos capturas son distintas."""
     try:
@@ -79,6 +139,17 @@ def _effect(before, after, point=None):
     except (ValueError, cv2.error):
         same = before == after
         return {"changed": not same, "share": 0.0 if same else 1.0, "near": not same, "big": not same}
+
+
+def _reacted(before, after, point):
+    """(M89) ¿Ha hecho algo el clic? Un cambio de verdad (`_effect`) o, aunque sea flojito, junto al punto pulsado (la fila
+    que se resalta, el botón que se hunde: `gui.stirred`). Con las máquinas de mentira, solo lo primero."""
+    if _effect(before, after, point)["changed"]:
+        return True
+    try:
+        return gui.stirred(before, after, point)
+    except (ValueError, cv2.error):
+        return False
 
 
 def _changed(before, after, box=None):
@@ -298,8 +369,10 @@ class GuiSteps:
             turn += 1
             if turn >= 3 and not parked and not self.on_pc():
                 parked = True
-                try:
-                    m.move(*gui.quiet_spot(self.look()["png"]))
+                try:      # (R14) fuera de la ventana de delante: dentro, lo liso puede ser un botón con cartelito
+                    png = self.look()["png"]
+                    front = self._front({"png": png})
+                    m.move(*(_calm_spots(png, [front["box"]] if front else []) or [gui.quiet_spot(png)])[0])
                 except (ValueError, cv2.error):
                     pass
                 self.sleep(0.3)
@@ -336,9 +409,16 @@ class GuiSteps:
         return self._last_hit
 
     def _not_loose(self, text):
-        """Si un paso que hace clic no ha visto `text` más que dentro de una frase, falla diciéndolo (sin pulsar ahí)."""
-        if getattr(self, "vetoed_seen", None):      # (rectify.py, J) el único que se ve tal cual es el que ya se pulsó
+        """Si un paso que hace clic no ha visto `text` más que dentro de una frase, falla diciéndolo (sin pulsar ahí). Si
+        lo que se ve ya se pulsó en este paso y abrió algo que no tocaba (vetado, rectify.py), nunca «No encuentro»."""
+        vetoed = getattr(self, "vetoed_seen", None) or ()
+        if vetoed:      # (rectify.py, J) el único que se ve tal cual es el que ya se pulsó
             self.vetoed(text)
+        if any(not h.get("loose") for h in vetoed):
+            # (J, MPR-12) lo que queda a la vista es PARECIDO (otro renglón con el texto dentro) y también se pulsó ya: un
+            # fallo normal (el bueno puede estar más abajo en la lista: la escalera sigue buscando), pero que diga la verdad
+            que = ((self.__dict__.get("_rect") or {}).get("first") or {}).get("what") or "algo que no tocaba"
+            self.fail_step(f"Lo que veo parecido a «{text}» ya lo pulsé y abrió {que}: no lo vuelvo a pulsar.")
         if getattr(self, "loose_seen", None):
             self.fail_step(f"No veo ningún «{text}» suelto; el único sitio donde sale es dentro de «{self.loose_seen[0]['text']}»: "
                            "no hago clic ahí. Puede que esté más arriba o más abajo en la lista; si de verdad es esa frase, "
@@ -387,22 +467,29 @@ class GuiSteps:
     def click(self, x, y, button=1, double=False, quiet=False, refind=None):
         """Hace clic y comprueba que la pantalla ha reaccionado. Si en 4 s no ha cambiado nada: vuelve a buscar el objetivo
         (`refind()` da su sitio de ahora o None) y solo si sigue en el mismo sitio mueve 3 px y repite UNA vez. Si ya no
-        está o se ha movido, el clic se da por hecho: la pantalla tardó. Devuelve si ha reaccionado."""
+        está o se ha movido, el clic se da por hecho: la pantalla tardó. (M89) Tampoco se repite si cambió algo junto al
+        punto, aunque sea flojito (la fila resaltada: el programa va lento), ni antes de ~6 s de pantalla quieta: con el
+        programa atascado, el segundo clic se queda en cola y cae DENTRO de lo que salga. Devuelve si ha reaccionado."""
         if any(math.hypot(x - b["x"], y - b["y"]) <= 20 for b in (self.__dict__.get("avoid") or {}).get(self.i, ())
                if b.get("x") is not None):
             self.fail_step("Ahí ya pulsé antes y salió algo que no tocaba: no vuelvo a pulsar ese sitio.")
         m = self.machine()
-        eff, before, _after = self._press(x, y, button, double)
-        if eff["changed"]:
+        eff, before, after = self._press(x, y, button, double)
+        if eff["changed"] or _reacted(before, after, (x, y)):
             return True
         if refind is not None:
             now = refind()
             if now is None or not _same_spot(_spot(now), (x, y)):
                 return True
-        if _effect(before, m.screenshot(), (x, y))["changed"]:      # reaccionó mientras se miraba
-            return True
-        self.sleep(0.3)
-        if self._press(x + 3, y + 3, button, double)[0]["changed"]:
+        end = time.time() + 2.0      # (los 4 s de `after_input` más estos: ~6 s quieta desde el clic)
+        while True:
+            if _reacted(before, m.screenshot(), (x, y)):      # reaccionó mientras se miraba
+                return True
+            if time.time() >= end:
+                break
+            self.sleep(0.5)
+        e2, b2, a2 = self._press(x + 3, y + 3, button, double)
+        if e2["changed"] or _reacted(b2, a2, (x + 3, y + 3)):
             return True
         if not quiet:
             self.note("He hecho clic pero la pantalla no ha cambiado.")
@@ -426,16 +513,42 @@ class GuiSteps:
 
     # ---------------------------------------------------------------- iconos
 
-    def park(self):
+    def park(self, keep_out=None, watch=None, shot=None):
         """Aparta el ratón a una zona vacía. Después de pulsar un icono, su cartelito («Papelera», «Propiedades»…) no debe
-        salir en la captura ni hacer creer al paso siguiente que «ya ha salido el texto» que espera."""
+        salir en la captura ni hacer creer al paso siguiente que «ya ha salido el texto» que espera.
+        (R14) Fuera de la ventana de delante (o de las cajas de `keep_out`) y de lo que parezca otra ventana, si se puede
+        (`_calm_spots`); nunca en los bordes. Con `watch` (el recuadro que se va a capturar; True: la pantalla entera),
+        después mira dos veces con ~1 s entre medias: si junto al ratón ha salido algo ahí (`_stirs`), lo lleva a otro sitio
+        lejos del anterior, como mucho `QUIET_TRIES` sitios en total. `shot`: la captura de ahora, si ya se tiene."""
         m = self.machine()
-        try:
-            x, y = gui.quiet_spot(m.screenshot())
-        except Exception:  # noqa: BLE001
-            x, y = m.size()[0] * 0.5, m.size()[1] * 0.62
-        m.move(x, y)
-        self.sleep(0.5)
+        png = shot or m.screenshot()
+        if keep_out is None:
+            front = self._front({"png": png})
+            keep_out = [front["box"]] if front else []
+        spots = _calm_spots(png, keep_out)
+        if not spots:
+            try:
+                spots = [gui.quiet_spot(png)]
+            except Exception:  # noqa: BLE001
+                spots = [(m.size()[0] * 0.5, m.size()[1] * 0.62)]
+        box = tuple(watch) if watch not in (None, True) else None
+        tried = []
+        for x, y in spots:
+            if any(abs(x - a) + abs(y - b) < 160 for a, b in tried):
+                continue
+            m.move(x, y)
+            tried.append((x, y))
+            if watch is None:
+                self.sleep(0.5)
+                return
+            self.sleep(0.2)
+            first = m.screenshot()
+            self.sleep(1.0)
+            later = m.screenshot()
+            if not _stirs(png, first, later, (x, y), box) or len(tried) >= QUIET_TRIES:
+                return
+            self.say("Con el ratón quieto ahí sale un cartelito en lo que voy a capturar: lo aparto a otro sitio.", "info")
+            png = later
 
     def hover_label(self, box, base, park):
         """Deja el ratón sobre un candidato y lee el rótulo que saca el sistema («Papelera», «Cerrar»…)."""
@@ -584,7 +697,9 @@ class GuiSteps:
         if n:
             b = next(x for x in boxes if x["n"] == n)
             label = labels.get(n) or self.hover_label(b, m.screenshot(), park)
-            self.note(f"IA ({who}): el icono «{desc}» es el número {n}" + (f", con rótulo «{label[:40]}»." if label else ", sin rótulo: repásalo."))
+            # (P3) lo que ha elegido la IA es del registro, no de la tarjeta final del alumno
+            self.note(f"IA ({who}): el icono «{desc}» es el número {n}" + (f", con rótulo «{label[:40]}»." if label else ", sin rótulo: repásalo."),
+                      interno=True)
             self.icon_remember(f, png, b, label, "ia", size)
             return b["x"] + b["w"] / 2, b["y"] + b["h"] / 2
         self.say(f"No lo encuentro por el rótulo y la IA tampoco: {who}.", "warn")
@@ -670,6 +785,8 @@ class GuiSteps:
             if not other or _same_spot(_spot(other), _spot(hit)):
                 return self.note("He hecho clic pero la pantalla no ha cambiado.")
             if self.click(other["x"], other["y"], button, double, quiet=True, refind=lambda k=k: self._pick(text, k, 1.0, firm=True)):
+                if self.ai_acting():      # (A9) el clic lo pidió la IA, no el paso del alumno: nada que indicar en el paso
+                    return self.note(f"«{text}» sale varias veces: el primero no hacía nada y he pulsado el {k}.º, que sí.")
                 if self.notes and self.notes[-1]["i"] == self.i and self.notes[-1]["msg"].endswith("uso la primera."):
                     self.notes.pop()      # ese aviso ya no es verdad: al final se ha usado otra
                 return self.note(f"«{text}» sale varias veces: el primero no hacía nada y he pulsado el {k}.º, que sí. "
@@ -1490,7 +1607,7 @@ class GuiSteps:
         m = self.machine()
         self.settle(8)
         if not self.on_pc():
-            self.park()
+            self._clear_view(crop)
         lk = self.guard()
         png, items = lk["png"], lk["items"]
         zone = self._window(lk, items) or None
@@ -1515,6 +1632,20 @@ class GuiSteps:
                 self.note("No sé dónde está la terminal: capturo la pantalla entera.")
         # la ventana, justa (con margen se ve una tira de lo de detrás); la terminal, con un poco de su propio fondo
         return (report.crop(png, box, pad=0 if crop == "finestra" else 4) if box else png), items, lk
+
+    def _clear_view(self, crop):
+        """(R14) Antes de la captura limpia, el ratón fuera de lo que se va a capturar (la ventana de delante con
+        «finestra», la terminal con «terminal»; si es la pantalla entera, fuera de la ventana de delante) y sin nada que
+        haya salido por tenerlo encima: `park` con ese recuadro vigilado."""
+        lk = {"png": self.machine().screenshot()}
+        front = self._front(lk)
+        box = None
+        if crop == "finestra":
+            box = front["box"] if front else None
+        elif crop == "terminal":
+            box = self.ts().get("box")
+        keep = [b for b in (box, front["box"] if front else None) if b]
+        self.park(keep_out=keep, watch=tuple(box) if box else True, shot=lk["png"])
 
     def _screen_text(self, items, lk=None):
         """El texto de la pantalla para la IA, renglón a renglón. Una consola de texto va tal cual y la terminal de la app,

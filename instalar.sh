@@ -26,6 +26,19 @@ if [ -n "$MISSING" ]; then
 else
   ok "Ya estaban todos"
 fi
+# Los de la ventana propia (WebKit) y de leer enunciados en PDF (pdftotext) van aparte: si este Ubuntu no los tiene,
+# la aplicación funciona igual (se abre en Chrome o en el navegador; los PDF no se pueden adjuntar).
+EXTRA="gir1.2-webkit2-4.1 poppler-utils"
+MISSING=""
+for p in $EXTRA; do dpkg -s "$p" >/dev/null 2>&1 || MISSING="$MISSING $p"; done
+if [ -n "$MISSING" ]; then
+  echo "  Para la ventana propia y los PDF faltan:$MISSING"
+  if sudo apt-get install -y $MISSING; then
+    ok "Ventana propia y lector de PDF instalados"
+  else
+    warn "No se han podido instalar. La aplicación se abrirá en Chrome o en el navegador, y los PDF no se podrán adjuntar."
+  fi
+fi
 
 echo "3/5 · VirtualBox"
 if ! command -v VBoxManage >/dev/null; then
@@ -43,30 +56,58 @@ echo "4/5 · La aplicación (la primera vez descarga unos 300 MB y tarda unos mi
 .venv/bin/pip install -q -r requirements.txt || fail "No se han podido instalar las piezas de Python: mira el mensaje de arriba (¿hay internet?)."
 ok "Piezas de Python instaladas"
 chmod +x abrir.sh
-if timeout 300 .venv/bin/python -m unittest tests >/tmp/scripts-asix-pruebas.log 2>&1; then
-  ok "Las pruebas pasan"
-else
-  warn "Alguna prueba falla: mira /tmp/scripts-asix-pruebas.log (la app puede funcionar igualmente)"
-fi
+# Solo unas pruebas rápidas (unos 20 s): las de la ventana, el servidor, el validador y lo que protege al alumno.
+# La batería entera tarda más de 5 minutos; se pasa a mano:  .venv/bin/python -m unittest tests
+LOG="${TMPDIR:-/tmp}/scripts-asix-pruebas.log"
+PRUEBAS="tests_dsl tests_server tests_skill tests_peligro tests_conversaciones tests_asistente_server tests_ventana"
+timeout 180 .venv/bin/python -m unittest $PRUEBAS >"$LOG" 2>&1
+case $? in
+  0)   ok "Las pruebas rápidas pasan" ;;
+  124) warn "Las pruebas rápidas tardan demasiado en este ordenador y las he cortado a los 3 minutos: no es un fallo." ;;
+  *)   warn "Alguna prueba rápida falla: mira $LOG (la app puede funcionar igualmente)" ;;
+esac
 
-echo "5/5 · Acceso directo"
+echo "5/5 · Acceso directo con su icono"
 APPS="$HOME/.local/share/applications"
-mkdir -p "$APPS"
+ICONS="$HOME/.local/share/icons/hicolor"
+mkdir -p "$APPS" "$ICONS/scalable/apps"
+if cp web/icono.svg "$ICONS/scalable/apps/scripts-asix.svg"; then
+  ok "Icono copiado"
+else
+  warn "No he podido copiar el icono: el acceso directo saldrá con uno genérico"
+fi
+# En la línea Exec de un .desktop, dentro de las comillas, \ " ` $ van con dos barras delante (cuatro para la barra) y
+# el % se escribe %%: si no, una carpeta como «Mis prácticas 100%» o «curso "23-24"» deja un icono que no abre nada.
+NL='
+'
+case "$PWD" in
+  *"$NL"*) warn "La carpeta de la aplicación tiene un salto de línea en el nombre: no puedo hacer el acceso directo. Ábrela con  ./abrir.sh" ;;
+  *)
+RUTA_EXEC=$(printf '%s' "$PWD/abrir.sh" | sed -e 's/\\/\\\\\\\\/g' -e 's/["`$]/\\\\&/g' -e 's/%/%%/g')
+# StartupWMClass = el nombre que se pone la ventana (ventana.py): así el escritorio la junta con este lanzador
 cat > "$APPS/scripts-asix.desktop" <<DESK
 [Desktop Entry]
 Type=Application
 Name=Scripts ASIX
-Comment=Ejecuta prácticas en las máquinas virtuales
-Exec="$PWD/abrir.sh"
+Comment=Pregunta dudas y haz prácticas en tus máquinas virtuales
+Exec="$RUTA_EXEC"
+Icon=scripts-asix
 Terminal=false
 Categories=Education;
+StartupWMClass=scripts-asix
 DESK
+command -v update-desktop-database >/dev/null && update-desktop-database "$APPS" >/dev/null 2>&1
+command -v gtk-update-icon-cache >/dev/null && gtk-update-icon-cache -f -t "$ICONS" >/dev/null 2>&1
 ok "«Scripts ASIX» ya sale en el menú de aplicaciones"
+    ;;
+esac
 
 echo
 echo "Listo. Para abrirla: búscala en el menú como «Scripts ASIX», o ejecuta  ./abrir.sh"
 echo "Después:"
-echo "  · En «Tus datos y teclado», pon tu nombre y el usuario de la máquina virtual."
+echo "  · Para hablar con el Asistente: en la aplicación, «Ajustes» → pega tu clave gratuita de Gemini o de NVIDIA."
+echo "    Si no tienes ninguna, la aplicación te explica en tres pasos cómo sacarla."
+echo "  · En «Código» → «Tus datos y teclado», pon tu nombre y el usuario de la máquina virtual."
 echo "  · En cada máquina de VirtualBox: Configuración → Sistema → Dispositivo apuntador → «Tableta USB»."
-echo "  · Sube a Claude la skill:  skill/codi-practica-asix.skill"
-echo "  · Opcional, la IA que revisa (gratis, con tu clave):  .venv/bin/python poner_clave.py"
+echo "  · Para actualizar más adelante: cierra la aplicación,  git pull  y vuelve a ejecutar  bash instalar.sh"
+echo "  · Opcional, si usas Claude: puedes subirle la skill  skill/codi-practica-asix.skill"

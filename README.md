@@ -1,54 +1,172 @@
-# Scripts ASIX · ejecutor de prácticas
+# Scripts ASIX · el Asistente y las prácticas
 
-Scripts ASIX hace por ti las prácticas de clase en las máquinas virtuales de VirtualBox. Escribe las órdenes, abre las ventanas, pulsa los botones, saca las capturas y monta el documento Word.
+Scripts ASIX es una aplicación para tu ordenador, pensada para 1.º de ASIX. Tiene dos pestañas:
 
-La aplicación no piensa: hace lo que dice el «código de la práctica». Ese código lo escribe Claude con la skill `codi-practica-asix` (carpeta `skill/`). Tú le pasas el enunciado y él te devuelve el código.
+- **Asistente**: hablas con «el Asistente». Le preguntas dudas de clase o le pides que haga cosas en tus máquinas virtuales de VirtualBox (una práctica entera, mirar una IP, ver si un servicio está en marcha).
+- **Código**: la pantalla de siempre. Pegas el «código de la práctica» y la aplicación lo ejecuta en las máquinas: escribe las órdenes, abre las ventanas, pulsa los botones, saca las capturas y monta el documento Word.
 
-**Lo único que te toca a ti son las contraseñas.** Todo lo demás lo hace la aplicación (más abajo, la lista completa).
+**Lo único que te toca a ti son las contraseñas.** Las escribes tú, en la máquina, cuando te las pide. El Asistente no las pide ni las guarda.
+
+## El Asistente
+
+### Qué hace
+
+- **Preguntar.** Contesta dudas de sistemas, redes, seguridad, bases de datos, hardware o de la propia aplicación. La respuesta va saliendo poco a poco, con títulos, listas y bloques de código con botón «Copiar». Las conversaciones se guardan en tu PC. Puedes adjuntar el enunciado de una práctica (`.docx`, `.pdf`, `.txt`, `.md`) o pegar una imagen.
+- **Hacer.** Le pides una tarea («¿qué IP tiene el servidor?», «crea el usuario prova1 en el servidor y haz una captura», o le adjuntas el enunciado entero). Entonces:
+  1. Te enseña un **plan** corto antes de tocar nada.
+  2. Si es una práctica, escribe él mismo el código de la práctica, lo revisa con el validador y te lo enseña. Lo puedes abrir y cambiar en la pestaña «Código».
+  3. Empieza tras una cuenta atrás corta («Empiezo en 5…»), con los botones **Parar** y **Cambiar**. En Ajustes puedes hacer que espere a que pulses «Empezar».
+  4. Mientras trabaja ves la lista de pasos marcándose y la pantalla de la máquina en directo.
+  5. Si un paso falla, lo vuelve a intentar por otro camino él solo (como mucho dos vueltas), sin preguntarte nada.
+  6. Al final te da el Word y un resumen honrado: qué ha salido y qué no, y qué puedes hacer tú.
+
+El botón **Parar** (o la tecla Esc) corta lo que esté haciendo en cualquier momento. La tarjeta dice entonces «Parado por ti en el paso N de M» (no lo cuenta como un fallo) y trae el botón «Seguir desde el paso N».
+
+Cómo te cuenta el final:
+
+- **«Hecho, con N pasos sin comprobar»** (en ámbar): son pasos que la IA dio por buenos y la aplicación no ha podido comprobar por su cuenta. Los lista («Paso 11: …»): míralos tú en la máquina. En la pestaña «Código» sale igual: «Terminada, con N pasos sin comprobar».
+- **«No lo he hecho (dijiste que no)»**: le dijiste que no en un aviso de algo peligroso. No vuelve a pedírtelo para lo mismo.
+- **«Se cortó a medias porque la app se cerró»**: la aplicación se cerró con una tarea en marcha. Puedes seguir desde donde iba.
+- Si una tarea se queda esperando que le contestes algo, encima del cuadro de escribir sale «Sigues con: … · Olvidar esta tarea». Pulsa «Olvidar esta tarea» si ya no la quieres. Lo que preguntes en modo «Preguntar» mientras tanto nunca toca las máquinas.
+
+Antes de algo peligroso (borrar muchas cosas, formatear, apagar la máquina, dejarla sin red…) te pide permiso, aunque la cuenta atrás esté puesta. Si no contestas en 15 minutos, no lo hace y te lo dice (no lo cuenta como un «No»: puedes volver a pedírselo).
+
+### Qué necesita: una clave gratuita
+
+El Asistente piensa con una IA de internet, y para usarla hace falta una **clave gratuita**. Vale la de Google (Gemini), la de NVIDIA (Nemotron) o las dos. Son gratis y no piden tarjeta. Cada compañero usa la suya, así que no gastas el cupo de nadie.
+
+Si tienes las dos, la aplicación usa NVIDIA y, si se le acaba el cupo, sigue con Gemini (y te lo dice una vez). Lo puedes cambiar en Ajustes.
+
+Sin ninguna clave, la pestaña Asistente te explica en tres pasos cómo sacar una. La pestaña «Código» funciona igual sin clave.
+
+**Clave de Google (Gemini):**
+
+1. Entra en `https://aistudio.google.com/apikey` con tu cuenta de Google. Si con la cuenta del instituto no te deja, prueba con una personal. (En la aplicación, el botón «Abrir la página de Google» te lleva ahí.)
+2. Pulsa el botón para crear una clave (ahora se llama «Create API key»; el nombre puede cambiar). La clave empieza por `AIza`.
+3. Cópiala. En Scripts ASIX, abre **Ajustes**, pégala en el apartado de Gemini y pulsa «Guardar clave». Luego «Probar» te dice si contesta (gasta 1 consulta).
+
+**Clave de NVIDIA (Nemotron):**
+
+1. Entra en `https://build.nvidia.com` y crea una cuenta o entra con la tuya. Puede que te pida confirmar un número de teléfono.
+2. Abre un modelo Nemotron y pulsa el botón para sacar la clave (ahora se llama «Get API Key»; el nombre puede cambiar). La clave empieza por `nvapi-`.
+3. Cópiala y pégala en **Ajustes**, en el apartado de NVIDIA. Pulsa «Guardar clave» y luego «Probar».
+
+**Nunca pegues la clave en el chat ni en un archivo de esta carpeta.** Si la pegas en el chat sin querer, la aplicación lo nota, no la envía y te ofrece guardarla en Ajustes.
+
+También se puede poner desde una terminal, en la carpeta de la aplicación: `.venv/bin/python poner_clave.py` (Gemini) o `.venv/bin/python poner_clave.py NVIDIA`.
+
+### Privacidad: qué sale de tu PC y qué no
+
+- **Sale de tu PC**: lo que escribes, los adjuntos y el texto que el Asistente lee en tus máquinas (lo que sale en la terminal, lo que se lee en la pantalla). Va al servicio que estés usando (Google o NVIDIA), con tu propia clave.
+- **No sale de tu PC**: las conversaciones (se guardan solo en `~/.local/share/scripts-asix/asistente`) y tus claves. Al Asistente le llega el texto leído en la pantalla de las máquinas, no la imagen.
+- **Una excepción**: cuando el Asistente ejecuta una práctica, la IA que revisa cada paso (la misma de la pestaña «Código») puede recibir alguna captura de la pantalla de la **máquina virtual**, si el modelo sabe mirar imágenes. Nunca de tu ordenador.
+- **Las claves** se guardan solo en `~/.config/scripts-asix-ia.json`, fuera de esta carpeta. La aplicación nunca las enseña enteras: solo «…» y las 4 últimas letras.
+- **Las contraseñas**: si vas a enviar un mensaje con una («mi contraseña es…»), la aplicación te avisa y la quita. Las que salen en las órdenes se tachan antes de enviar nada (las más comunes, no todas: usa contraseñas de práctica, no las tuyas reales).
+- **Con las claves gratuitas**, Google puede usar lo que le envías para mejorar sus productos, y NVIDIA las da para pruebas y prototipos. Si eso no te va bien, no uses el Asistente con datos personales.
+
+### Cuántas consultas gasta
+
+Cada vez que el Asistente pregunta algo a la IA gasta una consulta. La aplicación cuenta como mucho 1.500 al día, entre el Asistente y la IA que ayuda en la pestaña «Código». Arriba se ve cuántas llevas hoy, y cada tarea dice al final cuántas ha gastado. Está hecho para que una pregunta normal gaste 1 y mirar la IP de una máquina, 2 (así sale en las pruebas con IA de mentira; con los modelos de verdad, sin medir). Una práctica gasta más, y cada tarea tiene un tope para no comerse el cupo del día.
+
+### Lo que está probado y lo que no
+
+Dicho con honradez:
+
+- **Todo el Asistente se ha probado con servicios de IA y máquinas de mentira**, en las pruebas automáticas (`.venv/bin/python -m unittest tests`). Eso comprueba que el programa hace lo que debe, pero no lo bien que contesta cada IA.
+- **NVIDIA está sin probar con una clave real.** Está hecho según su documentación y probado con un servicio de mentira. Si falla, la aplicación lo dice con un mensaje claro y sigue con Gemini si tienes clave.
+- **Qué modelo va mejor: sin medir.** No hay ninguna cifra publicada de ningún modelo (ni de Gemini ni de NVIDIA): ni de cuántas veces contesta bien a la primera ni de qué tal escribe el código. Esas medidas se hacen con `bench_asistente.py` (gasta consultas de tu cupo) y todavía no se han hecho. Lo que sí se ha visto usándola: los modelos pequeños se equivocan más. Cuando el código lo escribe uno pequeño, la aplicación te avisa y espera a que lo revises y pulses «Empezar».
+- **La ventana propia** usa GTK y WebKit, que traen Ubuntu 22.04 y 24.04. Si en tu PC no se puede abrir, la aplicación se abre en Google Chrome o en tu navegador, y funciona igual.
+
+### Lo que no hace
+
+- No toca tu ordenador: solo trabaja **dentro de las máquinas virtuales** (y en las ventanas de Packet Tracer, como la pestaña «Código»).
+- No escribe tus contraseñas ni te las pide.
+- No hace dos tareas a la vez.
+- No lo resuelve todo. Si algo no sale, lo dice y te cuenta qué ha intentado. No da por hecho lo que no ha visto.
+- Durante una práctica no te hace preguntas: solo te avisa cuando te toca a ti (una contraseña, por ejemplo).
+- Solo funciona en Linux (Ubuntu o Debian). Ni Windows ni macOS como ordenador principal.
 
 ## Qué necesitas
 
 - Ubuntu (o Debian) con VirtualBox 7 y su pieza de Python (`vboxapi`). Esa pieza la trae el instalador de virtualbox.org, no el de la tienda de Ubuntu. Funciona en Wayland.
 - Python 3.10, 3.11 o 3.12 (lo traen Ubuntu 22.04 y 24.04). Con Python 3.13 o más nuevo no se instala la pieza que lee la pantalla, y el instalador lo avisa.
 - En cada máquina virtual: Configuración → Sistema → Dispositivo apuntador → «Tableta USB».
-- La app de Claude, para usar la skill.
-- Opcional: una clave gratuita de Gemini para que una IA revise y ayude (ver «La IA gratuita»).
+- Para el Asistente: una clave gratuita de Gemini o de NVIDIA (ver arriba).
+- Opcional: la app de Claude, si quieres seguir escribiendo el código con la skill (ver «La skill en Claude»).
 
-## 1. Instalar la aplicación
+## Instalar desde cero
 
-```bash
-bash instalar.sh
-```
+1. Descarga la carpeta de la aplicación: con `git clone` y la dirección del repositorio que te hayan pasado, o en un `.zip` (descomprímelo). Abre una terminal dentro de la carpeta.
+2. Ejecuta el instalador:
 
-Te pide tu contraseña de administrador una vez (para instalar paquetes del sistema). Comprueba VirtualBox, descarga las piezas de Python (la primera vez, unos 300 MB), pasa las pruebas y deja «Scripts ASIX» en el menú de aplicaciones. Se puede repetir sin problema.
+   ```bash
+   bash instalar.sh
+   ```
 
-## 2. Instalar la skill en Claude
+Te pide tu contraseña de administrador una vez, para instalar paquetes del sistema (también los de la ventana propia y el lector de PDF; si no se pueden, sigue y lo avisa). Comprueba VirtualBox, descarga las piezas de Python (la primera vez, unos 300 MB), pasa unas pruebas rápidas (unos 20 segundos; la batería entera tarda más de 5 minutos y se pasa a mano, ver «Pruebas») y deja «Scripts ASIX» en el menú de aplicaciones, con su icono. Se puede repetir sin problema.
 
-1. Abre la app de Claude y ve a la sección de skills (Configuración → Capacidades; el nombre exacto puede cambiar según la versión).
-2. Si ya tenías una skill antigua de prácticas, bórrala: `script-practica-asix` ya no sirve. Si tenías una versión anterior de `codi-practica-asix`, sustitúyela.
-3. Sube el archivo `skill/codi-practica-asix.skill` de esta carpeta.
+## Actualizar
 
-## 3. Poner tus datos
+Cuando haya una versión nueva:
 
-1. Abre la aplicación: busca «Scripts ASIX» en el menú, o ejecuta `./abrir.sh`. Se abre una ventana en `http://127.0.0.1:8765/`.
-2. Abre «Tus datos y teclado» (panel de la izquierda) y rellena tu nombre y apellidos, tu primer apellido sin acentos, tus iniciales en minúsculas y el usuario de las máquinas virtuales.
-3. Elige el teclado de las máquinas (Español o Inglés) y pulsa «Guardar datos».
+1. **Cierra la aplicación.** Si tiene una práctica o una tarea en marcha, espera a que acabe.
+2. En la carpeta de la aplicación:
+
+   ```bash
+   git pull
+   bash instalar.sh
+   ```
+
+Si al abrirla sigue en marcha la versión anterior (por ejemplo, porque estaba acabando una práctica), la aplicación lo nota: si no está haciendo nada, la cierra y abre la nueva; si no puede, te dice «Sigue abierta una versión anterior de Scripts ASIX» y que vuelvas a abrir dentro de unos minutos.
+
+Vuelve a pasar el instalador siempre después de actualizar: así se instala lo nuevo y se rehace el acceso directo. Tus conversaciones, tus claves y tus datos no se pierden: están fuera de esta carpeta. Si la bajaste en un `.zip`, baja el nuevo y vuelve a ejecutar `bash instalar.sh` en la carpeta nueva.
+
+Si `git pull` se queja de que has cambiado algún archivo, no lo arregles a mano si no sabes: pide ayuda a quien te la pasó.
+
+## Abrir la aplicación
+
+Búscala en el menú de aplicaciones como «Scripts ASIX», o ejecuta `./abrir.sh` en su carpeta.
+
+- Se abre en **su propia ventana**, con su icono y sin barra de navegador. Si tu PC no puede, se abre en Google Chrome en modo aplicación y, si tampoco, en una pestaña de tu navegador.
+- **Al cerrar la ventana se apaga la aplicación.** En su propia ventana, si había una tarea o una práctica en marcha, te pregunta antes: «Seguir aquí» o «Parar y cerrar».
+- En Google Chrome no puede preguntarte antes de cerrar. Por eso, si cierras con algo en marcha, no lo corta: la tarea o la práctica sigue, te avisa y, cuando acaba, la aplicación se cierra sola. Para verla, vuelve a abrirla.
+- Si en ese momento te está esperando (una pregunta, un paso que te toca a ti o el botón «Empezar»), sin ti no puede seguir, y te lo dice. Vuelve a abrir la aplicación para contestar. Si no vuelves en 15 minutos, se para sola y la aplicación se cierra; lo hecho hasta ahí queda guardado y, al volver, verás dónde se quedó. Lo mismo si te pide algo más tarde.
+- En su propia ventana y en Google Chrome, si la abriste con `./abrir.sh` y pulsas Ctrl+C en esa terminal, o si apagas el PC, se para lo que haya en marcha y se cierra sin preguntar.
+- Solo se abre una vez: si ya estaba abierta, te lo dice con un aviso que se cierra solo y, si el escritorio lo deja, pone delante la ventana que ya tenías.
+- Si Google Chrome no puede abrirse, te lo dice y la abre en tu navegador.
+
+## Pestaña «Código»: ejecutar el código de una práctica
+
+El Asistente escribe y ejecuta el código él solo. Esta pestaña sirve para ver ese código, cambiarlo, repetir una práctica o pegar un código que ya tengas.
+
+### Poner tus datos
+
+1. En la pestaña «Código», abre «Tus datos y teclado» (panel de la izquierda) y rellena tu nombre y apellidos, tu primer apellido sin acentos, tus iniciales en minúsculas y el usuario de las máquinas virtuales.
+2. Elige el teclado de las máquinas (Español o Inglés) y pulsa «Guardar datos».
 
 El código de la práctica usa estos datos sin llevarlos escritos (`$ALUMNE`, `$COGNOM`, `$NOM`, `$INICIALS`, `$USUARI`). Por eso el mismo código sirve para todos los compañeros.
 
-## 4. Hacer una práctica
+### Hacer una práctica con un código
 
-1. En Claude, con la skill, pega el enunciado entero (con sus imágenes y tablas) y pide «el código de la práctica». Si te pregunta qué sistema tiene cada máquina o qué parte te toca, contesta.
-2. Claude te devuelve el código y un resumen: qué máquinas usa, cuántas capturas saca y **qué contraseñas tendrás que escribir y cuándo**. Léelo.
-3. Copia el código. En Scripts ASIX pulsa «+ Pegar código nuevo», pégalo y pulsa «Preparar práctica».
-4. La aplicación revisa el código. Un **error** impide ejecutarlo; un **aviso** no. Si salen errores o avisos, cópialos, pégalos en Claude y pídele que corrija el código.
-5. Pulsa «▶ Ejecutar».
-6. Cuando una máquina te pida una contraseña, escríbela en la ventana de esa máquina. La aplicación espera y sigue sola cuando la has puesto (el botón «Continuar» también vale).
-7. Al terminar, todo queda en `~/practiques/<PRACTICA>/`: el Word (`<PRACTICA>-<apellido>.docx`), el `registro.txt` y las capturas de los pasos que fallaron. El botón «Abrir carpeta» te lleva allí.
+1. Consigue el código: lo escribe el Asistente (botón «Abrir en la pestaña Código» de su tarjeta), o Claude con la skill si la usas.
+2. Si lo traes pegado, pulsa «+ Pegar código nuevo», pégalo y pulsa «Preparar práctica».
+3. La aplicación revisa el código. Un **error** impide ejecutarlo; un **aviso** no.
+4. Pulsa «▶ Ejecutar».
+5. Cuando una máquina te pida una contraseña, escríbela en la ventana de esa máquina. La aplicación espera y sigue sola cuando la has puesto (el botón «Continuar» también vale).
+6. Al terminar, todo queda en `~/practiques/<PRACTICA>/`: el Word (`<PRACTICA>-<apellido>.docx`), el `registro.txt` y las capturas de los pasos que fallaron. El botón «Abrir carpeta» te lleva allí.
 
 Mientras trabaja puedes mirar la pantalla de la máquina en la propia aplicación. Botones útiles: «■ Parar», «Ver código», «Editar pasos» y «▶ Desde el paso elegido» (para seguir una práctica desde un punto).
 
 No bloquees ni cierres la sesión de las máquinas mientras corre una práctica.
+
+### La skill en Claude (opcional)
+
+Ya no hace falta: el Asistente escribe el código. Si tienes Claude y prefieres usarlo, la skill `codi-practica-asix` sigue en la carpeta `skill/`:
+
+1. Abre la app de Claude y ve a la sección de skills (Configuración → Capacidades; el nombre exacto puede cambiar según la versión).
+2. Si tenías una skill antigua de prácticas, bórrala: `script-practica-asix` ya no sirve. Si tenías una versión anterior de `codi-practica-asix`, sustitúyela.
+3. Sube el archivo `skill/codi-practica-asix.skill` de esta carpeta.
+4. Pega el enunciado entero en Claude y pide «el código de la práctica». Te devuelve el código y un resumen: qué máquinas usa, cuántas capturas saca y **qué contraseñas tendrás que escribir y cuándo**. Si salen errores o avisos al prepararlo, pégaselos y pídele que lo corrija.
 
 ## Qué hace sola y qué te toca a ti
 
@@ -73,13 +191,15 @@ Las contraseñas de la práctica (las que da el enunciado o las que se inventan 
 
 Packet Tracer es la excepción: ver más abajo.
 
-## Ajustes nuevos
+
+## Ajustes de la pestaña «Código»
 
 Están en «Tus datos y teclado».
 
 - **«Aceptar sola el aviso de administrador de Windows»** (activado). La aplicación pulsa «Sí» cuando el aviso solo pregunta Sí/No y lo ha provocado la práctica. Si pide contraseña, nunca lo toca. La IA nunca lo acepta. Cada vez que lo acepta queda escrito en el informe. Desactívalo si prefieres aceptarlo tú: entonces la aplicación espera a que lo hagas.
 - **«Mantener despiertas las máquinas»** (activado). Si una máquina lleva un rato sin recibir nada, la aplicación le mueve un poco el ratón para que no se oscurezca ni se bloquee. Esto todavía no está probado en una máquina real.
 - **«Plantilla de Word propia»**. Elige un archivo `.docx` tuyo (por ejemplo, el del centro) y el documento se monta con él. Si el archivo no se puede abrir, sale el documento normal.
+
 
 ## Si un paso falla
 
@@ -93,6 +213,8 @@ En cualquier modo, si fallan tres pasos de acción seguidos (o seis en el mismo 
 
 Antes de rendirse, la aplicación mira otra vez a los 2 segundos, prueba el plan B del código si lo hay, usa lo que recordaba de otras veces y el rescate (más abajo) y reintenta. Todo queda anotado en el informe.
 
+Con la IA, insiste por su cuenta y por caminos distintos, mirando la pantalla después de cada intento: hasta 4 consultas por paso con Gemini gratis y hasta 6 con NVIDIA, y como mucho 4 minutos por paso. Cuando el Asistente ejecuta una práctica, siempre la usa así si tienes clave. En la tarjeta final solo sale lo que tienes que mirar tú; los movimientos de la IA quedan en «Ver detalles».
+
 ### Si se equivoca de sitio
 
 A veces pulsa algo que se parece a lo que buscaba y no es (por ejemplo, «Red de SSH» en vez de «Red») y se abre una ventana que no tocaba. Entonces:
@@ -104,23 +226,21 @@ A veces pulsa algo que se parece a lo que buscaba y no es (por ejemplo, «Red de
 
 Para volver atrás nunca pulsa «Aceptar», «Sí», «No», «Guardar», «Aplicar» ni Intro: solo Escape, el botón «Cancelar» o «Cerrar» de esa ventana, o deshacer justo lo que hizo (volver a pulsar la casilla que marcó, girar la lista al revés). Por su cuenta solo vuelve atrás cuando dudaba al pulsar (pulsó un texto parecido, no el que decía el código). Si pulsó justo lo que decía el código y aun así se abre algo que estorba, lo decide la IA; sin IA no se deshace nada. Lo que el código ya prevé (una confirmación con `si_veu`) tampoco se deshace. Si una ventana pide una contraseña o un permiso, no la toca: te pide que la cierres tú. En el modo «Parar y preguntarme» no vuelve atrás por su cuenta: te para y te cuenta lo que ha visto. Como mucho vuelve a hacer cuatro pasos por práctica; a partir de ahí solo cierra lo que abrió y sigue. Lo que aprende (el sitio donde no hay que pulsar y lo que sí funcionó) lo recuerda para la próxima vez; si falla dos veces, lo olvida.
 
-## La IA gratuita (opcional)
 
-Una IA con clave gratuita puede hacer dos cosas: **revisar** cada paso (pone «bien», «fallo» o «duda») y **ayudar** cuando un paso falla en el modo «que lo resuelva la IA gratuita». Solo puede elegir una acción corta (un clic, una tecla, esperar, pedirte algo). No escribe órdenes ni contraseñas.
+## La IA en la pestaña «Código» (opcional)
+
+Las mismas claves del Asistente sirven aquí. Con una clave, una IA puede hacer dos cosas: **revisar** cada paso (pone «bien», «fallo» o «duda») y **ayudar** cuando un paso falla en el modo «que lo resuelva la IA gratuita». Solo puede elegir una acción corta (un clic, una tecla, esperar, pedirte algo). No escribe órdenes ni contraseñas.
 
 Para activarla:
 
-1. Consigue una clave gratuita de Gemini en `https://aistudio.google.com/apikey` (cuenta de Google, sin tarjeta).
-2. En una terminal, en la carpeta de la aplicación: `.venv/bin/python poner_clave.py`. Pega la clave y pulsa Intro; no se ve al escribirla. **Nunca la pegues en el chat ni en un archivo de este proyecto.**
-3. En «Tus datos y teclado», marca «Que una IA gratuita revise cada paso».
+1. Pon tu clave (ver «Qué necesita: una clave gratuita», más arriba).
+2. En «Tus datos y teclado», marca «Que una IA gratuita revise cada paso».
 
-La clave se guarda en `~/.config/scripts-asix-ia.json`, fuera de esta carpeta. Cada compañero usa la suya, así que no gasta nada de nadie más. Si el cupo gratuito se agota, la IA se apaga con un aviso y la práctica sigue igual. «Probar la IA» manda dos casos de ejemplo y dice si contesta bien.
-
-**Nemotron de NVIDIA, como reserva (opcional, viene apagada).** Sirve para cuando a Gemini se le acaba el cupo gratis del día. Saca tu clave gratis en `https://build.nvidia.com` (con una cuenta; cada alumno, la suya) y ponla con `.venv/bin/python poner_clave.py NVIDIA`, que la guarda y la enciende. Usa un Nemotron que mira imágenes; si se retira o se queda sin cupo, prueba otro Nemotron, nunca otra IA. Con Gemini la app está probada a fondo; con Nemotron todavía no.
+Cada compañero usa la suya, así que no gasta nada de nadie más. Si el cupo gratuito se agota, la IA se apaga con un aviso y la práctica sigue igual. «Probar la IA» manda dos casos de ejemplo y dice si contesta bien. Con Gemini, esta parte está probada a fondo; con Nemotron de NVIDIA, todavía no. Si el Nemotron que usa se retira o se queda sin cupo, prueba otro Nemotron.
 
 Qué recibe la IA:
 
-- Las órdenes del código, el texto leído en la pantalla de la máquina, los títulos de cada apartado y los textos de contexto que Claude puso en el código (de qué va la práctica y qué se espera de cada orden). También recibe una chuleta de ASIX (`skill/codi-practica-asix/referencia/context-ia.md`) para entender mejor lo que ve.
+- Las órdenes del código, el texto leído en la pantalla de la máquina, los títulos de cada apartado y los textos de contexto del código (de qué va la práctica y qué se espera de cada orden). También recibe una chuleta de ASIX (`skill/codi-practica-asix/referencia/context-ia.md`) para entender mejor lo que ve.
 - Alguna captura de la pantalla de una **máquina virtual**, si el modelo sabe mirar imágenes.
 
 Qué no recibe:
@@ -143,20 +263,29 @@ Qué te toca:
 
 Requisitos: el escritorio GNOME (el de Ubuntu). Si la pantalla está ampliada y las posiciones no cuadran, la aplicación no toca nada y lo dice. El título del aparato tiene que ser tal cual: `R1` no vale para una ventana «R10». Nunca pulsa teclas del sistema (Super, Alt+Tab, Alt+F4…).
 
+
 ## Problemas frecuentes
 
 - **Una máquina sale negra.** Suele estar dormida: la aplicación la despierta sola. Si no, mira en VirtualBox si está en marcha.
 - **Escribe letras raras o en mayúsculas.** Cambia «Teclado de la VM» en «Tus datos y teclado». La aplicación también lo detecta, lo corrige solo en esa máquina y lo avisa.
 - **Se ha parado y no hace nada.** Mira la ventana de cada máquina: lo normal es que esté esperando una contraseña. Escríbela. Si ya la has escrito, pulsa «Continuar».
 - **Escribe unas letras raras en la terminal y las borra sin pulsar Intro.** Está aprendiendo la letra de esa terminal (ver «Cómo escribe una orden»). No ejecuta nada: déjala acabar.
-- **Un paso `obre` dice que la ventana «ya está delante» y no la abre otra vez.** La ventana de delante ya era la de ese programa (su título lo dice y el texto que espera se ve dentro): no hace falta abrirla. Si no era la buena, pide a Claude que ponga como texto el título de la ventana nueva.
-- **El código sale con avisos o errores.** Pégalos en Claude y pídele que corrija el código. No lo arregles a mano si no sabes qué hace cada paso.
-- **No encuentra un botón.** Dile a Claude en qué idioma está la máquina y pídele el código otra vez. La aplicación ya prueba sola el mismo botón en castellano, catalán e inglés.
+- **Un paso `obre` dice que la ventana «ya está delante» y no la abre otra vez.** La ventana de delante ya era la de ese programa (su título lo dice y el texto que espera se ve dentro): no hace falta abrirla. Si no era la buena, pide al Asistente que ponga como texto el título de la ventana nueva.
+- **El código sale con avisos o errores.** Si lo ha escrito el Asistente, ya los corrige él antes de enseñártelo. Si es un código tuyo, pídele al Asistente que lo corrija. No lo arregles a mano si no sabes qué hace cada paso.
+- **No encuentra un botón.** Dile al Asistente en qué idioma está la máquina y pídele la práctica otra vez. La aplicación ya prueba sola el mismo botón en castellano, catalán e inglés.
 - **Quiero repetir la práctica.** El código bien hecho borra antes lo que crea (usuarios, grupos, carpetas), así que se puede ejecutar otra vez. Si falló a medias, usa «▶ Desde el paso elegido».
 - **Se apaga la IA con un aviso de «cupo».** Llegaste al límite gratuito del día. La práctica sigue; la IA vuelve al día siguiente.
 - **Sale «Falta la pieza de Python de VirtualBox».** Tu VirtualBox es el de la tienda de Ubuntu. Instálalo desde virtualbox.org y vuelve a abrir la aplicación.
 - **Quiero saber cuándo ha mandado algo a la máquina.** Con la aplicación cerrada, ábrela con `SCRIPTS_ASIX_TRACE=/tmp/traza.txt ./abrir.sh`. Ese archivo apunta la hora, cuántas teclas manda y dónde hace clic. Nunca apunta qué escribe, así que tus contraseñas no salen.
-- **Las pruebas fallan al instalar.** Mira `/tmp/scripts-asix-pruebas.log`. La aplicación puede funcionar igualmente.
+- **Las pruebas rápidas fallan al instalar.** Mira `/tmp/scripts-asix-pruebas.log`. La aplicación puede funcionar igualmente. Si dice que «tardan demasiado», no es un fallo: tu ordenador va más despacio y las ha cortado.
+
+- **El Asistente dice que necesita una clave, o que no tiene motor.** Abre «Ajustes»: mira si tu clave está guardada y pulsa «Probar». Si dice «sin cupo», se ha acabado el gratuito del día: vuelve mañana, o pon la clave del otro servicio.
+- **El Asistente se para y dice «Espero 40 s».** El servicio gratuito pide una pausa. Espera, o pulsa «Parar».
+- **La aplicación se abre en el navegador y no en su ventana.** A tu PC le falta la pieza de la ventana (WebKit). Vuelve a ejecutar `bash instalar.sh`: la instala si puede.
+- **Sale «Scripts ASIX ya está abierto».** Ya hay una ventana abierta. Si no se ha puesto delante sola, búscala en la barra de tareas o con la tecla Super.
+- **Sale «La aplicación no ha podido arrancar».** El aviso enseña lo último que dijo, que suele decir qué pasa (por ejemplo, que falta una pieza de Python: vuelve a ejecutar `bash instalar.sh`). Entero está en `~/.local/share/scripts-asix/servidor.log`; si pides ayuda, pasa ese archivo.
+- **Sale «El puerto 8765 lo usa otro programa».** Otro programa de tu PC tiene ocupado el sitio donde se abre la aplicación. Cierra ese programa, o ábrela en otro puerto: `SCRIPTS_ASIX_PORT=8770 ./abrir.sh`.
+- **Sale «El servidor no responde» con la ventana abierta.** La aplicación se ha parado por dentro. Cierra la ventana y vuelve a abrirla; si se repite, mira `~/.local/share/scripts-asix/servidor.log`.
 
 ## Pruebas
 
@@ -164,13 +293,30 @@ Requisitos: el escritorio GNOME (el de Ubuntu). Si la pantalla está ampliada y 
 .venv/bin/python -m unittest tests
 ```
 
-Comprueban el validador, la lectura de pantalla, los iconos, el rescate, la escritura de órdenes y el revisor con máquinas y servicios de IA de mentira: no hace falta ninguna máquina virtual ni ninguna clave. Cada parte tiene además su archivo `tests_<parte>.py` (por ejemplo, `.venv/bin/python -m unittest tests_dsl`).
+La batería entera tarda unos 5 minutos (más en un portátil). El instalador solo pasa unas rápidas. Comprueban el validador, la lectura de pantalla, los iconos, el rescate, la escritura de órdenes, el revisor, el Asistente, la página y la ventana con máquinas y servicios de IA de mentira: no hace falta ninguna máquina virtual ni ninguna clave, y no se abre ninguna ventana. Cada parte tiene además su archivo `tests_<parte>.py` (por ejemplo, `.venv/bin/python -m unittest tests_dsl`).
 
 ```bash
 .venv/bin/python bench_ia.py
 ```
 
-Mide cuánto acierta la IA que tengas activada (gasta unas 8 preguntas de tu cupo).
+Mide cuánto acierta la IA de la pestaña «Código» (gasta unas 8 preguntas de tu cupo). `bench_asistente.py` mide lo mismo para el Asistente: si cada modelo contesta en el formato que espera la aplicación y si escribe código sin errores. Gasta bastantes consultas: úsalo solo si quieres medirlo.
+
+## Para probar a mano
+
+Con la aplicación cerrada (si ya está abierta, estas variables no llegan al servidor):
+
+```bash
+SCRIPTS_ASIX_VENTANA=navegador ./abrir.sh      # obliga a una manera de abrir: webkit, chrome o navegador
+SCRIPTS_ASIX_SIMULAR_CUPO=nvidia ./abrir.sh    # hace como si NVIDIA se hubiera quedado sin cupo
+SCRIPTS_ASIX_TOPE_TAREA=2 ./abrir.sh           # cada tarea del Asistente puede gastar solo 2 consultas
+SCRIPTS_ASIX_TRACE=/tmp/traza.txt ./abrir.sh   # apunta cuándo manda teclas y clics (nunca qué escribe)
+```
+
+Para una copia aparte, sin tocar tus datos ni tus claves (por ejemplo, para ver la pantalla «sin claves»). Hacen falta las seis variables: cada una aparta una cosa (conversaciones, prácticas, claves, «Tus datos y teclado», lo que la aplicación ha aprendido de tus máquinas y el puerto):
+
+```bash
+SCRIPTS_ASIX_DATA=/tmp/sa-prueba SCRIPTS_ASIX_OUT=/tmp/sa-prueba/practiques SCRIPTS_ASIX_IA=/tmp/sa-prueba/ia.json SCRIPTS_ASIX_CONF=/tmp/sa-prueba/alumno.conf SCRIPTS_ASIX_MEM=/tmp/sa-prueba/memoria SCRIPTS_ASIX_PORT=8766 ./abrir.sh
+```
 
 ## Cómo funciona por dentro (para curiosos)
 
@@ -214,11 +360,20 @@ curl -LO https://huggingface.co/mradermacher/Holo2-4B-GGUF/resolve/main/Holo2-4B
 
 Si no está instalado, la aplicación funciona igual: salta esas capas. Para apagarlo sin desinstalarlo: `SCRIPTS_ASIX_EYE=off ./abrir.sh`. El modelo nunca decide solo si hay un rótulo del sistema: propone y el sistema confirma.
 
+
 ## Archivos
 
 | Archivo | Para qué sirve |
 |---|---|
+| `abrir.sh`, `ventana.py` | Abrir la aplicación en su propia ventana (con el Python del sistema) y apagarla al cerrar |
+| `instalar.sh` | Instalar o actualizar: paquetes, piezas de Python, pruebas rápidas, acceso directo e icono |
 | `server.py` | Servidor local de la ventana |
+| `motores.py` | El motor del Asistente: habla con NVIDIA y con Gemini, reparte las consultas y cambia de uno a otro |
+| `agente.py`, `herramientas.py` | El Asistente: la charla, el plan y las herramientas con las que trabaja en las máquinas |
+| `peligro.py` | Lo que pide permiso antes de hacerse y lo que parece una contraseña o una clave |
+| `conversaciones.py` | Las conversaciones, los adjuntos y los ajustes del Asistente (en `~/.local/share/scripts-asix/asistente`) |
+| `instrucciones/` | Lo que se le explica a la IA en cada papel (charlar, trabajar, escribir código, resumir) |
+| `bench_asistente.py`, `bench_ia.py` | Medir cuánto acierta cada IA (gastan consultas de tu cupo) |
 | `dsl.py` | El lenguaje del código de práctica y su validador (la skill lleva una copia) |
 | `engine.py` | Motor que ejecuta los pasos y monta el Word |
 | `steps_term.py`, `steps_gui.py`, `steps_pc.py` | Pasos de terminal, de ventanas y de Packet Tracer |
@@ -228,21 +383,23 @@ Si no está instalado, la aplicación funciona igual: salta esas capas. Para apa
 | `rescue.py`, `recover.py` | Qué probar cuando un paso falla |
 | `rectify.py`, `undo.py` | Darse cuenta de que pulsó en el sitio equivocado, cerrar lo que abrió sin aceptar nada y volver a hacer el paso |
 | `~/.local/share/scripts-asix/memoria/evitar.json` | Los sitios donde se equivocó en cada paso, para no volver a pulsarlos (fuera de esta carpeta) |
-| `review.py`, `ai.py`, `bench_ia.py` | La IA opcional: revisar, ayudar y medir |
+| `review.py`, `ai.py` | La IA de la pestaña «Código»: revisar y ayudar |
 | `host.py` | La ventana de Packet Tracer de este ordenador, con límites estrictos |
 | `report.py` | El documento Word |
-| `web/` | La ventana de la aplicación |
-| `skill/` | La skill de Claude que escribe el código de cada práctica |
+| `web/` | La página: `index.html`, `app.js` (pestaña «Código»), `asistente.js` y `md.js` (pestaña Asistente), los estilos y `icono.svg` |
+| `skill/` | La skill de Claude que escribe el código de cada práctica (opcional) |
 | `skill/empaqueta.py` | Rehace `skill/codi-practica-asix.skill` después de cambiar la skill (`python skill/empaqueta.py`) |
-| `tests.py`, `tests_*.py` | Pruebas automáticas |
+| `tests.py`, `tests_*.py`, `testkit.py`, `testkit_asistente.py` | Pruebas automáticas y sus piezas de mentira |
 
 ## Seguridad
 
 - Las claves de las IA van en `~/.config/scripts-asix-ia.json`, fuera de esta carpeta, y no se suben a ningún sitio. Solo viajan por https y nunca se reenvían si el servicio redirige a otra dirección. Tampoco se guardan en registros ni las enseña la ventana.
-- Si el archivo de claves dice un modelo, la app usa ese y ningún otro. Solo elige modelo por su cuenta donde no puede costar dinero.
+- En la pestaña «Código», si el archivo de claves dice un modelo, la IA usa ese y ningún otro. Solo elige modelo por su cuenta donde no puede costar dinero.
 - La aplicación nunca escribe tus contraseñas: la de `sudo`, la de inicio de sesión y las de administrador las escribes tú. Las contraseñas que lleva el código son solo las de la práctica.
 - La IA elige entre acciones cortas (clic, tecla, esperar, pedirte algo) y solo con teclas seguras: nada que cierre, bloquee, apague o cambie de consola. Nunca pulsa botones que borran, apagan, reinician, formatean o cierran sesión, ni contesta «Sí» por ti. El revisor solo pone etiquetas (bien, fallo, duda).
 - Si lo que hay en pantalla pide una contraseña o un permiso, la IA no hace nada más que esperar o avisarte.
 - Para volver atrás después de equivocarse solo usa Escape, el botón «Cancelar» (o «Cerrar», «Ahora no»…) de la ventana que abrió, la rueda al revés, Alt+Tab, un clic en el mismo interruptor o vaciar un campo que estaba vacío; y si se ha cerrado sin querer la ventana del paso, la vuelve a abrir una vez con el mismo `obre` del guion (lo único en que se escribe una orden, la que puso el autor). Alt+F4 solo si la ventana es nueva, no es una terminal y no tiene nada que ver con el paso. Antes de cada tecla mira si lo que abrió sigue ahí: si ya no está, no toca nada. Por su cuenta, para volver atrás, **nunca** pulsa Intro, espacio, Supr ni Ctrl+Z, y nunca «Aceptar», «Sí», «No», «Aplicar», «Guardar», «No guardar», «Descartar», «Eliminar», «Continuar», «Permitir» ni nada parecido. La IA tampoco: solo puede pedir «atrás», y lo hace la aplicación con esta misma lista.
 - En tu ordenador, la aplicación solo ve y toca la ventana de Packet Tracer, y solo si está delante.
+- El Asistente solo actúa dentro de las máquinas virtuales. Lo que lee en un enunciado, en una pantalla o en la salida de una orden es un dato, nunca una orden para él. Y aunque la IA se equivocara, solo puede pedir las acciones de su lista, que la aplicación revisa antes de hacer nada.
+- La ventana solo enseña la propia aplicación (`127.0.0.1`), y el servidor solo acepta peticiones de esa misma página.
 - El repositorio es público: no subas a él tus contraseñas, tus claves, tus capturas ni documentos de clase.

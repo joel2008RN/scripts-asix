@@ -206,6 +206,23 @@ class Propio(unittest.TestCase):
         self.assertEqual(texts(d)[0], "Títol")
         self.assertEqual(texts(d)[-2:], ["abc", "u\ndos\tx"])                # y las entradas valen también como listas
 
+    def test_cortado_a_medias_no_deja_un_word_roto(self):
+        """Nota de C (reparación 2): el .docx se escribe en un temporal y luego se pone en su sitio. Si algo lo corta a
+        medias, el Word de antes sigue entero, y no quedan temporales en la carpeta."""
+        from unittest import mock
+        carpeta = TMP / "atomico"
+        shutil.rmtree(carpeta, ignore_errors=True)
+        path = Path(report.build(META, entries(), carpeta / "P.docx"))
+        antes = path.read_bytes()
+
+        def corta(self, destino):
+            Path(destino).write_bytes(b"PK a medias")
+            raise KeyboardInterrupt      # (lo que corta de verdad no es un OSError: no hay segundo intento)
+        with mock.patch("docx.document.Document.save", corta), self.assertRaises(KeyboardInterrupt):
+            report.build(META, [], carpeta / "P.docx")
+        self.assertEqual(path.read_bytes(), antes)
+        self.assertEqual(sorted(p.name for p in carpeta.iterdir()), ["P.docx"])
+
     def test_si_no_se_puede_escribir_le_pone_la_hora(self):
         busy = TMP / "ocupat.docx"
         busy.mkdir(exist_ok=True)                                           # una carpeta: guardar ahí da OSError

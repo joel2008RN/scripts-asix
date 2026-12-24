@@ -19,6 +19,7 @@ import core
 import glyphs
 import gui
 import ocr
+import steps_gui
 import term
 import vm
 from testkit import box, fake_run, fake_screen
@@ -200,6 +201,51 @@ class Raton(unittest.TestCase):
             run.step(run.steps[0])
         self.assertEqual(m.now, "a")
 
+    def test_a9_si_el_clic_lo_pidio_la_ia_lo_de_varias_veces_es_interno_y_no_pide_cambiar_el_paso(self):
+        # (R7, caso real) «"Configuracion" sale varias veces… indica cuál en el paso (clic_text "Configuracion" "2")» salió
+        # en la tarjeta por un clic que había pedido la IA: el alumno no ha escrito ese paso
+        screens = {"a": [box("Sistema", 400, 100, 80), box(" Sistema", 60, 700, 80)], "b": [box("Usuarios", 400, 100)]}
+        run, m = fake_run('clic_text "Sistema"', screens, {("a", "clic  Sistema"): "b"}, "ia")
+        run.by_ai = True
+        with fake_screen(screens):
+            run.step(run.steps[0])
+        run.by_ai = False
+        self.assertEqual(m.now, "b")
+        self.assertEqual(run.notes, [])      # nada en «Avisos para repasar»
+        inside = [e["msg"] for e in run.log if e["kind"] == "ia"]
+        self.assertIn("«Sistema» sale varias veces: el primero no hacía nada y he pulsado el 2.º, que sí.", inside)
+        self.assertFalse([t for t in inside if "indica cuál" in t])
+
+    def test_a9_clic_sin_efecto_de_la_ia_es_interno_y_el_del_guion_no(self):
+        # (MPR-6) cada clic de prueba de la IA que no cambia nada dejaba «He hecho clic pero la pantalla no ha cambiado.»
+        screens = {"a": [box("Uno", 300, 200, 80), box("Dos", 300, 300, 80)]}
+        for by_ai, notes in ((True, []), (False, ["He hecho clic pero la pantalla no ha cambiado."])):
+            run, m = fake_run('clic_text "Uno"', screens, {}, "ia")
+            run.by_ai = by_ai
+            with fake_screen(screens), testkit.clock() as c:
+                run.sleep = c.sleep
+                run.step(run.steps[0])
+            run.by_ai = False
+            self.assertEqual([n["msg"] for n in run.notes], notes, by_ai)
+            self.assertEqual(any(e["kind"] == "ia" and "no ha cambiado" in e["msg"] for e in run.log), by_ai)
+
+    def test_mpr12_lo_parecido_ya_pulsado_no_es_no_encuentro(self):
+        # (ADDENDA-2 J) «Red de SSH» y «Red de casa» (aciertos flojos de «Red») ya se pulsaron en este paso y abrieron un
+        # diálogo que no tocaba: los dos siguen a la vista, así que nunca «No encuentro el texto «Red»». Es un fallo normal
+        # (no `Vetoed`): el «Red» bueno puede estar más abajo en la lista y la escalera tiene que seguir buscándolo
+        screens = {"a": [box("Ajustes", 60, 60, 120), box("Red de SSH", 300, 330, 150), box("Red de casa", 300, 400, 150)]}
+        run, m = fake_run('clic_text "Red"', screens, {}, "ia")
+        run.avoid = {0: [{"x": None, "line": ocr.fold("Red de SSH")}, {"x": None, "line": ocr.fold("Red de casa")}]}
+        run._rect = {"first": {"what": "el diálogo «Shell segura»"}}
+        with fake_screen(screens), testkit.clock() as c:
+            run.sleep = c.sleep
+            with self.assertRaises(vm.VMError) as err:
+                run.step(run.steps[0])
+        self.assertNotIsInstance(err.exception, core.Vetoed)
+        self.assertEqual(str(err.exception), "Lo que veo parecido a «Red» ya lo pulsé y abrió el diálogo «Shell segura»: no lo "
+                                             "vuelvo a pulsar.")
+        self.assertEqual(m.did, [])      # y no se ha vuelto a pulsar nada
+
     def test_clic_doble_clic_clic_dret_y_mou_no_se_confunden(self):
         # los cuatro pasos los hace el mismo código: lo que cambia es el nombre del paso
         run, m = fake_run('clic "50" "25"\ndoble_clic "50" "25"\nclic_dret "50" "25"\nmou "10" "10"', {"a": []}, {})
@@ -299,6 +345,52 @@ class Buscar(unittest.TestCase):
         with correr('clic_text "Aceptar"', m) as run:
             paso(run)
         self.assertEqual(len(m.sent("click")), 1)
+        self.assertEqual(run.notes, [])
+
+    def test_con_un_programa_lento_la_fila_resaltada_basta_y_no_se_repite_el_clic(self):
+        """(M89) Configuración de Ubuntu de verdad: el clic en «Shell segura» solo deja la fila resaltada en gris muy claro
+        y el diálogo sale a los 8 s. Un segundo clic se quedaría en cola y caería DENTRO del diálogo: un solo clic."""
+        def conf(fila=False):
+            e = Escena().rect([40, 30, 860, 520], WHITE).text("Configuración", (60, 42))
+            if fila:
+                e.rect([280, 190, 700, 225], (238, 238, 242))
+            return e.text("Shell segura", (300, 200)).text("Uso compartido de escritorio", (300, 280))
+        dlg = Escena().rect([40, 30, 860, 520], DIM).rect([250, 120, 650, 420], WHITE).text("Acceso remoto", (300, 140))
+        for tarda in (8, 30):      # y aunque tarde mucho: el clic ya hizo algo, no se repite
+            m = Maquina({"a": conf(), "fila": conf(True), "dlg": dlg}, "a",
+                        lambda vm_, what: ("fila" if vm_.now == "a" else None) if what[0] == "click" else None, os="linux")
+            pulsado = []
+            antes = m.screenshot
+
+            def lenta(m=m, antes=antes, pulsado=pulsado):
+                if m.now == "fila" and not pulsado:
+                    pulsado.append(m.clock.now)
+                if m.now == "fila" and m.clock.now - pulsado[0] >= tarda:
+                    m.now = "dlg"
+                return antes()
+            m.screenshot = lenta
+            with correr('clic_text "Shell segura"', m) as run:
+                paso(run)
+            self.assertEqual(len(m.sent("click")), 1, (tarda, m.sent("click")))
+            self.assertFalse([n for n in run.notes if "no ha cambiado" in n["msg"]], tarda)
+
+    def test_si_la_pantalla_reacciona_a_los_5_s_tampoco_se_repite(self):
+        """(M89) Nada se ve en 4 s, pero el programa estaba atascado y el diálogo sale a los 5 s: antes de repetir se espera
+        a ~6 s de quietud, y así el segundo clic no cae dentro del diálogo."""
+        m = Maquina({"a": dialogo(back_text=False), "b": dialogo(back_text=False).text("Hecho", (300, 300))}, "a")
+        hora = []
+        antes = m.screenshot
+
+        def lenta():
+            if m.sent("click") and not hora:
+                hora.append(m.clock.now)
+            if hora and m.clock.now - hora[0] >= 5:
+                m.now = "b"
+            return antes()
+        m.screenshot = lenta
+        with correr('clic_text "Aceptar"', m) as run:
+            paso(run)
+        self.assertEqual(len(m.sent("click")), 1, m.sent("click"))
         self.assertEqual(run.notes, [])
 
     def test_clic_prop_hace_clic_junto_al_texto(self):
@@ -1146,6 +1238,115 @@ class CapturaJusta(unittest.TestCase):
         box = gui.front(e.png, e.items)["box"]
         with Image.open(Path(testkit.TMP) / "caps" / "captura-1.png") as got:
             self.assertEqual(got.size, (box[2] - box[0], box[3] - box[1]))
+
+
+TIP = (12, 34, 56)      # (R14) el color del cartelito de mentira: no sale en nada más de las pantallas
+
+
+class ConCartelito(Maquina):
+    """(R14) Al dejar el ratón quieto, poco después sale junto a él un cartelito negro (como el «Modo subíndice [Alt]» del
+    botón de la calculadora, que salió en medio de una captura). `every`: sale en cada sitio; si no, solo en el primero."""
+
+    def __init__(self, make, every=False, os="linux"):
+        super().__init__({"a": make()}, "a", os=os)
+        self.make, self.every, self.moves = make, every, []
+
+    def move(self, x, y, buttons=0):
+        super().move(x, y, buttons)
+        self.moves.append(self.pointer)
+        self.now, self.late = "a", None      # al moverlo, el cartelito de antes se va
+        if self.every or len(self.moves) == 1:
+            name = f"tip{len(self.moves)}"
+            self.escenas[name] = self.make().rect([x + 10, y + 18, x + 190, y + 44], TIP).text("Modo subíndice [Alt]", (x + 16, y + 22), fill=WHITE)
+            self.late = (name, self.shots + 2)      # (la foto de nada más dejarlo aún no lo tiene; la de después, sí)
+
+
+def textura(win=(330, 120, 690, 740), size=(1000, 800)):
+    """El caso del revisor: un escritorio con textura y una calculadora centrada, lisa y sin marco que la distinga."""
+    import random
+    rnd = random.Random(1)
+    img = Image.new("RGB", size)
+    img.putdata([(v, v, v) for v in (rnd.randint(40, 200) for _ in range(size[0] * size[1]))])
+    d = ImageDraw.Draw(img)
+    d.rectangle(win, fill=(245, 245, 245))
+    for k in range(5):
+        d.rectangle((win[0] + 10 + 70 * k, win[1] + 80, win[0] + 70 + 70 * k, win[1] + 130), outline=(90, 90, 90))
+    buf = io.BytesIO()
+    img.save(buf, "PNG")
+    return buf.getvalue()
+
+
+class RatonFueraDeLaCaptura(unittest.TestCase):
+    """(R14) Antes de una captura limpia, el ratón se deja fuera de lo que se captura y se comprueba que no ha sacado
+    nada: en una prueba real salió el cartelito de un botón de la calculadora en medio de la captura de su ventana."""
+
+    def edges(self, m, xy):
+        w, h = m.size()
+        x0, x1, y0, y1 = steps_gui.QUIET_EDGE
+        self.assertTrue(w * x0 - 1 <= xy[0] <= w * x1 + 1 and h * y0 - 1 <= xy[1] <= h * y1 + 1, xy)      # ni esquinas ni barras
+
+    def test_con_finestra_el_raton_queda_fuera_de_la_ventana(self):
+        # el cartelito sale en cualquier sitio donde se deje el ratón: se elige uno desde el que no llegue a la ventana
+        m = ConCartelito(dialogo, every=True)
+        with correr('captura_vm "El diálogo" "Diálogo" "finestra"', m) as run:
+            paso(run)
+        win = gui.front(dialogo().png)["box"]
+        self.assertEqual(len(m.moves), 1, m.moves)
+        x, y = m.moves[0]
+        self.assertFalse(win[0] <= x <= win[2] and win[1] <= y <= win[3], (m.moves, win))
+        self.edges(m, m.moves[0])
+        with Image.open(Path(testkit.TMP) / "caps" / "captura-1.png") as got:
+            self.assertFalse([p for p in got.convert("RGB").getdata() if p == TIP])      # sin cartelito
+
+    def test_ventana_lisa_sin_marco_sobre_un_escritorio_con_textura(self):
+        win = (330, 120, 690, 740)
+        run, m = fake_run('captura_vm "x" "x"', {"a": []}, {})
+        m.images = {"a": textura(win)}
+        run.park()
+        x, y = m.pointer
+        self.assertFalse(win[0] <= x <= win[2] and win[1] <= y <= win[3], (x, y))
+        self.edges(m, (x, y))
+        run._clear_view("")      # (la captura de la pantalla entera, igual)
+        self.assertFalse(win[0] <= m.pointer[0] <= win[2] and win[1] <= m.pointer[1] <= win[3], m.pointer)
+
+    def test_si_al_dejar_el_raton_sale_un_cartelito_en_la_captura_se_mueve_otra_vez(self):
+        m = ConCartelito(dialogo)      # solo en el primer sitio
+        with correr('captura_vm "Todo" "Todo"', m) as run:
+            paso(run)
+        self.assertEqual(len(m.moves), 2, m.moves)
+        (x1, y1), (x2, y2) = m.moves
+        self.assertGreaterEqual(abs(x1 - x2) + abs(y1 - y2), 160)
+        for xy in m.moves:
+            self.edges(m, xy)
+        with Image.open(Path(testkit.TMP) / "caps" / "captura-1.png") as got:
+            self.assertFalse([p for p in got.convert("RGB").getdata() if p == TIP])      # la captura, sin cartelito
+        self.assertTrue(any("lo aparto a otro sitio" in str(x) for x in run.log))
+
+    def test_si_sale_en_todos_los_sitios_no_lo_mueve_sin_fin(self):
+        m = ConCartelito(dialogo, every=True)
+        with correr('captura_vm "Todo" "Todo"', m) as run:
+            paso(run)
+        self.assertEqual(len(m.moves), steps_gui.QUIET_TRIES)
+        self.assertEqual(run.n, 1)      # y la captura se hace igual
+
+    def test_lo_que_cambia_lejos_del_raton_no_lo_mueve(self):
+        # una ventana que cambia sola (un reloj, una barra de progreso) lejos del ratón: no es cosa suya
+        m = ConCartelito(dialogo)
+        far = dialogo().rect([280, 400, 330, 420], (200, 30, 30))
+        real = m.move
+
+        def move(x, y, buttons=0):
+            real(x, y, buttons)
+            m.escenas["lejos"], m.late = far, ("lejos", m.shots + 2)
+        m.move = move
+        with correr('captura_vm "Todo" "Todo"', m) as run:
+            paso(run)
+        self.assertEqual(len(m.moves), 1, m.moves)
+
+    def test_maquina_sin_imagen_el_sitio_de_siempre(self):
+        run, m = fake_run('captura_vm "x" "x"', {"a": []}, {})      # máquina de mentira sin imagen: el sitio de siempre
+        run.park(watch=True)
+        self.assertEqual(m.pointer, (500, 496))
 
 
 class RevisionCaptura(unittest.TestCase):

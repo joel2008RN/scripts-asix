@@ -4,6 +4,7 @@
 """
 import testkit  # noqa: F401
 import json
+import re
 import unittest
 from unittest import mock
 
@@ -501,9 +502,11 @@ class Consejero(unittest.TestCase):
         self.assertEqual((ok, vmx.did, len(seen)), (True, ["clic Más tarde"], 2))
         self.assertIn("no hay nada abierto por el programa", seen[1]["body"]["messages"][1]["content"])
         self.assertEqual(run._ai_calls[0], 2)
-        # con las 2 consultas del paso gastadas, no hay una tercera
-        ok, vmx, run, tried, seen = self.ask(['{"pienso": "algo tapa", "accion": "atras", "arg": ""}'] * 3)
-        self.assertEqual((ok, vmx.did, len(seen)), (False, [], 2))
+        # (P1) la IA insiste con atras: antes se le preguntaba hasta gastar las 4 consultas del paso (topes justos); ahora
+        # (R9) la 2.ª es una repetición, que no se hace y se le dice, y a la 3.ª (la misma repetición seguida) ya no se le
+        # pregunta más por este paso
+        ok, vmx, run, tried, seen = self.ask(['{"pienso": "algo tapa", "accion": "atras", "arg": ""}'] * 5)
+        self.assertEqual((ok, vmx.did, len(seen)), (False, [], 3))
 
     def test_con_una_pantalla_del_alumno_no_se_pregunta_nada(self):
         lock = [box("Contraseña", 400, 300), box("anna", 400, 260)]
@@ -674,10 +677,11 @@ class Consejero(unittest.TestCase):
         self.assertEqual((ok, run.asked, vmx.did), (True, ["espera"], ["alumno"]))
         ok, vmx, run, _, _ = self.ask(['{"accion": "no_se"}'])
         self.assertEqual((ok, vmx.did, run.asked), (False, [], []))
-        # «ya está hecho»: sin nada que comprobar, el paso se da por bueno con un aviso…
-        ok, _, run, tried, _ = self.ask(['{"accion": "ya_esta"}'])
-        self.assertEqual((ok, run.skip), (True, {0}))
-        self.assertIn("La IA dice que ya estaba hecho", run.notes[-1]["msg"])
+        # «ya está hecho» para un paso que HACE algo (aquí, un clic): antes se daba por bueno con un aviso; ahora (A1, R12)
+        # no se acepta nunca: hay que hacerlo de verdad, y se le dice en la historia de la consulta siguiente
+        ok, vmx, run, tried, seen = self.ask(['{"accion": "ya_esta"}', '{"accion": "no_se"}'])
+        self.assertEqual((ok, getattr(run, "skip", set()), vmx.did, run.notes), (False, set(), [], []))
+        self.assertIn(recover.MUST_DO, seen[1]["body"]["messages"][1]["content"])
         self.assertFalse([t for t in tried if not t.startswith("(")])      # y no se recuerda como solución
 
     def test_la_tarjeta_de_hazlo_tu_la_escribe_la_app_con_la_orden_exacta(self):
@@ -719,6 +723,8 @@ class Consejero(unittest.TestCase):
             finally:
                 fake.close()
             self.assertEqual((got, len(fake.seen), vmx.did), ([False, False], 1, []))      # una sola consulta y a lo siguiente
+            # (NUEVO-E1-2) el paso queda cerrado con la consulta que se ha hecho (antes se apuntaban 6, el tope más alto)
+            self.assertEqual((run._ai_calls, run.__dict__.get(recover.CLOSED)), ({0: 1}, {0}), reply)
             msg = fake.seen[0]["body"]["messages"][1]["content"]
             self.assertIn("ya es un bucle", msg)
             self.assertIn("4 veces en 38 s", msg)                       # y lo que ya ha hecho el paso, con lo que ha salido
@@ -752,30 +758,157 @@ class Consejero(unittest.TestCase):
             vmx.now = "b"                      # el alumno ha cerrado el aviso
             self.assertTrue(checks[0]())
 
-    def test_ya_esta_solo_vale_si_lo_esperado_se_ve(self):
-        run, vmx = ai_run('obre "calc"\nha_de_sortir "Calculadora"', {"a": self.DIALOG})
-        ok, *_ = self.ask(['{"accion": "ya_esta"}'], run_=(run, vmx))
-        self.assertFalse(ok)
-        self.assertEqual(getattr(run, "skip", set()), set())
-        run, vmx = ai_run('obre "calc"\nha_de_sortir "Aceptar"', {"a": self.DIALOG})
-        ok, *_ = self.ask(['{"accion": "ya_esta"}'], run_=(run, vmx))
-        self.assertTrue(ok)
+    def test_ya_esta_no_vale_para_un_paso_que_hace_algo_aunque_lo_esperado_se_vea(self):
+        # antes: con «Aceptar» (lo que tenía que salir después) a la vista, el «obre» se daba por hecho. Ahora (A1): un paso
+        # que hace algo hay que hacerlo de verdad, se vea lo que se vea
+        for after in ("Calculadora", "Aceptar"):
+            run, vmx = ai_run(f'obre "calc"\nha_de_sortir "{after}"', {"a": self.DIALOG})
+            ok, *_ = self.ask(['{"accion": "ya_esta"}', '{"accion": "no_se"}'], run_=(run, vmx))
+            self.assertFalse(ok, after)
+            self.assertEqual((getattr(run, "skip", set()), getattr(run, "dudosos", [])), (set(), []), after)
 
-    def test_maximo_dos_consultas_por_paso_y_doce_por_practica(self):
-        ok, _, run, _, seen = self.ask(['{"accion": "no_se"}'] * 5, steps=4)
-        self.assertEqual((ok, len(seen)), (False, 2))
-        run.steps *= 16
-        fake = FakeAI(['{"accion": "no_se"}'] * 30)
+    def test_ya_esta_de_un_paso_que_hace_algo_cuenta_como_accion_fallada(self):
+        # (A1, R12) teclear, escribir, pulsar, abrir, marcar: no se da por hecho nunca; se le dice a la IA, con el texto del
+        # acuerdo, en la consulta siguiente, y el aviso va al registro (no a la tarjeta)
+        for line in ('escriu "hola"', 'tecla "Return"', 'obre "calc"', 'marca "Aceptar"', 'clic_text "Hola"'):
+            ok, vmx, run, tried, seen = self.ask(['{"accion": "ya_esta"}', '{"accion": "no_se"}'], line=line)
+            self.assertEqual((ok, vmx.did, getattr(run, "skip", set()), run.notes), (False, [], set(), []), line)
+            self.assertEqual(len(seen), 2, line)
+            self.assertIn("dijiste que ya estaba hecho → " + recover.MUST_DO, seen[1]["body"]["messages"][1]["content"])
+            self.assertIn((f"La IA dice que el paso 1 ya estaba hecho, pero no lo doy por bueno: {recover.MUST_DO}.", "ia"),
+                          [(e["msg"], e["kind"]) for e in run.log], line)
+        # (NUEVO-E1-3) el texto de A1 decía «(Intro o Ctrl+C)», y Ctrl+C no es una tecla que la IA pueda pedir
+        self.assertIn("libérala (Intro) y vuelve a intentarlo", recover.MUST_DO)
+
+    def test_las_teclas_que_le_pide_must_do_el_cerrojo_las_deja_pulsar(self):
+        # (NUEVO-E1-3) MUST_DO le dice a la IA con qué tecla liberar la terminal: si la obedece, esa tecla tiene que pasar el
+        # cerrojo (antes, «Ctrl+C» se rechazaba con «la tecla «ctrl+c» no está permitida» y la consulta se perdía; «Intro»,
+        # también, porque solo se conocía como «Return»)
+        keys = re.search(r"libérala \(([^)]*)\)", recover.MUST_DO).group(1).split(" o ")
+        term = ["alumne@ubuntu:~$ gnome-calculator", "alumne@ubuntu:~$"]
+        for key in keys:
+            self.assertEqual(ai.parse(json.dumps({"accion": "tecla", "arg": key}), term), ("tecla", "Return"), key)
+        # y en el motor: la IA dice ya_esta de una orden que no se tecleó, se le contesta MUST_DO y obedece con «Intro»
+        screen_ = [box("alumne@ubuntu: ~", 300, 60, 200), box("alumne@ubuntu:~$ gnome-calculator", 60, 200, 400)]
+        ok, vmx, run, tried, seen = self.ask(['{"accion": "ya_esta"}', '{"accion": "tecla", "arg": "Intro"}'],
+                                             line='executa "pkill gnome-calculator"', screens={"a": screen_, "b": screen_},
+                                             moves={("a", "tecla return"): "b"})
+        self.assertIn("dijiste que ya estaba hecho → " + recover.MUST_DO, seen[1]["body"]["messages"][1]["content"])
+        self.assertEqual((ok, vmx.did, run.asked, [t for t in tried if t.startswith("(ia rechazada")]),
+                         (True, ["tecla return"], [], []))
+
+    def test_ya_esta_de_un_paso_que_comprueba_lo_vuelve_a_mirar_el_programa(self):
+        # (A1, R12) «que deje de verse» algo que sigue a la vista: no, y se le dice por qué
+        ok, vmx, run, tried, seen = self.ask(['{"accion": "ya_esta"}', '{"accion": "no_se"}'], line='espera_no_text "Más tarde" 3')
+        self.assertEqual((ok, getattr(run, "skip", set()), getattr(run, "dudosos", []), run.notes), (False, set(), [], []))
+        self.assertIn("→ " + recover.STILL_SEEN.format("Más tarde"), seen[1]["body"]["messages"][1]["content"])
+        # ahora se cumple (ya no se ve; sí sale): se repite el paso, que lo comprueba él; sin «sin comprobar»
+        for line in ('espera_no_text "Hola" 3', 'espera_text "Más tarde" 3', 'ha_de_sortir "Eliminar"'):
+            ok, vmx, run, tried, seen = self.ask(['{"accion": "ya_esta"}'], line=line)
+            self.assertEqual((ok, len(seen), getattr(run, "skip", set()), getattr(run, "dudosos", []), run.notes),
+                             (True, 1, set(), [], []), line)
+        # lo que tiene que salir no se lee: puede ser el lector. Se acepta, pero «sin comprobar» (`doubt`), nunca como
+        # hecho ni con un aviso que diga que lo está
+        ok, vmx, run, tried, seen = self.ask(['{"accion": "ya_esta"}'], line='espera_text "Hola" 3')
+        self.assertEqual((ok, run.skip, run.notes), (True, {0}, []))
+        self.assertEqual([(d["i"], d["msg"]) for d in run.dudosos], [(0, recover.UNCHECKED.format("Hola"))])
+        self.assertEqual(recover.UNCHECKED.format("Hola"), "No he podido comprobar «Hola»: la IA dice que ya está.")
+
+    def test_lo_que_contestaria_un_aviso_se_mira_otra_vez_con_la_pantalla_nueva(self):
+        # (MPR-1) la IA vio la ventana sin aviso y su acción pasó el cerrojo; mientras pensaba, sale un aviso pequeño (la
+        # captura casi no cambia). En la mirada nueva, Intro lo contestaría y «Aceptar» aceptaría «¿eliminar…?»: no se
+        # hace nada, es «esto hazlo tú»
+        edit = [box("informe.txt: Bloc de notas", 300, 200, 200), box("Archivo", 300, 260, 120)]
+        props = [box("Propiedades", 300, 200, 200), box("Usuarios", 300, 260, 120), box("Aceptar", 500, 450, 80)]
+        replace = [box("¿Quieres reemplazar el archivo existente?", 300, 320, 300), box("Sí", 300, 380, 40), box("No", 380, 380, 40)]
+        delete = [box("¿Seguro que quieres eliminar el usuario «alumne»?", 300, 320, 340)]
+        for reply, plain, popup in (('{"accion": "tecla", "arg": "Return"}', edit, replace),
+                                    ('{"accion": "clic_text", "arg": "Aceptar"}', props, delete)):
+            run, vmx = ai_run('clic_text "Hola"', {"a": list(plain), "b": plain}, {("a", "alumno"): "b"})
+            real = run.ai_do
+
+            def late(*a, plain=plain, popup=popup, vmx=vmx, real=real, **k):
+                vmx.screens["a"][:] = plain + popup      # (la misma captura: el aviso es pequeño y no se nota)
+                return real(*a, **k)
+            run.ai_do = late
+            ok, vmx, run, tried, seen = self.ask([reply], run_=(run, vmx))
+            self.assertEqual((ok, vmx.did, run.asked, len(seen)), (True, ["alumno"], ["espera"], 1), reply)
+        # sin aviso, la misma tecla sí se pulsa
+        run, vmx = ai_run('clic_text "Hola"', {"a": list(edit)}, {})
+        ok, vmx, *_ = self.ask(['{"accion": "tecla", "arg": "Return"}'], run_=(run, vmx))
+        self.assertEqual((ok, vmx.did), (True, ["tecla return"]))
+
+    def test_mientras_la_ia_vuelve_atras_by_ai_y_se_quita_siempre(self):
+        # (A9, R7) lo que nace de `atras` (avisos, notas) es de la IA: `by_ai` puesto mientras se hace y quitado al acabar,
+        # también si algo se rompe por medio
+        for boom in (False, True):
+            run, vmx = ai_run('clic_text "Hola"', {"a": self.DIALOG})
+            during = []
+
+            def back(tried=None, boom=boom, run=run, during=during):
+                during.append(run.by_ai)
+                if boom:
+                    raise RuntimeError("se ha roto")
+                return False
+            run.back_last = back
+            try:
+                self.ask(['{"accion": "atras"}', '{"accion": "no_se"}'], run_=(run, vmx))
+            except RuntimeError:
+                self.assertTrue(boom)
+            self.assertEqual((during, run.by_ai), ([True], False), boom)
+
+    def test_otro_nombre_de_la_misma_tecla_o_del_mismo_elemento_es_la_misma_accion(self):
+        # (MPR-2) «enter» tras «Return», «esc» tras «Escape», «pagedown» tras «Page_Down»: la misma tecla
+        run, vmx = ai_run('clic_text "Hola"', {"a": self.DIALOG})
+        for a, b in (("Return", "enter"), ("Escape", "esc"), ("Page_Down", "pagedown"), ("Page_Up", "pageup")):
+            self.assertEqual(run._ai_key("tecla", a, {}, []), run._ai_key("tecla", b, {}, []), (a, b))
+        self.assertNotEqual(run._ai_key("tecla", "Return", {}, []), run._ai_key("tecla", "Escape", {}, []))
+        term_ = [box("alumne@srv:~$ sudo apt update", 40, 100, 300), box("Leyendo lista de paquetes...", 40, 120, 260)]
+        ok, vmx, run, tried, seen = self.ask(['{"accion": "tecla", "arg": "Return"}', '{"accion": "tecla", "arg": "enter"}',
+                                              '{"accion": "no_se"}'], screens={"a": term_}, steps=2)
+        self.assertEqual((vmx.did, len(seen)), (["tecla return"], 3))
+        self.assertIn("propusiste una acción que ya había fallado", seen[2]["body"]["messages"][1]["content"])
+        # y un clic por texto es el del elemento que de verdad se pulsaría, no el texto que escribió la IA
+        rows = [box("Configuración", 300, 100, 160), box("Red cableada", 300, 200, 160), box("Wi-Fi", 300, 240, 80)]
+        ok, vmx, run, tried, seen = self.ask(['{"accion": "clic_text", "arg": "Red cableada"}',
+                                              '{"accion": "clic_text", "arg": "cableada"}', '{"accion": "no_se"}'],
+                                             screens={"a": rows}, steps=2)
+        self.assertEqual((list(dict.fromkeys(vmx.did)), len(seen)), (["clic Red cableada"], 3))      # (un clic sin efecto se repite)
+        self.assertIn("propusiste una acción que ya había fallado", seen[2]["body"]["messages"][1]["content"])
+
+    def test_el_mismo_texto_en_otro_sitio_no_es_la_misma_accion(self):
+        # (MPR-3) el «Red» de la lista y el «Red» del panel: tras probar uno, el otro (otro elemento, otro sitio) sí se hace
+        rows = [box("Ajustes", 60, 60, 120), box("Red", 80, 200, 60), box("Bluetooth", 80, 240, 100), box("Red", 600, 400, 60)]
+        run, vmx = ai_run('clic_text "Hola"', {"a": rows})
+        with fake_screen(vmx.screens):
+            els = run.elements(run.look(fresh=True))[0]
+        left, right = sorted((e for e in els if e["text"] == "Red"), key=lambda e: e["x"])
+        ok, vmx, run, tried, seen = self.ask([json.dumps({"accion": "clic_n", "arg": str(left["n"])}),
+                                              json.dumps({"accion": "clic_n", "arg": str(right["n"])}),
+                                              '{"accion": "no_se"}'], run_=(run, vmx), steps=2)
+        self.assertEqual(len(seen), 2)      # (sin el arreglo, el segundo era «repetido»: no se hacía y se gastaba otra consulta)
+        self.assertFalse([e for e in run.log if "repite" in e["msg"]])
+        self.assertGreater(vmx.pointer[0], 500)      # el último clic, en el del panel
+        # el mismo elemento otra vez (por número o por su texto) sí es repetir
+        self.assertTrue(recover._near([80, 208], [83, 206]) and not recover._near([80, 208], [630, 408]))
+
+    def test_maximo_de_consultas_por_paso_y_por_practica(self):
+        # (P1) topes justos (el servicio de mentira no es NVIDIA ni de este ordenador): 4 por paso y 30 por práctica
+        ok, _, run, _, seen = self.ask(['{"accion": "no_se"}'] * 7, steps=6)
+        self.assertEqual((ok, len(seen)), (False, 4))
+        run.steps *= 40
+        fake = FakeAI(['{"accion": "no_se"}'] * 40)
         try:
             with fake_services({"name": "Mía", "url": fake.url, "model": "m"}), fake_screen(run.vms["vm"].screens):
-                for i in range(1, 12):
+                for i in range(1, 30):
                     run.ai_help(i, "x", [])
-                run.ai_help(12, "x", [])
-                run.ai_help(13, "x", [])
+                run.ai_help(30, "x", [])
+                run.ai_help(31, "x", [])
         finally:
             fake.close()
-        self.assertEqual((len(fake.seen), sum(run._ai_calls.values())), (10, 12))      # 2 del primer paso y 10 de los demás
-        self.assertEqual(len([n for n in run.notes if "12 veces" in n["msg"]]), 1)      # y lo dice una sola vez
+        self.assertEqual((len(fake.seen), sum(run._ai_calls.values())), (26, 30))      # 4 del primer paso y 26 de los demás
+        self.assertEqual(len([e for e in run.log if "30 veces" in e["msg"] and e["kind"] == "ia"]), 1)   # una vez, en el registro
+        self.assertFalse([n for n in run.notes if "30 veces" in n["msg"]])      # (P3: es interno, no va a la tarjeta)
 
     def test_sin_cupo_lo_dice_una_vez_y_no_mira_la_pantalla_en_cada_paso(self):
         import time
@@ -992,7 +1125,8 @@ class Memoria(unittest.TestCase):
                 self.assertFalse(self.run.remembered(0, tried))     # …y el paso sigue fallando: se apunta
                 self.assertFalse(self.run.remembered(0, tried))     # (una vez por intento, no por cada fallo)
                 self.assertEqual(self.run.key(0) in core.mem_load(), turn < 2)
-        self.assertIn("la olvido", self.run.notes[-1]["msg"])
+        self.assertIn("la olvido", [e for e in self.run.log if e["kind"] == "ia"][-1]["msg"])      # (P3: interno, al registro)
+        self.assertFalse([n for n in self.run.notes if "la olvido" in n["msg"]])
         self.assertEqual(self.vmx.did, ["tecla escape"] * 2)
 
     def test_si_la_solucion_cambia_se_empieza_de_cero(self):

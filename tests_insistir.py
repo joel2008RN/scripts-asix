@@ -1,0 +1,732 @@
+"""Pruebas de P1 («que la IA insista») y P3 («tarjeta limpia») en el motor de prácticas, con máquinas y con IA de mentira.
+
+P1: `ai.holgura()` y `recover.topes()` (amplio 6/60/240, justo 4/30/240), la historia y el objetivo de cada consulta, la acción
+repetida que no se hace y el tope de tiempo. P3: los avisos internos (`note(..., interno=True)`), `failed[].por`, `ayudados`
+en `state()` y la tarjeta final de `web/app.js` (con node, si está).
+
+    .venv/bin/python -m unittest tests_insistir -v
+"""
+import testkit  # noqa: F401
+import json
+import shutil
+import subprocess
+import time
+import unittest
+from pathlib import Path
+from unittest import mock
+
+import ai
+import core
+import recover
+from testkit import FakeAI, box, fake_fronts, fake_run, fake_screen, fake_services, loop
+
+APP = Path(__file__).resolve().parent
+WIN = (50, 50, 950, 750)
+BASE = [box("Ajustes", 60, 60, 120), box("Uno", 300, 200, 80), box("Dos", 300, 240, 80), box("Tres", 300, 280, 80),
+        box("Cuatro", 300, 320, 80), box("Cinco", 300, 360, 80)]
+# «Hola» solo sale después de pulsar «Cinco»: la IA tiene que dar con el camino bueno, y los cuatro primeros no hacen nada
+SCREENS = {"a": BASE, "b": BASE + [box("Hola", 600, 420, 80)]}
+MOVES = {("a", "clic Cinco"): "b"}
+FRONTS = {"a": {"box": WIN}, "b": {"box": WIN}}
+CODE = 'clic_text "Hola"'
+CLICS = [("clic_text", t, "Mía") for t in ("Uno", "Dos", "Tres", "Cuatro", "Cinco")]
+
+
+def forget():
+    """La memoria de las pruebas, vacía: una solución recordada se aplicaría sin preguntar a la IA."""
+    assert testkit.inside(core.MEM), core.MEM
+    for name in ("soluciones.json", "soluciones-fallos.json", "evitar.json"):
+        (core.MEM / name).unlink(missing_ok=True)
+
+
+def tearDownModule():
+    forget()
+
+
+def practice(answers, code=CODE, room="justo", screens=SCREENS, moves=MOVES, fronts=FRONTS, student=None):
+    """La práctica entera en modo «ia» con un consejero de mentira que contesta `answers` por orden (el último se repite):
+    (ejecutor, máquina, [(args, kwargs) de cada consulta]). `room` = lo que diría `ai.holgura()`. `student(run, tarjeta)`:
+    lo que hace el alumno ante una tarjeta de espera (como en `testkit.loop`)."""
+    forget()
+    plan, calls = list(answers), []
+
+    def advise(*a, **k):
+        calls.append((a, k))
+        return plan.pop(0) if len(plan) > 1 else plan[0]
+    fake = testkit.FakeVM(screens, moves, now="a", name="Ubuntu", ostype="Ubuntu_64", os="linux")
+    with mock.patch.object(ai, "ready", lambda: [{"name": "Mía"}]), mock.patch.object(ai, "resting", lambda *a, **k: ""), \
+            mock.patch.object(ai, "check", lambda *a, **k: ("?", 0.0, "Mía")), mock.patch.object(ai, "advise", advise), \
+            mock.patch.object(ai, "holgura", lambda: room), fake_screen(screens), fake_fronts(fronts), \
+            loop(code, {"Ubuntu": fake}, ("Ana Pi",), onfail="ia", student=student) as run:
+        run._main()
+    return run, fake, calls
+
+
+def helper(screens=SCREENS):
+    """Un ejecutor de un paso atascado (sin bucle) con lo que necesita la IA, para llamar a `ai_help` a mano."""
+    run, fake = fake_run(CODE + '\nespera_text "Hola" 5\ncaptura_vm "Hola" "La ventana"', screens, MOVES, "ia")
+    run.doc, run.ctx_all, run.ctx_part = {"practica": "T", "titol": "Prova"}, "Practicar el rescate", ""
+    run.cards, run._dead, run._ended = {"vm": {"label": "Cliente", "system": "Ubuntu"}}, None, None
+    run.locate = lambda text, nth, timeout, **kw: next((it for it in screens[fake.now] if text.lower() in it["text"].lower()), None)
+    return run, fake
+
+
+class Holgura(unittest.TestCase):
+    """`ai.holgura()`: el servicio que contestaría ahora, sin llamar a nadie."""
+
+    def test_nvidia_es_amplio(self):
+        with fake_services({"name": "NVIDIA", "url": "https://integrate.api.nvidia.com/v1", "model": "nvidia/nemotron-x"}):
+            self.assertEqual(ai.holgura(), "amplio")
+            self.assertEqual(recover.topes(), (6, 60, 240))
+
+    def test_uno_de_este_ordenador_es_amplio(self):
+        with fake_services({"name": "Casa", "url": "http://127.0.0.1:9/v1", "model": "m"}, local=True):
+            self.assertEqual(ai.holgura(), "amplio")
+            self.assertEqual(recover.topes(), (6, 60, 240))
+
+    def test_gemini_es_justo(self):
+        with fake_services({"name": "Gemini", "url": "https://generativelanguage.googleapis.com/v1beta/openai",
+                            "model": "gemini-2.5-flash"}):
+            self.assertEqual(ai.holgura(), "justo")
+            self.assertEqual(recover.topes(), (4, 30, 240))
+
+    def test_fake_services_no_arrastra_quien_contesto(self):
+        """(nota de E1) `ai._replied` es de MPR-5: fake_services lo deja vacío al entrar, para que no venga de otra prueba."""
+        ai._replied = (("https://x/v1",), "https://x/v1", 1e18)
+        with fake_services():
+            self.assertEqual(ai._replied, ())
+
+    def test_sin_ningun_servicio_es_justo(self):
+        with fake_services():
+            self.assertEqual(ai.holgura(), "justo")
+            self.assertEqual(recover.topes(), (4, 30, 240))
+
+    def test_nvidia_descansando_contesta_gemini_y_es_justo(self):
+        nv = {"name": "NVIDIA", "url": "https://integrate.api.nvidia.com/v1", "model": "meta/llama-3.3-70b-instruct"}
+        gem = {"name": "Gemini", "url": "https://generativelanguage.googleapis.com/v1beta/openai", "model": "gemini-2.5-flash"}
+        with fake_services(nv, gem):
+            self.assertEqual(ai.holgura(), "amplio")
+            s = ai.ready()[0]      # (el modelo viejo se cambia solo por los de la familia nemotron)
+            for m in [str(s["model"])] + ai._family(s, fetch=False):      # todos sus modelos, con un 429 reciente
+                ai._skip[(s["url"], m)] = (time.time() + 60, 429)
+            self.assertEqual(ai.holgura(), "justo")
+
+    # (MPR-5) antes, holgura solo saltaba un servicio sin presupuesto o con todos sus modelos con un 429: con NVIDIA
+    # saturada, sin contestar a tiempo, con la clave mala o con un Ollama sin arrancar seguía en «amplio» aunque contestaba
+    # Gemini (que recibía así los topes de NVIDIA, 6 y 60)
+
+    def setUp(self):
+        ai._replied = ()      # (lo último que contestó a `advise` es de otra prueba)
+
+    def test_nvidia_con_todos_sus_modelos_saturados_es_justo(self):
+        # (un modelo que no es Nemotron: así no se busca a qué otro pasar y no se llama a nadie)
+        nv = {"name": "NVIDIA", "url": "https://integrate.api.nvidia.com/v1", "model": "meta/otro"}
+        gem = {"name": "Gemini", "url": "https://generativelanguage.googleapis.com/v1beta/openai", "model": "gemini-2.5-flash"}
+        with fake_services(nv, gem):
+            s = ai.ready()[0]
+            self.assertEqual(ai.holgura(), "amplio")
+            for code in (503, 404):      # saturado (o sin contestar a tiempo: lo deja `_chat` con un 503), o retirado
+                ai._skip[(s["url"], "meta/otro")] = (time.time() + 120, code)
+                self.assertEqual((ai.holgura(), recover.topes()), ("justo", (4, 30, 240)), code)
+
+    def test_nvidia_sin_presupuesto_y_gemini_detras_es_justo(self):
+        nv = {"name": "NVIDIA", "url": "https://integrate.api.nvidia.com/v1", "model": "nvidia/nemotron-x", "max_dia": 5}
+        gem = {"name": "Gemini", "url": "https://generativelanguage.googleapis.com/v1beta/openai", "model": "gemini-2.5-flash"}
+        with fake_services(nv, gem):
+            with mock.patch.object(ai, "_used", lambda decisions=False: 4):
+                self.assertEqual(ai.holgura(), "amplio")
+            with mock.patch.object(ai, "_used", lambda decisions=False: 5):      # NVIDIA ya ha gastado sus 5 de hoy
+                self.assertEqual(ai.holgura(), "justo")
+
+    def nv_and_gemini(self, nv_plan, gem_plan, rounds, later=0):
+        """NVIDIA (una IA de mentira contada como NVIDIA) y Gemini detrás: lo que dice holgura antes y después de cada
+        consulta de `advise`, y quién la contesta. Con `later`, al final, lo que diría pasados esos segundos sin consultar."""
+        nvf, gemf = FakeAI(nv_plan), FakeAI(gem_plan)
+        out = []
+        try:      # (Gemini, por «localhost»: si no, contaría también como NVIDIA)
+            with mock.patch.object(ai, "NV_HOSTS", ("127.0.0.1",)), \
+                    fake_services({"name": "NVIDIA", "url": nvf.url, "model": "meta/otro"},
+                                  {"name": "Gemini", "url": gemf.url.replace("127.0.0.1", "localhost"), "model": "g"}):
+                out.append(ai.holgura())
+                for _ in range(rounds):
+                    got = ai.advise('clic_text "Hola"', "No veo «Hola».", [], ["Uno"], [])
+                    out += [got[2], ai.holgura()]
+                if later:
+                    with mock.patch.object(ai, "time", testkit.Clock()) as c:
+                        c.now += later
+                        out.append(ai.holgura())
+        finally:
+            nvf.close(), gemf.close()
+        return out
+
+    def test_nvidia_con_la_clave_mala_o_saturada_contesta_gemini_y_es_justo(self):
+        wait = '{"pienso": "x", "accion": "espera", "arg": "3"}'
+        for code in (401, 403, 500, 503):
+            self.assertEqual(self.nv_and_gemini([code], [wait], 1), ["amplio", "Gemini", "justo"], code)
+        # en cuanto NVIDIA vuelve a contestar, vuelve a ser «amplio» (no se espera a que pase su rato)
+        self.assertEqual(self.nv_and_gemini([503, wait], [wait], 2), ["amplio", "Gemini", "justo", "NVIDIA", "amplio"])
+        # pasados 6 minutos sin consultar: con la clave mala sigue apartada (una hora); saturada, ya no (dos minutos)
+        late = ai.REPLIED_FOR + 60
+        self.assertEqual(self.nv_and_gemini([401], [wait], 1, later=late), ["amplio", "Gemini", "justo", "justo"])
+        self.assertEqual(self.nv_and_gemini([503], [wait], 1, later=late), ["amplio", "Gemini", "justo", "amplio"])
+
+    def test_si_la_ultima_consulta_la_contesto_gemini_es_justo(self):
+        # NVIDIA contesta, pero algo que no vale: la respuesta buena la da Gemini (y es Gemini quien gasta cada consulta)
+        wait = '{"pienso": "x", "accion": "espera", "arg": "3"}'
+        self.assertEqual(self.nv_and_gemini(["no es json"], [wait], 1), ["amplio", "Gemini", "justo"])
+        with mock.patch.object(ai, "time", testkit.Clock()) as c:      # pasado un rato sin consultas, ya no vale
+            c.now += ai.REPLIED_FOR + 1
+            with fake_services({"name": "NVIDIA", "url": ai._replied[0][0], "model": "meta/otro"},
+                               {"name": "Gemini", "url": ai._replied[0][1], "model": "g"}), \
+                    mock.patch.object(ai, "NV_HOSTS", ("127.0.0.1",)):
+                self.assertEqual(ai.holgura(), "amplio")
+
+    def test_uno_de_este_ordenador_sin_arrancar_contesta_gemini_y_es_justo(self):
+        import socket
+        with socket.socket() as sk:      # un puerto donde no escucha nadie: el Ollama encendido en el archivo, sin arrancar
+            sk.bind(("127.0.0.1", 0))
+            port = sk.getsockname()[1]
+        gemf = FakeAI(['{"pienso": "x", "accion": "espera", "arg": "3"}'])
+        try:
+            with fake_services({"name": "Ollama", "url": f"http://127.0.0.1:{port}/v1", "model": "llama"},
+                               {"name": "Gemini", "url": gemf.url, "model": "g"}), \
+                    mock.patch.object(ai, "_local", lambda s: f":{port}/" in str(s["url"])):
+                self.assertEqual(ai.holgura(), "amplio")
+                self.assertEqual(ai.advise('clic_text "Hola"', "No veo «Hola».", [], ["Uno"], [])[2], "Gemini")
+                self.assertEqual(ai.holgura(), "justo")
+                with mock.patch.object(ai, "time", testkit.Clock()) as c:      # (apartado diez minutos)
+                    c.now += ai.REPLIED_FOR + 60
+                    self.assertEqual(ai.holgura(), "justo")
+                    c.now += 600
+                    self.assertEqual(ai.holgura(), "amplio")
+        finally:
+            gemf.close()
+
+
+class Consulta(unittest.TestCase):
+    """Lo que `ai.advise` le manda a la IA con el objetivo y la historia del paso."""
+
+    def test_objetivo_fuera_de_la_valla_e_historia_dentro(self):
+        fake = FakeAI(['{"pienso": "otro", "accion": "clic_text", "arg": "Cinco"}'])
+        try:
+            with fake_services({"name": "Mía", "url": fake.url, "model": "m"}):
+                got = ai.advise('clic_text "Hola"', "No veo «Hola».", [], ["Uno", "Cinco"], ["clic_text \"Uno\""],
+                                objetivo="Paso 1 de 3: Hacer clic en «Hola».\nPara darlo por bueno tiene que verse: «Hola»",
+                                historia=["hecho: clic en «Uno» → la pantalla siguió igual → el paso siguió fallando"])
+        finally:
+            fake.close()
+        self.assertEqual(got[:2], ("clic_text", "Cinco"))
+        msg = fake.seen[0]["body"]["messages"][1]["content"]
+        goal, story = msg.index("OBJETIVO DEL PASO"), msg.index("1. hecho: clic en «Uno»")
+        self.assertLess(goal, msg.index("⟦"))      # el objetivo lo escribe el programa: fuera de las marcas
+        self.assertIn("Para darlo por bueno tiene que verse: «Hola»", msg)
+        mark = msg[msg[:story].rindex("⟦"):][:6]      # la historia trae textos de la pantalla: dentro de una valla
+        self.assertTrue(msg[:story].rstrip().endswith(mark) and msg[story:].split("\n")[1] == mark, msg[story - 20:story + 120])
+        self.assertIn(ai.AGAIN, msg)
+        self.assertIn("no repitas una acción que ya falló", fake.seen[0]["body"]["messages"][0]["content"])
+
+    def test_sin_objetivo_ni_historia_la_consulta_es_la_de_siempre(self):
+        fake = FakeAI(['{"accion": "no_se"}'])
+        try:
+            with fake_services({"name": "Mía", "url": fake.url, "model": "m"}):
+                ai.advise('clic_text "Hola"', "No veo «Hola».", [], ["Uno"], [])
+        finally:
+            fake.close()
+        msg = fake.seen[0]["body"]["messages"][1]["content"]
+        self.assertNotIn("OBJETIVO DEL PASO", msg)
+        self.assertNotIn("Lo intentado en este paso", msg)
+
+
+class Insistir(unittest.TestCase):
+    """El bucle de verdad: la IA prueba caminos distintos, mirando la pantalla después de cada uno."""
+
+    def test_amplio_la_quinta_consulta_acierta_y_el_paso_sale(self):
+        run, fake, calls = practice(CLICS, room="amplio")
+        self.assertEqual(len(calls), 5)
+        self.assertEqual(list(dict.fromkeys(d for d in fake.did if d.startswith("clic "))),      # (un clic sin efecto se repite)
+                         ["clic Uno", "clic Dos", "clic Tres", "clic Cuatro", "clic Cinco", "clic Hola"])
+        self.assertNotIn("intro", fake.did)      # (ni Intro ni Aceptar)
+        self.assertEqual((run.failed, run.status), ([], "done"))
+        self.assertEqual(run.state()["ayudados"], [0])
+        # cada consulta lleva el objetivo y, desde la segunda, lo intentado antes con lo que pasó
+        goal = calls[0][1]["objetivo"]
+        self.assertIn("Hacer clic en «Hola»", goal)
+        self.assertIn("Para darlo por bueno tiene que verse: «Hola»", goal)
+        self.assertEqual(calls[0][1]["historia"], [])
+        story = calls[4][1]["historia"]
+        self.assertEqual(len(story), 4)
+        self.assertTrue(story[0].startswith("hecho: clic en «Uno» → la pantalla siguió igual → el paso siguió fallando"),
+                        story[0])
+        # los movimientos de la IA van al registro, no a los avisos de la tarjeta (P3)
+        self.assertIn(("IA (Mía): clic_text \"Uno\"", "ia"), [(e["msg"], e["kind"]) for e in run.log])
+        self.assertFalse([n for n in run.notes if n["msg"].startswith("IA (")])
+
+    def test_justo_se_para_en_la_cuarta(self):
+        run, fake, calls = practice(CLICS, room="justo")
+        self.assertEqual(len(calls), 4)
+        self.assertNotIn("clic Cinco", fake.did)
+        self.assertEqual([f["i"] for f in run.failed], [0])
+        self.assertEqual(run.state()["ayudados"], [])
+
+    def test_una_accion_repetida_no_se_hace_y_la_consulta_siguiente_lo_dice(self):
+        run, fake, calls = practice([CLICS[0], CLICS[0], CLICS[4]], room="justo")
+        self.assertEqual(len(calls), 3)      # la repetida cuenta como una consulta más
+        self.assertEqual(list(dict.fromkeys(d for d in fake.did if d.startswith("clic "))),
+                         ["clic Uno", "clic Cinco", "clic Hola"])
+        self.assertEqual(run.failed, [])
+        tried, story = calls[2][0][4], calls[2][1]["historia"]
+        self.assertTrue(any("ya había fallado en este paso y el programa no la ha hecho" in t for t in tried), tried)
+        self.assertEqual(story[-1], "propuesto otra vez: clic en «Uno» → no lo he hecho: ya había fallado en este paso")
+        self.assertIn("ia", [e["kind"] for e in run.log if "repite «clic en «Uno»»" in e["msg"]])
+        self.assertFalse([n for n in run.notes if "repite" in n["msg"]])
+
+    def test_el_numero_y_el_texto_del_mismo_elemento_son_la_misma_accion(self):
+        run, fake = helper()
+        tried = []
+        with fake_screen(SCREENS):
+            key_text = run._ai_key("clic_text", "Uno", {}, tried)
+            els, _, _ = run.elements(run.look(fresh=True))
+            n = next(e["n"] for e in els if e["text"] == "Uno")
+            key_n = run._ai_key("clic_n", str(n), {e["n"]: e for e in els}, tried)
+        self.assertEqual(key_text, key_n)
+        self.assertNotEqual(run._ai_key("doble_clic_text", "Uno", {}, tried), key_text)      # otra acción, mismo sitio
+        self.assertEqual(run._ai_key("tecla", "Escape", {}, tried), run._ai_key("tecla", "escape", {}, tried))
+
+    def test_la_misma_repeticion_dos_veces_seguidas_deja_de_preguntar_por_el_paso(self):
+        # (R9) antes: la IA repetía «clic en Uno» y se le preguntaba hasta gastar las consultas (6 con holgura). Ahora: la
+        # 1.ª repetición no se hace y se le avisa de que, si vuelve a proponerla, se deja de preguntar; a la 2.ª, se deja
+        run, fake, calls = practice([CLICS[0]], room="amplio")
+        self.assertEqual(len(calls), 3)
+        self.assertEqual(list(dict.fromkeys(d for d in fake.did if d.startswith("clic "))), ["clic Uno"])
+        self.assertEqual([f["i"] for f in run.failed], [0])
+        warned = [t for t in calls[2][0][4] if "ya había fallado en este paso" in t]
+        self.assertTrue(warned and "el programa deja de preguntarte por este paso" in warned[0], calls[2][0][4])
+        self.assertIn(("IA (Mía): vuelve a repetir «clic en «Uno»», que ya falló en este paso: dejo de preguntarle por este "
+                       "paso.", "ia"), [(e["msg"], e["kind"]) for e in run.log])
+        self.assertFalse([n for n in run.notes if "repetir" in n["msg"]])
+
+    def test_dejar_de_preguntar_por_un_paso_no_gasta_consultas_que_no_se_han_hecho(self):
+        # (NUEVO-E1-2) antes, al dejar de preguntar por un paso (R9) su cuenta subía al tope más alto (6) aunque solo se
+        # hubieran hecho 3 consultas; esa cuenta entra en el tope por práctica y en el R2 de rectify.py. Ahora el paso queda
+        # cerrado aparte (`recover.CLOSED`) y su cuenta es la de verdad
+        run, fake, calls = practice([CLICS[0]], room="justo")
+        self.assertEqual((len(calls), run._ai_calls, run.__dict__.get(recover.CLOSED)), (3, {0: 3}, {0}))
+        # cerrado de verdad: aunque pase a contestar un servicio amplio (6 por paso), por ese paso no se pregunta más
+        with mock.patch.object(ai, "ready", lambda: [{"name": "Mía"}]), mock.patch.object(ai, "holgura", lambda: "amplio"), \
+                mock.patch.object(ai, "advise", lambda *a, **k: self.fail("el paso estaba cerrado")):
+            self.assertFalse(run.ai_help(0, "No veo «Hola».", []))
+        # y lo que no se ha gastado sirve para el paso siguiente: con 7 consultas por práctica, el paso 1 deja 4 (antes, 1)
+        # y el paso 2 sale a la segunda («Dos» no hace nada; «Cinco» saca «Adiós»)
+        screens = {"a": BASE, "b": BASE + [box("Adiós", 600, 420, 80)]}
+        with mock.patch.dict(recover.TOPES, {"justo": (4, 7, 240)}):
+            run, fake, calls = practice([CLICS[0], CLICS[0], CLICS[0], CLICS[1], CLICS[4]], code='clic_text "Hola"\nclic_text "Adiós"',
+                                        screens=screens)
+        self.assertEqual((len(calls), [f["i"] for f in run.failed], run._ai_calls), (5, [0], {0: 3, 1: 2}))
+        self.assertIn("clic Adiós", fake.did)
+
+    def test_ya_esta_no_cuenta_como_hecho_ni_como_ayudado(self):
+        # (A1, R12) antes: «ya_esta» daba el clic por hecho y el paso salía como «ayudado por la IA». Ahora: un clic hay que
+        # hacerlo de verdad (fallado, sin ayudados); un «que salga «Hola»» que no se lee queda «sin comprobar»
+        run, fake, calls = practice([("ya_esta", "", "Mía")], room="amplio")
+        self.assertEqual(([f["i"] for f in run.failed], run.state()["ayudados"], run.state()["dudosos"]), ([0], [], []))
+        self.assertIn("dijiste que ya estaba hecho → " + recover.MUST_DO, calls[1][1]["historia"])
+        self.assertFalse([n for n in run.notes if "ya estaba hecho" in n["msg"]])
+        run, fake, calls = practice([("ya_esta", "", "Mía")], code='espera_text "Hola" 3', room="amplio")
+        self.assertEqual((run.failed, run.state()["ayudados"], len(calls)), ([], [], 1))
+        self.assertEqual([d["msg"] for d in run.state()["dudosos"]], [recover.UNCHECKED.format("Hola")])
+
+    def test_un_clic_de_la_ia_que_no_ve_su_texto_suelto_gira_la_lista(self):
+        # (R8) la IA pide «Red», que solo se ve dentro de «Acceso a la red por SSH» (la lista de la izquierda está bajada):
+        # antes fallaba («No veo ningún «Red» suelto»); ahora se gira la lista de la ventana, sale suelto y se pulsa
+        side = [box(t, 80, 200 + 40 * n, 100) for n, t in enumerate(["Bluetooth", "Monitores", "Sonido", "Energía"])]
+        low = [box("Configuración", 60, 60, 160), box("Acceso a la red por SSH", 500, 200, 260)] + side
+        up = low[:1] + [box("Red", 80, 160, 60)] + low[1:]
+        screens = {"a": low, "b": up, "c": up + [box("Cableado", 600, 400, 120)]}
+        moves = {("a", "rueda arriba"): "b", ("b", "rueda abajo"): "a", ("b", "clic Red"): "c"}
+        fronts = {k: {"box": WIN} for k in screens}
+        answers = [("clic_text", "Red", "Mía"), ("no_se", "", "Mía")]
+        run, fake, calls = practice(answers, 'clic_text "Cableado"', "amplio", screens, moves, fronts)
+        self.assertEqual((len(calls), run.failed, run.status), (1, [], "done"))
+        did = [d for d in fake.did if d.startswith(("clic", "rueda"))]
+        self.assertEqual(did[:3], ["rueda arriba", "clic Red", "clic Cableado"])
+        # si girando tampoco sale, a la IA se le dice la acción exacta que puede pedir (roda_n)
+        run, fake, calls = practice(answers, 'clic_text "Cableado"', "amplio", {"a": low}, {}, {"a": {"box": WIN}})
+        self.assertEqual(len(calls), 2)
+        story = " ".join(calls[1][1]["historia"])
+        self.assertIn("he girado las listas de la ventana y tampoco sale", story)
+        self.assertIn('roda_n "N amunt" o roda_n "N avall"', story)
+
+    def test_el_tope_de_tiempo_corta_el_rescate(self):
+        run, fake = helper()
+        plan, calls = list(CLICS), []
+        c = testkit.Clock()      # (solo para `recover`, que es quien lleva el tope: lo demás mira la hora de verdad)
+
+        def advise(*a, **k):      # una IA lenta: 100 s por consulta
+            calls.append(k)
+            c.now += 100
+            return plan.pop(0)
+        with mock.patch.object(recover, "time", c), mock.patch.object(ai, "ready", lambda: [{"name": "Mía"}]), \
+                mock.patch.object(ai, "resting", lambda *a, **k: ""), mock.patch.object(ai, "advise", advise), \
+                mock.patch.object(ai, "holgura", lambda: "amplio"), fake_screen(SCREENS):
+            tried = []
+            got = [run.ai_help(0, "No veo «Hola».", tried) for _ in range(5)]
+        # a los 0, 100 y 200 s pregunta; a los 300 ya se ha pasado de 4 minutos y lo deja, aunque le quedan 3 de 6 consultas
+        self.assertEqual((got, len(calls)), ([True, True, True, False, False], 3))
+        self.assertEqual(list(dict.fromkeys(fake.did)), ["clic Uno", "clic Dos", "clic Tres"])      # (sin «Cuatro»)
+        late = [e for e in run.log if e["msg"].startswith("Llevo 4 minutos")]
+        self.assertEqual([e["kind"] for e in late], ["ia"])      # una vez, en el registro
+        self.assertFalse([n for n in run.notes if n["msg"].startswith("Llevo")])
+
+    def stuck(self, room, wait=0, calls_before=None, plan=None, student=0):
+        """`ai_help` a mano, dos veces, con una IA que contesta algo que no vale (con su motivo) o, con `plan`, eso por
+        orden. `room`: lista con lo que dice `ai.holgura()` (la IA puede cambiarlo). `wait`: segundos que tarda en
+        contestar; `student`: segundos que tarda el alumno en una tarjeta. Devuelve (ejecutor, máquina, lo que devolvió
+        cada vuelta, consultas)."""
+        run, fake = helper()
+        if calls_before:
+            run._ai_calls = dict(calls_before)
+        c, calls, plan = testkit.Clock(), [], list(plan or [])
+
+        def advise(*a, **k):
+            calls.append(k)
+            c.now += wait
+            if len(calls) == 1 and len(room) > 1:
+                room.pop(0)      # a partir de la primera consulta contesta otro servicio
+            if plan:
+                return plan.pop(0)
+            ai.refused = "no es JSON"
+            return None, None, "Mía: respuesta no válida (no es JSON)"
+
+        def wait_student(msg, check=None, extra=None):
+            c.now += student
+            fake.go("b" if "clic Cinco" in fake.did else "a")
+        run.wait_student = wait_student
+        with mock.patch.object(recover, "time", c), mock.patch.object(ai, "ready", lambda: [{"name": "Mía"}]), \
+                mock.patch.object(ai, "resting", lambda *a, **k: ""), mock.patch.object(ai, "advise", advise), \
+                mock.patch.object(ai, "refused", ""), mock.patch.object(ai, "holgura", lambda: room[0]), fake_screen(SCREENS):
+            tried = []
+            got = [run.ai_help(0, "No veo «Hola».", tried) for _ in range(2)]
+        return run, fake, got, calls
+
+    def test_los_topes_se_miran_en_cada_vuelta(self):
+        # (MPR-5) al entrar contestaría NVIDIA (amplio: 6 por paso); desde la primera consulta contesta Gemini (justo: 4).
+        # Antes los topes se miraban una sola vez al entrar y se hacían las 6
+        run, fake, got, calls = self.stuck(["amplio", "justo"])
+        self.assertEqual((got, len(calls)), ([False, False], 4))
+        run, fake, got, calls = self.stuck(["amplio"])
+        self.assertEqual((got, len(calls)), ([False, False], 6))
+
+    def test_el_tope_por_practica_tambien_dentro_de_la_misma_llamada(self):
+        # (MPR-11, M2b) quedaba 1 consulta de las 60 de la práctica: tras la primera respuesta que no vale, no se pregunta más
+        run, fake, got, calls = self.stuck(["amplio"], calls_before={5: 59})
+        self.assertEqual((got, len(calls), sum(run._ai_calls.values())), ([False, False], 1, 60))
+
+    def test_el_tope_de_tiempo_tambien_entre_dos_respuestas_rechazadas(self):
+        # (MPR-11, M12) una IA que tarda 250 s en dar una respuesta que no vale: no se le pregunta otra vez en la misma llamada
+        run, fake, got, calls = self.stuck(["amplio"], wait=250)
+        self.assertEqual((got, len(calls)), ([False, False], 1))
+        self.assertEqual([e["kind"] for e in run.log if e["msg"].startswith("Llevo 4 minutos")], ["ia"])
+
+    def test_esperar_al_alumno_no_cuenta_para_el_tope_de_tiempo(self):
+        # (MPR-9) la IA pide al alumno que acepte un permiso y el alumno tarda 5 minutos. Antes, al volver, «Llevo 4 minutos
+        # buscando con la IA…» y no se le preguntaba más (1 consulta de 6); ahora sigue y acierta
+        plan = [("pide_alumno", "acepta el permiso de administrador", "Mía"), ("clic_text", "Cinco", "Mía")]
+        run, fake, got, calls = self.stuck(["amplio"], wait=5, plan=plan, student=300)
+        self.assertEqual((got, len(calls)), ([True, True], 2))
+        self.assertIn("clic Cinco", fake.did)
+        self.assertFalse([e for e in run.log if e["msg"].startswith("Llevo")])
+        # lo que tarda la IA sí cuenta: 250 s en contestar (y el alumno, 300) → a la 2.ª vuelta lleva 250 s de IA y lo deja
+        run, fake, got, calls = self.stuck(["amplio"], wait=250, plan=list(plan), student=300)
+        self.assertEqual((got, len(calls)), ([True, False], 1))
+
+    def test_la_memoria_solo_guarda_lo_que_sirvio(self):
+        # (MPR-8) Uno, Dos, Tres y Cuatro no hacen nada; Cinco es el bueno. Antes la memoria guardaba [Tres, Cuatro, Cinco] y la
+        # vez siguiente, antes de preguntar a nadie, pulsaba Tres y Cuatro otra vez
+        run, fake, calls = practice(CLICS, room="amplio")
+        self.assertEqual((len(calls), run.status), (5, "done"))
+        self.assertEqual(list(core.mem_load().values()), [['clic_text "Cinco"']])
+        self.assertTrue(calls[4][1]["historia"][3].startswith("hecho: clic en «Cuatro» → la pantalla siguió igual"))
+
+    def test_la_memoria_guarda_el_clic_de_en_medio_que_cambio_la_pantalla(self):
+        # (MPR-8) «Más» despliega la fila de «Cinco» en la misma ventana (no abre nada que haya que cerrar): es parte del
+        # camino y se recuerda; «Uno», que no hizo nada, no
+        screens = {"a": BASE[:2] + [box("Más", 300, 400, 80)], "m": BASE[:2] + [box("Cinco", 300, 400, 80)],
+                   "b": BASE[:2] + [box("Cinco", 300, 400, 80), box("Hola", 600, 420, 80)]}
+        moves = {("a", "clic Más"): "m", ("m", "clic Cinco"): "b"}
+        answers = [("clic_text", "Uno", "Mía"), ("clic_text", "Más", "Mía"), ("clic_text", "Cinco", "Mía")]
+        run, fake, calls = practice(answers, room="amplio", screens=screens, moves=moves,
+                                    fronts={k: {"box": WIN} for k in screens})
+        self.assertEqual((len(calls), run.status, run.failed), (3, "done", []))
+        self.assertEqual(list(core.mem_load().values()), [['clic_text "Más"', 'clic_text "Cinco"']])
+
+    def test_al_cerrar_dos_acciones_a_la_vez_solo_salen_sus_keep(self):
+        # (MPR-8) dos acciones de la IA sin cerrar (sin capturas: no se sabe si cambiaron la pantalla): salen sus dos `keep`
+        # y nada más; las entradas de la historia siguen en su sitio, cerradas
+        run, fake = helper()
+        tried = ["(ia)"]
+        for n, word in enumerate(("Uno", "Dos"), 1):
+            keep = f'clic_text "{word}"'
+            recover._hist_put(tried, {"a": keep, "k": f"clic {word.lower()}", "hecho": True, "id": n, "luego": [],
+                                      "keep": keep, "que": f"hecho: clic en «{word}»"})
+            tried += [keep, f"(nota {n})"]
+        run._hist_close(tried, "No veo «Hola».", None)
+        self.assertEqual([t for t in tried if not t.startswith("(hist ")], ["(ia)", "(nota 1)", "(nota 2)"])
+        self.assertEqual([(h["a"], h["cerrada"]) for _, h in recover._hists(tried)],
+                         [('clic_text "Uno"', True), ('clic_text "Dos"', True)])
+
+    def test_la_historia_cuenta_lo_deshecho_sin_decir_que_la_pantalla_siguio_igual(self):
+        # (MPR-10, MPR-11 M18) «Uno» abre «Propiedades del disco» y el programa lo cierra. Antes la historia decía «la
+        # pantalla siguió igual → se abrió un diálogo… y el programa lo cerró» (comparaba con la pantalla ya deshecha)
+        dlg = BASE[:1] + [box("Propiedades del disco", 400, 215, 200), box("Aceptar", 450, 450, 90),
+                          box("Cancelar", 560, 450, 90)]
+        screens = {"a": BASE, "d": dlg, "b": BASE + [box("Hola", 600, 420, 80)]}
+        moves = {("a", "clic Uno"): "d", ("d", "tecla escape"): "a", ("a", "clic Cinco"): "b"}
+        fronts = {"a": {"box": WIN}, "b": {"box": WIN}, "d": {"box": (250, 200, 750, 500)}}
+        run, fake, calls = practice([CLICS[0], CLICS[4]], room="amplio", screens=screens, moves=moves, fronts=fronts)
+        self.assertEqual((len(calls), run.status, run.failed), (2, "done", []))
+        self.assertNotIn("clic Aceptar", fake.did)
+        story = calls[1][1]["historia"]
+        self.assertEqual(len(story), 1)
+        self.assertTrue(story[0].startswith("hecho: clic en «Uno» → se abrió un diálogo, que no tocaba, y el programa lo "
+                                            "cerró sin aceptar nada → el paso siguió fallando"), story[0])
+        self.assertNotIn("la pantalla siguió igual", story[0])
+        self.assertNotIn("la pantalla cambió", story[0])
+        self.assertEqual(list(core.mem_load().values()), [['clic_text "Cinco"']])      # (lo deshecho no se recuerda)
+
+    def test_leer_un_dato_con_la_ia_respeta_los_topes(self):
+        # (MPR-11, M5) `llegeix` sin encontrar el dato: la IA elige entre los candidatos, pero solo si quedan consultas
+        run, fake = helper()
+        run.i, run.ts = 0, lambda: {"box": None}
+        rows = [{"text": "inet 22.22.22.10/24 brd 22.22.22.255 scope global"}]
+        asked = []
+
+        def read_value(what, cands, **k):
+            asked.append(list(cands))
+            return 0, "Mía"
+        with mock.patch.object(ai, "ready", lambda: [{"name": "Mía"}]), mock.patch.object(ai, "read_value", read_value), \
+                mock.patch.object(ai, "holgura", lambda: "justo"):
+            for spent in ({0: 4}, {0: 1, 3: 29}):      # el paso, con sus 4 gastadas; la práctica, con sus 30
+                run._ai_calls = dict(spent)
+                self.assertIsNone(run._ai_read("IP", "ip", "", rows, None), spent)
+            self.assertEqual(asked, [])
+            run._ai_calls = {0: 3, 3: 26}      # queda una
+            self.assertEqual(run._ai_read("IP", "ip", "", rows, None), "22.22.22.10")
+        self.assertEqual((len(asked), run._ai_calls[0]), (1, 4))
+
+    def test_el_objetivo_lleva_los_tres_pasos_siguientes(self):
+        run, fake = helper()
+        goal = run.ai_goal(0)
+        self.assertTrue(goal.startswith("Paso 1 de 3: Hacer clic en «Hola»."), goal)
+        self.assertIn("Para darlo por bueno tiene que verse: «Hola»", goal)
+        self.assertIn("Después vienen: 2. Esperar a que salga «Hola» en la pantalla · 3. Capturar la pantalla", goal)
+
+    def test_lo_que_se_escribe_no_sale_en_el_objetivo(self):
+        run, fake = fake_run('tecleja "Secreto-1234"\nomple "Contraseña" "Otra-5678"', SCREENS, {}, "ia")
+        run.doc, run.ctx_all, run.ctx_part = {"practica": "T", "titol": "Prova"}, "", ""
+        goal = run.ai_goal(0)
+        self.assertNotIn("Secreto-1234", goal)
+        self.assertNotIn("Otra-5678", goal)
+
+
+class CerrojoDelAviso(unittest.TestCase):
+    """(MPR-1, NUEVO-E1-1) la práctica de verdad: Intro, la barra espaciadora o «Aceptar» de la IA solo pasan al alumno
+    cuando contestarían un aviso de verdad de la ventana de delante; un renglón de la terminal o lo de otra ventana no
+    paran la práctica."""
+    TERM = [box("Terminal", 60, 60, 120), box("alumne@ubuntu:~$ wget -qO- https://x/key.asc | sudo apt-key add -", 60, 200, 600),
+            box("OK", 60, 230, 30), box("alumne@ubuntu:~$ sudo apt update", 60, 260, 400)]
+    IPV4 = [box("Propiedades de Ethernet", 60, 60, 300), box("Instalar...", 70, 500, 90), box("Desinstalar", 170, 500, 100),
+            box("Propiedades", 280, 500, 100), box("Propiedades: Protocolo de Internet versión 4 (TCP/IPv4)", 300, 100, 420),
+            box("Dirección IP:", 320, 200, 120), box("192.168.1.10", 460, 200, 120), box("Aceptar", 500, 600, 80),
+            box("Cancelar", 600, 600, 80)]
+
+    def go(self, screen, answer, key, fronts=None):
+        """La IA contesta `answer` ante `screen`; `key` = lo que, pulsado, saca «Hola». (ejecutor, máquina, tarjetas)."""
+        screens = {"a": screen, "b": screen + [box("Hola", 600, 420, 80)]}
+        run, fake, calls = practice([answer], 'espera_text "Hola" 3', "amplio", screens, {("a", key): "b"},
+                                    fronts or {"a": {"box": WIN}, "b": {"box": WIN}}, student=lambda run, p: run.stop())
+        return run, fake, [a[1] for a in run.asked if a[0] == "espera"]
+
+    def test_un_renglon_suelto_de_la_terminal_no_es_un_aviso(self):
+        # el renglón «OK» que escribe `apt-key add` (o un «No», «Si», «Cerrar» sueltos): antes, tarjeta «no pulso «Return»:
+        # contestaría el aviso que hay en la pantalla» sin que hubiera aviso, y la práctica se paraba
+        for line in ("OK", "No", "Si", "Cerrar"):
+            screen = self.TERM[:2] + [box(line, 60, 230, 30)] + self.TERM[3:]
+            for key in ("Return", "Intro"):
+                run, fake, cards = self.go(screen, ("tecla", key, "Mía"), "tecla return")
+                self.assertEqual((run.status, cards, run.failed), ("done", [], []), (line, key))
+                self.assertIn("tecla return", fake.did, (line, key))      # («Intro» se pulsa como Return)
+
+    def test_aceptar_o_intro_de_un_dialogo_sin_riesgo_no_pasan_al_alumno(self):
+        # el diálogo IPv4 de Windows con «Desinstalar» en la ventana de detrás (o en la misma ventana, en otra fila)
+        for answer, key in ((("clic_text", "Aceptar", "Mía"), "clic Aceptar"), (("tecla", "Return", "Mía"), "tecla return")):
+            for fronts in (None, {"a": {"box": (290, 90, 720, 640)}, "b": {"box": (290, 90, 720, 640)}}):
+                run, fake, cards = self.go(self.IPV4, answer, key, fronts)
+                self.assertEqual((run.status, cards), ("done", []), (answer, fronts))
+                self.assertIn(key, fake.did)
+            # una pregunta de riesgo en OTRA ventana (fuera de la caja de la de delante, `gui.front`) no es de este diálogo
+            behind = self.IPV4 + [box("¿Seguro que quieres vaciar la papelera?", 760, 60, 180)]
+            run, fake, cards = self.go(behind, answer, key, {"a": {"box": (290, 90, 720, 640)}, "b": {"box": (290, 90, 720, 640)}})
+            self.assertEqual((run.status, cards), ("done", []), answer)
+
+    def test_aceptar_o_intro_en_unas_propiedades_o_una_directiva_no_paran_la_practica(self):
+        # (R2 de NUEVO-E1-1) lusrmgr «Propiedades: pepe» (la casilla gris «La cuenta está bloqueada»), secpol «Umbral de
+        # bloqueo de cuenta» y gpedit «No mostrar la pantalla de bloqueo»: el «Aceptar» (o Intro) de la IA sacaba la tarjeta
+        # «no pulso «Aceptar»: tienes que decidirlo tú» y la práctica se paraba. Guardan lo elegido: se pulsan
+        ok3 = [box("Aceptar", 420, 520, 75, 23), box("Cancelar", 505, 520, 75, 23), box("Aplicar", 590, 520, 75, 23)]
+        usr = [box("Propiedades: pepe", 300, 110, 200, 18), box("General", 310, 140, 60), box("Nombre completo:", 310, 230, 120),
+               box("Descripción:", 310, 260, 100), box("La contraseña nunca expira", 330, 350, 180),
+               box("La cuenta está deshabilitada", 330, 375, 190), box("La cuenta está bloqueada", 330, 400, 170)]
+        pol = [box("Propiedades: Umbral de bloqueo de cuenta", 300, 110, 300, 18), box("Explicación", 540, 140, 80),
+               box("Umbral de bloqueo de cuenta", 330, 190, 200), box("La cuenta se bloqueará después de:", 330, 240, 240),
+               box("3", 330, 270, 30), box("intentos de inicio de sesión no válidos", 380, 270, 260)]
+        gp = [box("No mostrar la pantalla de bloqueo", 300, 110, 260, 18), box("No configurada", 320, 160, 120),
+              box("Habilitada", 320, 185, 90), box("Deshabilitada", 320, 210, 100)]
+        dlg = {"a": {"box": (290, 100, 770, 560)}, "b": {"box": (290, 100, 770, 560)}}
+        for name, rows in (("lusrmgr", usr), ("secpol", pol), ("gpedit", gp)):
+            for answer, key in ((("clic_text", "Aceptar", "Mía"), "clic Aceptar"), (("tecla", "Return", "Mía"), "tecla return")):
+                for fronts in (dlg, None):
+                    run, fake, cards = self.go(rows + ok3, answer, key, fronts)
+                    self.assertEqual((run.status, cards, run.failed), ("done", [], []), (name, answer, fronts))
+                    self.assertIn(key, fake.did, (name, answer))
+
+    def test_intro_en_la_terminal_tras_adduser_y_deluser_no_para_la_practica(self):
+        # (NUEVO-E1-r1-1) «Eliminando archivos ...» de `deluser --remove-home` debajo de «¿Es correcta la información? [S/n] s»
+        # de adduser no es un aviso: Intro (lo que pide MUST_DO para liberar la terminal) se pulsa
+        lines = ["¿Es correcta la información? [S/n] s", "alumne@ubuntu:~$ sudo deluser --remove-home pepe",
+                 "Buscando archivos para guardar/eliminar ...", "Eliminando archivos ...", "Eliminando al usuario «pepe» ...",
+                 "Hecho.", "alumne@ubuntu:~$"]
+        term = [box("alumne@ubuntu: ~", 400, 62, 160)] + [box(t, 60, 154 + 18 * k, 8 * len(t), 17) for k, t in enumerate(lines)]
+        for key in ("Return", "Intro"):
+            for fronts in ({"a": {"box": WIN, "title": "alumne@ubuntu: ~"}, "b": {"box": WIN}}, None):
+                run, fake, cards = self.go(term, ("tecla", key, "Mía"), "tecla return", fronts)
+                self.assertEqual((run.status, cards, run.failed), ("done", [], []), (key, fronts))
+                self.assertIn("tecla return", fake.did, key)
+
+    def test_un_aviso_de_verdad_delante_sigue_pasando_al_alumno(self):
+        yes_no = [box("Archivos", 60, 60, 200), box("¿Quieres reemplazar el archivo existente?", 300, 320, 300),
+                  box("Sí", 300, 380, 40), box("No", 380, 380, 40)]
+        fmt = [box("Formatear disco local (E:)", 300, 300, 300),
+               box("ADVERTENCIA: Formatear borrará TODOS los datos del disco.", 300, 330, 400), box("Aceptar", 400, 400, 80),
+               box("Cancelar", 500, 400, 80)]
+        dlg = {"a": {"box": (280, 300, 640, 420)}, "b": {"box": (280, 300, 640, 420)}}
+        for screen, answer, key, fronts, said in (
+                (yes_no, ("tecla", "Return", "Mía"), "tecla return", dlg, "no pulso Intro: contestaría el aviso"),
+                (yes_no, ("tecla", "space", "Mía"), "tecla space", dlg, "no pulso la barra espaciadora: contestaría el aviso"),
+                (fmt, ("clic_text", "Aceptar", "Mía"), "clic Aceptar", None, "no pulso «Aceptar»: tienes que decidirlo tú"),
+                (fmt, ("tecla", "Return", "Mía"), "tecla return", None, "no pulso Intro: contestaría el aviso")):
+            run, fake, cards = self.go(screen, answer, key, fronts)
+            self.assertEqual((run.status, len(cards)), ("stopped", 1), (answer, said))
+            self.assertIn(f"La IA dice: {said}", cards[0])
+            self.assertNotIn(key, fake.did)
+
+
+class TarjetaLimpia(unittest.TestCase):
+    """P3: lo interno al registro (clase «ia»), `failed[].por` y `ayudados`."""
+
+    def test_un_aviso_interno_va_al_registro_y_no_a_los_avisos(self):
+        run, _ = fake_run(CODE, SCREENS, {}, "ia")
+        run.note("IA (Mía): clic en «Uno»", 0, interno=True)
+        run.note("Repasa la captura del paso 1.", 0)
+        self.assertEqual(run.notes, [{"i": 0, "msg": "Repasa la captura del paso 1."}])
+        self.assertEqual([(e["msg"], e["kind"]) for e in run.log],
+                         [("IA (Mía): clic en «Uno»", "ia"), ("Repasa la captura del paso 1.", "warn")])
+
+    def test_los_dependientes_llevan_por_y_su_aviso_es_interno(self):
+        dlg = BASE[:1] + [box("Shell segura", 400, 215, 150), box("Aceptar", 450, 450, 90), box("Cancelar", 560, 450, 90)]
+        screens = {"a": BASE[:1] + [box("Red de SSH", 300, 330, 150), box("Red de casa", 300, 400, 150)], "ssh": dlg,
+                   "casa": dlg}
+        moves = {("a", "clic Red de SSH"): "ssh", ("ssh", "tecla escape"): "a", ("a", "clic Red de casa"): "casa",
+                 ("casa", "tecla escape"): "a"}
+        fronts = {"a": {"box": WIN}, "ssh": {"box": (250, 200, 750, 500)}, "casa": {"box": (250, 200, 750, 500)}}
+        run, fake, calls = practice([("no_se", "", "Mía")], code='clic_text "Red"\nespera_text "Cableado" 3\nsi_falla espera "1"',
+                                    screens=screens, moves=moves, fronts=fronts)
+        self.assertNotIn("clic Aceptar", fake.did)
+        self.assertEqual([(f["i"], f.get("por")) for f in run.failed], [(0, None), (1, 0)])
+        self.assertEqual(run.failed[1]["msg"], "dependía del paso 1")
+        self.assertIn(("No hago el paso 2: dependía del paso 1, que no ha salido.", "ia"),
+                      [(e["msg"], e["kind"]) for e in run.log])
+        self.assertFalse([n for n in run.notes if "dependía" in n["msg"]])
+
+    def test_ayudados_son_los_pasos_hechos_que_consultaron_a_la_ia(self):
+        run, _ = fake_run(CODE + "\n" + CODE + "\n" + CODE, SCREENS, {}, "ia")
+        run.done_steps, run.failed, run.verifier, run.status, run.result, run.prompt = [0, 1, 2], [], None, "done", None, None
+        run.doc, run._mstate, run._ia_at, run._ia = {"id": "x"}, {}, time.time(), {"hoy": 0, "tope": None}
+        run._ai_calls = {1: 3, 2: 0, 5: 1}
+        self.assertEqual(run.state()["ayudados"], [1])
+        run.failed = [{"i": 1, "msg": "no ha salido"}]      # (si al final no salió, no cuenta como ayudado)
+        self.assertEqual(run.state()["ayudados"], [])
+
+
+NODE = shutil.which("node")
+HARNESS = r"""
+const calls = [];
+function node(tag) { return { tag, className: "", textContent: "", kids: [], append(...k) { this.kids.push(...k); } }; }
+globalThis.document = { createElement: node };
+function el(tag, cls, text) {
+  const e = document.createElement(tag); if (cls) e.className = cls; if (text !== undefined) e.textContent = text; return e;
+}
+let doc = DOC;
+SRC
+const box = node("div");
+finalCard(box, RUN);
+const flat = (n) => ({ tag: n.tag, cls: n.className, text: n.textContent, kids: n.kids.map(flat) });
+console.log(JSON.stringify(flat(box).kids));
+"""
+
+
+@unittest.skipUnless(NODE, "sin node no se puede probar la tarjeta final de app.js")
+class TarjetaFinal(unittest.TestCase):
+    """La tarjeta final de la pestaña Código (`finalCard` de web/app.js), con un DOM mínimo de mentira en node."""
+
+    def card(self, run, steps):
+        js = (APP / "web" / "app.js").read_text(encoding="utf-8")
+        start = js.index("// ---------------------------------------------------------------- tarjeta final")
+        src = js[start:js.index("function renderPrompt() {")]
+        code = HARNESS.replace("SRC", src).replace("DOC", json.dumps({"steps": steps})).replace("RUN", json.dumps(run))
+        p = subprocess.run([NODE, "-e", code], capture_output=True, text=True, timeout=60)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        return json.loads(p.stdout)
+
+    def test_fallos_agrupados_avisos_sin_repetir_ayudados_y_detalles(self):
+        steps = [{"fn": "titol", "a": ["1", "Crear el usuario"]}] + [{"fn": "executa", "a": ["x"]}] * 3 + \
+                [{"fn": "titol", "a": ["2", "Comprobar"]}] + [{"fn": "executa", "a": ["y"]}] * 4
+        run = {"result": "/tmp/x.docx", "failed": [{"i": 5, "msg": "no ha salido «uid=»"},
+                                                   {"i": 6, "msg": "dependía del paso 6", "por": 5},
+                                                   {"i": 7, "msg": "dependía del paso 6", "por": 5}],
+               "notes": [{"i": 2, "msg": "Repasa la captura."}, {"i": 3, "msg": "Repasa la captura."},
+                         {"i": 5, "msg": "La IA cree que no ha salido."}],
+               "ayudados": [1, 5], "log": [{"i": 1, "msg": "IA (Mía): clic en «Uno»", "kind": "ia"},
+                                          {"i": 1, "msg": "Pregunto a la IA qué hacer…", "kind": "info"}]}
+        kids = self.card(run, steps)
+        texts = [k["text"] for k in kids]
+        # (E2, X4) la cabecera cuenta solo los fallos propios: los dependientes se dicen aparte («y por eso tampoco…»)
+        self.assertEqual(texts[0], "✅ Práctica terminada, con 1 paso(s) que no han salido")
+        self.assertIn("Paso 6 (Comprobar): no ha salido «uid=», y por eso tampoco los pasos 7 y 8", texts)
+        self.assertFalse([t for t in texts if t.startswith(("Paso 7", "Paso 8"))])      # agrupados, sin línea propia
+        self.assertIn("1 paso ha necesitado ayuda de la IA y ha salido bien", texts)      # (el 6 no salió: no cuenta)
+        self.assertIn("Avisos para repasar (2):", texts)      # sin repetir (mismo paso y texto) y sin lo de la IA en el fallado
+        self.assertIn("· Paso 3: Repasa la captura.", texts)
+        self.assertIn("· Paso 4: Repasa la captura.", texts)      # (E2, MPR-7) el mismo texto en otro paso no se pierde
+        self.assertNotIn("· Paso 6: La IA cree que no ha salido.", texts)
+        det = kids[-1]
+        self.assertEqual((det["tag"], det["cls"]), ("details", "detalles"))
+        self.assertEqual([k["text"] for k in det["kids"]], ["Ver detalles", "Paso 2: IA (Mía): clic en «Uno»"])
+
+    def test_dos_ayudados_y_un_dependiente_solo(self):
+        steps = [{"fn": "executa", "a": ["x"]}] * 4
+        run = {"result": None, "failed": [{"i": 1, "msg": "no sale"}, {"i": 2, "msg": "dependía del paso 2"}],
+               "notes": [], "ayudados": [0, 3], "log": []}
+        texts = [k["text"] for k in self.card(run, steps)]
+        self.assertIn("Paso 2: no sale, y por eso tampoco el paso 3", texts)      # (sin «por»: sale del mensaje)
+        self.assertIn("2 pasos han necesitado ayuda de la IA y han salido bien", texts)
+        self.assertNotIn("details", json.dumps(texts))
+
+    def test_el_error_de_la_lista_de_pasos_va_en_su_pestana(self):
+        js = (APP / "web" / "app.js").read_text(encoding="utf-8")
+        line = js[js.index('api("/api/spec")'):][:300]
+        self.assertIn('$("tab-codigo")', line)
+        self.assertNotIn("document.body.textContent =", js)
+
+
+if __name__ == "__main__":
+    unittest.main()

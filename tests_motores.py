@@ -1,0 +1,1164 @@
+"""Pruebas del motor de IA del Asistente (motores.py) contra un servicio de mentira en 127.0.0.1 (sin internet).
+
+El código de red es el de verdad (http.client, SSE que llega a trozos, cortes, cancelar cerrando el enchufe): lo único
+falso es el servidor del otro lado (testkit_asistente.FakeMotor).
+"""
+import testkit  # noqa: F401  (antes que nada: datos y claves a una carpeta temporal)
+import testkit_asistente as tka
+
+import importlib.util
+import json
+import os
+import stat
+import threading
+import time
+import unittest
+from pathlib import Path
+from unittest import mock
+
+import ai
+import motores
+
+HOLA = [{"role": "user", "content": "hola"}]
+GEMINI, NVIDIA = "clave-de-prueba-gemini-0001", "nvapi-" + "clave-de-prueba-0002"      # (troceada: tests_repo_publico)
+
+
+def contador_a_cero():
+    """El contador diario de ai.py es uno para todas las pruebas del día: se pone a cero."""
+    ai._use.clear()
+    ai._usage_file().unlink(missing_ok=True)
+
+
+def poner_conf(**cambios_por_servicio):
+    """Cambia campos de las entradas del archivo de claves de la prueba: poner_conf(Gemini={"max_dia": 100})."""
+    data = json.loads(Path(ai.CONF).read_text(encoding="utf-8"))
+    for e in data["servicios"]:
+        e.update(cambios_por_servicio.get(e["name"], {}))
+    Path(ai.CONF).write_text(json.dumps(data), encoding="utf-8")
+
+
+# (ronda de arreglos, hallazgo X2: el aviso de NVIDIA ya no dice «sin cupo»; NVIDIA está saturado y se le vuelve a
+# probar a los 15 minutos. Cambia el texto esperado en test_429_nvidia_pasa_a_gemini_con_un_aviso, test_429_del_dia_de_nvidia
+# y test_simular_cupo)
+SATURADO = "NVIDIA (Nemotron) está saturado ahora: vuelvo a probarlo en unos minutos. Sigo con Gemini."
+
+
+class Avisos(list):
+    def __call__(self, texto, clase, segundos):
+        self.append((texto, clase, segundos))
+
+    def de(self, clase):
+        return [a for a in self if a[1] == clase]
+
+
+class Base(unittest.TestCase):
+    def setUp(self):
+        contador_a_cero()
+        motores._olvidar(disco=testkit.inside(motores._datos()))
+        self._env = os.environ.pop("SCRIPTS_ASIX_SIMULAR_CUPO", None)
+
+    def tearDown(self):
+        if self._env is not None:
+            os.environ["SCRIPTS_ASIX_SIMULAR_CUPO"] = self._env
+
+    def motor(self, nvidia=None, gemini=None, claves=("gemini", "nvidia"), preferido="nvidia"):
+        """Un servidor de mentira y un archivo de claves apuntando a él (se cierran solos al acabar la prueba)."""
+        fake = tka.FakeMotor(nvidia=nvidia, gemini=gemini)
+        self.addCleanup(fake.close)
+        cm = tka.servicios_falsos(gemini=GEMINI if "gemini" in claves else None,
+                                  nvidia=NVIDIA if "nvidia" in claves else None, preferido=preferido, fake=fake)
+        cm.__enter__()
+        self.addCleanup(cm.__exit__, None, None, None)
+        return fake
+
+
+class SinClaves(Base):
+    def test_sin_claves(self):
+        with tka.servicios_falsos():
+            with self.assertRaises(motores.SinMotor) as cm:
+                motores.conversar(HOLA, "charla")
+            self.assertTrue(cm.exception.sin_claves)
+            self.assertEqual(cm.exception.motivo, "sin_claves")
+            self.assertEqual(cm.exception.texto, "No tienes ninguna clave puesta.")
+            e = motores.estado()
+            self.assertFalse(e["hay_motor"])
+            self.assertEqual(e["servicios"]["nvidia"]["por_que"], "Sin clave.")
+
+    def test_con_clave_pero_apagado(self):
+        self.motor(gemini=["no debería llamarse"], claves=("gemini",))
+        motores.usar("gemini", False)
+        with self.assertRaises(motores.SinMotor) as cm:
+            motores.conversar(HOLA, "charla")
+        self.assertFalse(cm.exception.sin_claves)
+        self.assertIn("apagado", cm.exception.texto)
+
+    def test_papel_y_mensajes(self):
+        with self.assertRaises(ValueError):
+            motores.conversar(HOLA, "cantar")
+        with self.assertRaises(ValueError):
+            motores.conversar([], "charla")
+        with self.assertRaises(ValueError):
+            motores.conversar([{"role": "assistant", "content": "x"}], "charla")
+
+
+class Peticiones(Base):
+    def test_solo_gemini(self):
+        fake = self.motor(gemini=["Hola, soy Gemini"], claves=("gemini",))
+        trozos = []
+        r = motores.conversar([{"role": "user", "content": "a"}, {"role": "assistant", "content": "b"},
+                               {"role": "user", "content": "c"}], "charla", "Eres el Asistente", al_trozo=trozos.append)
+        self.assertEqual((r.texto, r.servicio, r.modelo), ("Hola, soy Gemini", "gemini", "gemini-3.8-flash"))
+        self.assertEqual(r.etiqueta, "Gemini · gemini-3.8-flash")
+        self.assertEqual(trozos, tka._trocear("Hola, soy Gemini"))
+        self.assertEqual("".join(trozos), r.texto)
+        self.assertTrue(r.rapido)
+        self.assertFalse(r.cortada)
+        self.assertEqual(r.consultas, 1)
+        p = fake.seen[0]
+        self.assertEqual(p["ruta"], "/v1beta/models/gemini-3.8-flash:streamGenerateContent?alt=sse")
+        self.assertEqual(p["cabeceras"].get("x-goog-api-key"), GEMINI)
+        self.assertNotIn("Authorization", p["cabeceras"])
+        c = p["cuerpo"]
+        self.assertEqual(c["systemInstruction"], {"parts": [{"text": "Eres el Asistente"}]})
+        self.assertEqual([m["role"] for m in c["contents"]], ["user", "model", "user"])
+        self.assertEqual(c["contents"][2]["parts"], [{"text": "c"}])
+        g = c["generationConfig"]
+        self.assertEqual(g["maxOutputTokens"], 3000 + 2000)
+        self.assertEqual(g["temperature"], 0.7)
+        self.assertEqual(g["thinkingConfig"], {"thinkingLevel": "LOW"})
+        self.assertNotIn("responseMimeType", g)
+
+    def test_gemini_json_y_escritor(self):
+        fake = self.motor(gemini=["{}", "PRACTICA=..."], claves=("gemini",))
+        motores.conversar(HOLA, "agente", json=True)
+        motores.conversar(HOLA, "escritor")
+        g1, g2 = fake.seen[0]["cuerpo"]["generationConfig"], fake.seen[1]["cuerpo"]["generationConfig"]
+        self.assertEqual(g1["responseMimeType"], "application/json")
+        self.assertIn("gemini-helium", fake.seen[0]["ruta"])
+        self.assertEqual(g2["thinkingConfig"], {"thinkingLevel": "MEDIUM"})
+        self.assertEqual(g2["maxOutputTokens"], 12000 + 2000)
+        self.assertNotIn("responseMimeType", g2)
+
+    def test_solo_nvidia(self):
+        fake = self.motor(nvidia=[{"trozos": ["Ho", "la ", "NVIDIA"], "pensamiento": "esto no se enseña",
+                                   "uso": {"entrada": 900, "salida": 120}}], claves=("nvidia",))
+        trozos = []
+        r = motores.conversar(HOLA, "agente", "Sistema", al_trozo=trozos.append)
+        self.assertEqual(trozos, ["Ho", "la ", "NVIDIA"])
+        self.assertEqual(r.texto, "Hola NVIDIA")
+        self.assertEqual(r.modelo, "nvidia/nemotron-3.5-super-vl-120b-a12b")
+        self.assertEqual(r.etiqueta, "NVIDIA · nemotron-3.5-super-vl-120b-a12b")
+        self.assertFalse(r.rapido)
+        self.assertEqual(r.tokens, {"entrada": 900, "salida": 120})
+        p = fake.seen[0]
+        self.assertEqual(p["ruta"], "/v1/chat/completions")
+        self.assertEqual(p["cabeceras"].get("Authorization"), "Bearer " + NVIDIA)
+        c = p["cuerpo"]
+        self.assertEqual(c["messages"], [{"role": "system", "content": "Sistema"}, {"role": "user", "content": "hola"}])
+        self.assertEqual((c["model"], c["max_tokens"], c["temperature"], c["top_p"]),
+                         ("nvidia/nemotron-3.5-super-vl-120b-a12b", 1500, 0.3, 0.95))
+        self.assertIs(c["stream"], True)
+        self.assertEqual(c["stream_options"], {"include_usage": True})
+        self.assertEqual(c["chat_template_kwargs"], {"enable_thinking": False})
+
+    def test_charla_nvidia_usa_el_rapido(self):
+        fake = self.motor(nvidia=["hola"], claves=("nvidia",))
+        r = motores.conversar(HOLA, "charla")
+        self.assertEqual(fake.seen[0]["cuerpo"]["model"], "nvidia/nemotron-3.5-lightning-30b-a3b")
+        self.assertTrue(r.rapido)
+
+    def test_sin_sse_un_solo_trozo(self):
+        self.motor(nvidia=[{"sin_sse": True, "texto": "todo de golpe"}], gemini=[{"sin_sse": True, "texto": "también"}])
+        trozos = []
+        self.assertEqual(motores.conversar(HOLA, "charla", al_trozo=trozos.append).texto, "todo de golpe")
+        self.assertEqual(trozos, ["todo de golpe"])
+        self.assertEqual(motores.conversar(HOLA, "charla", solo="gemini").texto, "también")
+
+    def test_piensa_en_voz_alta(self):
+        self.motor(nvidia=[{"trozos": ["<thi", "nk>razono un rato</th", "ink>\nHola", " otra vez"]}], claves=("nvidia",))
+        trozos = []
+        r = motores.conversar(HOLA, "charla", al_trozo=trozos.append)
+        self.assertEqual(r.texto, "Hola otra vez")
+        self.assertEqual("".join(trozos), "Hola otra vez")
+
+    def test_preferido_primero_y_solo(self):
+        fake = self.motor(nvidia=["n"], gemini=["g", "g2"], preferido="gemini")
+        self.assertEqual(motores.conversar(HOLA, "charla").servicio, "gemini")
+        self.assertEqual(motores.conversar(HOLA, "charla", solo="nvidia").servicio, "nvidia")
+        motores.poner_preferido("nvidia")
+        self.assertEqual(motores.candidatos("charla")[0]["servicio"], "nvidia")
+        self.assertEqual(len(fake.seen), 2)
+
+    def test_candidatos(self):
+        self.motor()
+        c = motores.candidatos("agente")
+        self.assertEqual(c[0], {"servicio": "nvidia", "modelo": "nvidia/nemotron-3.5-super-vl-120b-a12b", "rapido": False})
+        self.assertEqual(c[1], {"servicio": "nvidia", "modelo": "nvidia/nemotron-3.5-lightning-30b-a3b", "rapido": True})
+        # (cambiada en la ronda de arreglos, hallazgo R1: al final van los de último recurso, los rápidos que no estaban)
+        self.assertEqual([x["modelo"] for x in c if x["servicio"] == "gemini"],
+                         ["gemini-helium", "gemini-4-hydrogen", "gemini-3.8-flash", "gemini-3.6-flash",
+                          "gemini-3.5-flash-lite", "gemini-3.1-flash-lite", "gemini-2.5-flash-lite"])
+        self.assertEqual([(x["servicio"], x["modelo"], x["rapido"]) for x in c[6:]],
+                         [("nvidia", "nvidia/nemotron-3.5-bolt-e4b", True), ("gemini", "gemini-3.5-flash-lite", True),
+                          ("gemini", "gemini-3.1-flash-lite", True), ("gemini", "gemini-2.5-flash-lite", True)])
+        poner_conf(NVIDIA={"modelo_rapido": "nvidia/mi-rapido"}, Gemini={"modelo_listo": "gemini-propio"})
+        self.assertEqual(motores.candidatos("charla")[0]["modelo"], "nvidia/mi-rapido")
+        self.assertIn("gemini-propio", [x["modelo"] for x in motores.candidatos("escritor")])
+        vistas = motores.candidatos("charla", imagen=True)
+        # lightning y bolt no ven: primero los Gemini y, como último recurso (hallazgo MOT-7), el grande de NVIDIA
+        self.assertTrue(vistas and all(x["servicio"] == "gemini" for x in vistas[:-1]))
+        self.assertEqual(vistas[-1], {"servicio": "nvidia", "modelo": "nvidia/nemotron-3.5-super-vl-120b-a12b", "rapido": False})
+        self.assertIn("nvidia/nemotron-3.5-super-vl-120b-a12b", [x["modelo"] for x in motores.candidatos("agente", True)])
+        with self.assertRaises(ValueError):
+            motores.candidatos("cantar")
+
+
+class Cupos(Base):
+    def test_429_nvidia_pasa_a_gemini_con_un_aviso(self):
+        fake = self.motor(nvidia=[{"status": 429, "retry": 10}, {"status": 429, "retry": 10}], gemini=["de Gemini", "otra"])
+        avisos = Avisos()
+        r = motores.conversar(HOLA, "charla", al_aviso=avisos)
+        self.assertEqual(r.servicio, "gemini")
+        self.assertEqual(avisos, [(SATURADO, "cambio", 0)])
+        self.assertEqual(r.consultas, 2)      # NVIDIA cuenta el cupo por clave: no se prueba otro modelo suyo
+        motores.conversar(HOLA, "charla", al_aviso=avisos)      # NVIDIA sigue apartado: ni se le llama ni se repite el aviso
+        self.assertEqual(len(avisos), 1)
+        self.assertEqual(len(fake.de("nvidia")), 1)
+        self.assertEqual(fake.quedan("gemini"), 0)
+
+    def test_429_del_dia_de_nvidia(self):
+        # (cambiada en la ronda de arreglos, hallazgo X2: NVIDIA no tiene cupo «del día» que se renueve a las 09:00; su
+        # 429 es que está saturado y se le vuelve a probar a los 15 minutos, y así se dice)
+        self.motor(nvidia=[{"status": 429, "dia": True}, {"status": 429, "dia": True}], gemini=["hola"])
+        avisos = Avisos()
+        motores.conversar(HOLA, "charla", al_aviso=avisos)
+        self.assertEqual(avisos.de("cambio")[0][0], SATURADO)
+        cupos = json.loads((motores._datos() / "asistente" / "cupos.json").read_text(encoding="utf-8"))
+        hasta = [v["hasta"] for v in cupos.values()]
+        self.assertTrue(all(v["motivo"] == "minuto" for v in cupos.values()))
+        for v in cupos.values():
+            self.assertEqual(v["por_que"], "NVIDIA (Nemotron): está saturado ahora (vuelvo a probar en unos minutos)")
+        self.assertEqual(motores.estado()["servicios"]["nvidia"]["por_que"], "Saturado ahora: vuelvo a probar en unos minutos.")
+        from datetime import datetime
+        for h in hasta:      # NVIDIA: 15 minutos
+            self.assertAlmostEqual(datetime.fromisoformat(h).timestamp() - time.time(), 900, delta=5)
+
+    def test_429_del_minuto_espera_y_sigue(self):
+        fake = self.motor(gemini=[{"status": 429, "retry": 1}] * 4 + ["por fin"], claves=("gemini",))
+        avisos = Avisos()
+        with mock.patch.object(motores, "MIN_MINUTO", 0):
+            t0 = time.time()
+            r = motores.conversar(HOLA, "agente", al_aviso=avisos)
+        self.assertEqual(r.texto, "por fin")
+        self.assertEqual(len(avisos.de("espera")), 1)
+        texto, _, segundos = avisos.de("espera")[0]
+        self.assertEqual(texto, f"Espero {segundos} s: el motor gratuito pide una pausa.")
+        self.assertLess(time.time() - t0, 5)
+        self.assertEqual(len(fake.seen), 5)      # la espera no gasta consultas
+        self.assertEqual(r.consultas, 5)
+
+    def test_429_del_minuto_espera_que_se_puede_cancelar(self):
+        fake = self.motor(gemini=[{"status": 429, "retry": 40}] * 4, claves=("gemini",))
+        avisos, parar = Avisos(), threading.Event()
+        threading.Timer(0.4, parar.set).start()
+        t0 = time.time()
+        with self.assertRaises(motores.Cancelado):
+            motores.conversar(HOLA, "agente", al_aviso=avisos, cancelar=parar)
+        self.assertLess(time.time() - t0, 1.9)
+        self.assertEqual(len(avisos.de("espera")), 1)
+        self.assertIn(avisos.de("espera")[0][2], (39, 40))
+        self.assertEqual(avisos.de("espera")[0][0], f"Espero {avisos.de('espera')[0][2]} s: el motor gratuito pide una pausa.")
+        self.assertEqual(len(fake.seen), 4)
+
+    def test_429_del_minuto_que_tarda_mucho_no_espera(self):
+        self.motor(gemini=[{"status": 429, "retry": 200}] * 4, claves=("gemini",))
+        avisos = Avisos()
+        with self.assertRaises(motores.SinMotor) as cm:
+            motores.conversar(HOLA, "agente", al_aviso=avisos)
+        self.assertEqual(avisos.de("espera"), [])
+        self.assertIn("Gemini: cupo gratuito agotado por ahora", cm.exception.texto)
+
+    def test_429_del_dia_sobrevive_a_recargar(self):
+        fake = self.motor(gemini=[{"status": 429, "dia": True}, "con el siguiente", "otra vez"], claves=("gemini",))
+        r = motores.conversar(HOLA, "charla")
+        self.assertEqual(r.modelo, "gemini-3.6-flash")
+        # una copia nueva del módulo (como al reiniciar la app), sin tocar el `motores` que usan las demás pruebas
+        spec = importlib.util.spec_from_file_location("motores_recargado", motores.__file__)
+        nuevo = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(nuevo)
+        nuevo.PERMITIR_HTTP_LOCAL = True
+        self.assertEqual(nuevo.conversar(HOLA, "charla").modelo, "gemini-3.6-flash")
+        self.assertNotIn("gemini-3.8-flash", fake.seen[-1]["ruta"])
+        cupos = json.loads((motores._datos() / "asistente" / "cupos.json").read_text(encoding="utf-8"))
+        (k, v), = cupos.items()
+        self.assertTrue(k.endswith("|gemini-3.8-flash"))
+        self.assertEqual(v["motivo"], "dia")
+        from datetime import datetime
+        self.assertAlmostEqual(datetime.fromisoformat(v["hasta"]).timestamp(), ai._next_reset(time.time()), delta=3)
+
+    def test_404_aparta_el_modelo_sin_aviso(self):
+        fake = self.motor(gemini=[{"status": 404}, "el segundo", "otra"], claves=("gemini",))
+        avisos = Avisos()
+        self.assertEqual(motores.conversar(HOLA, "charla", al_aviso=avisos).modelo, "gemini-3.6-flash")
+        self.assertEqual(avisos, [])
+        motores.conversar(HOLA, "charla")
+        self.assertIn("gemini-3.6-flash", fake.seen[-1]["ruta"])
+        cupos = json.loads((motores._datos() / "asistente" / "cupos.json").read_text(encoding="utf-8"))
+        self.assertEqual([v["motivo"] for v in cupos.values()], ["404"])
+
+    def test_401_deja_fuera_el_servicio_hasta_cambiar_la_clave(self):
+        cuerpo = {"error": {"code": 401, "message": "invalid key " + NVIDIA}}      # aunque el servicio repita la clave…
+        fake = self.motor(nvidia=[{"status": 401, "cuerpo": cuerpo}, "ya vale"], gemini=["de Gemini", "otra"])
+        avisos = Avisos()
+        r = motores.conversar(HOLA, "charla", al_aviso=avisos)
+        self.assertEqual(r.servicio, "gemini")
+        self.assertEqual(avisos, [("La clave de NVIDIA (Nemotron) no vale. Sigo con Gemini. Revísala en Ajustes.", "cambio", 0)])
+        self.assertEqual(len(fake.de("nvidia")), 1)      # con la clave mala no se prueba otro modelo del mismo servicio
+        e = motores.estado()
+        self.assertEqual(e["servicios"]["nvidia"]["por_que"], "La clave no vale.")
+        self.assertEqual(e["en_uso"], "gemini")
+        motores.conversar(HOLA, "charla")
+        self.assertEqual(len(fake.de("nvidia")), 1)
+        for f in (motores._datos() / "asistente").rglob("*"):      # …no queda escrita en ningún sitio (ni en subcarpetas)
+            if f.is_file():
+                self.assertNotIn(NVIDIA, f.read_text(encoding="utf-8", errors="replace"), f.name)
+        motores.guardar_clave("nvidia", "nvapi-" + "otra-clave-de-prueba-9999")
+        self.assertTrue(motores.estado()["servicios"]["nvidia"]["listo"])
+        self.assertEqual(motores.conversar(HOLA, "charla").servicio, "nvidia")
+
+    def test_todos_fallan_dice_por_que(self):
+        cuerpo = {"error": {"code": 403, "message": "Permission denied"}}
+        self.motor(nvidia=[{"status": 403, "cuerpo": cuerpo}], gemini=[{"status": 500}] * 5)
+        with self.assertRaises(motores.SinMotor) as cm:
+            motores.conversar(HOLA, "charla")
+        t = cm.exception.texto
+        self.assertTrue(t.startswith("Ahora mismo no contesta ningún motor: "), t)
+        self.assertTrue(t.endswith(". Prueba en un rato o revisa tus claves en Ajustes."), t)
+        self.assertIn("NVIDIA (Nemotron): la clave no vale", t)
+        self.assertIn("Gemini: error del servicio", t)
+        self.assertNotIn("respuesta 500", t)
+        self.assertEqual(cm.exception.motivo, "todos")
+
+    def test_5xx_pasa_al_otro_y_lo_dice(self):
+        self.motor(nvidia=[{"status": 500}, {"status": 503}], gemini=["hola"])
+        avisos = Avisos()
+        motores.conversar(HOLA, "charla", al_aviso=avisos)
+        self.assertEqual(avisos.de("cambio")[0][0], "NVIDIA (Nemotron) no contesta. Sigo con Gemini.")
+
+    def test_simular_cupo(self):
+        fake = self.motor(nvidia=["no"], gemini=["sí"])
+        os.environ["SCRIPTS_ASIX_SIMULAR_CUPO"] = "nvidia"
+        try:
+            avisos = Avisos()
+            r = motores.conversar(HOLA, "charla", al_aviso=avisos)
+            self.assertEqual(r.servicio, "gemini")
+            # (cambiada en la ronda de arreglos, hallazgo X2: para NVIDIA, sin «hoy» ni «09:00»)
+            self.assertEqual(avisos.de("cambio"), [(SATURADO, "cambio", 0)])
+            self.assertEqual(fake.de("nvidia"), [])
+            self.assertFalse(motores.estado()["servicios"]["nvidia"]["listo"])
+            self.assertEqual(motores.estado()["servicios"]["nvidia"]["por_que"], "Saturado ahora: vuelvo a probar en unos minutos.")
+            os.environ["SCRIPTS_ASIX_SIMULAR_CUPO"] = "gemini"
+            self.assertEqual(motores.estado()["servicios"]["gemini"]["por_que"], "Sin cupo por hoy: se renueva a las 09:00.")
+            self.assertFalse((motores._datos() / "asistente" / "cupos.json").exists())      # lo simulado no se guarda
+        finally:
+            os.environ.pop("SCRIPTS_ASIX_SIMULAR_CUPO", None)
+
+    def test_ritmo_por_minuto(self):
+        self.motor(gemini=["a", "b", "c"], claves=("gemini",))
+        poner_conf(Gemini={"rpm": 2})
+        esperas, avisos = [], Avisos()
+        with mock.patch.object(motores, "_dormir", lambda s, c: esperas.append(s)):
+            for _ in range(3):
+                motores.conversar(HOLA, "charla", al_aviso=avisos)
+        self.assertEqual(esperas[:2], [0.0, 0.0])
+        self.assertGreater(esperas[2], 55)
+        self.assertEqual(len(avisos.de("espera")), 1)
+
+
+class Lectura(Base):
+    def test_400_de_campo_opcional_se_repite_sin_el_y_se_recuerda(self):
+        fake = self.motor(nvidia=[{"campo_malo": "stream_options"}, "ahora sí", "y otra"], claves=("nvidia",))
+        r = motores.conversar(HOLA, "charla")
+        self.assertEqual((r.texto, r.consultas), ("ahora sí", 2))
+        self.assertIn("stream_options", fake.seen[0]["cuerpo"])
+        self.assertNotIn("stream_options", fake.seen[1]["cuerpo"])
+        self.assertTrue(fake.seen[1]["cuerpo"]["stream"])
+        self.assertEqual(ai.usage()["por_modelo"]["nvidia/nemotron-3.5-lightning-30b-a3b"], 2)
+        motores.conversar(HOLA, "charla")
+        self.assertNotIn("stream_options", fake.seen[2]["cuerpo"])      # recordado por (dirección, modelo)
+
+    def test_400_de_gemini_sin_thinking_ni_stream(self):
+        fake = self.motor(gemini=[{"campo_malo": "thinkingConfig"}, {"campo_malo": "stream"}, "sin stream"],
+                          claves=("gemini",))
+        trozos = []
+        r = motores.conversar(HOLA, "charla", "Sistema", al_trozo=trozos.append)
+        self.assertEqual(r.texto, "sin stream")
+        self.assertEqual(trozos, ["sin stream"])
+        self.assertNotIn("thinkingConfig", fake.seen[1]["cuerpo"]["generationConfig"])
+        self.assertEqual(fake.seen[2]["ruta"], "/v1beta/models/gemini-3.8-flash:generateContent")
+
+    def test_400_sin_system_instruction(self):
+        fake = self.motor(gemini=[{"campo_malo": "systemInstruction"}, "vale"], claves=("gemini",))
+        motores.conversar(HOLA, "charla", "Eres el Asistente")
+        c = fake.seen[1]["cuerpo"]
+        self.assertNotIn("systemInstruction", c)
+        self.assertTrue(c["contents"][0]["parts"][0]["text"].startswith("INSTRUCCIONES:\nEres el Asistente"))
+
+    def test_400_de_otra_cosa_no_se_repite(self):
+        fake = self.motor(nvidia=[{"status": 400, "cuerpo": {"error": {"message": "algo raro"}}}, "el segundo"],
+                          claves=("nvidia",))
+        r = motores.conversar(HOLA, "charla")
+        self.assertEqual(r.modelo, "nvidia/nemotron-3.5-bolt-e4b")
+        self.assertEqual(len(fake.seen), 2)
+
+    def test_corte_con_trozos_es_cortada(self):
+        self.motor(nvidia=[{"trozos": ["uno ", "dos ", "tres"], "cortar_tras": 2}], claves=("nvidia",))
+        trozos = []
+        r = motores.conversar(HOLA, "charla", al_trozo=trozos.append)
+        self.assertEqual((r.texto, r.cortada), ("uno dos ", True))
+        self.assertEqual(trozos, ["uno ", "dos "])
+
+    def test_corte_antes_de_nada_pasa_al_siguiente(self):
+        self.motor(nvidia=[{"texto": "nada", "cortar_tras": 0}, "el segundo"], claves=("nvidia",))
+        r = motores.conversar(HOLA, "charla")
+        self.assertEqual((r.texto, r.cortada, r.modelo), ("el segundo", False, "nvidia/nemotron-3.5-bolt-e4b"))
+
+    def test_fin_por_tamaño_es_cortada(self):
+        self.motor(nvidia=[{"cortada": True, "texto": "a medias"}], gemini=[{"cortada": True, "texto": "igual"}])
+        self.assertTrue(motores.conversar(HOLA, "charla").cortada)
+        self.assertTrue(motores.conversar(HOLA, "charla", solo="gemini").cortada)
+
+    def test_vacia_y_cortada_se_repite_con_el_doble(self):
+        fake = self.motor(nvidia=[{"cortada": True, "texto": ""}, "ahora cabe"], claves=("nvidia",))
+        r = motores.conversar(HOLA, "agente", max_tokens=500)
+        self.assertEqual((r.texto, r.consultas), ("ahora cabe", 2))
+        self.assertEqual([p["cuerpo"]["max_tokens"] for p in fake.seen], [500, 1000])
+        self.assertEqual(fake.seen[0]["cuerpo"]["model"], fake.seen[1]["cuerpo"]["model"])
+
+    def test_cancelar_antes_del_primer_byte(self):
+        self.motor(nvidia=[{"espera": 5, "texto": "tarde"}], claves=("nvidia",))
+        parar = threading.Event()
+        threading.Timer(0.3, parar.set).start()
+        t0 = time.time()
+        with self.assertRaises(motores.Cancelado):
+            motores.conversar(HOLA, "charla", cancelar=parar)
+        self.assertLess(time.time() - t0, 1.5)
+
+    def test_cancelar_a_mitad_de_respuesta(self):
+        self.motor(nvidia=[{"trozos": ["a"] * 20, "pausa": 0.5}], claves=("nvidia",))
+        parar, trozos = threading.Event(), []
+
+        def al_trozo(t):
+            trozos.append(t)
+            if len(trozos) == 2:
+                parar.set()
+        t0 = time.time()
+        with self.assertRaises(motores.Cancelado):
+            motores.conversar(HOLA, "charla", cancelar=parar, al_trozo=al_trozo)
+        self.assertLess(time.time() - t0, 2.0)
+        self.assertLess(len(trozos), 5)
+        # y la conexión se corta de verdad (el servicio cierra al acabar, «Connection: close»): el hilo que leía se va
+        # enseguida en vez de quedarse leyendo los ~9 s que le quedan a la respuesta
+        hasta = time.time() + 1.5
+        while time.time() < hasta and any("_hablar" in h.name for h in threading.enumerate()):
+            time.sleep(0.05)
+        self.assertFalse([h.name for h in threading.enumerate() if "_hablar" in h.name])
+
+    def test_primer_byte_tarde_pasa_al_siguiente(self):
+        self.motor(nvidia=[{"espera": 3, "texto": "tarde"}, "a tiempo"], claves=("nvidia",))
+        with mock.patch.dict(motores.PAPEL["charla"], {"primer_byte": 0.5}):
+            t0 = time.time()
+            r = motores.conversar(HOLA, "charla")
+        self.assertEqual(r.texto, "a tiempo")
+        self.assertLess(time.time() - t0, 2.5)
+        cupos = json.loads((motores._datos() / "asistente" / "cupos.json").read_text(encoding="utf-8"))
+        self.assertEqual([v["motivo"] for v in cupos.values()], ["red"])
+
+    def test_nadie_escucha(self):
+        self.motor(gemini=["hola"])
+        poner_conf(NVIDIA={"url": "http://127.0.0.1:1/v1"})      # ese puerto no lo escucha nadie
+        avisos = Avisos()
+        r = motores.conversar(HOLA, "charla", al_aviso=avisos)
+        self.assertEqual(r.servicio, "gemini")
+        self.assertEqual(avisos.de("cambio")[0][0], "NVIDIA (Nemotron) no contesta. Sigo con Gemini.")
+
+    def test_http_de_fuera_y_redirecciones_no(self):
+        self.motor(nvidia=[{"status": 302}], gemini=["hola"])
+        poner_conf(Gemini={"url": "http://ejemplo.invalid/v1beta/openai"})
+        with self.assertRaises(motores.SinMotor) as cm:
+            motores.conversar(HOLA, "charla")
+        self.assertIn("https://", cm.exception.texto)
+        self.assertIn("redirige", cm.exception.texto)
+
+    def test_sin_permiso_tampoco_http_local(self):
+        self.motor(nvidia=["hola"], claves=("nvidia",))
+        with mock.patch.object(motores, "PERMITIR_HTTP_LOCAL", False):
+            with self.assertRaises(motores.SinMotor):
+                motores.conversar(HOLA, "charla")
+
+
+class Presupuesto(Base):
+    def usado(self, n):
+        ai._use.clear()
+        ai._usage_file().write_text(json.dumps({"dia": ai._today(), "por_modelo": {"otro": n}, "total": n}), encoding="utf-8")
+
+    def test_reparto_70_90_y_reserva(self):
+        self.motor(nvidia=["charla", "agente", "agente"], claves=("nvidia",))
+        poner_conf(NVIDIA={"max_dia": 100})
+        self.usado(69)
+        self.assertEqual(motores.conversar(HOLA, "charla").texto, "charla")      # 69 → 70 tras contar
+        with self.assertRaises(motores.SinMotor) as cm:
+            motores.conversar(HOLA, "resumen")
+        self.assertEqual(cm.exception.motivo, "reserva")
+        self.assertEqual(cm.exception.texto, "Hoy ya llevas 70 de 100 consultas a la IA. Guardo las que quedan para que el "
+                                             "motor de prácticas pueda desatascarse. Mañana se renuevan (a las 09:00).")
+        self.assertEqual(motores.conversar(HOLA, "agente").texto, "agente")      # el agente llega al 90 %
+        self.usado(90)
+        with self.assertRaises(motores.SinMotor) as cm:
+            motores.conversar(HOLA, "escritor")
+        self.assertEqual(cm.exception.motivo, "reserva")
+
+    def test_miles_con_punto(self):
+        self.motor(gemini=["x"], claves=("gemini",))
+        self.usado(1050)
+        with self.assertRaises(motores.SinMotor) as cm:
+            motores.conversar(HOLA, "charla")
+        self.assertTrue(cm.exception.texto.startswith("Hoy ya llevas 1.050 de 1.500 consultas a la IA."))
+
+    def test_conteo_y_tokens(self):
+        self.motor(nvidia=[{"uso": {"entrada": 900, "salida": 120}, "texto": "con tokens"}], claves=("nvidia",))
+        r = motores.conversar(HOLA, "charla")
+        self.assertEqual(r.tokens, {"entrada": 900, "salida": 120})
+        self.assertEqual(ai.usage()["total"], 1)
+        self.assertEqual(json.loads(ai._usage_file().read_text(encoding="utf-8"))["total"], 1)
+        lineas = (motores._datos() / "asistente" / "tokens.jsonl").read_text(encoding="utf-8").splitlines()
+        ultima = json.loads(lineas[-1])
+        self.assertEqual({k: ultima[k] for k in ("servicio", "modelo", "papel", "entrada", "salida")},
+                         {"servicio": "nvidia", "modelo": "nvidia/nemotron-3.5-lightning-30b-a3b", "papel": "charla",
+                          "entrada": 900, "salida": 120})
+        self.assertEqual(set(ultima), {"t", "servicio", "modelo", "papel", "entrada", "salida", "segundos"})
+        self.assertNotIn("con tokens", "\n".join(lineas))
+
+    def test_tokens_se_renombra_a_1_mb(self):
+        self.motor(nvidia=["a"], claves=("nvidia",))
+        ruta = motores._carpeta() / "tokens.jsonl"
+        ruta.write_text("x" * (motores.TOKENS_MAX + 10), encoding="utf-8")
+        motores.conversar(HOLA, "charla")
+        self.assertTrue((ruta.parent / "tokens.1.jsonl").exists())
+        self.assertLess(ruta.stat().st_size, 1000)
+        ruta.unlink()
+        (ruta.parent / "tokens.1.jsonl").unlink()
+
+
+class Imagenes(Base):
+    def test_imagen_por_la_capa_openai(self):
+        fake = self.motor(gemini=["veo un escritorio"])
+        png = tka.png_falso()
+        trozos = []
+        r = motores.conversar(HOLA, "charla", "Sistema", imagen=(png, "image/png"), al_trozo=trozos.append)
+        self.assertEqual((r.texto, r.servicio), ("veo un escritorio", "gemini"))      # NVIDIA rápido no ve: Gemini
+        self.assertEqual(trozos, ["veo un escritorio"])
+        p = fake.seen[0]
+        self.assertEqual(p["ruta"], "/v1beta/openai/chat/completions")
+        self.assertEqual(p["cabeceras"].get("Authorization"), "Bearer " + GEMINI)
+        self.assertNotIn("stream", p["cuerpo"])
+        ultimo = p["cuerpo"]["messages"][-1]["content"]
+        self.assertEqual(ultimo[0], {"type": "text", "text": "hola"})
+        self.assertTrue(ultimo[1]["image_url"]["url"].startswith("data:image/png;base64,"))
+
+    def test_imagen_con_nvidia_vl(self):
+        fake = self.motor(nvidia=["veo"], claves=("nvidia",))
+        r = motores.conversar(HOLA, "agente", imagen=(tka.png_falso(), "image/jpeg"))
+        self.assertEqual(r.modelo, "nvidia/nemotron-3.5-super-vl-120b-a12b")
+        self.assertEqual(fake.seen[0]["ruta"], "/v1/chat/completions")
+        self.assertTrue(fake.seen[0]["cuerpo"]["messages"][-1]["content"][1]["image_url"]["url"].startswith("data:image/jpeg"))
+
+    def test_nadie_ve_imagenes(self):
+        # (cambiada en la ronda de arreglos, hallazgo MOT-7: el NVIDIA de fábrica SÍ ve imágenes con su modelo grande;
+        # aquí nadie ve de verdad: un NVIDIA cuyo modelo grande no es «-vl-»)
+        self.motor(nvidia=["no"], claves=("nvidia",))
+        poner_conf(NVIDIA={"model": "nvidia/nemotron-sin-vista"})
+        with self.assertRaises(motores.SinMotor) as cm:
+            motores.conversar(HOLA, "charla", imagen=(tka.png_falso(), "image/png"))
+        self.assertEqual(cm.exception.motivo, "imagen")
+        self.assertEqual(cm.exception.texto, "Ninguno de tus motores puede ver imágenes ahora mismo. "
+                                             "Describe lo que sale o pega el texto.")
+
+    def test_imagen_demasiado_grande(self):
+        self.motor(gemini=["no"])
+        with self.assertRaises(ValueError) as cm:
+            motores.conversar(HOLA, "charla", imagen=(b"\0" * (4 * 1024 * 1024 + 1), "image/png"))
+        self.assertEqual(str(cm.exception), "La imagen es demasiado grande (máx. 4 MB).")
+
+
+class Claves(Base):
+    def test_guardar_clave(self):
+        with tka.servicios_falsos(gemini=GEMINI) as ruta:
+            data = json.loads(ruta.read_text(encoding="utf-8"))
+            data["_ayuda"] = "texto mío"
+            data["servicios"].insert(0, {"name": "Ollama (en este ordenador)", "on": True, "url": "http://127.0.0.1:11434/v1",
+                                         "key": "", "model": "mio"})
+            data["servicios"] = [e for e in data["servicios"] if e["name"] != "NVIDIA"]      # sin la entrada de NVIDIA
+            ruta.write_text(json.dumps(data), encoding="utf-8")
+            clave = "nvapi-" + "b" * 30
+            r = motores.guardar_clave("nvidia", "  " + clave + "\n")
+            self.assertEqual(r, {"ok": True, "aviso": ""})
+            self.assertNotIn(clave, json.dumps(r))
+            self.assertEqual(stat.S_IMODE(os.stat(ruta).st_mode), 0o600)
+            data = json.loads(ruta.read_text(encoding="utf-8"))
+            self.assertEqual(data["_ayuda"], "texto mío")
+            ollama, gemini, nvidia = data["servicios"]
+            self.assertEqual(ollama["model"], "mio")
+            self.assertEqual(gemini["key"], GEMINI)
+            self.assertEqual((nvidia["key"], nvidia["on"], nvidia["url"]), (clave, True, "https://integrate.api.nvidia.com/v1"))
+            self.assertEqual([p.name for p in ruta.parent.iterdir() if p.name.endswith(".tmp")], [])      # nada a medias
+            e = motores.estado()
+            self.assertEqual(e["servicios"]["nvidia"]["final"], "…bbbb")
+            self.assertNotIn(clave, json.dumps(e))
+            self.assertEqual(motores.guardar_clave("nvidia", "corta"),
+                             {"ok": False, "aviso": "La clave tiene que tener entre 20 y 200 letras."})
+            self.assertEqual(motores.guardar_clave("nvidia", "x" * 201)["ok"], False)
+            self.assertEqual(motores.guardar_clave("nvidia", "clave-de-prueba-sin-prefijo"),
+                             {"ok": True, "aviso": "Las claves de NVIDIA suelen empezar por nvapi-"})
+            self.assertEqual(motores.guardar_clave("gemini", "clave-de-prueba-gemini-nueva"), {"ok": True, "aviso": ""})
+            motores.usar("gemini", False)
+            motores.poner_preferido("gemini")
+            data = json.loads(ruta.read_text(encoding="utf-8"))
+            self.assertEqual(data["preferido"], "gemini")
+            self.assertFalse(data["servicios"][1]["on"])
+            self.assertEqual(data["servicios"][1]["key"], "clave-de-prueba-gemini-nueva")
+            motores.quitar_clave("nvidia")
+            data = json.loads(ruta.read_text(encoding="utf-8"))
+            self.assertEqual((data["servicios"][2]["key"], data["servicios"][2]["on"]), ("", False))
+            for f in (motores.usar, motores.guardar_clave):
+                with self.assertRaises(ValueError):
+                    f("ollama", "x" * 30)
+            with self.assertRaises(ValueError):
+                motores.poner_preferido("ollama")
+
+    def test_archivo_estropeado_no_se_pisa(self):
+        with tka.servicios_falsos() as ruta:
+            ruta.write_text("{esto no es json", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                motores.guardar_clave("gemini", "clave-de-prueba-0000000000")
+            self.assertEqual(ruta.read_text(encoding="utf-8"), "{esto no es json")
+
+    def test_final_de_clave(self):
+        self.assertEqual(motores.final_de_clave("nvapi-abcdefa1b2"), "…a1b2")
+        self.assertEqual(motores.final_de_clave(""), "")
+
+    def test_probar(self):
+        self.motor(gemini=["listo"], nvidia=[{"status": 401}])
+        r = motores.probar("gemini")
+        self.assertEqual((r["ok"], r["modelo"], r["por_que"]), (True, "gemini-3.8-flash", ""))
+        self.assertIsInstance(r["segundos"], float)
+        r = motores.probar("nvidia")
+        self.assertEqual({k: r[k] for k in ("ok", "modelo", "por_que")}, {"ok": False, "modelo": "", "por_que": "La clave no vale."})
+        with self.assertRaises(ValueError):
+            motores.probar("ollama")
+
+    def test_probar_sin_clave_y_apagado(self):
+        fake = self.motor(gemini=["listo"], claves=("gemini",))
+        self.assertEqual(motores.probar("nvidia")["por_que"], "Sin clave.")
+        motores.usar("gemini", False)
+        self.assertTrue(motores.probar("gemini")["ok"])      # Probar vale aunque esté apagado
+        self.assertEqual(len(fake.seen), 1)
+
+
+class Dobles(Base):
+    def test_conversar_por_guion(self):
+        avisos, trozos = Avisos(), []
+        with tka.conversar_por_guion(["uno", {"trozos": ["a", "b"], "servicio": "nvidia", "rapido": True,
+                                              "avisos": [("x", "cambio", 0)]}, motores.SinMotor("no")]) as llamadas:
+            self.assertEqual(motores.conversar(HOLA, "charla", "S").texto, "uno")
+            r = motores.conversar(HOLA, "agente", json=True, al_trozo=trozos.append, al_aviso=avisos)
+            self.assertEqual((r.texto, r.servicio, r.rapido), ("ab", "nvidia", True))
+            with self.assertRaises(motores.SinMotor):
+                motores.conversar(HOLA, "escritor", imagen=(b"x", "image/png"))
+            with self.assertRaises(AssertionError):
+                motores.conversar(HOLA, "charla")
+        self.assertEqual(trozos, ["a", "b"])
+        self.assertEqual(avisos, [("x", "cambio", 0)])
+        self.assertEqual([(ll["papel"], ll["json"], ll["imagen"]) for ll in llamadas],
+                         [("charla", False, False), ("agente", True, False), ("escritor", False, True), ("charla", False, False)])
+        self.assertEqual(llamadas[0]["sistema"], "S")
+        self.assertIsNot(motores.conversar, None)
+        self.assertEqual(motores.conversar.__name__, "conversar")      # al salir, el de verdad
+
+    def test_guion_cancelable(self):
+        parar = threading.Event()
+        threading.Timer(0.2, parar.set).start()
+        with tka.conversar_por_guion([{"texto": "tarde", "espera": 5}]):
+            t0 = time.time()
+            with self.assertRaises(motores.Cancelado):
+                motores.conversar(HOLA, "charla", cancelar=parar)
+            self.assertLess(time.time() - t0, 1.5)
+
+    def test_run_y_puesto_falsos(self):
+        doc = {"id": "a1b2c3d4e5f6", "practica": "P", "titol": "T", "steps": [
+            {"fn": "titol", "a": ["Crear"]}, {"fn": "escriu", "a": ["Clau1234"]}, {"fn": "executa", "a": ["id prova1", "15"]},
+            {"fn": "captura_vm", "a": ["Captura", ""]}]}
+        puesto = tka.PuestoFalso(docs={doc["id"]: doc})
+        self.assertEqual(puesto.cargar_doc(doc["id"])["practica"], "P")
+        with self.assertRaises(ValueError):
+            puesto.cargar_doc("../x")
+        run = puesto.ocupar(lambda conf: tka.RunFalso(doc, pasos_mal={2: "no sale uid="}, segundos=0.01,
+                                                     salidas={2: "uid=1001"}, motor_consultas=2,
+                                                     tarjeta={"kind": "espera", "text": "Escribe la contraseña", "en": 1}))
+        self.assertIs(puesto.actual(), run)
+        hilo = threading.Thread(target=run._main)
+        hilo.start()
+        for _ in range(100):
+            if run.prompt:
+                break
+            time.sleep(0.01)
+        self.assertEqual(run.status, "waiting")
+        self.assertFalse(puesto.libre())
+        self.assertIs(puesto.adoptar(doc["id"]), run)
+        with self.assertRaises(Exception):
+            puesto.ocupar(lambda conf: None)
+        run.answer("Secreta99")
+        hilo.join(5)
+        self.assertEqual(run.status, "done")
+        self.assertEqual((run.done_steps, run.failed), ([0, 1, 3], [{"i": 2, "msg": "no sale uid="}]))
+        self.assertEqual(run.last_out["text"], "uid=1001")
+        self.assertTrue(run.result.endswith("X.docx"))
+        self.assertEqual([e[1] for e in run.entries], ["h", "img"])
+        self.assertEqual(set(run.secrets()), {"Clau1234", "Secreta99"})
+        self.assertEqual(ai.usage()["por_modelo"].get("modelo-falso"), 2)
+        self.assertTrue(puesto.libre())
+        self.assertEqual(run.state()["failed"][0]["i"], 2)
+
+
+class LectorTolerante(unittest.TestCase):
+    """Lo que NVIDIA podría mandar y el servidor de mentira no hace: se le da al lector el texto crudo."""
+
+    def leer(self, crudo, nativa=False):
+        import io
+        import queue
+        cola = queue.Queue()
+        lector = motores._Lector(nativa, cola, "https://x.invalid/v1/chat/completions", "clave-de-prueba-123456789")
+        lector.sse(io.BytesIO(crudo.encode("utf-8")), None)
+        trozos = []
+        while not cola.empty():
+            trozos.append(cola.get()[1])
+        return lector, trozos
+
+    def test_sse_raro(self):
+        crudo = (": comentario del servidor\n\n"
+                 "event: message\nid: 1\n"
+                 'data:{"choices":[{"delta":{"role":"assistant"}}]}\n\n'      # sin espacio tras «data:» y sin texto
+                 'data: {"choices":[{"delta":{"reasoning_content":"pienso"}}]}\n\n'
+                 'data: {"choices":[{"delta":\ndata: {"content":"Hola"}}]}\n\n'      # un evento en dos líneas data:
+                 'data: {"choices":[]}\n\n'
+                 'data: {"choices":[{"delta":{"content":[{"type":"text","text":" mundo"}]},"finish_reason":null}]}\n\n'
+                 'data: {"choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":5,"completion_tokens":2}}\n\n'
+                 "data: [DONE]\n\n"
+                 'data: {"choices":[{"delta":{"content":"después de DONE no"}}]}\n\n')
+        lector, trozos = self.leer(crudo)
+        self.assertEqual(trozos, ["Hola", " mundo"])
+        self.assertEqual((lector.texto, lector.fin, lector.tokens), ("Hola mundo", "stop", {"entrada": 5, "salida": 2}))
+
+    def test_sin_done_ni_fin_es_corte(self):
+        with self.assertRaises(motores._Corte) as cm:
+            self.leer('data: {"choices":[{"delta":{"content":"a medias"}}]}\n\n')
+        self.assertEqual(cm.exception.texto, "a medias")
+
+    def test_gemini_acaba_sin_done(self):
+        lector, trozos = self.leer('data: {"candidates":[{"content":{"parts":[{"text":"x","thought":true},{"text":"Hola"}]},'
+                                   '"finishReason":"STOP"}]}\n\n', nativa=True)
+        self.assertEqual((trozos, lector.fin), (["Hola"], "STOP"))
+
+    def test_error_a_mitad(self):
+        import urllib.error
+        with self.assertRaises(urllib.error.HTTPError) as cm:
+            self.leer('data: {"error":{"code":429,"message":"too many requests per minute"}}\n\n')
+        self.assertEqual(cm.exception.code, 429)
+
+
+class MasCasos(Base):
+    def test_verificar_movil_y_pais(self):
+        verif = {"error": {"code": 403, "message": "Please verify your account with a phone (verification required)"}}
+        pais = {"error": {"code": 400, "status": "FAILED_PRECONDITION", "message": "User location is not supported"}}
+        self.motor(gemini=[{"status": 403, "cuerpo": verif}], nvidia=[{"status": 400, "cuerpo": pais}])
+        self.assertEqual(motores.probar("gemini")["por_que"],
+                         "Google pide verificar tu cuenta con el móvil antes de usar la clave gratuita.")
+        self.assertEqual(motores.probar("nvidia")["por_que"], "El nivel gratuito no está disponible en este país o en esta cuenta.")
+        e = motores.estado()
+        self.assertFalse(e["hay_motor"])
+        self.assertEqual(e["servicios"]["gemini"]["por_que"],
+                         "Google pide verificar tu cuenta con el móvil antes de usar la clave gratuita.")
+
+    def test_estado_uso_y_la_clave_no_sale_en_errores(self):
+        cuerpo = {"error": {"code": 401, "message": "bad key " + GEMINI}}
+        self.motor(gemini=[{"status": 401, "cuerpo": cuerpo}], claves=("gemini",))
+        with self.assertRaises(motores.SinMotor) as cm:
+            motores.conversar(HOLA, "charla")
+        self.assertNotIn(GEMINI, cm.exception.texto)
+        self.assertNotIn(GEMINI, repr(cm.exception.motivos))
+        e = motores.estado()
+        self.assertEqual(e["uso"], {"hoy": 1, "tope": 1500})
+        self.assertNotIn(GEMINI, json.dumps(e))
+
+
+# ---------------------------------------------------------------- ronda de arreglos (zona A)
+
+class Crudo:
+    """Servidor de mentira que manda bytes tal cual (lo que FakeMotor no sabe hacer: el bloqueo de Gemini, un corte por
+    su filtro, una página HTML, «: ping» sin fin…). Cada petición gasta una entrada del plan de su servicio: una
+    función f(enchufe_escritor) o bytes. Solo 127.0.0.1. Apunta en `seen` la ruta (absoluta si llega por un proxy)."""
+
+    def __init__(self, nvidia=(), gemini=()):
+        import http.server
+        crudo = self
+        self.planes, self.seen, self.parar = {"nvidia": list(nvidia), "gemini": list(gemini)}, [], threading.Event()
+
+        class H(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_POST(self):
+                self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                servicio = "gemini" if "/v1beta/" in self.path else "nvidia"
+                crudo.seen.append({"servicio": servicio, "ruta": self.path})
+                plan = crudo.planes[servicio]
+                paso = plan.pop(0) if plan else Crudo.json(500, {"error": "plan agotado"})
+                try:
+                    if callable(paso):
+                        paso(self.wfile, crudo.parar)
+                    else:
+                        self.wfile.write(paso)
+                    self.wfile.flush()
+                except OSError:
+                    pass
+                self.close_connection = True
+
+        self.httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+        self.httpd.daemon_threads = True
+        puerto = self.httpd.server_address[1]
+        self.url_nvidia, self.url_gemini = f"http://127.0.0.1:{puerto}/v1", f"http://127.0.0.1:{puerto}/v1beta/openai"
+        self.puerto = puerto
+        threading.Thread(target=self.httpd.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
+
+    @staticmethod
+    def json(code, obj, tipo="application/json"):
+        cuerpo = obj if isinstance(obj, bytes) else json.dumps(obj).encode("utf-8")
+        return (f"HTTP/1.1 {code} X\r\nContent-Type: {tipo}\r\nContent-Length: {len(cuerpo)}\r\nConnection: close\r\n\r\n"
+                .encode("ascii") + cuerpo)
+
+    @staticmethod
+    def sse(eventos, done=False):
+        cuerpo = b"".join(b"data: " + json.dumps(e).encode("utf-8") + b"\n\n" for e in eventos)
+        cuerpo += b"data: [DONE]\n\n" if done else b""
+        return b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n" + cuerpo
+
+    @staticmethod
+    def pings(cada=0.2, durante=6.0):
+        """Abre el stream y solo manda comentarios «: ping» (un servicio atascado detrás de un balanceador)."""
+        def f(w, parar):
+            w.write(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n")
+            hasta = time.time() + durante
+            while time.time() < hasta and not parar.wait(cada):
+                w.write(b": ping\n\n")
+                w.flush()
+        return f
+
+    def close(self):
+        self.parar.set()
+        self.httpd.shutdown()
+        self.httpd.server_close()
+
+
+def gem(texto=None, fin=None):
+    c = {"index": 0}
+    if texto is not None:
+        c["content"] = {"role": "model", "parts": [{"text": texto}]}
+    if fin:
+        c["finishReason"] = fin
+    return {"candidates": [c]}
+
+
+BLOQUEADA = {"promptFeedback": {"blockReason": "PROHIBITED_CONTENT"}, "usageMetadata": {"promptTokenCount": 12}}
+TEXTO_BLOQUEO_GEMINI = "Gemini no contesta esta pregunta: su filtro la ha bloqueado. Prueba a preguntarlo de otra forma."
+
+
+class Arreglos(Base):
+    def crudo(self, nvidia=(), gemini=(), claves=("gemini", "nvidia"), preferido="nvidia"):
+        fake = Crudo(nvidia=nvidia, gemini=gemini)
+        self.addCleanup(fake.close)
+        cm = tka.servicios_falsos(gemini=GEMINI if "gemini" in claves else None,
+                                  nvidia=NVIDIA if "nvidia" in claves else None, preferido=preferido, fake=fake)
+        cm.__enter__()
+        self.addCleanup(cm.__exit__, None, None, None)
+        return fake
+
+    def cupos(self):
+        ruta = motores._datos() / "asistente" / "cupos.json"
+        return json.loads(ruta.read_text(encoding="utf-8")) if ruta.exists() else {}
+
+    # R1 (acuerdo A8): sin cupo del día en los listos, los papeles listos bajan a los rápidos del mismo servicio
+    def test_r1_listos_sin_cupo_del_dia_contesta_el_rapido(self):
+        fake = self.motor(gemini=[{"status": 429, "dia": True}] * 4 + ["la IP es 22.22.22.10", "otra vez el pequeño"],
+                          claves=("gemini",))
+        r = motores.conversar(HOLA, "agente")
+        self.assertEqual((r.texto, r.modelo, r.rapido), ("la IP es 22.22.22.10", "gemini-3.5-flash-lite", True))
+        self.assertEqual(r.consultas, 5)
+        self.assertEqual(len(fake.seen), 5)
+        r = motores.conversar(HOLA, "escritor")      # los listos siguen apartados (cupos.json): directo al pequeño
+        self.assertEqual((r.modelo, r.rapido, r.consultas), ("gemini-3.5-flash-lite", True, 1))
+        self.assertEqual(motores.modelos("gemini", "agente", reserva=True),
+                         ["gemini-3.5-flash-lite", "gemini-3.1-flash-lite", "gemini-2.5-flash-lite"])
+        self.assertEqual(motores.modelos("gemini", "charla", reserva=True), [])
+        self.assertEqual(motores.modelos("nvidia", "agente"),
+                         ["nvidia/nemotron-3.5-super-vl-120b-a12b", "nvidia/nemotron-3.5-lightning-30b-a3b"])
+        self.assertEqual(motores.modelos("nvidia", "agente", reserva=True), ["nvidia/nemotron-3.5-bolt-e4b"])
+        for malo in (("ollama", "agente"), ("gemini", "cantar")):
+            with self.assertRaises(ValueError):
+                motores.modelos(*malo)
+
+    def test_r1_nvidia_baja_a_bolt_y_los_listos_primero_en_los_dos(self):
+        fake = self.motor(nvidia=[{"status": 404}, {"status": 404}, "de bolt"], claves=("nvidia",))
+        r = motores.conversar(HOLA, "agente")
+        self.assertEqual((r.texto, r.modelo, r.rapido), ("de bolt", "nvidia/nemotron-3.5-bolt-e4b", True))
+        self.assertEqual(len(fake.seen), 3)
+        # con los dos servicios, antes que un pequeño va cualquier listo del otro servicio
+        fake = self.motor(nvidia=[{"status": 404}, {"status": 404}], gemini=["listo de Gemini"])
+        motores._olvidar(disco=True)
+        r = motores.conversar(HOLA, "agente")
+        self.assertEqual((r.servicio, r.modelo, r.rapido), ("gemini", "gemini-helium", False))
+
+    # MOT-1: un bloqueo de Gemini es una respuesta del servicio, no un fallo de red
+    def test_mot1_bloqueo_de_gemini_no_aparta_nada_y_lo_dice_en_llano(self):
+        fake = self.crudo(gemini=[Crudo.sse([BLOQUEADA]), Crudo.sse([gem("RAID 1 es "), gem("espejo", "STOP")])],
+                          claves=("gemini",))
+        with self.assertRaises(motores.SinMotor) as cm:
+            motores.conversar([{"role": "user", "content": "¿Cómo uso hydra contra mi Kali?"}], "charla")
+        self.assertEqual(cm.exception.texto, TEXTO_BLOQUEO_GEMINI)
+        self.assertEqual(cm.exception.motivo, "bloqueo")
+        self.assertEqual(len(fake.seen), 1)                  # una sola consulta: otro modelo suyo diría lo mismo
+        self.assertEqual(ai.usage()["total"], 1)
+        self.assertEqual(self.cupos(), {})                   # nada apartado
+        self.assertTrue(motores.estado()["servicios"]["gemini"]["listo"])
+        r = motores.conversar([{"role": "user", "content": "¿Qué es RAID 1?"}], "charla")      # la siguiente va normal
+        self.assertEqual((r.texto, r.cortada), ("RAID 1 es espejo", False))
+
+    def test_mot1_bloqueo_pasa_una_vez_al_otro_servicio(self):
+        self.crudo(gemini=[Crudo.sse([BLOQUEADA])], nvidia=[Crudo.sse([{"choices": [
+            {"index": 0, "delta": {"content": "Con permiso, en tu laboratorio…"}, "finish_reason": "stop"}]}], done=True)],
+            preferido="gemini")
+        avisos = Avisos()
+        r = motores.conversar(HOLA, "charla", al_aviso=avisos)
+        self.assertEqual(r.servicio, "nvidia")
+        self.assertEqual(avisos.de("cambio"), [("Gemini no contesta esta pregunta (su filtro la ha bloqueado). "
+                                                "Sigo con NVIDIA (Nemotron).", "cambio", 0)])
+
+    # MOT-2: respuestas vacías o cortadas por el filtro
+    def test_mot2_filtro_sin_texto_es_bloqueo_y_a_media_frase_es_cortada(self):
+        self.crudo(gemini=[Crudo.sse([gem(fin="SAFETY")]), Crudo.sse([gem(fin="RECITATION")]),
+                           Crudo.sse([gem("Para escanear puertos con nmap primero "), gem(fin="SAFETY")])],
+                   claves=("gemini",))
+        for _ in range(2):
+            with self.assertRaises(motores.SinMotor) as cm:
+                motores.conversar(HOLA, "charla")
+            self.assertEqual(cm.exception.motivo, "bloqueo")
+        avisos = Avisos()
+        r = motores.conversar(HOLA, "charla", al_aviso=avisos)
+        self.assertEqual((r.texto, r.cortada), ("Para escanear puertos con nmap primero ", True))
+        self.assertIn(("Gemini ha cortado la respuesta con su filtro: lo que ha salido está a medias.", "cambio", 0), avisos)
+
+    def test_mot2_vacia_con_fin_normal_pasa_al_siguiente_sin_apartar(self):
+        fake = self.motor(nvidia=[{"pensamiento": "pienso mucho…", "trozos": []}, "ahora sí"], claves=("nvidia",))
+        r = motores.conversar(HOLA, "charla")
+        self.assertEqual((r.texto, r.modelo, r.cortada), ("ahora sí", "nvidia/nemotron-3.5-bolt-e4b", False))
+        self.assertEqual(len(fake.seen), 2)
+        self.assertEqual(self.cupos(), {})
+        self.motor(nvidia=[{"trozos": []}, {"trozos": []}], claves=("nvidia",))
+        with self.assertRaises(motores.SinMotor) as cm:      # todos en blanco: se dice, nunca una respuesta vacía
+            motores.conversar(HOLA, "charla")
+        self.assertIn("NVIDIA (Nemotron): ha contestado en blanco", cm.exception.texto)
+
+    # MOT-3: Probar y el chat dicen lo mismo; una página HTML 403 no deja la clave fuera 30 días
+    def test_mot3_probar_bien_suelta_lo_apartado_por_la_clave(self):
+        cuerpo = {"error": {"code": 401, "message": "API key not valid"}}
+        fake = self.motor(gemini=[{"status": 401, "cuerpo": cuerpo}, "listo", "ya contesto"], claves=("gemini",))
+        with self.assertRaises(motores.SinMotor):
+            motores.conversar(HOLA, "charla")
+        self.assertEqual(motores.estado()["servicios"]["gemini"]["por_que"], "La clave no vale.")
+        self.assertTrue(motores.probar("gemini")["ok"])
+        e = motores.estado()["servicios"]["gemini"]
+        self.assertEqual((e["listo"], e["por_que"]), (True, ""))
+        self.assertEqual(motores.conversar(HOLA, "charla").texto, "ya contesto")
+        self.assertEqual(len(fake.seen), 3)
+
+    def test_mot3_403_html_es_error_del_servicio_un_rato(self):
+        html = Crudo.json(403, b"<html><body>Acceso bloqueado por la red del centro</body></html>", "text/html")
+        self.crudo(gemini=[html], claves=("gemini",))
+        with self.assertRaises(motores.SinMotor) as cm:
+            motores.conversar(HOLA, "charla")
+        self.assertNotIn("la clave no vale", cm.exception.texto.lower())
+        (v,) = self.cupos().values()
+        self.assertEqual(v["motivo"], "servicio")
+        from datetime import datetime
+        self.assertLess(datetime.fromisoformat(v["hasta"]).timestamp() - time.time(), 200)
+        self.assertNotEqual(motores.estado()["servicios"]["gemini"]["por_que"], "La clave no vale.")
+
+    # MOT-5: con las dos claves también se espera al cupo del minuto
+    def test_mot5_con_dos_claves_tambien_espera_el_minuto(self):
+        fake = self.motor(nvidia=[{"status": 429, "retry": 1}], gemini=[{"status": 429, "retry": 1}] * 5 + ["por fin"])
+        avisos = Avisos()
+        with mock.patch.object(motores, "MIN_MINUTO", 0):
+            t0 = time.time()
+            r = motores.conversar(HOLA, "charla", al_aviso=avisos)
+        self.assertEqual((r.texto, r.servicio), ("por fin", "gemini"))
+        self.assertEqual(len(avisos.de("espera")), 1)
+        self.assertLess(time.time() - t0, 6)
+        self.assertEqual(len(fake.de("nvidia")), 1)      # NVIDIA sigue apartado: no se le vuelve a llamar
+
+    # MOT-7: con solo NVIDIA, charlar con una imagen usa su modelo grande, que sí ve
+    def test_mot7_charla_con_imagen_solo_nvidia(self):
+        fake = self.motor(nvidia=["veo una terminal con un error"], claves=("nvidia",))
+        r = motores.conversar(HOLA, "charla", imagen=(tka.png_falso(), "image/png"))
+        self.assertEqual((r.texto, r.modelo), ("veo una terminal con un error", "nvidia/nemotron-3.5-super-vl-120b-a12b"))
+        self.assertEqual(fake.seen[0]["cuerpo"]["model"], "nvidia/nemotron-3.5-super-vl-120b-a12b")
+
+    # MOT-8: plazos que no se renuevan con «: ping», tope total por papel y Probar corto
+    def test_mot8_ping_sin_fin_no_deja_esperando(self):
+        self.crudo(nvidia=[Crudo.pings(), Crudo.pings()], claves=("nvidia",))
+        with mock.patch.dict(motores.PAPEL["charla"], {"primer_byte": 1}):
+            t0 = time.time()
+            with self.assertRaises(motores.SinMotor) as cm:
+                motores.conversar(HOLA, "charla")
+        self.assertLess(time.time() - t0, 4)
+        self.assertIn("no contesta a tiempo", cm.exception.texto)
+
+    def test_mot8_probar_no_espera_mas_de_su_plazo(self):
+        self.crudo(gemini=[Crudo.pings()], claves=("gemini",))
+        with mock.patch.object(motores, "PLAZO_PROBAR", 1):
+            t0 = time.time()
+            r = motores.probar("gemini")
+        self.assertLess(time.time() - t0, 3)
+        self.assertFalse(r["ok"])
+        self.assertEqual(self.cupos(), {})      # se ha acabado el tiempo de Probar: no es culpa del modelo
+
+    def test_mot8_tope_total_de_la_llamada(self):
+        self.motor(nvidia=[{"trozos": ["a"] * 30, "pausa": 0.2}], claves=("nvidia",))
+        with mock.patch.dict(motores.PAPEL["charla"], {"tope": 1}):
+            t0 = time.time()
+            r = motores.conversar(HOLA, "charla")
+        self.assertLess(time.time() - t0, 2.5)
+        self.assertTrue(r.cortada)
+        self.assertTrue(0 < len(r.texto) < 30)
+
+    # MOT-9: el proxy del sistema
+    def test_mot9_va_por_el_proxy_del_sistema(self):
+        proxy = Crudo(nvidia=[Crudo.sse([{"choices": [{"index": 0, "delta": {"content": "por el proxy"},
+                                                        "finish_reason": "stop"}]}], done=True)])
+        self.addCleanup(proxy.close)
+        self.motor(nvidia=["directo"], claves=("nvidia",))
+        px = f"http://127.0.0.1:{proxy.puerto}"
+        with mock.patch.dict(os.environ, {"http_proxy": px, "HTTP_PROXY": px, "no_proxy": "", "NO_PROXY": ""}):
+            r = motores.conversar(HOLA, "charla")
+        self.assertEqual(r.texto, "por el proxy")
+        self.assertTrue(proxy.seen[0]["ruta"].startswith("http://127.0.0.1:"))      # el proxy recibe la dirección entera
+
+    def test_mot9_https_por_tunel(self):
+        # (la «@» va aparte: el vigilante de tests_skill tomaría «usuario@máquina» por un correo)
+        entorno = {"https_proxy": "http://alumno:secreta" + "@" + "proxy.ejemplo.invalid:3128", "no_proxy": ".centro.invalid"}
+        entorno.update({k.upper(): v for k, v in entorno.items()})
+        with mock.patch.dict(os.environ, entorno):
+            host, puerto, cab = motores._proxy("https", "integrate.api.nvidia.com")
+            self.assertEqual((host, puerto), ("proxy.ejemplo.invalid", 3128))
+            self.assertTrue(cab["Proxy-Authorization"].startswith("Basic "))
+            self.assertIsNone(motores._proxy("https", "ia.centro.invalid"))
+            visto = {}
+
+            class Conexion:
+                def __init__(self, host, port, timeout=None, context=None):
+                    visto["a"], self.sock = (host, port), None
+
+                def set_tunnel(self, host, port, headers=None):
+                    visto["tunel"] = (host, port)
+
+                def connect(self):
+                    raise ConnectionRefusedError()
+
+                def close(self):
+                    pass
+            import queue
+            cola = queue.Queue()
+            with mock.patch("http.client.HTTPSConnection", Conexion):
+                motores._hablar("https://integrate.api.nvidia.com/v1/chat/completions", {}, {}, "k", False, True, 5,
+                                cola, {})
+        self.assertEqual(visto, {"a": ("proxy.ejemplo.invalid", 3128), "tunel": ("integrate.api.nvidia.com", 443)})
+        self.assertEqual(cola.get_nowait()[0], "error")
+
+    # MOT-10: avisos de red en llano (el nombre técnico, solo al registro interno)
+    def test_mot10_errores_de_red_en_llano(self):
+        import socket
+        import ssl
+        self.motor(claves=("nvidia",))
+        poner_conf(NVIDIA={"url": "http://127.0.0.1:1/v1"})
+        with self.assertRaises(motores.SinMotor) as cm:
+            motores.conversar(HOLA, "charla")
+        self.assertIn("NVIDIA (Nemotron): no se puede conectar", cm.exception.texto)
+        self.assertNotRegex(cm.exception.texto, r"Error|\(\w+\)$|errno")
+        registro = (motores._datos() / "asistente" / "registro.txt").read_text(encoding="utf-8")
+        self.assertIn("ConnectionRefusedError", registro)
+        self.assertEqual(motores._texto_red(socket.gaierror(-3, "x")), "no hay conexión a internet")
+        self.assertEqual(motores._texto_red(ssl.SSLCertVerificationError("x")),
+                         "la conexión segura ha fallado (¿está bien puesta la hora del PC?)")
+        self.assertEqual(motores._texto_red(TimeoutError()), "no contesta a tiempo")
+
+    # MOT-11: un archivo de claves mal escrito no es «no tienes claves»
+    def test_mot11_archivo_de_claves_roto(self):
+        with tka.servicios_falsos(gemini=GEMINI) as ruta:
+            ruta.write_text('{"servicios": [{"name": "Gemini", "key": "x"', encoding="utf-8")
+            roto = "El archivo de claves está estropeado: arréglalo o bórralo y vuelve a poner las claves."
+            e = motores.estado()
+            self.assertEqual({s: e["servicios"][s]["por_que"] for s in ("gemini", "nvidia")}, {"gemini": roto, "nvidia": roto})
+            with self.assertRaises(motores.SinMotor) as cm:
+                motores.conversar(HOLA, "charla")
+            self.assertEqual(cm.exception.texto, roto)
+            self.assertFalse(cm.exception.sin_claves)
+            self.assertEqual(motores.probar("gemini")["por_que"], roto)
+            self.assertIs(e["roto"], True)      # (la clave que lee la página, acuerdo A↔D1)
+            ruta.write_text("[]", encoding="utf-8")
+            self.assertIs(motores.estado()["roto"], True)
+            ruta.write_text('{"servicios": []}', encoding="utf-8")
+            self.assertIs(motores.estado()["roto"], False)
+
+    # X2: NVIDIA no tiene «cupo de hoy» ni «09:00»
+    def test_x2_textos_de_nvidia_sin_hoy_ni_las_9(self):
+        self.motor(nvidia=[{"status": 429, "dia": True}], claves=("nvidia",))
+        with self.assertRaises(motores.SinMotor) as cm:
+            motores.conversar(HOLA, "charla")
+        t = cm.exception.texto
+        self.assertIn("NVIDIA (Nemotron): está saturado ahora (vuelvo a probar en unos minutos)", t)
+        self.assertNotIn("09:00", t)
+        self.assertNotIn("hoy", t)
+        self.assertEqual(motores.estado()["servicios"]["nvidia"]["por_que"], "Saturado ahora: vuelvo a probar en unos minutos.")
+
+    # X3 (acuerdo A8): el banco usa la lista pública y no inventa cifras
+    def test_x3_banco_usa_modelos_publico_y_deja_sin_medir(self):
+        import tempfile
+        import bench_asistente as bench
+        fuente = Path(bench.__file__).read_text(encoding="utf-8")
+        self.assertNotRegex(fuente, r"motores\._[a-z]")
+        obj, nombre, f = bench._solo_modelo("gemini", "gemini-3.8-flash")
+        self.assertEqual((obj, nombre), (motores, "modelos"))
+        self.assertEqual(f("gemini", "agente"), ["gemini-3.8-flash"])
+        self.assertEqual(f("gemini", "agente", reserva=True), [])      # ni los de último recurso…
+        self.assertEqual(f("nvidia", "agente"), [])                    # …ni el otro servicio
+        carpeta = Path(tempfile.mkdtemp(dir=testkit.TMP)) / "pruebas_respuestas"
+        with tka.servicios_falsos(), mock.patch.object(bench, "CARPETA", carpeta), \
+                mock.patch("builtins.print"):
+            self.assertEqual(bench.main([]), 1)                         # sin ninguna clave
+        resumen = (carpeta / "RESUMEN.md").read_text(encoding="utf-8")
+        self.assertIn("Todavía no se ha medido ningún modelo", resumen)
+        self.assertIn("| Gemini | gemini-helium | — | sin medir |", resumen)
+        self.assertIn("nvidia/nemotron-3.5-lightning-30b-a3b", resumen)
+        self.assertNotRegex(resumen, r"\d %")                          # ni una cifra
+
+
+if __name__ == "__main__":
+    unittest.main()

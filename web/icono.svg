@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64">
+  <title>Scripts ASIX</title>
+  <!-- fondo: cuadrado redondeado verde azulado -->
+  <rect x="2" y="2" width="60" height="60" rx="13" ry="13" fill="#0d7a72"/>
+  <!-- pantalla de terminal, con un marco claro para que se distinga del fondo a 24 px -->
+  <rect x="10" y="12" width="44" height="30" rx="4" ry="4" fill="#0f1c21" stroke="#ffffff" stroke-width="2.5"/>
+  <!-- el indicador de la terminal: «>» y «_» gruesos para que se lean pequeños -->
+  <path d="M18 21 L26 27 L18 33" fill="none" stroke="#5fe0d2" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M30 34 H40" fill="none" stroke="#5fe0d2" stroke-width="4" stroke-linecap="round"/>
+  <!-- pie del monitor -->
+  <path d="M27 42 H37 L39 48 H25 Z" fill="#ffffff"/>
+  <rect x="19" y="48" width="26" height="4" rx="2" ry="2" fill="#ffffff"/>
+  <!-- punto de aviso: el Asistente está listo -->
+  <circle cx="50" cy="15" r="6" fill="#f5b83d" stroke="#0d7a72" stroke-width="2"/>
+</svg>

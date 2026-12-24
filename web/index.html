@@ -5,11 +5,82 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="token" content="__TOKEN__">
 <title>Scripts ASIX</title>
+<link rel="icon" href="/icono.svg">
 <link rel="stylesheet" href="/app.css">
+<link rel="stylesheet" href="/asistente.css">
 </head>
 <body>
+<header id="top">
+  <div class="marca"><img src="/icono.svg" alt="" width="26" height="26"><span><b>Scripts ASIX</b><span class="marca-sub"> · el Asistente</span></span></div>
+  <div class="pestanas" role="tablist" aria-label="Pestañas">
+    <button id="t-asistente" role="tab" aria-selected="true" aria-controls="tab-asistente" title="Alt+1">Asistente</button>
+    <button id="t-codigo" role="tab" aria-selected="false" aria-controls="tab-codigo" title="Alt+2">Código</button>
+  </div>
+  <div class="top-der">
+    <button id="motorchip" class="pastilla" type="button" title="Motor de IA en uso · pulsa para abrir Ajustes"><span class="punto"></span><span class="nombre">…</span></button>
+    <span id="usochip" title="Consultas a la IA hoy (compartidas con el motor de prácticas)"></span>
+    <button id="btn-ajustes" type="button">Ajustes</button>
+  </div>
+</header>
+
+<div id="tab-asistente" role="tabpanel" aria-labelledby="t-asistente">
+  <aside id="a-convs" aria-label="Conversaciones">
+    <button id="a-nueva" type="button">＋ Nueva conversación</button>
+    <div class="a-rotulo">Conversaciones</div>
+    <nav id="a-lista"></nav>
+  </aside>
+
+  <section id="a-chat" aria-label="Chat">
+    <div class="a-cabecera">
+      <button type="button" class="a-cajon" aria-label="Ver las conversaciones">☰</button>
+      <span class="a-titulo"></span>
+      <button type="button" class="a-vertrabajo" hidden>Trabajo</button>
+    </div>
+    <div id="a-mensajes">
+      <div id="a-vacio">
+        <img src="/icono.svg" alt="" width="52" height="52">
+        <h1>¿En qué te ayudo?</h1>
+        <p>Pregúntame dudas de ASIX o pídeme que haga algo en tus máquinas virtuales.</p>
+        <div class="a-ejemplos"></div>
+      </div>
+      <div id="a-sinclaves" hidden aria-live="polite"></div>
+      <div class="a-hilo"></div>
+    </div>
+    <button id="a-irfinal" type="button" hidden>↓ Ir al final</button>
+    <form id="a-composer" autocomplete="off">
+      <div class="a-sigues" hidden aria-live="polite"></div>
+      <div class="a-aviso-envio" hidden aria-live="polite"></div>
+      <div id="a-adjuntos" aria-live="polite"></div>
+      <textarea id="a-texto" rows="1" placeholder="Escribe tu pregunta o lo que quieres que haga…" aria-label="Mensaje"></textarea>
+      <div class="a-barra">
+        <button id="a-adjuntar" type="button" class="a-icono" title="Adjuntar un enunciado (.docx, .pdf, .txt, .md) o una imagen" aria-label="Adjuntar">＋</button>
+        <input type="file" id="a-archivo" hidden multiple accept=".txt,.md,.docx,.odt,.pdf,.png,.jpg,.jpeg,text/plain,image/png,image/jpeg">
+        <div class="a-modos" role="radiogroup" aria-label="Modo">
+          <button id="a-modo-preguntar" type="button" role="radio" aria-checked="true">Preguntar</button>
+          <button id="a-modo-hacer" type="button" role="radio" aria-checked="false">Hacer</button>
+        </div>
+        <span class="a-modo-ayuda">Solo contesto; no toco las máquinas.</span>
+        <button id="a-parar" type="button" hidden>■ Parar</button>
+        <button id="a-enviar" type="submit" class="primary">Enviar</button>
+      </div>
+    </form>
+  </section>
+
+  <aside id="a-trabajo" hidden aria-label="Trabajo">
+    <div class="a-trabajo-cab"><h2>Trabajo</h2><button type="button" class="a-plegar" aria-expanded="true">Ocultar</button></div>
+    <div class="a-trabajo-cuerpo">
+      <div id="a-plan"></div>
+      <div id="a-ahora" aria-live="polite"></div>
+      <div id="a-tarjeta" aria-live="polite" hidden></div>
+      <div id="a-pantalla" hidden><img alt="Pantalla de la máquina virtual"></div>
+      <div id="a-apartados" hidden></div>
+      <div id="a-maquinas" hidden></div>
+    </div>
+  </aside>
+</div>
+
+<div id="tab-codigo" role="tabpanel" aria-labelledby="t-codigo" hidden>
 <aside id="side">
-  <div class="brand"><span class="logo">sh</span> Scripts ASIX</div>
   <button id="new" class="primary wide">+ Pegar código nuevo</button>
   <button id="import" class="wide">Abrir un archivo (.sh o .txt)</button>
   <input type="file" id="importfile" accept=".sh,.txt,text/plain" hidden>
@@ -76,6 +147,59 @@
   </div>
   <div id="codeview" hidden><button id="copy" class="ghost">Copiar código</button><pre id="code"></pre></div>
 </section>
+</div>
+
+<dialog id="ajustes" aria-labelledby="aj-titulo">
+  <div class="aj-cab"><h2 id="aj-titulo">Ajustes</h2><button type="button" id="aj-cerrar" aria-label="Cerrar">✕</button></div>
+  <div class="aj-cuerpo">
+    <h3>Motores de IA</h3>
+    <p class="aj-nota">Basta con una clave gratuita. Con las dos, si a una se le acaba el cupo, sigo con la otra.</p>
+    <section class="aj-servicio" data-servicio="nvidia">
+      <div class="aj-serv-cab"><b>NVIDIA (Nemotron)</b><span id="aj-nvidia-estado" class="aj-estado"></span></div>
+      <div class="aj-fila"><input id="aj-nvidia-clave" type="password" autocomplete="off" spellcheck="false" placeholder="Pega aquí tu clave (nvapi-…)" aria-label="Clave de NVIDIA"><button type="button" id="aj-nvidia-guardar">Guardar</button></div>
+      <div class="aj-fila">
+        <label class="aj-check"><input type="checkbox" id="aj-nvidia-usar"> Usar este motor</label>
+        <button type="button" id="aj-nvidia-probar">Probar (gasta 1 consulta)</button>
+        <button type="button" id="aj-nvidia-quitar" class="aj-quitar">Quitar la clave</button>
+        <button type="button" class="aj-sitio" data-sitio="nvidia">Sacar una clave gratis</button>
+      </div>
+      <div class="aj-res" role="status"></div>
+    </section>
+    <section class="aj-servicio" data-servicio="gemini">
+      <div class="aj-serv-cab"><b>Gemini (Google)</b><span id="aj-gemini-estado" class="aj-estado"></span></div>
+      <div class="aj-fila"><input id="aj-gemini-clave" type="password" autocomplete="off" spellcheck="false" placeholder="Pega aquí tu clave (AIza…)" aria-label="Clave de Gemini"><button type="button" id="aj-gemini-guardar">Guardar</button></div>
+      <div class="aj-fila">
+        <label class="aj-check"><input type="checkbox" id="aj-gemini-usar"> Usar este motor</label>
+        <button type="button" id="aj-gemini-probar">Probar (gasta 1 consulta)</button>
+        <button type="button" id="aj-gemini-quitar" class="aj-quitar">Quitar la clave</button>
+        <button type="button" class="aj-sitio" data-sitio="gemini">Sacar una clave gratis</button>
+      </div>
+      <div class="aj-res" role="status"></div>
+    </section>
+    <label class="aj-campo">Motor principal
+      <select id="aj-preferido"><option value="nvidia">NVIDIA (Nemotron)</option><option value="gemini">Gemini (Google)</option></select>
+    </label>
+
+    <h3>Antes de tocar las máquinas</h3>
+    <div class="aj-fila aj-arranque">
+      <select id="aj-arranque" aria-label="Cómo empieza una tarea">
+        <option value="cuenta">Empezar solo tras una cuenta atrás de</option>
+        <option value="clic">Esperar a que pulse «Empezar»</option>
+      </select>
+      <input id="aj-segundos" type="number" min="3" max="15" step="1" value="5" aria-label="Segundos de la cuenta atrás"><span class="aj-seg">segundos</span>
+    </div>
+
+    <h3>Aspecto</h3>
+    <label class="aj-campo">Tema
+      <select id="aj-tema"><option value="auto">Como el sistema</option><option value="claro">Claro</option><option value="oscuro">Oscuro</option></select>
+    </label>
+
+    <h3>Uso y privacidad</h3>
+    <p id="aj-uso" class="aj-nota"></p>
+    <p id="aj-privacidad" class="aj-nota">Lo que escribes, los adjuntos y lo que el asistente lee en tus máquinas se envían al motor elegido (Google o NVIDIA) con tu propia clave. Las conversaciones se guardan solo en este PC, en ~/.local/share/scripts-asix/asistente. Con las claves gratuitas, Google puede usar lo que envías para mejorar sus productos, y NVIDIA las da para pruebas y prototipos. Al ejecutar una práctica, el motor de prácticas también puede enviar alguna captura de la máquina virtual para comprobar o desatascar un paso, igual que en la pestaña Código.</p>
+    <p id="aj-medidos" class="aj-nota">Aún sin medir en este PC: no hay cifras de qué tal trabaja cada modelo gratuito con el Asistente. NVIDIA tampoco se ha probado todavía con una clave real. Los modelos pequeños se equivocan más: revisa el código antes de empezar.</p>
+  </div>
+</dialog>
 
 <dialog id="pastedlg">
   <form method="dialog">
@@ -96,5 +220,7 @@
   </form>
 </dialog>
 <script src="/app.js"></script>
+<script src="/md.js"></script>
+<script src="/asistente.js"></script>
 </body>
 </html>

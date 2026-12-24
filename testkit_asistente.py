@@ -1,0 +1,560 @@
+"""Dobles para probar el Asistente sin IA de verdad, sin VirtualBox y sin internet (CONTRATOS §T).
+
+Se importa DESPUÉS de `testkit` (que manda datos y claves a una carpeta temporal):
+
+    import testkit
+    import testkit_asistente as tka
+
+- `FakeMotor`: un servidor HTTP de mentira en 127.0.0.1 que habla como NVIDIA (/chat/completions con SSE) y como Gemini
+  nativa (streamGenerateContent?alt=sse). Sirve para probar el código de red de verdad de `motores.py`.
+- `servicios_falsos`: un archivo de claves temporal con claves «clave-de-prueba-…».
+- `conversar_por_guion`: cambia `motores.conversar` por un guion (para probar el agente sin red).
+- `RunFalso` y `PuestoFalso`: imitan lo que el agente lee de `engine.Run` y de `server.Puesto`.
+
+Cada doble importa dentro lo que usa del programa: así `import testkit_asistente` no arrastra nada.
+"""
+import contextlib
+import copy
+import http.server
+import io
+import json
+import secrets
+import threading
+import time
+from pathlib import Path
+
+import testkit
+
+TMP = testkit.TMP
+
+
+# ---------------------------------------------------------------- un servicio de IA de mentira (NVIDIA y Gemini)
+
+def _trocear(texto, n=3):
+    """El texto en `n` trozos seguidos (menos si es muy corto)."""
+    texto = str(texto)
+    if not texto:
+        return []
+    n = max(1, min(n, len(texto)))
+    paso = -(-len(texto) // n)
+    return [texto[k:k + paso] for k in range(0, len(texto), paso)]
+
+
+def _cuerpo_429(retry, dia):
+    """Un 429 como los de Google: el tipo de cupo va en el nombre del cupo (por minuto o por día) y la espera en RetryInfo."""
+    cupo = "GenerateRequestsPerDayPerProjectPerModel-FreeTier" if dia else "GenerateRequestsPerMinutePerProjectPerModel-FreeTier"
+    return {"error": {"code": 429, "status": "RESOURCE_EXHAUSTED",
+                      "message": "You exceeded your current limit. Please retry later.",
+                      "details": [{"@type": "type.googleapis.com/google.rpc.QuotaFailure", "violations": [{"quotaId": cupo}]},
+                                  {"@type": "type.googleapis.com/google.rpc.RetryInfo", "retryDelay": f"{retry}s"}]}}
+
+
+class FakeMotor:
+    """Servidor de mentira. Cada lista (`nvidia`, `gemini`) se gasta en orden, una entrada por petición a ese servicio
+    (las de imagen de Gemini, que van por su capa compatible con OpenAI, también gastan de `gemini`). Lista vacía → 500
+    {"error": "plan agotado"}. Entradas:
+
+        "texto"                              SSE en 3 trozos y fin normal
+        {"trozos": [..]}                     SSE con esos trozos
+        {"status": 429, "retry": 40, "dia": False}   429 del minuto (retryDelay 40 s), o del día con dia=True
+        {"status": 401|403|404|500, "cuerpo": {...}} ese error (302 lleva Location a otro sitio)
+        {"espera": 3.0, ...}                 tarda eso antes del primer byte
+        {"cortar_tras": 2, ...}              corta la conexión tras 2 trozos
+        {"sin_sse": True, "texto": ..}       JSON entero sin stream
+        {"campo_malo": "stream_options"}     400 que nombra ese campo
+        {"uso": {"entrada": 900, "salida": 120}, "texto": ..}   con tokens
+        {"cortada": True, "texto": ..}       acaba con finish_reason "length" / "MAX_TOKENS"
+        {"pensamiento": "…", "texto": ..}    además, razonamiento aparte (reasoning_content / partes con thought)
+        {"pausa": 0.2, ...}                  tiempo entre trozos (por defecto 0,01 s: llegan poco a poco)
+
+    `seen` apunta cada petición: {"servicio", "ruta", "cabeceras", "cuerpo"}. Si una petición pide stream o no, lo dice
+    ella: sin "stream": true (NVIDIA, imagen) o por :generateContent (Gemini), contesta JSON entero."""
+
+    def __init__(self, nvidia=None, gemini=None):
+        fake = self
+        self.planes = {"nvidia": list(nvidia or []), "gemini": list(gemini or [])}
+        self.seen = []
+        self._parar = threading.Event()
+        self._lock = threading.Lock()
+
+        class H(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, *a):
+                pass
+
+            def handle(self):      # el cliente puede irse sin leerlo todo (al cancelar, tras [DONE]): no es un error
+                try:
+                    super().handle()
+                except (ConnectionResetError, BrokenPipeError, TimeoutError):
+                    pass
+
+            def end_headers(self):      # una petición por conexión, como hace el motor
+                self.send_header("Connection", "close")
+                self.close_connection = True
+                super().end_headers()
+
+            def _json(self, code, data, extra=()):
+                body = json.dumps(data).encode("utf-8")
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                for k, v in extra:
+                    self.send_header(k, v)
+                self.end_headers()
+                self.wfile.write(body)
+
+            def _trozo(self, texto):
+                data = texto.encode("utf-8")
+                self.wfile.write(b"%x\r\n%s\r\n" % (len(data), data))
+                self.wfile.flush()
+
+            def do_GET(self):
+                self._json(404, {"error": {"message": "no existe"}})
+
+            def do_POST(self):
+                try:
+                    self._post()
+                except (BrokenPipeError, ConnectionResetError, OSError):
+                    self.close_connection = True
+
+            def _post(self):
+                raw = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                try:
+                    cuerpo = json.loads(raw.decode("utf-8") or "{}")
+                except ValueError:
+                    cuerpo = {"_crudo": raw.decode("utf-8", "replace")}
+                servicio = "gemini" if self.path.startswith("/v1beta/") else "nvidia"
+                nativa = servicio == "gemini" and "/models/" in self.path and ":" in self.path
+                stream = ":streamGenerateContent" in self.path if nativa else cuerpo.get("stream") is True
+                with fake._lock:
+                    fake.seen.append({"servicio": servicio, "ruta": self.path, "cabeceras": dict(self.headers.items()),
+                                      "cuerpo": cuerpo})
+                    plan = fake.planes[servicio]
+                    paso = plan.pop(0) if plan else None
+                if paso is None:
+                    return self._json(500, {"error": "plan agotado"})
+                if not isinstance(paso, dict):
+                    paso = {"texto": str(paso)}
+                if paso.get("espera") and fake._parar.wait(float(paso["espera"])):
+                    return
+                if "campo_malo" in paso:
+                    campo = paso["campo_malo"]
+                    return self._json(400, {"error": {"code": 400, "status": "INVALID_ARGUMENT",
+                                                      "message": f'Invalid JSON payload received. Unknown name "{campo}": '
+                                                                 f"Cannot find field {campo}."}})
+                status = int(paso.get("status") or 200)
+                if status == 302:
+                    return self._json(302, {}, [("Location", paso.get("a", "http://127.0.0.1:9/otro"))])
+                if status == 429:
+                    return self._json(429, _cuerpo_429(paso.get("retry", 40), bool(paso.get("dia"))))
+                if status != 200:
+                    return self._json(status, paso.get("cuerpo") or {"error": {"code": status, "message": f"error {status}"}})
+                trozos = list(paso["trozos"]) if "trozos" in paso else _trocear(paso.get("texto", ""))
+                if paso.get("sin_sse") or not stream:
+                    return self._json(200, self._entero(nativa, "".join(trozos), paso, cuerpo))
+                self._sse(nativa, trozos, paso)
+
+            def _entero(self, nativa, texto, paso, cuerpo):
+                uso = paso.get("uso")
+                if nativa:
+                    out = {"candidates": [{"content": {"role": "model", "parts": [{"text": texto}]},
+                                           "finishReason": "MAX_TOKENS" if paso.get("cortada") else "STOP"}]}
+                    if uso:
+                        out["usageMetadata"] = {"promptTokenCount": uso.get("entrada"), "candidatesTokenCount": uso.get("salida")}
+                    return out
+                out = {"id": "falsa", "object": "chat.completion", "model": cuerpo.get("model"),
+                       "choices": [{"index": 0, "message": {"role": "assistant", "content": texto},
+                                    "finish_reason": "length" if paso.get("cortada") else "stop"}]}
+                if uso:
+                    out["usage"] = {"prompt_tokens": uso.get("entrada"), "completion_tokens": uso.get("salida")}
+                return out
+
+            def _sse(self, nativa, trozos, paso):
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Transfer-Encoding", "chunked")
+                self.end_headers()
+                pausa = float(paso.get("pausa", 0.01))
+                cortar = paso.get("cortar_tras")
+                uso, fin_malo = paso.get("uso"), bool(paso.get("cortada"))
+                if paso.get("pensamiento"):
+                    if nativa:
+                        ev = {"candidates": [{"content": {"role": "model", "parts": [{"text": paso["pensamiento"], "thought": True}]}}]}
+                    else:
+                        ev = {"choices": [{"index": 0, "delta": {"reasoning_content": paso["pensamiento"]}, "finish_reason": None}]}
+                    self._trozo("data: " + json.dumps(ev) + "\n\n")
+                for n, t in enumerate(trozos):
+                    if cortar is not None and n >= cortar:
+                        break
+                    if n and fake._parar.wait(pausa):
+                        return
+                    if nativa:
+                        ev = {"candidates": [{"content": {"role": "model", "parts": [{"text": t}]}}]}
+                    else:
+                        ev = {"choices": [{"index": 0, "delta": {"content": t}, "finish_reason": None}]}
+                    self._trozo("data: " + json.dumps(ev, ensure_ascii=False) + "\n\n")
+                if cortar is not None:      # se va sin despedirse: ni el último trozo vacío de HTTP ni [DONE]
+                    self.close_connection = True
+                    with contextlib.suppress(OSError):
+                        self.connection.shutdown(2)
+                    return
+                if nativa:
+                    ev = {"candidates": [{"content": {"role": "model", "parts": [{"text": ""}]},
+                                          "finishReason": "MAX_TOKENS" if fin_malo else "STOP"}]}
+                    if uso:
+                        ev["usageMetadata"] = {"promptTokenCount": uso.get("entrada"), "candidatesTokenCount": uso.get("salida")}
+                    self._trozo("data: " + json.dumps(ev) + "\n\n")
+                else:
+                    ev = {"choices": [{"index": 0, "delta": {}, "finish_reason": "length" if fin_malo else "stop"}]}
+                    self._trozo("data: " + json.dumps(ev) + "\n\n")
+                    if uso:      # como hace OpenAI con include_usage: un trozo final sin «choices»
+                        self._trozo("data: " + json.dumps({"choices": [], "usage": {
+                            "prompt_tokens": uso.get("entrada"), "completion_tokens": uso.get("salida")}}) + "\n\n")
+                    self._trozo("data: [DONE]\n\n")
+                self.wfile.write(b"0\r\n\r\n")
+                self.wfile.flush()
+
+        self.httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+        self.httpd.daemon_threads = True
+        puerto = self.httpd.server_address[1]
+        self.url_nvidia = f"http://127.0.0.1:{puerto}/v1"
+        self.url_gemini = f"http://127.0.0.1:{puerto}/v1beta/openai"
+        threading.Thread(target=self.httpd.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
+
+    def quedan(self, servicio):
+        """Cuántas entradas del plan de ese servicio quedan sin gastar."""
+        return len(self.planes[servicio])
+
+    def de(self, servicio):
+        """Las peticiones que ha recibido ese servicio."""
+        return [s for s in self.seen if s["servicio"] == servicio]
+
+    def close(self):
+        self._parar.set()
+        self.httpd.shutdown()
+        self.httpd.server_close()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+
+
+# ---------------------------------------------------------------- un archivo de claves de mentira
+
+@contextlib.contextmanager
+def servicios_falsos(gemini=None, nvidia=None, preferido="nvidia", fake=None):
+    """Mientras dura, el archivo de claves (`ai.CONF`) es uno temporal (0600) con estas claves: un texto es la clave tal
+    cual (que empiece por «clave-de-prueba»), True pone «clave-de-prueba-<servicio>» y None deja el servicio sin clave ni
+    encendido. Con `fake`, las direcciones son las del servidor de mentira y se permite http:// a 127.0.0.1. Sin ritmo
+    por minuto (rpm 0), para que las pruebas no esperen. Al salir, todo como estaba (también lo que `motores` recuerda)."""
+    import ai
+    import motores
+    testkit.isolate()
+    ruta = Path(TMP) / f"ia-falsa-{secrets.token_hex(4)}.json"
+    if not testkit.inside(ruta):
+        raise RuntimeError("Las pruebas no escriben en el archivo de claves de verdad.")
+    fabrica = {d["name"]: d for d in ai.DEFAULT["servicios"]}
+
+    def entrada(nombre, clave, url):
+        if clave is True:
+            clave = "clave-de-prueba-" + nombre.lower()
+        e = {**copy.deepcopy(fabrica[nombre]), "on": bool(clave), "key": clave or "", "rpm": 0}
+        if url:
+            e["url"] = url
+        return e
+
+    datos = {"preferido": preferido, "servicios": [
+        entrada("Gemini", gemini, fake.url_gemini if fake else None),
+        entrada("NVIDIA", nvidia, fake.url_nvidia if fake else None)]}
+    ruta.write_text(json.dumps(datos, ensure_ascii=False, indent=1), encoding="utf-8")
+    ruta.chmod(0o600)
+    antes = ai.CONF, motores.PERMITIR_HTTP_LOCAL
+    ai.CONF = ruta
+    motores.PERMITIR_HTTP_LOCAL = bool(fake) or antes[1]
+    motores._olvidar(disco=testkit.inside(motores._datos()))
+    try:
+        yield ruta
+    finally:
+        ai.CONF = antes[0]
+        motores.PERMITIR_HTTP_LOCAL = antes[1]
+        motores._olvidar(disco=testkit.inside(motores._datos()))
+        ruta.unlink(missing_ok=True)
+
+
+# ---------------------------------------------------------------- conversar por guion (sin red)
+
+@contextlib.contextmanager
+def conversar_por_guion(respuestas):
+    """Mientras dura, `motores.conversar` contesta por guion, una entrada por llamada:
+
+        "texto"                          esa respuesta (un solo trozo)
+        Exception (o su clase)           se lanza (p. ej. motores.SinMotor("…"))
+        {"texto", "servicio", "modelo", "rapido", "cortada", "consultas", "trozos": [..], "espera": s,
+         "avisos": [(texto, clase, segundos)], "tokens": {...}}
+
+    Llama a `al_trozo` con los trozos y a `al_aviso` con los avisos; si se marca `cancelar` (antes o durante la espera
+    o los trozos), lanza `motores.Cancelado`. Como el de verdad, suma las consultas al contador de `ai.py` y lanza
+    ValueError con un papel desconocido o sin mensajes. Devuelve la lista `llamadas`:
+    [{"papel", "sistema", "mensajes", "json", "imagen": bool, "max_tokens", "solo"}]. Si se acaba el guion, AssertionError."""
+    import ai
+    import motores
+    guion, llamadas, original = list(respuestas), [], motores.conversar
+
+    def falso(mensajes, papel, sistema="", *, json=False, imagen=None, al_trozo=None, al_aviso=None, cancelar=None,
+              max_tokens=None, solo=None):
+        if papel not in motores.PAPELES:
+            raise ValueError(f"papel desconocido: {papel}")
+        if not mensajes:
+            raise ValueError("no hay mensajes")
+        llamadas.append({"papel": papel, "sistema": sistema, "mensajes": copy.deepcopy(list(mensajes)), "json": json,
+                         "imagen": imagen is not None, "max_tokens": max_tokens, "solo": solo})
+        if not guion:
+            raise AssertionError(f"Se ha acabado el guion de conversar y ha llegado otra llamada (papel «{papel}»).")
+        paso = guion.pop(0)
+        cortado = lambda: cancelar is not None and cancelar.is_set()  # noqa: E731
+        if cortado():
+            raise motores.Cancelado()
+        if isinstance(paso, BaseException) or (isinstance(paso, type) and issubclass(paso, BaseException)):
+            raise paso
+        if not isinstance(paso, dict):
+            paso = {"texto": str(paso)}
+        inicio = time.time()
+        for aviso in paso.get("avisos") or ():
+            if al_aviso is not None:
+                al_aviso(*aviso)
+        if paso.get("espera"):
+            if cancelar is not None:
+                if cancelar.wait(float(paso["espera"])):
+                    raise motores.Cancelado()
+            else:
+                time.sleep(float(paso["espera"]))
+        trozos = list(paso["trozos"]) if "trozos" in paso else [paso.get("texto", "")]
+        for t in trozos:
+            if cortado():
+                raise motores.Cancelado()
+            if al_trozo is not None and t:
+                al_trozo(t)
+        if cortado():
+            raise motores.Cancelado()
+        servicio = paso.get("servicio", "gemini")
+        modelo = paso.get("modelo") or ("gemini-3.8-flash" if servicio == "gemini" else "nvidia/nemotron-3.5-super-vl-120b-a12b")
+        consultas = int(paso.get("consultas", 1))
+        for _ in range(consultas):
+            ai._count(modelo)
+        return motores.Respuesta(
+            texto=paso.get("texto", "".join(trozos)), servicio=servicio, modelo=modelo, cortada=bool(paso.get("cortada")),
+            segundos=round(time.time() - inicio, 2), etiqueta=motores.etiqueta(servicio, modelo),
+            rapido=bool(paso.get("rapido")), consultas=consultas,
+            tokens=dict(paso.get("tokens") or {"entrada": None, "salida": None}))
+
+    motores.conversar = falso
+    try:
+        yield llamadas
+    finally:
+        motores.conversar = original
+
+
+# ---------------------------------------------------------------- una práctica y un puesto de mentira
+
+def png_falso(ancho=64, alto=40, color=(20, 40, 48)):
+    """Una imagen PNG fabricada (no es ninguna captura de verdad)."""
+    from PIL import Image
+    buf = io.BytesIO()
+    Image.new("RGB", (ancho, alto), color).save(buf, "PNG")
+    return buf.getvalue()
+
+
+_TECLEAN = ("executa", "executa_tot", "executa_error", "neteja", "repeteix_fins")
+
+
+class RunFalso:
+    """Imita lo que el agente lee de `engine.Run` (CONTRATOS §E). Los índices de paso van de 0, como en `engine`.
+
+    `pasos_mal` = {i: "mensaje"}: esos pasos acaban en `failed`; los demás en `done_steps`. `salidas` = {i: texto}: lo que
+    «sale» en los pasos que teclean (si no, «salida del paso N»). `tarjeta` = {"kind", "text", …, "en": i}: en el paso
+    `en` (por defecto el primero) abre esa tarjeta y espera a `answer()` o a `stop()`. `motor_consultas`: cuántas veces se
+    suma «modelo-falso» al contador de `ai.py` (para que el agente lo vea en `ai.usage()`). `segundos`: lo que tarda cada
+    paso. `dudosos` = {i: "mensaje"}: esos pasos se dan por hechos, pero solo porque «la IA lo dice» (como `Run.doubt`,
+    ACUERDOS A1): van a `state()["dudosos"]` y no a `ayudados`. No arranca solo (como el `RunAsistente` del agente): hay
+    que llamar a `_main()`, en un hilo o no."""
+    autostart = False
+
+    def __init__(self, doc, pasos_mal=None, segundos=0.05, secretos=(), salidas=None, tarjeta=None, motor_consultas=0,
+                 layout="es", start=0, out_root=None, onfail="ask", verify=False, settings=None, dudosos=None):
+        self.doc = doc
+        self.steps = list(doc.get("steps") or [])
+        self.pasos_mal, self.segundos, self.secretos = dict(pasos_mal or {}), segundos, list(secretos)
+        self._guion_salidas, self.tarjeta, self.motor_consultas = dict(salidas or {}), dict(tarjeta) if tarjeta else None, motor_consultas
+        self.layout, self.start, self.onfail, self.verify, self.settings = layout, start, onfail, verify, dict(settings or {})
+        self.status, self.i, self.log, self.prompt = "running", start, [], None
+        self.done_steps, self.failed, self.notes, self.entries = [], [], [], []
+        self.result, self.screen, self.last_out, self.vars = None, png_falso(), None, {}
+        self.outdir = Path(out_root or Path(TMP) / "out") / (doc.get("practica") or "practica")
+        self.respuestas, self.ayudados = [], []
+        self._guion_dudosos, self.dudosos = dict(dudosos or {}), []
+        self._event, self._stop = threading.Event(), False
+
+    # lo que el agente usa
+    def line(self, st):
+        return st["fn"] + "".join(f' "{x}"' for x in st.get("a") or [] if x)
+
+    def secrets(self):
+        import ai
+        found = list(self.secretos)
+        for st in self.steps:
+            fn, a = st["fn"], st.get("a") or []
+            if fn == "escriu" and a:
+                found.append(a[0])
+            elif fn == "sessio" and len(a) > 1:
+                found.append(a[1])
+            elif fn in _TECLEAN and a:
+                found += ai.secrets_in(a[0])
+        found += [str(r) for r in self.respuestas]
+        out = []
+        for v in found:
+            v = str(v).strip()
+            if len(v) >= 4 and v not in out:
+                out.append(v)
+        return out
+
+    def answer(self, valor):
+        self.respuestas.append(valor)
+        self._event.set()
+
+    def stop(self):
+        self._stop = True
+        self._event.set()
+
+    def say(self, msg, kind="info", i=None):
+        self.log.append({"i": self.i if i is None else i, "msg": msg, "kind": kind})
+
+    def doubt(self, msg, i=None):
+        """Como `engine.Run.doubt` (ACUERDOS A1): un apunte por paso en `dudosos`, y fuera de `ayudados`."""
+        i = self.i if i is None else i
+        if not any(d["i"] == i for d in self.dudosos):
+            self.dudosos.append({"i": i, "msg": msg})
+            self.say(f"dudoso: {msg}", "warn", i)
+        if i in self.ayudados:
+            self.ayudados.remove(i)
+
+    def state(self):
+        import ai
+        u = ai.usage()
+        return {"status": self.status, "i": self.i, "log": self.log[-200:], "prompt": self.prompt, "result": self.result,
+                "done": self.done_steps, "failed": self.failed, "notes": self.notes[-40:], "doc": self.doc.get("id"),
+                "ai": {}, "ai_summary": "", "vm": None, "machines": [], "ia": {"hoy": u.get("total", 0), "tope": u.get("limite")},
+                "ayudados": self.ayudados, "dudosos": list(self.dudosos)}
+
+    def step(self, st):
+        """Un paso «hecho»: deja `last_out` en los que teclean, la captura en `entries` y el título."""
+        i, fn, a = self.i, st["fn"], st.get("a") or [""]
+        if fn in _TECLEAN:
+            self.last_out = {"i": i, "cmd": a[0], "text": self._guion_salidas.get(i, f"salida del paso {i + 1}"), "errors": [],
+                             "rows": [], "png": None}
+        elif fn == "captura_vm":
+            self.outdir.mkdir(parents=True, exist_ok=True)
+            ruta = self.outdir / f"captura-{i + 1}.png"
+            ruta.write_bytes(png_falso())
+            self.entries.append((i, "img", str(ruta)))
+        elif fn == "titol":
+            self.entries.append((i, "h", 1, a[0]))
+
+    def _esperar_tarjeta(self):
+        p = {k: v for k, v in self.tarjeta.items() if k != "en"}
+        self.tarjeta = None
+        self._event.clear()
+        self.prompt, self.status = p, "waiting"
+        while not self._event.wait(0.02):
+            pass
+        self.prompt, self.status = None, "running"
+
+    def _main(self):
+        import ai
+        for _ in range(self.motor_consultas):
+            ai._count("modelo-falso")
+        for i in range(self.start, len(self.steps)):
+            if self._stop:
+                break
+            self.i = i
+            if self.tarjeta is not None and int(self.tarjeta.get("en", self.start)) == i:
+                self._esperar_tarjeta()
+                if self._stop:
+                    break
+            if self.segundos and self._event.wait(self.segundos) and self._stop:
+                break
+            st = self.steps[i]
+            self.step(st)
+            if i in self.pasos_mal:
+                self.failed.append({"i": i, "msg": self.pasos_mal[i]})
+                self.say(self.pasos_mal[i], "error", i)
+            else:
+                self.done_steps.append(i)
+                self.say(f"Paso {i + 1}: {self.line(st)}", "ok", i)
+                if i in self._guion_dudosos:
+                    self.doubt(self._guion_dudosos[i], i)
+        if self._stop:
+            self.say("Parado.", "warn")
+            self.status = "stopped"
+            return
+        self.outdir.mkdir(parents=True, exist_ok=True)
+        docx = self.outdir / "X.docx"
+        docx.write_bytes(b"PK falso")
+        self.i, self.result = len(self.steps), str(docx)
+        self.status = "done"
+
+
+class PuestoFalso:
+    """Imita `server.Puesto` (CONTRATOS §C): la única plaza de ejecución. `docs` = {id: doc}; `ocupado_por` = una práctica
+    que ya está en marcha (de la pestaña Código, por ejemplo). `creados` = los Run que han salido de las fábricas."""
+
+    def __init__(self, docs=None, ocupado_por=None):
+        self.docs = {k: copy.deepcopy(v) for k, v in (docs or {}).items()}
+        self.run = ocupado_por
+        self.creados = []
+        self.conf = {"layout": "es", "settings": {}, "out": Path(TMP) / "out"}
+
+    def libre(self):
+        return self.run is None or getattr(self.run, "status", "") not in ("running", "waiting")
+
+    def actual(self):
+        return self.run
+
+    def ocupar(self, fabrica):
+        if not self.libre():
+            try:
+                from conversaciones import Ocupado
+            except ImportError:      # mientras la zona C no lo entrega
+                Ocupado = RuntimeError
+            raise Ocupado("Ya hay una práctica ejecutándose.")
+        self.run = fabrica(self.conf)
+        self.creados.append(self.run)
+        return self.run
+
+    def adoptar(self, doc_id):
+        r = self.run
+        if r is not None and getattr(r, "status", "") in ("running", "waiting") and (r.doc or {}).get("id") == doc_id:
+            return r
+        return None
+
+    def guardar_doc(self, doc):
+        import dsl
+        doc = copy.deepcopy(doc)
+        doc["id"] = doc.get("id") or secrets.token_hex(6)
+        errors, warnings, code, stats = dsl.build_doc(doc)
+        self.docs[doc["id"]] = doc
+        return {"id": doc["id"], "errors": errors, "warnings": warnings, "code": code, "stats": stats}
+
+    def cargar_doc(self, doc_id):
+        import re
+        if not re.fullmatch(r"[a-f0-9]{12}", str(doc_id or "")):
+            raise ValueError("práctica no válida")
+        if doc_id not in self.docs:
+            raise FileNotFoundError(doc_id)
+        return copy.deepcopy(self.docs[doc_id])
+
+    def errores_doc(self, doc):
+        import dsl
+        return dsl.build_doc(doc)[0]

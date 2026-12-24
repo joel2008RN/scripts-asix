@@ -19,6 +19,7 @@ from PIL import Image
 import core
 import engine
 import glyphs
+import recover
 import steps_term
 import term
 import testkit
@@ -170,6 +171,23 @@ class Consola:
 
     def move(self, x, y, buttons=0):
         self.pointer = (x, y)
+
+
+class Larga(Consola):
+    """Una consola que, como una terminal de verdad, sigue en el renglón de debajo lo que no cabe en 80 columnas."""
+
+    @staticmethod
+    def _cut(text):
+        return [text[k:k + 80] for k in range(0, len(text), 80)] or [""]
+
+    def rows(self):
+        last = self.prompt + (" " if self.prompt else "") + self.line
+        parts = self._cut(last.rstrip() if not self.line else last)
+        return self.lines[-(25 - len(parts)):] + parts
+
+    def enter(self):
+        super().enter()
+        self.lines = [part for t in self.lines for part in self._cut(t)]
 
 
 @contextlib.contextmanager
@@ -340,6 +358,223 @@ class Ordenes(unittest.TestCase):
             self.assertEqual(cons.ran, ["userdel -r jv3"])
             self.assertIn("ctrl+u", cons.keys)
 
+    # (R13, caso real 24-12) una orden larga ocupa dos renglones; el lector exacto solo mira el del cursor (y se come un
+    # espacio: «cut-c8-150») y dice «mal escrita»: la app estuvo más de 5 minutos borrando y reescribiendo la orden buena
+    LONG = ("journalctl -b -1 --no-pager -o short --since 06:42:10 --until 06:43:30 | grep -v dbus-daemon | "
+            "cut -c8-150 | tail -16")
+
+    # (R13, nuevo defecto) la orden real, con comillas y «\|»: 69 letras en el primer renglón (detrás de «anna@pc:~$ »)
+    REAL = ("journalctl -b -1 --no-pager -o short --since 06:42:10 --until 06:43:30 | grep -v 'dbus-daemon\\|10440\\|rtkit' "
+            "| cut -c8-150 | tail -16")
+
+    def long_run(self, cons, typing=None, cmd=None, misread=lambda s: s.replace("cut -c", "cut-c")):
+        sent = []
+        real = cons.type
+        cmd = cmd or self.LONG
+
+        def type_(text, slow=False):
+            sent.append(text)
+            return real(typing(text) if typing else text, slow)
+
+        class Exact:      # el lector exacto de una ventana de terminal: solo ve el renglón del cursor (y lo lee `misread`)
+            def check_typed(self, before, after, area, text):
+                last = misread(cons.rows()[-1])
+                return {"ok": False, "seen": last, "why": "", "left": None, "y": None, "front": "", "cells": len(last)}
+
+            def learn(self, *a, **k):
+                return 0
+
+            def knows(self, png, area):
+                return False
+
+            def grid(self, png, area):
+                return None
+        cons.type = type_
+        with ready(f'executa "{cmd}"', cons) as (run, go), mock.patch.object(term, "_typed_console", lambda *a: None):
+            run._reader = Exact
+            return run, go(), sent
+
+    def test_r13_orden_larga_en_dos_renglones_se_comprueba_entera_y_se_ejecuta(self):
+        cons = Larga()
+        run, errors, sent = self.long_run(cons)
+        self.assertEqual(errors, [])
+        self.assertEqual(cons.ran, [self.LONG])
+        self.assertEqual(sent, [self.LONG])      # a la primera: ni borrar ni reescribir
+        self.assertNotIn("ctrl+u", cons.keys)
+
+    def test_r13_lo_mal_escrito_se_reescribe_dos_veces_y_luego_fallo_llano(self):
+        # el teclado se come una letra del segundo renglón SIEMPRE: tres veces escrita (dos reescrituras), nunca
+        # ejecutada, el renglón vacío y un fallo que no se repite (NoRetry), en vez de borrar y reescribir sin fin
+        cons = Larga()
+        run, errors, sent = self.long_run(cons, typing=lambda t: t[:100] + t[101:])
+        self.assertEqual(len(errors), 1)
+        self.assertIsInstance(errors[0], core.NoRetry)
+        self.assertIn("No consigo escribir bien", str(errors[0]))
+        self.assertIn("3 veces", str(errors[0]))
+        self.assertEqual((len(sent), cons.ran, cons.line), (3, [], ""))
+
+    def test_r13_parecido_sin_espacios_y_con_letras_del_lector(self):
+        alike = steps_term._alike
+        self.assertTrue(alike("grep -v dbus | cut-c8-150 | tail -16", "grep -v dbus | cut -c8-150 | tail -16"))
+        self.assertTrue(alike("journalctl -b -1 --no-pager | grep -v dbus-daemen", "journalctl -b -1 --no-pager | grep -v dbus-daemon"))
+        self.assertFalse(alike("userdel -r ana", "userdel -r anna"))                 # una letra de menos: tecla perdida
+        self.assertFalse(alike("userdel -r jv", "userdel -r jv3"))
+        self.assertFalse(alike("useradd -m alumne2 -s /bin/bash", "useradd -m alumne3 -s /bin/bash"))      # cifra distinta
+        self.assertFalse(alike("rm -rf /hame/ana", "rm -rf /home/ana"))               # orden corta: ni una letra
+        self.assertFalse(alike("journalctl -b -1 --na-pagar | grep -v dbus-daemen", "journalctl -b -1 --no-pager | grep -v dbus-daemon"))
+
+    def test_r13_la_orden_real_con_comillas_partida_en_renglones_se_ejecuta_a_la_primera(self):
+        # el caso real (comillas y «\|») en 2 renglones, con el lector exacto comiéndose el espacio de «cut -c» y además
+        # leyendo una letra como otra («daemen»): el lector de la consola ve la orden entera tal cual
+        for misread in (lambda s: s.replace("cut -c", "cut-c"), lambda s: s.replace("daemon", "daemen").replace("cut -c", "cut-c"),
+                        lambda s: s.replace(" | ", "|")):
+            cons = Larga()
+            run, errors, sent = self.long_run(cons, cmd=self.REAL, misread=misread)
+            self.assertEqual((errors, cons.ran, sent), ([], [self.REAL], [self.REAL]))
+
+    def test_r13_una_orden_larga_mal_tecleada_de_verdad_nunca_se_ejecuta(self):
+        # (nuevo defecto de R13) el teclado deja la orden mal de verdad y el lector exacto lo ve: antes se comparaba sin
+        # comillas, sin mayúsculas y sin espacios, y se ejecutaba «grep -v dbus-daemon\|…'» (la terminal se quedaba en «>»),
+        # «tee …/documentos/…» o «tail - 16». Ahora: 3 veces escrita, nunca ejecutada, el renglón vacío y un fallo llano
+        mayus = self.REAL.replace("tail -16", "tee /home/alumne/Documentos/Registro.txt")
+        cases = {
+            "falta la comilla": (self.REAL, lambda t: t.replace("'dbus", "dbus")),
+            "se pierde la Mayús": (mayus, lambda t: t.replace("Documentos", "documentos")),
+            "un espacio de más": (self.REAL, lambda t: t.replace("tail -16", "tail - 16")),
+            "un espacio de menos": (self.REAL, lambda t: t.replace("cut -c8", "cut-c8")),
+            "una letra cambiada de verdad": (self.REAL, lambda t: t.replace("daemon", "daemen")),
+            "un espacio de más al final del 1.er renglón": (self.REAL, lambda t: t[:68] + " " + t[68:]),
+            "un espacio de más al principio del 2.º renglón": (self.REAL, lambda t: t[:69] + " " + t[69:]),
+            "una letra de menos en el 1.er renglón": (self.REAL, lambda t: t.replace("short", "shrt")),
+        }
+        for name, (cmd, typing) in cases.items():
+            with self.subTest(name):
+                cons = Larga()
+                run, errors, sent = self.long_run(cons, typing=typing, cmd=cmd)
+                self.assertEqual((len(sent), cons.ran, cons.line), (3, [], ""))
+                self.assertEqual(len(errors), 1)
+                self.assertIsInstance(errors[0], core.NoRetry)
+                self.assertIn("No consigo escribir bien", str(errors[0]))
+                # el aviso enseña el sitio donde está la tecla mal (antes: el principio de la orden y el final de lo visto)
+                bad = typing(cmd)
+                at = next(k for k, (a, b) in enumerate(zip(cmd, bad)) if a != b)
+                self.assertIn(bad[max(0, at - 6):at + 6].strip(), str(errors[0]))
+
+    def test_r13_el_aviso_dice_donde_se_tuerce(self):
+        where, text = steps_term._where, self.REAL
+        self.assertEqual(where("ls -la", "ls -1a"), ("ls -la", "ls -1a"))
+        want, got = where(text, text.replace("tail -16", "tail - 16"))
+        self.assertTrue(want.endswith("| tail -16") and got.endswith("| tail - 16") and got.startswith("…"), (want, got))
+        want, got = where(text, text.replace("'dbus", "dbus")[69:])      # (solo el renglón del cursor)
+        self.assertIn("grep -v 'dbus", want)
+        self.assertIn("grep -v dbus", got)
+        for w in where(text, text.replace("short", "shrt")):
+            self.assertLessEqual(len(w), 58)
+            self.assertFalse(w.strip("…").startswith(" ") or w.strip("…").endswith(" "))
+
+    def test_r13_comparar_con_los_dos_lectores(self):
+        alike, text = steps_term._alike, self.REAL
+        # el lector de pantalla (una ventana): se come espacios, confunde |/l/I, 0/O, las comillas de otra forma, la tilde
+        ocr_row = "journalctl -b -1 --no-pager -o short --since 06:42:1O --until 06:43:3\n0 | grep -v ’dbus-daemon\\l10440\\lrtkit' | cut-c8-150 l tail -16"
+        self.assertTrue(alike(ocr_row, text))
+        # (2.ª revisión) una tilde que el de pantalla no ve: es también lo que deja la tecla muerta perdida («Música» →
+        # «Musica»). Sin el exacto nadie la ha visto y no vale; si el exacto la ve en su sitio, era cosa del otro lector
+        self.assertFalse(alike("ls -l /home/alumne/Musica | grep -v Cosas", "ls -l /home/alumne/Música | grep -v Cosas"))
+        self.assertTrue(alike("ls -l /home/alumne/Musica | grep -v Cosas", "ls -l /home/alumne/Música | grep -v Cosas",
+                              exact="ls -l /home/alumne/Música | grep -v Cosas"))
+        self.assertTrue(alike("cat /etc/hosts | grep -v localhost | sort | uniq -c", "cat /etc/hosts | grep -v localhost | sort | uniq -c"))
+        # lo que deja una tecla perdida o de más, nunca
+        self.assertFalse(alike(ocr_row.replace("’dbus", "dbus"), text))                       # una comilla que falta
+        self.assertFalse(alike(ocr_row.replace("tail -16", "tail - 16"), text))               # un espacio de más
+        self.assertFalse(alike("tee /home/alumne/documentos/Registro.txt | sort", "tee /home/alumne/Documentos/Registro.txt | sort"))
+        self.assertFalse(alike("grep -v Cosas | sort -n | tail -n 20 | xargs", "grep -v cosas | sort -n | tail -n 20 | xargs", exact="grep -v Cosas | sort -n | tail -n 20 | xargs"))
+        # un corte de renglón vale por los espacios que caigan ahí; en la consola de texto, tal cual
+        self.assertTrue(alike("echo uno dos tres cuatro cinco seis\nsiete ocho", "echo uno dos tres cuatro cinco seis siete ocho"))
+        self.assertFalse(alike("echo uno dos tres cuatro cinco seis  siete ocho", "echo uno dos tres cuatro cinco seis siete ocho", cells=True))
+        # el exacto: su lectura es el final de la orden, sin perdonar comillas, mayúsculas ni tildes
+        self.assertTrue(alike(ocr_row, text, exact="0 | grep -v 'dbus-daemon\\|10440\\|rtkit' | cut -c8-150 | tail -16"))
+        self.assertTrue(alike(ocr_row, text, exact="0 | grep -v 'dbus-d�emon\\|10440\\|rtkit' | cut -c8-150 | tail -16"))
+        self.assertFalse(alike(ocr_row, text, exact="0 | grep -v dbus-daemon\\|10440\\|rtkit' | cut -c8-150 | tail -16"))
+        self.assertFalse(alike(ocr_row, text, exact="0 | grep -v ’dbus-daemon\\|10440\\|rtkit' | cut -c8-150 | tail -16"))
+        self.assertFalse(alike(ocr_row, text, exact=" 0 | grep -v 'dbus-daemon\\|10440\\|rtkit' | cut -c8-150 | tail -16"))
+        self.assertFalse(alike(ocr_row, text, exact=""))
+        # un espacio que no ve ninguno de los dos es una tecla perdida; si uno lo ve, era el otro lector
+        self.assertFalse(alike(ocr_row, text, exact="0 | grep -v 'dbus-daemon\\|10440\\|rtkit' | cut-c8-150 | tail -16"))
+        self.assertTrue(alike(ocr_row.replace("cut-c8", "cut -c8"), text, exact="0 | grep -v 'dbus-daemon\\|10440\\|rtkit' | cut-c8-150 | tail -16"))
+        # una letra leída como otra solo si el otro lector la ve bien en ese sitio
+        self.assertTrue(alike(ocr_row, text, exact="0 | grep -v 'dbus-daemen\\|10440\\|rtkit' | cut -c8-150 | tail -16"))
+        self.assertFalse(alike(ocr_row.replace("daemon", "daemen"), text, exact="0 | grep -v 'dbus-daemen\\|10440\\|rtkit' | cut -c8-150 | tail -16"))
+        # con las celdas en su sitio (True), los espacios ya están comprobados: los de más del lector de pantalla no cuentan
+        self.assertTrue(alike(ocr_row.replace("tail -16", "tail - 16"), text, exact=True))
+        self.assertFalse(alike(ocr_row.replace("’dbus", "dbus"), text, exact=True))
+        # las comillas dobles, que el lector de pantalla a veces lee como dos simples; una simple sola es otra tecla
+        quoted = 'grep -v "dbus-daemon" /var/log/syslog | tail -n 40'
+        self.assertTrue(alike(quoted.replace('"', "''").replace(" -n", "\n-n"), quoted))
+        self.assertFalse(alike(quoted.replace('"', "'").replace(" -n", "\n-n"), quoted))
+
+    def test_r13_mayus_o_tilde_perdidas_solo_valen_si_el_exacto_ve_la_letra_buena(self):
+        # (R13, 2.ª revisión) el lector de pantalla no distingue «Vídeos» de «Videos» ni «Scripts» de «scripts», y eso
+        # mismo deja el teclado cuando pierde la tecla muerta o la Mayús (o le sobra la Mayús). Antes se perdonaban
+        # todas, sin límite y sin apuntarlas («videos/clases/sistemas» pasaba). Ahora solo si el exacto ve la buena
+        alike = steps_term._alike
+        T = ("cp -r /home/alumne/Vídeos/Clases/Sistemas/ /home/alumne/Escritorio/Copia/ && journalctl -b -1 --no-pager "
+             "| grep -v 'dbus' | tail -16")
+
+        def rows(s):      # en dos renglones, como los junta `_wrapped_seen` en una ventana
+            return s[:80] + "\n" + s[80:]
+        bad = {"tilde perdida": T.replace("Vídeos", "Videos"),
+               "Mayús perdida en C y S": T.replace("Clases/Sistemas", "clases/sistemas"),
+               "todo junto": T.replace("Vídeos/Clases/Sistemas", "videos/clases/sistemas"),
+               "Mayús de más en una o": T.replace("Copia", "COpia"),
+               "Mayús perdida y leída «5»": T.replace("Sistemas", "5istemas"),
+               "en el 2.º renglón": T.replace("--no-pager", "--nO-pager")}
+        for name, typed in bad.items():
+            with self.subTest(name):
+                self.assertEqual(len(typed), len(T))
+                self.assertFalse(alike(rows(typed), T))                     # sin el exacto, nadie ha visto esa letra
+                self.assertFalse(alike(rows(typed), T, exact=True))         # las celdas en su sitio, las letras sin ver
+                self.assertFalse(alike(rows(typed), T, exact=typed))        # el exacto ve la letra mal
+                blind = "".join(a if a == b else glyphs.UNKNOWN for a, b in zip(T, typed))
+                self.assertFalse(alike(rows(typed), T, exact=blind))        # el exacto no sabe leer esa celda
+                if typed[:80] != T[:80]:
+                    self.assertFalse(alike(rows(typed), T, exact=T[80:]))   # el exacto no llega al 1.er renglón
+                # el exacto ve la letra buena: lo del de pantalla era cosa suya (y no gasta las letras de `_budget`)
+                self.assertTrue(alike(rows(typed), T, exact=T))
+                self.assertTrue(alike(rows(typed), T, exact=blind, blind_ok=True))      # (lo único: nadie la ha visto)
+        # lo que solo confunde el lector se le sigue perdonando sin el exacto (y una letra leída como otra, con tope)
+        ocr = rows(T).replace("| grep", "l grep").replace("-1 ", "-l ").replace("'dbus'", "’dbus’").replace("| tail", "1 tail")
+        self.assertTrue(alike(ocr, T))
+        self.assertTrue(alike(ocr.replace("dbus", "dbas"), T))
+        self.assertFalse(alike(ocr.replace("dbus", "dbas").replace("tail", "taul").replace("grep", "grop"), T))
+        # el aviso: lo leído en un renglón (el corte de «journalc|tl» no lleva espacio) y el sitio de la letra dudosa
+        shown, spot = steps_term._show(rows(T.replace("Vídeos", "videos")), T)
+        self.assertEqual(shown, T.replace("Vídeos", "videos"))
+        want, got = steps_term._where(T, shown, spot=spot)
+        self.assertIn("/Vídeos/", want)
+        self.assertIn("/videos/", got)
+        # qué es lo que también deja el teclado (y lo que el lector lee de eso)
+        slip = steps_term._slip
+        for t, s in (("S", "s"), ("S", "5"), ("V", "v"), ("C", "c"), ("o", "O"), ("í", "i"), ("í", "l"), ("Í", "i"),
+                     ("Í", "I"), ("ú", "u"), ("à", "a"), ("I", "l"), ("Z", "2"), ("ñ", "n"),
+                     ("o", "0"), ("s", "5"), ("i", "l")):      # (la Mayús de más, y el lector lee esa mayúscula como su gemela)
+            self.assertTrue(slip(t, s), (t, s))
+        # y lo que solo confunde el lector (una cifra o un signo con su gemela, las comillas de otra forma)
+        for t, s in (("0", "O"), ("0", "o"), ("|", "l"), ("|", "1"), ("|", "I"), ("1", "l"), ("1", "I"), ("l", "I"),
+                     ("l", "1"), ("5", "S"), ("8", "B"), ("2", "Z"), ("'", "’"), ("'", "`"), ('"', "“"), ("a", "a")):
+            self.assertFalse(slip(t, s), (t, s))
+
+    def test_r13_el_cursor_de_detras_no_es_una_tecla_de_mas(self):
+        # en una ventana, el lector de pantalla lee a veces el cursor del final como «I» o «|»: no es parte de la orden
+        cmd = "journalctl -b -1 --no-pager | grep -v rtkit | cut -c8-150 | tail -n 16 | sort | uniq -c | sort -rn"
+        rows = [{"text": "anna@pc:~$ " + cmd[:69], "x": 4}, {"text": cmd[69:] + " I", "x": 4}]
+        me = mock.Mock(ts=lambda: {})
+        with mock.patch.object(term, "tail", lambda *a: rows):
+            seen = steps_term.TermSteps._wrapped_seen(me, b"", (0, 0, 640, 400), cmd)
+            self.assertEqual(seen, cmd[:69] + "\n" + cmd[69:])
+            self.assertTrue(steps_term._alike(seen, cmd))
+            rows[1]["text"] = cmd[69:] + "nI"      # (el cursor sí se quita; una letra de más, no)
+            self.assertFalse(steps_term._alike(steps_term.TermSteps._wrapped_seen(me, b"", (0, 0, 640, 400), cmd), cmd))
+
     def test_respuesta_que_sobra_no_se_escribe(self):
         cons = Consola(answers={"rm -i noexiste.txt": (["rm: no se puede borrar 'noexiste.txt': No existe el archivo o el "
                                                          "directorio"], "anna@pc:~$")})
@@ -502,6 +737,51 @@ class Preparada(unittest.TestCase):
             self.assertEqual(go(), [])
             self.assertTrue(run.ts().get("bg"))
             self.assertEqual(run.ts().get("sent"), "ls && pwd")
+
+    # (X6, caso real 24-12) tras `executa "gnome-calculator &"` el programa suelta muchos avisos detrás del indicador:
+    # el indicador queda muy arriba (o fuera de la pantalla) y la app decía «sigue ocupada» y no tecleaba la orden siguiente
+    P6 = "alumne@ubuntu-client:~$"
+    WARN6 = (["(gnome-calculator:10042): Adwaita-WARNING **: 06:39:32.023: Using GtkSettings:gtk-application-prefer-dark",
+              "h media queries instead.", ""] * 2
+             + ["** (gnome-calculator:10042): WARNING **: 06:39:32.023: Couldn't download Banco Central Europeo rates",
+                "t, retrying", ""] * 2
+             + ["libEGL warning: failed to get driver name for fd -1", "", "MESA: error: ZINK: failed to choose pdev",
+                "libEGL warning: egl: failed to create dri2 screen"])
+
+    def bg6(self, lines, sent="gnome-calculator &", bg=True):
+        cons = Consola(prompt=self.P6)
+        cons.lines, cons.prompt, cons.stages = lines, "", [([], self.P6)]
+        with ready('executa "pkill gnome-calculator"', cons) as (run, go):
+            run.ts().update(bg=bg, sent=sent)
+            return cons, run, go()
+
+    def test_x6_avisos_de_un_programa_de_fondo_tapan_el_indicador_un_intro_y_la_orden(self):
+        p = self.P6
+        up = [p + " gnome-calculator &", "[1] 10042", p] + self.WARN6      # el indicador, 16 renglones más arriba
+        gone = up[:3] + self.WARN6 + self.WARN6                             # el indicador, fuera de la pantalla
+        for name, lines in (("arriba", up), ("fuera", gone)):
+            cons, run, errors = self.bg6(lines)
+            self.assertEqual(errors, [], name)
+            self.assertEqual(cons.ran, ["", "pkill gnome-calculator"], name)      # UN Intro y la orden siguiente
+            self.assertEqual((cons.keys, notes(run)), ([], []), name)
+
+    def test_x6_sin_ampersand_ni_indicador_a_la_vista_no_se_pulsa_intro(self):
+        # la última orden NO iba a segundo plano y no se ve ningún indicador: puede seguir trabajando, no se toca
+        lines = [self.P6 + " journalctl -f"] + self.WARN6 + self.WARN6
+        cons, run, errors = self.bg6(lines, sent="journalctl -f", bg=False)
+        self.assertEqual(len(errors), 1)
+        self.assertIn("sigue ocupada", str(errors[0]))
+        self.assertEqual(cons.log, [])
+
+    def test_x6_si_detras_del_indicador_algo_pide_respuesta_no_se_pulsa_intro(self):
+        p = self.P6
+        for ask in ("[sudo] password for alumne:", "Do you want to continue? [Y/n]"):
+            # (debajo, renglones que no son avisos del sistema: si no, la pregunta ya es «el último renglón» y se atiende antes)
+            lines = [p + " gnome-calculator &", "[1] 10042", p] + self.WARN6[:6] + [ask, "t, retrying", "h media queries instead."]
+            cons, run, errors = self.bg6(lines)
+            self.assertEqual(len(errors), 1, ask)
+            self.assertIn("sigue ocupada", str(errors[0]), ask)
+            self.assertEqual(cons.log, [], ask)      # ni un Intro, que contestaría la pregunta
 
     def test_nombre_con_signo_mayor_fuera_de_cisco_no_es_indicador(self):
         # «Proxy   Apagado >» de Configuración se lee «ProxyApagado>»: en Linux no se teclea ahí ni se hace clic
@@ -988,6 +1268,23 @@ class LlegeixConIA(unittest.TestCase):
     def test_sin_ia_falla_como_siempre(self):
         errors, value, said, seen, _run = self._run()
         self.assertEqual((len(errors), value, seen), (1, None, []))
+
+    def test_paso_cerrado_tampoco_pregunta_para_leer(self):
+        """Nota de E1 (NUEVO-E1-2): un paso por el que ya no se pregunta a la IA (recover.CLOSED) tampoco hace la
+        consulta de lectura de `llegeix`, aunque le queden consultas."""
+        cons = Consola(answers={"ip -4 -br addr": (self.OUT, "anna@pc:~$")})
+        seen = []
+
+        def spy(what, cands, image=None, text="", hide=(), brief=""):
+            seen.append(list(cands))
+            return cands.index("22.22.22.80"), "IA de mentira"
+
+        with mock.patch.object(steps_term.ai, "ready", lambda: True), \
+                mock.patch.object(steps_term.ai, "read_value", spy):
+            with ready('executa "ip -4 -br addr"\nllegeix IPCLI "ip" "enp0s3"', cons) as (run, go):
+                run.__dict__[recover.CLOSED] = set(range(len(run.steps)))      # (todos cerrados)
+                errors = go()
+        self.assertEqual((len(errors), run.vars.get("IPCLI"), seen), (1, None, []))
 
 
 class Agrandable(Consola):
@@ -1549,6 +1846,184 @@ class Abecedario(unittest.TestCase):
             with ready("terminal", cons) as (run, go):
                 go()
                 self.assertEqual(typed_lines(cons), [], cons.prompt)
+
+
+class VentanaLarga(Ventana):
+    """Una terminal con ventana que, como las de verdad, sigue en el renglón de debajo lo que no cabe en 80 columnas."""
+
+    @staticmethod
+    def _cut(text):
+        return [text[k:k + 80] for k in range(0, len(text), 80)] or [""]
+
+    def rows(self):
+        last = self.prompt + (" " if self.prompt else "") + self.line
+        parts = self._cut(last.rstrip() if not self.line else last)
+        return self.lines[-(20 - len(parts)):] + parts
+
+    def screenshot(self):
+        if self._late > 0:
+            self._late -= 1
+            return self._old
+        rows = self.rows()
+        return window(rows, (len(self.prompt) + 1 + len(self.line)) % 80 if self.prompt else len(rows[-1]))
+
+    def enter(self):
+        super().enter()
+        self.lines = [part for t in self.lines for part in self._cut(t)]
+
+
+class LargaEnVentana(unittest.TestCase):
+    """(R13) Una orden larga partida en dos renglones de una terminal con ventana, con el lector exacto (que ha aprendido
+    la letra con el abecedario) y el lector de pantalla de verdad."""
+    REAL = Ordenes.REAL
+
+    def setUp(self):
+        forget_letters()
+
+    def long_run(self, cmd, typing=None, opinion=None):
+        """(consola, errores, veces escrita). `typing`: lo que le pasa a la orden al teclearla; `opinion`: lo que dice el
+        lector exacto de la orden en vez de lo suyo (de las demás líneas, lo suyo)."""
+        cons = VentanaLarga(prompt="alumne@srv01:~$")
+        cons.lines = ["Bienvenido a srv01", ""]
+        real = cons.type
+        cons.type = lambda text, slow=False: real(typing(text) if typing and text == cmd else text, slow)
+        with ready(f'terminal\nexecuta "{cmd}"', cons) as (run, go):
+            if opinion:
+                mine = run._reader
+
+                def reader():
+                    r = mine()
+
+                    class Opina:
+                        def __getattr__(self, k):
+                            return getattr(r, k)
+
+                        def check_typed(self, before, after, area, text):
+                            got = r.check_typed(before, after, area, text)
+                            return opinion(got) if text == cmd else got
+                    return Opina() if r is not None else None
+                run._reader = reader
+            errors = go()
+        return cons, errors, len([t for t in typed_lines(cons) if t not in steps_term.ABC])
+
+    def test_bien_escrita_se_ejecuta_a_la_primera(self):
+        cons, errors, times = self.long_run(self.REAL)
+        self.assertEqual((errors, cons.ran, times), ([], [self.REAL], 1))
+
+    def test_si_el_exacto_lee_mal_lo_que_el_otro_lector_ve_bien_se_ejecuta(self):
+        # como en el caso real: el exacto dice «mal escrita» y en su lectura falta el espacio de «cut -c» (o lee una
+        # letra por otra), pero el lector de pantalla ve ese espacio y esa letra bien: es cosa del exacto
+        for misread in (lambda s: s.replace("cut -c", "cut-c"), lambda s: s.replace("daemon", "daemen")):
+            forget_letters()
+            cons, errors, times = self.long_run(
+                self.REAL, opinion=lambda got: dict(got, ok=False, seen=misread(got["seen"])) if got["ok"] else got)
+            self.assertEqual((errors, cons.ran, times), ([], [self.REAL], 1))
+
+    def test_mal_tecleada_de_verdad_nunca_se_ejecuta(self):
+        mayus = self.REAL.replace("tail -16", "tee /home/alumne/Documentos/Registro.txt")
+        cases = {"falta la comilla": (self.REAL, lambda t: t.replace("'dbus", "dbus")),
+                 "se pierde la Mayús": (mayus, lambda t: t.replace("Documentos", "documentos")),
+                 "un espacio de más": (self.REAL, lambda t: t.replace("tail -16", "tail - 16")),
+                 "un espacio de menos": (self.REAL, lambda t: t.replace("cut -c8", "cut-c8"))}
+        for name, (cmd, typing) in cases.items():
+            with self.subTest(name):
+                forget_letters()
+                cons, errors, times = self.long_run(cmd, typing)
+                self.assertEqual((cons.ran, times, cons.line), ([], 3, ""))
+                self.assertEqual(len(errors), 1)
+                self.assertIsInstance(errors[0], core.NoRetry)
+
+    # (R13, 2.ª revisión) órdenes con una carpeta con Mayúscula o con tilde
+    SCR = ("cp /home/alumne/Scripts/copia_seguridad.sh /tmp/x.sh && journalctl -b -1 --no-pager -o short --since 06:42:10 "
+           "| grep -v 'dbus-daemon' | cut -c8-150 | tail -16")
+    VIDEOS = REAL.replace("tail -16", "tee /home/alumne/Vídeos/lista.txt")
+    # (sin rejilla, term.typed dice «ok» de esta: el corte de renglón cae en un espacio y el lector la lee entera)
+    SALIDA = ("journalctl --no-pager -o short --since 06:42:10 --until 06:43:30 | grep -v 'dbus-daemon\\|rtkit' "
+              "| cut -c8-150 | tee /tmp/Salida.txt")
+
+    @staticmethod
+    def no_grid(got):
+        """El lector exacto no ve la rejilla: decide solo el lector de pantalla (como en el caso real de R13)."""
+        return {"ok": None, "seen": "", "why": "no veo una terminal de letra fija", "left": None, "y": None, "front": "",
+                "cells": 0}
+
+    def test_r13_sin_rejilla_la_mayus_o_la_tilde_perdidas_nunca_se_ejecutan(self):
+        # antes se ejecutaban: el lector de pantalla lee «videos» por «Vídeos» y «scripts» por «Scripts», y `_alike`
+        # perdonaba la tilde y la Mayús sin límite (term.typed decía «duda»); y con «tee /tmp/salida.txt» o la comilla de
+        # cierre perdida term.typed ya decía «ok» (compara sin mayúsculas, tildes ni comillas) y nadie lo miraba entero.
+        # Ahora: 3 veces escrita, nunca ejecutada, el renglón vacío y un fallo que dice dónde y por qué
+        cases = {
+            "tilde perdida en el 2.º renglón": (self.VIDEOS, lambda t: t.replace("Vídeos", "Videos"), "Vídeos"),
+            "tilde perdida en el 1.er renglón": ("ls /home/alumne/Vídeos/ && " + self.REAL,
+                                                 lambda t: t.replace("Vídeos", "Videos"), "Vídeos"),
+            "Mayús perdida (S) en el 1.er renglón": (self.SCR, lambda t: t.replace("Scripts", "scripts"), "Scripts"),
+            "Mayús perdida (S) en el 2.º renglón, con «ok» de term.typed": (
+                self.SALIDA, lambda t: t.replace("Salida", "salida"), "Salida"),
+            "Mayús perdida (V) en el 1.er renglón": ("ls /home/alumne/Videos/ && " + self.REAL,
+                                                     lambda t: t.replace("Videos", "videos"), "Videos"),
+            "comilla de cierre perdida, con «ok» de term.typed": (self.SALIDA, lambda t: t.replace("rtkit'", "rtkit"), None),
+        }
+        for name, (cmd, typing, word) in cases.items():
+            with self.subTest(name):
+                forget_letters()
+                cons, errors, times = self.long_run(cmd, typing, opinion=self.no_grid)
+                self.assertEqual((cons.ran, times, cons.line), ([], 3, ""))
+                self.assertEqual(len(errors), 1)
+                self.assertIsInstance(errors[0], core.NoRetry)
+                msg = str(errors[0])
+                if word:      # lo único que no cuadra es una letra que el lector no distingue: se dice así, y dónde
+                    self.assertIn("No puedo comprobar", msg)
+                    self.assertIn(word, msg)
+                    self.assertIn(typing(word).lower(), msg.lower().split("se lee", 1)[1])
+                    self.assertNotIn("no sale igual", msg)
+                else:
+                    self.assertIn("No consigo escribir bien", msg)
+                    self.assertIn("rtkit", msg)
+
+    def test_r13_sin_rejilla_lo_bien_escrito_que_se_ve_igual_se_ejecuta_a_la_primera(self):
+        for cmd in (self.REAL, self.SCR, self.SALIDA):      # (de SALIDA, term.typed dice «ok» y se mira entera)
+            with self.subTest(cmd[:20]):
+                forget_letters()
+                cons, errors, times = self.long_run(cmd, opinion=self.no_grid)
+                self.assertEqual((errors, cons.ran, times), ([], [cmd], 1))
+
+    def test_sin_rejilla_una_orden_corta_con_la_mayus_o_la_tilde_perdidas_no_se_ejecuta(self):
+        # lo mismo en una orden de UN renglón: term.typed dice «ok» (compara sin mayúsculas ni tildes) y antes se ejecutaba
+        # «ls -l /home/alumne/Videos» o «cat /tmp/salida.txt». Lo bien escrito que se lee igual, a la primera
+        for cmd, typing in (("ls -l /home/alumne/Vídeos", lambda t: t.replace("Vídeos", "Videos")),
+                            ("cat /tmp/Salida.txt", lambda t: t.replace("Salida", "salida")),
+                            ("cp a.sh /home/alumne/Scripts/", lambda t: t.replace("Scripts", "scripts"))):
+            with self.subTest(cmd):
+                forget_letters()
+                cons, errors, times = self.long_run(cmd, typing, opinion=self.no_grid)
+                self.assertEqual((cons.ran, times, cons.line), ([], 3, ""))
+                self.assertIsInstance(errors[0], core.NoRetry)
+                self.assertIn("No puedo comprobar", str(errors[0]))
+                self.assertIn(typing(cmd), str(errors[0]))
+        for cmd in ("cat /tmp/Salida.txt", "cp a.sh /home/alumne/Scripts/", "grep -v 'dbus' /var/log/syslog | tail -n 5",
+                    "cd C:\\Users\\Anna\\Documents"):
+            with self.subTest(cmd):
+                forget_letters()
+                cons, errors, times = self.long_run(cmd, opinion=self.no_grid)
+                self.assertEqual((errors, cons.ran, times), ([], [cmd], 1))
+
+    def test_r13_la_tilde_que_nadie_ve_no_se_da_por_buena(self):
+        # (P4) bien escrita, pero el lector de pantalla lee «videos» y el exacto no puede mirar o no confirma ninguna
+        # letra: no se ejecuta a ciegas, y el fallo dice que no se ha podido comprobar (no que esté mal escrita)
+        unsure = lambda got: dict(got, ok=None, unsure=list(range(len(self.VIDEOS)))) if got["ok"] is True else got  # noqa: E731
+        for name, opinion in (("sin rejilla", self.no_grid), ("sin letras comprobadas", unsure)):
+            with self.subTest(name):
+                forget_letters()
+                cons, errors, times = self.long_run(self.VIDEOS, opinion=opinion)
+                self.assertEqual((cons.ran, times), ([], 3))
+                self.assertIn("No puedo comprobar", str(errors[0]))
+                self.assertNotIn("no sale igual", str(errors[0]))
+        # con el lector exacto (que ha aprendido la letra con el abecedario), la misma orden se ejecuta a la primera
+        for cmd in (self.VIDEOS, self.SCR):
+            with self.subTest(cmd[:20]):
+                forget_letters()
+                cons, errors, times = self.long_run(cmd)
+                self.assertEqual((errors, cons.ran, times), ([], [cmd], 1))
 
 
 class LlegeixDudoso(unittest.TestCase):

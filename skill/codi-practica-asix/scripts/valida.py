@@ -738,8 +738,9 @@ def import_script(text):
         cond = {k: v for k, v in (("c", sp["c"]), ("ct", sp["ct"]), ("w", sp["w"])) if v}
         doc["steps"].append({"fn": words[0], "a": (words[1:] + ["", "", "", ""])[:max(PAD[words[0]], len(words) - 1)], **cond})
     if doc["steps"] and not ended:
-        problems.append("Al final: falta la última línea, «final», así que el código parece cortado (la respuesta de Claude "
-                        "se cortó o no se copió entero). Pide a Claude el código entero y vuelve a pegarlo.")
+        problems.append("Al final: falta la última línea, «final», así que el código parece cortado (el código se cortó o "
+                        "no se copió entero). Pide el código entero otra vez (al Asistente o a quien lo haya escrito) y "
+                        "vuelve a pegarlo.")
     doc["titol"] = doc["titol"] or doc["practica"]
     return doc, problems
 

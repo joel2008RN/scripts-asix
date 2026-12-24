@@ -237,7 +237,7 @@ function renderSteps(focus) {
     const go = el("button", "primary", "Preparar práctica");
     go.onclick = () => { if (ta.value.trim()) importText(ta.value); };
     e.append(el("h1", "", "Pega el código de la práctica"),
-      el("p", "", "El que te da Claude con la skill «codi-practica-asix». Después pulsa Ejecutar y la aplicación hace la práctica en la máquina virtual."),
+      el("p", "", "El que escribe el Asistente (pestaña «Asistente») o el de la skill «codi-practica-asix». Después pulsa Ejecutar y la aplicación hace la práctica en la máquina virtual."),
       ta, go);
     box.append(e);
   }
@@ -372,8 +372,12 @@ function renderButtons() {
   $("edit").disabled = busy();
 }
 
+// ¿el Run de ahora es de la práctica abierta? Las mini-prácticas del Asistente (una orden suelta) no tienen id: sin esto,
+// con Código vacío (doc.id también sin id) se pintaban como si fueran suyas, con su tarjeta final y su Word ya borrado
+function ownRun() { return !!run.doc && run.doc === doc.id; }
+
 function markRun() {
-  const mine = run.doc === doc.id;
+  const mine = ownRun();
   $("steps").querySelectorAll(".step").forEach((r) => {
     const i = Number(r.dataset.i);
     r.classList.toggle("cur", mine && busy() && run.i === i);
@@ -401,6 +405,92 @@ const answer = (value) => {
   return api("/api/run/answer", { value, pid }).catch(() => { sentPid = null; bs.forEach((b) => { b.disabled = false; }); });
 };
 
+// ---------------------------------------------------------------- tarjeta final (P3: solo lo que el alumno tiene que mirar)
+
+// el título del apartado del paso i (contando desde 0): el último «titol» que hay antes de él en el documento
+function sectionOf(i) {
+  for (let k = Math.min(i, doc.steps.length - 1); k >= 0; k--) {
+    const s = doc.steps[k];
+    if (s && s.fn === "titol") return String(s.a[1] || s.a[0] || "").trim();
+  }
+  return "";
+}
+
+// el paso (desde 0) del que dependía uno que no se ha hecho: «por» del motor o, si no viene, lo que dice su mensaje
+function rootOf(x) {
+  if (Number.isInteger(x.por)) return x.por;
+  const m = /^dependía del paso (\d+)/.exec(String(x.msg || ""));
+  return m ? Number(m[1]) - 1 : null;
+}
+
+// [5, 6] → «los pasos 6 y 7»; [5] → «el paso 6» (llegan contando desde 0)
+function stepsText(list) {
+  const n = list.map((k) => k + 1);
+  return n.length === 1 ? `el paso ${n[0]}` : `los pasos ${n.slice(0, -1).join(", ")} y ${n[n.length - 1]}`;
+}
+
+// una línea por fallo de verdad, con los que no se hicieron por su culpa al lado (el número de la cabecera cuenta solo los
+// que fallaron por sí mismos); los pasos que se dieron por buenos solo porque lo dijo la IA («sin comprobar»: la cabecera
+// ya no es verde); los avisos sin repetir (mismo paso y mismo texto) y sin lo que ya dice el fallo de su paso; en
+// positivo, los pasos que salieron con ayuda de la IA; y lo interno del registro, plegado en «Ver detalles»
+function finalCard(box, run) {
+  const NOTES_MAX = 12;
+  const pasos = (n) => (n === 1 ? "1 paso" : `${n} pasos`);
+  // ¿el aviso dice lo mismo que el fallo (o la duda) de su paso? Entonces sobra: ese paso ya sale arriba con su frase
+  const repeats = (a, b) => !!a && !!b && (a === b || a.includes(b) || b.includes(a));
+  // lo que dice la propia IA de un paso («IA (…): …», «La IA cree que…»): en un paso fallado o sin comprobar, sobra
+  const fromAi = (m) => /^(La )?IA\b/.test(m);
+  const f = run.failed || [];
+  const bad = new Set(f.map((x) => x.i));
+  const deps = new Map();
+  const roots = [];
+  for (const x of f) {
+    const r = rootOf(x);
+    if (r !== null && r !== x.i && bad.has(r)) {
+      if (!deps.has(r)) deps.set(r, []);
+      deps.get(r).push(x.i);
+    } else roots.push(x);
+  }
+  const dud = (run.dudosos || []).filter((x) => !bad.has(x.i));
+  const doubtful = new Set(dud.map((x) => x.i));
+  // (A1) con pasos sin comprobar la cabecera no es verde: «◐ Terminada, con N pasos sin comprobar»
+  const fails = `${roots.length} paso(s) que no han salido`;
+  const head = !dud.length ? (roots.length ? `✅ Práctica terminada, con ${fails}` : "✅ Práctica terminada")
+    : `◐ Terminada, con ${roots.length ? `${fails} y ` : ""}${pasos(dud.length)} sin comprobar`;
+  box.append(el("div", "q", head), el("div", "sub", run.result));
+  for (const x of roots) {
+    const title = sectionOf(x.i);
+    const also = deps.has(x.i) ? `, y por eso tampoco ${stepsText(deps.get(x.i))}` : "";
+    box.append(el("div", "sub", `Paso ${x.i + 1}${title ? ` (${title})` : ""}: ${x.msg}${also}`));
+  }
+  for (const x of dud) box.append(el("div", "sub", `Paso ${x.i + 1}: ${x.msg}`));
+  if (f.length || dud.length) box.append(el("div", "sub", "Revisa esos pasos en la VM y las capturas del documento."));
+  const helped = (run.ayudados || []).filter((k) => !bad.has(k) && !doubtful.has(k)).length;
+  if (helped) box.append(el("div", "sub", helped === 1 ? "1 paso ha necesitado ayuda de la IA y ha salido bien"
+    : `${helped} pasos han necesitado ayuda de la IA y han salido bien`));
+  if (run.ai_summary) box.append(el("div", "sub aisum", run.ai_summary));
+  const failMsg = new Map(f.map((x) => [x.i, String(x.msg || "")]));
+  const doubtMsg = new Map(dud.map((x) => [x.i, String(x.msg || "")]));
+  const seen = new Set();
+  const notes = (run.notes || []).filter((x) => {
+    const m = String(x.msg || ""), key = `${x.i}\u0000${m}`;
+    if (seen.has(key)) return false;
+    seen.add(key);
+    if (bad.has(x.i) && (fromAi(m) || repeats(m, failMsg.get(x.i)))) return false;
+    return !(doubtful.has(x.i) && (fromAi(m) || repeats(m, doubtMsg.get(x.i))));
+  });
+  if (notes.length) box.append(el("div", "sub", `Avisos para repasar (${notes.length}):`));
+  notes.slice(0, NOTES_MAX).forEach((x) => box.append(el("div", "sub", `· Paso ${x.i + 1}: ${x.msg}`)));
+  if (notes.length > NOTES_MAX) box.append(el("div", "sub", `…y ${notes.length - NOTES_MAX} más`));
+  const inside = run.internos || (run.log || []).filter((x) => x.kind === "ia");
+  if (inside.length) {
+    const det = el("details", "detalles");
+    det.append(el("summary", "", "Ver detalles"));
+    inside.slice(-80).forEach((x) => det.append(el("div", "", `Paso ${x.i + 1}: ${x.msg}`)));
+    box.append(det);
+  }
+}
+
 function renderPrompt() {
   const p = busy() ? run.prompt : null;
   const key = JSON.stringify(p) + run.pid + run.status + (run.result || "") + (run.doc || "");
@@ -420,22 +510,15 @@ function renderPrompt() {
   const btns = el("div", "btns");
   const btn = (txt, value, cls) => { const b = el("button", cls || "", txt); b.onclick = () => answer(value); btns.append(b); return b; };
   if (!p) {
-    if (run.status === "done" && run.doc === doc.id) {
-      const f = run.failed || [];
-      box.append(el("div", "q", f.length ? `✅ Práctica terminada, con ${f.length} paso(s) que no han salido` : "✅ Práctica terminada"), el("div", "sub", run.result));
-      f.forEach((x) => box.append(el("div", "sub", `Paso ${x.i + 1}: ${x.msg}`)));
-      if (f.length) box.append(el("div", "sub", "Revisa esos pasos en la VM y las capturas del documento."));
-      const notes = run.notes || [];
-      if (run.ai_summary) box.append(el("div", "sub aisum", run.ai_summary));
-      if (notes.length) box.append(el("div", "sub", `Avisos para repasar (${notes.length}):`));
-      notes.slice(0, 12).forEach((x) => box.append(el("div", "sub", `· Paso ${x.i + 1}: ${x.msg}`)));
+    if (run.status === "done" && ownRun()) {
+      finalCard(box, run);
       const b = el("button", "primary", "Abrir la carpeta del documento");
       b.onclick = () => api("/api/folder", {});
       btns.append(b); box.append(btns);
-    } else if (run.status === "stopped" && run.doc === doc.id) {
+    } else if (run.status === "stopped" && ownRun()) {
       box.append(el("div", "q", "⏹ Práctica parada"),
         el("div", "sub", "Para seguir, elige un paso en la lista y pulsa «Desde el paso…», o empieza de nuevo con «Ejecutar»."));
-    } else if (run.status === "error" && run.doc === doc.id) {
+    } else if (run.status === "error" && ownRun()) {
       const e = [...(run.log || [])].reverse().find((x) => x.kind === "error");
       box.classList.add("error");
       box.append(el("div", "q", "⚠ La práctica se ha parado por un error"), el("div", "sub", e ? e.msg : ""),
@@ -520,7 +603,7 @@ function renderNow() {
   const box = $("now");
   box.hidden = !busy();
   if (!busy()) return;
-  const mine = run.doc === doc.id, st = mine ? doc.steps[run.i] : null;
+  const mine = ownRun(), st = mine ? doc.steps[run.i] : null;
   const n = mine ? doc.steps.length : 0;
   const head = (n ? `Paso ${run.i + 1} de ${n}` : "Trabajando") + (run.vm ? ` · en «${run.vm}»` : "");
   const what = st ? info(st.fn).nombre + (st.a[0] ? `: ${clip(st.a[0])}` : "") : "";
@@ -560,20 +643,28 @@ document.addEventListener("paste", async (e) => {
   r.readAsDataURL(f);
 });
 
+// las mini-prácticas del Asistente (una orden suelta, mirar la pantalla) no tienen id: su registro no es de Código
 function renderLog() {
   const box = $("log");
-  box.replaceChildren(...(run.log || []).slice(-40).map((l) => el("div", l.kind, `${l.i + 1}. ${l.msg}`)));
+  box.replaceChildren(...(run.doc ? run.log || [] : []).slice(-40).map((l) => el("div", l.kind, `${l.i + 1}. ${l.msg}`)));
 }
 
+// si la app se ha cerrado, /api/run falla siempre: se espacia (600 ms × 2^fallos, hasta 5 s) y a los 8 fallos seguidos la
+// práctica deja de darse por «en marcha» (así pollScreen también espacia); al volver a contestar, todo como antes
+let runFails = 0;
 async function pollRun() {
   try {
     const was = run.status;
     run = await api("/api/run");
+    runFails = 0;
     renderPrompt(); renderNow(); renderFleet(); renderLog(); markRun();
     if (!adopted && busy() && run.doc && !doc.id) { adopted = true; await openDoc(run.doc).catch(() => {}); }      // ventana reabierta con una práctica en marcha
     if (was !== run.status) { renderButtons(); refreshList(); }
-  } catch (e) { /* se reintenta */ }
-  setTimeout(pollRun, busy() ? 600 : 2000);
+  } catch (e) {
+    runFails++;
+    if (runFails >= 8 && busy()) { run = { ...run, status: "sin_respuesta" }; renderButtons(); }
+  }
+  setTimeout(pollRun, runFails ? Math.min(5000, 600 * 2 ** runFails) : busy() ? 600 : 2000);
 }
 
 async function pollScreen() {
@@ -746,7 +837,9 @@ $("folder").onclick = () => api("/api/folder", {}).catch((e) => alert(e.message)
 setInterval(() => api("/api/ping").catch(() => {}), 20000);
 
 (async () => {
-  try { SPEC = await api("/api/spec"); } catch (e) { document.body.textContent = "No se ha podido cargar la lista de pasos: " + e.message; return; }
+  try { SPEC = await api("/api/spec"); } catch (e) {      // (en su pestaña: el Asistente sigue funcionando sin la lista)
+    ($("tab-codigo") || document.body).textContent = "No se ha podido cargar la lista de pasos: " + e.message; return;
+  }
   buildPalette();
   setMode(false);
   renderHead();

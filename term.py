@@ -849,6 +849,11 @@ def _few_unsure(chk, text, layout, seen):
     loose = [i for i in un if i not in good and i not in chk.get("lost", ())]
     if any(text[i].isalnum() for i in loose):
         return False                                     # una letra o una cifra que nadie ha visto bien
+    if any(text[i].isalpha() and (text[i] != text[i].lower() or unicodedata.normalize("NFD", text[i]) != text[i])
+           for i in un if i not in chk.get("lost", ())):
+        # una mayúscula o una letra con tilde sin confirmar: el otro lector compara sin mayúsculas ni tildes (`fold`), así
+        # que no la ha visto de verdad; darla por buena haría aprender a `learn` el dibujo de «v» como «V» (nota de E2, R2)
+        return False
     for i in loose:
         got, bare = read.get(i, ""), ocr.fold(_bare_key(text[i], layout))
         if (got and not got.isalnum()) or (bare and got == bare):

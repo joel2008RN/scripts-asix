@@ -126,9 +126,9 @@ class FakeVM:
 
 def fake_run(line, screens, moves, onfail="auto"):
     """Un ejecutor con un solo paso delante de una VM de mentira (sin hilo, sin esperas de verdad)."""
+    import dsl      # (el lector de prácticas: sin el servidor, que no hace falta aquí)
     import engine
-    import server
-    doc, problems = server.import_script('PRACTICA="T"\nTITOL="t"\n' + line + "\nfinal")
+    doc, problems = dsl.import_script('PRACTICA="T"\nTITOL="t"\n' + line + "\nfinal")
     assert not problems, problems
     import threading
     run = engine.Run.__new__(engine.Run)
@@ -436,6 +436,8 @@ class fake_services:
         if not self.strict:
             ai._open = lambda s, req, timeout: ai._opener.open(req, timeout=timeout)      # (sigue sin seguir redirecciones)
         ai._auto.clear(), ai._skip.clear(), ai._calls.clear()
+        ai._replied = ()      # (MPR-5: quién contestó la última consulta de advise; que no venga de otra prueba. Al salir
+        #  se deja: alguna prueba lo mira después)
 
     def __exit__(self, *exc):
         import ai

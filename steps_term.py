@@ -13,6 +13,7 @@ import difflib
 import hashlib
 import re
 import time
+import unicodedata
 
 import ai
 import core
@@ -27,6 +28,8 @@ import vm as vmlib
 
 ANSWERS = ("escriu", "tecla", "tecleja")       # pasos con los que el guion contesta a lo que pregunta una orden
 FIX_TRIES = 2                                  # cada tecla de arreglo (q, Ctrl+U, Ctrl+C, Intro) se prueba como mucho 2 veces
+BG_ROWS = 40                                   # renglones de terminal donde se busca el indicador tapado por un `prog &`
+REWRITES = 2                                   # una orden que no sale bien escrita se borra y se reescribe como mucho 2 veces
 CALM_CISCO = re.compile(r"^(no\s+sh|end$|exit$|clock\s+rate|copy\s+run|wr(ite)?$)", re.I)    # después llegan avisos
 # el «abecedario»: se teclea SIN Intro (y se borra) para aprender el dibujo de todas las letras de una terminal
 ABC = ("abcdefghijklmnopqrstuvwxyz0123456789", "ABCDEFGHIJKLMNOPQRSTUVWXYZ.,:;_-+*/=", "<>()[]{}@#%&|\\\"'~$?!",
@@ -81,6 +84,217 @@ def _hexes(text):
     """Las huellas md5 que se leen en un texto, con las letras gemelas del lector arregladas (o→0, l→1, s→5)."""
     fix = str.maketrans("oOlIisSB", "00111558")
     return [w.translate(fix).lower() for w in re.findall(r"\b[0-9a-zA-Z]{31,33}\b", text)]
+
+
+def _asks(text):
+    """¿Ese renglón pide algo (una contraseña, un sí o un no) o es un paginador? Entonces nunca un Intro «por si acaso»."""
+    t = ocr.norm(term._bare(text))
+    return bool(term._SUDO.search(t) or term._PASS.search(t) or term._YESNO.search(t) or term._PAGER.search(t)
+                or term._MORE.search(t))
+
+
+# (R13) lo que el lector de pantalla confunde al leer una orden tecleada: las gemelas, las comillas de otra forma, la
+# tilde que no ve y las mayúsculas que se dibujan igual que su minúscula. NUNCA una comilla o una letra que falta o que
+# sobra, un espacio de más, un signo por otro ni una mayúscula de otra forma («Documentos» / «documentos»): eso es lo que
+# deja el teclado cuando se pierde una tecla o la Mayús, y la orden ya es otra.
+# Y de lo que confunde, lo que TAMBIÉN deja el teclado (una Mayús o una tecla muerta que se pierde o que sobra:
+# «Scripts»/«scripts», «Vídeos»/«Videos», y lo que el lector lee de eso, «S»/«5») no se perdona a ciegas (`_slip`)
+_READER_TWINS = ("0oO", "1lIi|", "5sS", "8B", "2zZ", "'`´‘’′", "\"“”″")
+_SAME_SHAPE = "cosuvwxz"
+
+
+def _plain(c):
+    """La letra sin tilde («á» → «a»)."""
+    return unicodedata.normalize("NFKD", c)[:1] or c
+
+
+def _twins(t, s):
+    return any(t in g and s in g for g in _READER_TWINS)
+
+
+def _misread(t, s):
+    """(R13) ¿El lector de pantalla puede leer `s` donde está escrito `t`?"""
+    if _twins(t, s):
+        return True
+    a, b = _plain(t), _plain(s)
+    return a == b or (a.lower() == b.lower() and a.lower() in _SAME_SHAPE)
+
+
+def _slip(t, s):
+    """(R13) ¿Leer `s` donde va `t` puede ser, además de cosa del lector, lo que deja el TECLADO? La Mayús que se pierde
+    o que sobra («S»/«s», «v»/«V»), la tecla muerta que se pierde («í»/«i», «Í»/«i») y lo que el lector de pantalla lee
+    de esa letra («S» → «s», leída «5»; «Í» → «i», leída «l»; «o» → «O», leída «0»). Entonces el lector de pantalla no
+    puede decir cuál de las dos está escrita: solo vale si el lector exacto ve la buena en ese sitio. (Una cifra o un
+    signo leídos como su gemela, «0»/«O», «|»/«l», o las comillas de otra forma no los deja el teclado: siguen siendo
+    cosa del lector. La «|» sin el AltGr sale «1», que es su gemela: se deja como cosa del lector porque este lector lee
+    así muchas «|» bien tecleadas, y una tubería rota da un error a la vista, no otra carpeta.)"""
+    if t == s:
+        return False
+    if t.lower() == s.lower():
+        return True
+    keys = {t.lower(), t.upper()} - {t}
+    if _plain(t) != t:
+        keys |= {_plain(t), _plain(t).lower()}
+    return any(k == s or _twins(k, s) for k in keys)
+
+
+def _budget(text):
+    """(R13) Cuántas letras puede leer cambiadas un lector en `text` («daemen» por «daemon») sin que sea otra orden:
+    ninguna hasta 15 letras (sin contar los espacios), 1 hasta 31 y 2 desde 32."""
+    n = sum(c != " " for c in text)
+    return 0 if n < 16 else 1 if n < 32 else 2
+
+
+def _align(seen, text, how, at=0, spaced=False, trace=None):
+    """(R13) Encaja lo leído (`seen`) con `text[at:]`, letra a letra, hasta el final. Devuelve (posiciones de los espacios
+    de `text` que no salen en lo leído, {posición: lo leído} de las letras leídas como otra letra, {posición: lo leído}
+    de las que pueden ser cosa del teclado (`_slip`: «Vídeos» leído «videos»), posiciones que el exacto no sabe leer
+    («�»)) o None si no encaja.
+    `how`: "lector", el de pantalla (se come espacios, confunde lo de `_misread` y puede leer «rn» por «m»; un «\\n» es
+    un corte de renglón, que vale por los espacios que caigan en ese punto, ninguno o varios); "celdas", el exacto, que
+    lee celda a celda («�»: una celda con tinta que no conoce). Nunca encaja un signo o una cifra por otra, una letra de
+    más o de menos, una mayúscula por su minúscula ni un espacio de más (salvo con `spaced`: los espacios del lector de
+    pantalla no cuentan porque los ha comprobado el exacto, que ve las celdas).
+    `trace` (para el aviso, `_show`): un dict donde apunta si en cada corte de renglón (posición en lo leído) la orden
+    lleva un espacio, dónde se lee cada letra de `_slip` y dónde deja de encajar («stop»: posición en `text` y en lo leído)."""
+    i, j, n, m = at, 0, len(text), len(seen)
+    gone, swaps, slips, blind = set(), {}, {}, set()
+    tr = trace if trace is not None else {}
+    tr.setdefault("cuts", {})
+    tr.setdefault("slip_at", {})
+    while i < n and j < m:
+        t, s = text[i], seen[j]
+        if s == "\n":
+            tr["cuts"][j] = text[i] == " "
+            j += 1
+            while i < n and text[i] == " ":
+                i += 1
+            continue
+        if t == s or (t != " " and s != " " and ((how == "lector" and _misread(t, s))
+                                                 or (how == "celdas" and s == glyphs.UNKNOWN))):
+            if how == "lector" and _slip(t, s):
+                slips[i], tr["slip_at"][i] = s, j
+            elif how == "celdas" and t != s:
+                blind.add(i)
+            i, j = i + 1, j + 1
+        elif spaced and s == " ":
+            j += 1
+        elif t == " ":
+            gone.add(i)
+            i += 1
+        elif how == "lector" and t == "m" and seen.startswith("rn", j):
+            swaps[i] = "rn"
+            i, j = i + 1, j + 2
+        elif how == "lector" and t == '"' and seen.startswith("''", j):      # (las comillas dobles, leídas como dos simples)
+            i, j = i + 1, j + 2
+        elif s != " " and t.isalpha() and s.isalpha() and _plain(t).lower() != _plain(s).lower():
+            swaps[i] = s
+            i, j = i + 1, j + 1
+        else:
+            tr["stop"] = (i, j)
+            return None
+    while i < n and text[i] == " ":
+        gone.add(i)
+        i += 1
+    while j < m and seen[j] in " \n":
+        j += 1
+    if i == n and j == m:
+        return gone, swaps, slips, blind
+    tr["stop"] = (i, j)
+    return None
+
+
+def _show(seen, text, spaced=False):
+    """(R13) Para el aviso de una orden larga: lo que lee el lector de pantalla puesto en un renglón (en cada corte, un
+    espacio solo si la orden lo lleva ahí: así no parece que sobre uno) y el sitio (en la orden, en lo leído) de lo
+    primero que no cuadra: una letra que nadie ha podido ver bien (`_slip`) o donde deja de encajar; None si encaja."""
+    seen, t = seen.strip(), text.strip()
+    tr = {}
+    rows = _align(seen, t, "lector", spaced=spaced, trace=tr)
+    if rows is not None and rows[2]:
+        i = min(rows[2])
+        spot = (i, tr["slip_at"][i])
+    else:
+        spot = tr.get("stop") if rows is None else None
+    out, moved = "", {}
+    for j, c in enumerate(seen):
+        moved[j] = len(out)
+        out += c if c != "\n" else " " if tr["cuts"].get(j, True) else ""
+    moved[len(seen)] = len(out)
+    return out, ((spot[0], moved[spot[1]]) if spot else None)
+
+
+def _where(text, seen, room=56, spot=None):
+    """(R13) Para el aviso de una orden mal escrita: el trozo de la orden y el de lo que se ve donde empiezan a ser
+    distintos, cortados por espacios y con «…» si falta algo (en una orden larga, el principio de la orden y el final de
+    lo que se ve no enseñan dónde está la tecla perdida). `spot`: ese sitio, si ya se sabe (posición en la orden y en lo
+    que se ve, de `_show`)."""
+    text, seen = text.strip(), seen.strip()
+    if len(text) <= room and len(seen) <= room:
+        return text, seen
+
+    def cut(s, at):
+        a = max(0, min(at - room // 2, len(s) - room))
+        a = a if a == 0 or s[a - 1] == " " else s.find(" ", a) + 1 or a
+        b = a + room
+        b = b if b >= len(s) or s[b] == " " else s.rfind(" ", a, b) if s.rfind(" ", a, b) > at else b
+        return ("…" if a else "") + s[a:b].strip() + ("…" if b < len(s) else "")
+    if spot:
+        return cut(text, spot[0]), cut(seen, spot[1])
+    # lo que se ve puede ser solo el final (el renglón del cursor): se encaja donde empieza a coincidir con la orden
+    first = next((m for m in difflib.SequenceMatcher(None, text, seen, autojunk=False).get_matching_blocks() if m.size >= 6), None)
+    off = max(0, first.a - first.b) if first else 0
+    at = next((k for k, (a, b) in enumerate(zip(text[off:], seen)) if a != b), min(len(text) - off, len(seen)))
+    return cut(text, at + off), cut(seen, at)
+
+
+def _alike(seen, text, exact=None, cells=False, blind_ok=False):
+    """(R13) ¿Lo que se ve tecleado es `text` (una orden que no cabe en un renglón, o una de un renglón con una letra
+    dudosa, `TermSteps._unseen`)? Dos lectores:
+    - `seen`: los renglones de la orden leídos juntos («\\n» en cada corte si no se sabe cuántos espacios caen ahí). Con
+      `cells` salen de la consola de texto, que se lee exacta y a paso fijo: tienen que ser `text` tal cual. Si no, salen
+      del lector de pantalla: se le perdonan los espacios que se come («cut-c8-150»), lo que confunde (`_misread`) y, en
+      órdenes largas, alguna letra leída como otra (`_budget`).
+    - `exact`: lo que lee el lector exacto, celda a celda, de lo tecleado (entero o solo el renglón del cursor), con «�»
+      en las celdas que no sabe leer: tiene que ser el FINAL de `text`, sin perdonarle nada más que alguna letra leída
+      como otra; True si ha visto las celdas en su sitio (ni teclas de más ni de menos, los espacios donde van) sin
+      poder confirmar las letras; None si no ha podido mirar. Con el exacto, los espacios de más que lea el de pantalla
+      no cuentan (los espacios los ven las celdas); sin él, un espacio de más es una tecla de más («tail - 16») y la
+      orden no vale.
+    Y los dos juntos: cada espacio lo ha visto al menos uno de los dos (uno que no ve ninguno es una tecla perdida); una
+    letra leída como otra solo se perdona si el otro lector no ve ahí otra; y la que también puede dejar el teclado
+    (`_slip`: la Mayús o la tilde perdidas, «Vídeos» leído «videos») solo si el exacto ve en ese sitio la letra buena:
+    sin él, o donde no llega o no sabe leer, nadie la ha visto y la orden no vale (esas no gastan `_budget`, que es
+    para las letras que solo ha visto uno de los dos: de estas, la letra buena la ha visto el exacto).
+    `blind_ok`: sin pedir eso último (para saber si lo único que falla es que nadie ha podido ver esas letras)."""
+    t = text.strip()
+    if not t or not seen.strip():
+        return False
+    if cells:
+        rows = (set(), {}, {}, set()) if seen.strip() == t else None
+    else:
+        rows = _align(seen.strip(), t, "lector", spaced=exact is not None)
+    if rows is None or len(rows[1]) > _budget(t):
+        return False
+    if exact is True:      # las celdas en su sitio, sin ninguna letra comprobada
+        exact = "".join(c if c == " " else glyphs.UNKNOWN for c in t)
+    if exact is None:
+        return blind_ok or not rows[2]
+    ex = exact.rstrip()
+    if not ex.strip():
+        return False      # dice que está mal escrita y no deja ver nada que lo desmienta
+    best = None
+    for at in range(len(t)):
+        got = _align(ex, t, "celdas", at)
+        if got is not None and len(got[1]) <= _budget(t[at:]):
+            cost = len(got[0]) + len(got[1])
+            if best is None or cost < best[0]:
+                best = (cost, at, got)
+    if best is None:
+        return False
+    _cost, at, (gone, swaps, _slips, blind) = best
+    seen_ok = {p for p in rows[2] if p >= at and p not in swaps and p not in blind}
+    return not (gone & rows[0]) and not (set(swaps) & set(rows[1])) and (blind_ok or seen_ok == set(rows[2]))
 
 
 class TermSteps:
@@ -470,17 +684,30 @@ class TermSteps:
         """¿La terminal está libre y lo que hay detrás del indicador lo ha escrito un programa en segundo plano? Hace
         falta saber que hay uno (la app lanzó aquí una orden con `&`, o se ve su aviso «[1] 4777») y ver, ya en
         calma, un indicador con texto detrás o debajo que no es la última orden de la app (esa aún podría estar
-        trabajando). Nunca si lo último parece una pregunta o una petición."""
+        trabajando). El indicador se busca en toda la terminal (`BG_ROWS` renglones), no solo abajo: un programa de
+        ventana suelta muchos avisos y lo deja muy arriba (X6, «gnome-calculator &»); si ni se ve (los avisos lo han
+        sacado de la pantalla), basta con que la última orden de la app acabara en «&»: esa volvió enseguida. Nunca si
+        lo último parece una pregunta o una petición, ni si detrás del indicador algo pide una contraseña, un sí o un
+        no, o es un paginador."""
         if re.search(r"[:?>\]#$]\s*$", last):
             return False
         ts = self.ts()
-        texts = [r["text"] for r in term.tail(png, box, 10)]
-        if not ts.get("bg") and not any(re.fullmatch(r"\[\d+\]\+?\s+\d+", t.strip()) for t in texts):
+        sent = str(ts.get("sent") or "")
+        amp = bool(re.search(r"(?<!&)&\s*$", sent))      # la última orden de la app iba a segundo plano
+        texts = [r["text"] for r in term.tail(png, box, BG_ROWS)]
+        if not ts.get("bg") and not amp and not any(re.fullmatch(r"\[\d+\]\+?\s+\d+", t.strip()) for t in texts):
             return False
         at = [i for i, t in enumerate(texts) if term._split(t)]
-        if not at or at[-1] == len(texts) - 1:
+        after = texts[at[-1] + 1:] if at else texts
+        if any(_asks(t) for t in after):
+            return False      # algo espera una respuesta: un Intro la contestaría
+        if not at:
+            return amp
+        if at[-1] == len(texts) - 1:
             return False
-        rest, cmd = ocr.fold(term._split(texts[at[-1]])[1]), ocr.fold(ts.get("sent") or "")
+        if amp:
+            return True      # (lo de detrás es del programa: la orden con «&» ya devolvió el indicador)
+        rest, cmd = ocr.fold(term._split(texts[at[-1]])[1]), ocr.fold(sent)
         return not (rest and cmd and (cmd.startswith(rest) or rest.startswith(cmd)))
 
     def open_terminal(self, mode=""):
@@ -600,9 +827,17 @@ class TermSteps:
         con el otro teclado o con las mayúsculas cambiadas lo corrige y lo recuerda; si sale mal, borra el renglón y lo
         repite (despacio a partir del tercer intento); si no sale nada, un clic para dar el teclado a la terminal.
         `retype()` se llama antes de cada intento (deja la terminal lista; devuelve la captura de antes).
+        (R13) Una orden larga que sigue en el renglón de debajo se comprueba entera, juntando sus renglones
+        (`_wrapped_seen`) y con los dos lectores a la vez (`_exact_seen`, `_alike`): se perdona lo que confunde un lector
+        (un espacio que se come, una letra parecida), nunca lo que deja una tecla perdida o de más (una comilla, una
+        Mayús, un espacio, una tilde). También cuando `term.typed` dice «ok» sin que el lector exacto lo haya comprobado
+        letra a letra (ese «ok» compara sin mayúsculas, tildes, comillas ni espacios). Lo mal escrito se reescribe como
+        mucho `REWRITES` veces: luego, fallo llano y sin repetir el paso (borrar y reescribir sin fin no lo arregla). Si lo
+        único que no cuadra son mayúsculas o tildes que nadie ha podido ver bien, el fallo dice eso, no que sale mal (P4).
         Devuelve la captura con el texto escrito; si no lo consigue, el paso falla (nunca se pulsa Intro)."""
         m, ts = self.machine(), self.ts()
         flipped = clicked = False
+        rewrites = 0
         res = {"verdict": "nada", "seen": ""}
         for attempt in range(5):
             before = retype() if retype else m.screenshot()
@@ -611,8 +846,34 @@ class TermSteps:
             m.type(text, slow=slow or attempt >= 2)
             res, after = self._typed(before, text, box)
             v = res["verdict"]
-            if v == "ok":
+            if v == "ok" and (res.get("exact") or ts.get("tty")):
                 return after
+            if v in ("ok", "duda", "no"):      # (R13) ¿es una orden larga partida en dos renglones, y entera está bien?
+                # (un «ok» que no ha comprobado el lector exacto letra a letra compara sin mayúsculas, tildes, comillas
+                # ni espacios: en una orden larga también se mira entera con los dos lectores)
+                seen = self._wrapped_seen(after, box, text, one=v == "ok")
+                if v == "ok" and "\n" not in seen:      # (cabe en un renglón: lo de detrás del indicador, o nada)
+                    blind = self._unseen(before, after, box, text, seen)
+                    if not blind:
+                        return after
+                    v = "duda"      # (P4) una orden de un renglón con una tilde o una Mayús que nadie ha visto
+                    res, seen = dict(res, verdict=v, seen=blind[0], spot=blind[1], blind=True), ""
+                if seen:
+                    exact = self._exact_seen(before, after, box, text)
+                    if _alike(seen, text, exact, cells=bool(ts.get("tty"))):
+                        if v != "ok":
+                            self.say(f"«{text[:50]}» ocupa más de un renglón de la terminal: juntando los renglones, está "
+                                     "bien escrita.", "info")
+                        return after
+                    # para el aviso, la lectura que enseña la orden entera: en la consola, la suya (exacta); en una
+                    # ventana, la del exacto si la cubre entera y la ve sin dudas; si no, la del lector de pantalla
+                    whole = (isinstance(exact, str) and len(exact.strip()) >= len(text.strip()) - 2
+                             and glyphs.UNKNOWN not in exact and exact.strip() != text.strip())
+                    v = "duda" if v == "ok" else v
+                    shown, spot = (exact.strip(), None) if whole and not ts.get("tty") else \
+                        (seen.strip(), None) if ts.get("tty") else _show(seen, text, spaced=exact is not None)
+                    res = dict(res, verdict=v, seen=shown, spot=spot,
+                               blind=_alike(seen, text, exact, cells=bool(ts.get("tty")), blind_ok=True))
             if v == "nada":      # lo tecleado no ha llegado a la terminal: sin borrar a ciegas, se le da el teclado
                 if clicked:
                     break
@@ -632,12 +893,94 @@ class TermSteps:
                 m.key("capslock")
                 self.after_input(box)
                 self.say("La máquina tenía las mayúsculas bloqueadas: las he quitado.", "warn")
+            elif v in ("duda", "no"):
+                rewrites += 1
+                if rewrites > REWRITES:
+                    break
             elif attempt >= 3:
                 break
         if res["verdict"] == "nada":
             self.fail_step(f"He tecleado «{text[:50]}» y no ha salido en la terminal de «{self._label()}»: el teclado no llega "
                            "a la terminal.")
-        self.fail_step(f"No consigo escribir bien «{text[:50]}» en «{self._label()}»: en la terminal se ve «{res['seen'][-60:]}».")
+        want, got = _where(text, res["seen"], spot=res.get("spot"))
+        msg = f"No consigo escribir bien «{want}» en «{self._label()}»: en la terminal se ve «{got}»."
+        if res["verdict"] in ("duda", "no") and res.get("blind"):
+            # (R13, P4) lo único que no cuadra son mayúsculas o tildes que el lector de pantalla no distingue y el exacto
+            # no ha podido ver: puede estar bien, pero nadie lo ha comprobado, y eso se dice así
+            raise core.NoRetry(f"No puedo comprobar que «{want}» esté bien escrita en «{self._label()}»: en la terminal se "
+                               f"lee «{got}» y no puedo distinguir si lleva bien las mayúsculas y las tildes. La he escrito "
+                               f"{REWRITES + 1} veces sin poder comprobarla: no la ejecuto.")
+        if res["verdict"] in ("duda", "no"):      # (R13) ya se ha reescrito `REWRITES` veces: repetir el paso no lo arregla
+            raise core.NoRetry(f"{msg} La he escrito {REWRITES + 1} veces y no sale igual: no la ejecuto.")
+        self.fail_step(msg)
+
+    def _wrapped_seen(self, png, box, text, one=False):
+        """(R13) Lo que se ve tecleado cuando la orden no cabe en un renglón y sigue en los de debajo: lo de detrás del
+        último indicador y sus renglones de continuación, juntos. En la consola de texto (que se lee exacta y a paso fijo
+        de 8 px) cada corte lleva los espacios que caen en él, contados por dónde acaba un renglón y empieza el siguiente;
+        en una ventana, un «\\n» (el lector de pantalla no ve los espacios de los bordes). "" si la orden cabe en un renglón
+        (entonces vale lo de siempre, `term.typed`; con `one`, lo de detrás del indicador de ese renglón) o no se ve dónde
+        empieza (el indicador con el principio detrás)."""
+        if box is None:
+            return ""
+        rows = term.tail(png, box, 8)
+        bare = [term._bare(r["text"]) for r in rows]
+        start = ocr.fold(text)[:6]
+        for k in range(len(rows) - 1, -1, -1):
+            sp = term._split(bare[k])
+            if not sp:
+                continue
+            if not start or not ocr.fold(sp[1]).startswith(start) or (k == len(rows) - 1 and not one):
+                return ""
+            if k == len(rows) - 1:
+                return sp[1] if self.ts().get("tty") else term._strip_cursor(sp[1], text)
+            if not self.ts().get("tty"):      # (el cursor de detrás, leído como «I», «|» o «█»; la consola se lee exacta)
+                return "\n".join([sp[1]] + bare[k + 1:-1] + [term._strip_cursor(bare[-1], text)])
+            c0 = -(-int(box[0]) // 8)
+            cols, out = int(box[2]) // 8 - c0, sp[1]
+            for up, down, part in zip(rows[k:], rows[k + 1:], bare[k + 1:]):
+                end = int(up["x"]) // 8 - c0 + len(up["text"].strip())      # (donde acaba la tinta del de arriba)
+                out += " " * (max(0, cols - end) + max(0, int(down["x"]) // 8 - c0)) + part
+            return out
+        return ""
+
+    def _unseen(self, before, after, box, text, one):
+        """(R13, P4) Una orden de UN renglón (`one`: lo que lee el lector de pantalla detrás del indicador) a la que
+        `term.typed` da «ok» sin el lector exacto (ese «ok» compara sin mayúsculas ni tildes): ¿lo único que la distingue
+        de lo leído son letras que también deja el teclado (`_slip`: «Videos» por «Vídeos», «salida» por «Salida») y que
+        el exacto no ha visto bien? Entonces (lo leído, sitio) para el aviso. None si no (el «ok» vale: lo demás lo
+        decide `term.typed`, como siempre)."""
+        rows = _align(one.strip(), text.strip(), "lector") if one.strip() else None
+        if not rows or not rows[2]:
+            return None
+        exact = self._exact_seen(before, after, box, text)
+        if _alike(one, text, exact) or not _alike(one, text, exact, blind_ok=True):
+            return None
+        return _show(one, text, spaced=exact is not None)
+
+    def _exact_seen(self, before, after, box, text):
+        """(R13) Para `_alike`: lo que el lector exacto (celda a celda) ve tecleado. Si dice que NO es `text`, su lectura
+        (con «�» al final si ve una tecla de más, que en su lectura no sale). Si ve las celdas en su sitio, `text` con
+        «�» en las letras que no ha podido confirmar (todas, si alguna se parece a otra letra que ya conoce): así solo
+        vale como vista una letra que ha comprobado de verdad. None si no hay lector exacto (la consola de texto ya se
+        lee exacta) o no ha podido mirar (no ve la rejilla, aún no conoce la letra de esta terminal)."""
+        reader = self._reader()
+        if reader is None or box is None:
+            return None
+        try:
+            chk = reader.check_typed(before, after, box, text)
+        except Exception:  # noqa: BLE001  (una captura rara: sin esa opinión, decide el lector de pantalla)
+            return None
+        if chk.get("ok") is False:
+            seen = (chk.get("seen") or "").rstrip()
+            return seen + glyphs.UNKNOWN if "sobra" in (chk.get("why") or "") else seen
+        if chk.get("ok") is True:
+            return text.strip()
+        if "unsure" in chk:
+            blind = chk.get("unsure")
+            return "".join(c if c == " " or (blind is not None and i not in blind) else glyphs.UNKNOWN
+                           for i, c in enumerate(text)).strip()
+        return None
 
     def _focus(self, box):
         """Da el teclado a la terminal con un clic en un sitio que no cambia nada: en Windows, la barra de título (un clic
@@ -1136,8 +1479,11 @@ class TermSteps:
         mismos que la escalera). Devuelve el valor o None (sin IA, sin candidatos o sin respuesta)."""
         import recover      # (solo sus topes)
         calls, asked = self.__dict__.setdefault("_ai_calls", {}), self.__dict__.setdefault("_ai_read_at", set())
-        if self.on_pc() or not ai.ready() or self.i in asked or calls.get(self.i, 0) >= recover.AI_STEP or \
-                sum(calls.values()) >= recover.AI_RUN:
+        if self.on_pc() or not ai.ready() or self.i in asked:
+            return None
+        per_step, per_run, _secs = recover.topes()      # (P1: según el motor que contestaría ahora)
+        if self.i in (self.__dict__.get(recover.CLOSED) or ()) or calls.get(self.i, 0) >= per_step \
+                or sum(calls.values()) >= per_run:      # (un paso por el que ya no se pregunta, NUEVO-E1-2: tampoco para leer)
             return None
         texts = [term._text(r) for r in rows][-40:]
         fix = ocr._SHAPES[kind][1] if kind in ocr._SHAPES else {}
