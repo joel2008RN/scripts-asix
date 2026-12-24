@@ -65,6 +65,11 @@ def palabras_vetadas(texto):
     return malas
 
 
+# La dirección pública del repositorio (la orden «git clone» del manual de instalar) lleva el usuario de GitHub de su
+# dueño, que la pidió así. Es lo único que se salta, y no se escribe aquí: vale cualquier dueño de un «scripts-asix».
+REPO_PUBLICO = re.compile(r"github\.com/[A-Za-z0-9-]+/scripts-asix\b")
+
+
 def envuelto(codigo):
     if codigo.lstrip().startswith("PRACTICA="):
         return codigo
@@ -139,7 +144,7 @@ class Archivos(unittest.TestCase):
         self.assertGreater(len(textos), 20)
         self.assertIn("tests_skill.py", textos)
         for n, t in textos.items():
-            self.assertFalse(palabras_vetadas(t), f"{n}: nombre vetado")
+            self.assertFalse(palabras_vetadas(REPO_PUBLICO.sub("", t)), f"{n}: nombre vetado")
             self.assertIsNone(CORREO.search(t), f"{n}: parece haber un correo")
             self.assertIsNone(CLAVE.search(t), f"{n}: parece haber una clave de API")
 
@@ -240,6 +245,44 @@ class Paquete(unittest.TestCase):
         self.assertEqual(set(enzip), set(carpeta), "el zip no tiene los mismos archivos: ejecuta python skill/empaqueta.py")
         for nombre, datos in carpeta.items():
             self.assertEqual(enzip[nombre], datos, f"{nombre} ha cambiado: ejecuta python skill/empaqueta.py")
+
+
+class ManualDeInstalar(unittest.TestCase):
+    """INSTALAR.md es el paso a paso por órdenes para un Ubuntu limpio: tiene que ir a la par del instalador."""
+
+    def setUp(self):
+        self.manual = (RAIZ / "INSTALAR.md").read_text(encoding="utf-8")
+        self.instalador = (RAIZ / "instalar.sh").read_text(encoding="utf-8")
+
+    def test_la_orden_de_paquetes_lleva_todos_los_del_instalador(self):
+        orden = next(l for l in self.manual.splitlines() if l.startswith("sudo apt install -y git ")) + " "
+        for lista in ("PKGS", "EXTRA"):
+            for p in re.search(rf'^{lista}="([^"]+)"', self.instalador, re.M).group(1).split():
+                self.assertIn(f" {p} ", orden, f"{p} ({lista}) no está en la orden del paso 1")
+        self.assertIn(" python3-setuptools ", orden)      # antes de VirtualBox: sin él no coloca su pieza de Python
+        self.assertLess(self.manual.index("python3-setuptools"), self.manual.index("sudo apt install -y virtualbox-7.2"))
+
+    def test_cada_recuadro_es_una_sola_orden(self):
+        bloques = re.findall(r"```bash\n(.*?)```", self.manual, re.S)
+        self.assertGreater(len(bloques), 20)
+        for b in bloques:
+            self.assertEqual(len(b.strip().splitlines()), 1, b)
+
+    def test_dice_lo_mismo_que_el_instalador_y_el_readme(self):
+        for frase in ("bash instalar.sh", "git pull", "virtualbox-7.2", "--mouse=usbtablet", "import vboxapi",
+                      "oracle-virtualbox-2016.gpg", "~/.local/share/scripts-asix", "Ubuntu 22.04 y 24.04", "./abrir.sh"):
+            self.assertIn(frase, self.manual, frase)
+        self.assertIn("(INSTALAR.md)", (RAIZ / "README.md").read_text(encoding="utf-8"))
+
+    def test_los_avisos_que_cita_son_los_del_instalador(self):
+        for aviso in ("VirtualBox no está instalado", "le falta su pieza de Python (vboxapi)",
+                      "No se han podido instalar las piezas de Python", "Siguen sin instalar:", "Alguna prueba rápida falla"):
+            self.assertIn(aviso, self.manual, aviso)
+            self.assertIn(aviso, self.instalador, aviso)
+
+    def test_la_direccion_del_repositorio_no_tapa_otros_nombres(self):
+        self.assertEqual(REPO_PUBLICO.sub("", "git clone https://github.com/zarandajo/scripts-asix.git"), "git clone https://.git")
+        self.assertIn("zarandajo", REPO_PUBLICO.sub("", "github.com/zarandajo/otra-cosa y /home/zarandajo"))
 
 
 if __name__ == "__main__":

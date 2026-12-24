@@ -5,6 +5,7 @@ También lo que no puede romper el reparto del motor en archivos, y la puerta ú
 """
 import testkit  # noqa: F401
 import unittest
+from unittest import mock
 from pathlib import Path
 
 import ai
@@ -1298,3 +1299,128 @@ class TarjetaCodigo(unittest.TestCase):
         cut = dict(what="renderLog(); box.append(...boxes.log.kids)", start="function renderLog() {", end="async function pollRun() {")
         self.assertEqual(self.js({"doc": None, "log": log}, [], **cut), [])      # la mini-práctica de una orden: sin id
         self.assertEqual([k["text"] for k in self.js({"doc": "ISO-1", "log": log}, [], **cut)], ["4. He ejecutado «ls»."])
+
+
+class SinAlumnoRun(engine.Run):
+    """Como el `Run` del Asistente: `hazlo_tu` False (lo hace todo la app; solo las contraseñas son del alumno)."""
+    hazlo_tu = False
+
+
+class SinAlumno(unittest.TestCase):
+    """(sin alumno) Con `hazlo_tu` False, lo que no es contraseña no espera al alumno: el motor lo intenta solo, espera un
+    tiempo acotado (reloj de mentira) y el paso falla con una frase llana (`core.Stuck`). Con `hazlo_tu` True, como siempre."""
+
+    def setUp(self):
+        self.old_wake = fleet.wake
+        fleet.wake = lambda m: m.did.append("despierta")
+
+    def tearDown(self):
+        fleet.wake = self.old_wake
+
+    def guard(self, flow, *states, screens=None, setup=None):
+        """guard() con `screen.state` contestando `states`. `flow` True = «Código»; False = Asistente. Devuelve (ejecutor,
+        máquina, lo que da guard o la excepción, segundos de mentira que ha tardado)."""
+        screens = screens or {"a": DESK, "b": DESK}
+        run, m = fake_run('tecla "Return"', screens, {("a", "alumno"): "b"})
+        if not flow:
+            run.__class__ = SinAlumnoRun
+        with testkit.clock() as c, fake_screen(screens), fixed_state(*states):
+            run.sleep = c.sleep
+            if setup:
+                setup(run, m)
+            t0 = c.now
+            try:
+                got = run.guard()
+            except core.Stuck as e:
+                got = e
+        return run, m, got, c.now - t0
+
+    def plain(self, e, *words):
+        self.assertIsInstance(e, core.Stuck)
+        for w in words:
+            self.assertIn(w, str(e))
+        self.assertNotIn('"', str(e))      # en llano: nada del código del guion
+
+    def test_pantalla_negra(self):
+        run, m, got, secs = self.guard(False, "off")
+        self.plain(got, "sigue en negro", f"{engine.SOLO_OFF_SECS} s")
+        self.assertEqual((m.did, run.asked), (["despierta"] * 3, []))      # ni tarjeta ni teclas a ciegas
+        self.assertTrue(engine.SOLO_OFF_SECS <= secs < engine.SOLO_OFF_SECS + 15, secs)
+        run, m, got, secs = self.guard(False, "off", "off", "off", "off", "off", "desktop")      # vuelve sola: sigue
+        self.assertEqual((got["state"]["kind"], run.asked), ("desktop", []))
+        run, m, got, secs = self.guard(True, "off", "off", "off", "off", "desktop")      # «Código»: la tarjeta de siempre
+        self.assertEqual((got["state"]["kind"], run.asked), ("desktop", ["espera"]))
+
+    def test_al_repetir_el_paso_no_se_vuelve_a_esperar(self):
+        run, m = fake_run('tecla "Return"', {"a": DESK}, {})
+        run.__class__ = SinAlumnoRun
+        with testkit.clock() as c, fake_screen({"a": DESK}), fixed_state("off"):
+            run.sleep = c.sleep
+            self.assertRaises(core.Stuck, run.guard)
+            t0 = c.now
+            self.assertRaises(core.Stuck, run.guard)
+            self.assertLess(c.now - t0, 10)
+
+    def test_cortina_que_no_se_quita(self):
+        run, m, got, secs = self.guard(False, "curtain")
+        self.plain(got, "cortina", f"{engine.SOLO_CURTAIN_SECS} s")
+        self.assertEqual((m.did, run.asked), (["clic nada"], []))
+        run, m, got, secs = self.guard(True, "curtain", "curtain", "desktop")
+        self.assertEqual(run.asked, ["espera"])
+
+    def test_aviso_de_administrador_que_no_se_acepta_solo(self):
+        off = lambda run, m: run.settings.update(uac_auto=False)  # noqa: E731
+        run, m, got, secs = self.guard(False, UAC, setup=off)
+        self.plain(got, "permiso de administrador", "no lo acepto sola")
+        self.assertEqual((m.did, run.asked), ([], []))      # el «Sí» no se pulsa si no toca (no se rebaja esa comprobación)
+        self.assertTrue(engine.SOLO_UAC_SECS <= secs < engine.SOLO_UAC_SECS + 15, secs)
+        run, m, got, secs = self.guard(True, UAC, "desktop", setup=off)
+        self.assertEqual(run.asked, ["espera"])
+
+    def test_aviso_de_administrador_que_sigue_tras_el_si(self):
+        now = lambda run, m: setattr(m, "last_input", engine.time.time())  # noqa: E731
+        run, m, got, secs = self.guard(False, UAC, setup=now)
+        self.plain(got, "he pulsado «Sí» una vez")
+        self.assertEqual(([d for d in m.did if d.startswith("clic")], run.asked), (["clic nada"], []))      # un solo clic
+        run, m, got, secs = self.guard(True, *(UAC,) * 9, "desktop", setup=now)
+        self.assertEqual(set(run.asked), {"espera"})      # (la prueba no cambia la pantalla al esperar)
+
+    def test_programa_que_no_responde(self):
+        busy = {"kind": "busy", "who": None, "why": "«Configuración» no responde: espero a que vuelva.", "yes": None,
+                "field": None, "detail": {"wait": (600, 500), "program": "Configuración"}}
+        run, m, got, secs = self.guard(False, busy, screens={"a": Mirar.HUNG})
+        self.plain(got, "«Configuración»", "no responde", "he pulsado «Esperar»")
+        self.assertEqual((m.did, run.asked), (["clic Esperar"], []))      # jamás «Forzar la salida»
+        self.assertTrue(engine.BUSY_SECS + engine.SOLO_BUSY_SECS <= secs < engine.BUSY_SECS + engine.SOLO_BUSY_SECS + 15)
+        run, m, got, secs = self.guard(True, *(busy,) * 40, "desktop", screens={"a": Mirar.HUNG})
+        self.assertEqual(run.asked, ["espera"])
+
+    def test_terminal_colgada(self):
+        for flow in (False, True):
+            run, m = fake_run('tecla "Return"', {"a": DESK}, {})
+            if not flow:
+                run.__class__ = SinAlumnoRun
+            run._felt_at = {"i": 0, "vid": "vm", "typed": 2, "live": False, "png": b"x"}
+            with testkit.clock() as c, mock.patch.object(engine, "_moved", lambda a, b, box=None: False):
+                run.sleep = c.sleep
+                t0 = c.now
+                if flow:
+                    run.hung()
+                    self.assertEqual(run.asked, ["espera"])
+                    continue
+                with self.assertRaises(core.Stuck) as e:
+                    run.hung()
+                self.plain(e.exception, "parece colgada", f"{engine.SOLO_HUNG_SECS} s")
+                self.assertEqual(run.asked, [])
+                self.assertGreaterEqual(c.now - t0, engine.SOLO_HUNG_SECS)
+
+    def test_en_la_practica_entera_el_paso_falla_en_llano_y_sigue(self):
+        vm_ = FakeVM({"a": DESK}, {}, now="a", name="Ubuntu Server", ostype="Ubuntu_64", os="linux")
+        code = 'vm u "Ubuntu Server"\ntecla "Return"'
+        with fake_screen({"a": DESK}), loop(code, {"Ubuntu Server": vm_}, answers=["alumne"]) as run:
+            run.hazlo_tu = False
+            with fixed_state("off"):
+                run._main()
+        self.assertEqual([a[0] for a in run.asked if a[0] == "espera"], [])
+        self.assertEqual(len(run.failed), 1)
+        self.assertIn("sigue en negro", run.failed[0]["msg"])

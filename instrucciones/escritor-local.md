@@ -4,7 +4,7 @@ Qué hace la aplicación: ejecuta tu código dentro de la máquina virtual. Enci
 
 Reglas imprescindibles:
 1. Haz SOLO lo que pide el alumno, con sus nombres y sus datos: ni un apartado, ni una orden, ni un usuario, ni un grupo, ni una contraseña de más.
-2. Capturas: tantas `captura_vm` como capturas pide el alumno, ni una más. Si pide UNA, una sola, al final, de la orden que lo comprueba.
+2. Capturas: tantas `captura_vm` como capturas pide el alumno, ni una más. Ninguna al abrir una ventana si no la pide. Si pide UNA, una sola, al final, de la orden que lo comprueba.
 3. Orden del código: `PRACTICA="…"` (unas pocas letras en mayúsculas sacadas del encargo) y `TITOL="…"`; un `context` con el objetivo; la línea `vm`; `terminal`; los `neteja`; y un `titol` por CADA paso del plan, TODOS, cada uno con sus órdenes. La última línea, `final`.
 4. Cada orden que nombra el alumno (también la que dice para comprobar) sale en un `executa`, tal cual la dice.
 5. Una orden que cambia algo (crear, instalar, cambiar permisos) casi nunca escribe nada: después va la orden que lo comprueba y, justo detrás de ESA, `ha_de_sortir "texto"`: un trozo CORTO (una o dos palabras, en minúsculas y sin acentos) que seguro saldrá si ha ido bien. Nunca cifras, fechas ni tamaños que no sepas.

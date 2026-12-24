@@ -2183,6 +2183,26 @@ si_veu "Básico" tecla "alt+F4"
 espera_no_text "Básico"
 final
 """
+PT_PETICION = ("En Packet Tracer, en este ordenador, hay un ordenador PC1 y un switch S1. En el PC1 abre el Command "
+               "Prompt, ejecuta ipconfig y haz una captura. Después, en la consola CLI del switch S1 ejecuta show vlan "
+               "brief y haz otra captura. Documento en castellano.")
+PT_DE_MAS = """PRACTICA="PACKET-TRACER-PC1-S1"
+TITOL="ipconfig en PC1 y show vlan brief en S1"
+context "Objetivo: en Packet Tracer, ipconfig en PC1 y show vlan brief en S1, con su captura cada uno."
+pc "Cisco Packet Tracer"
+captura_vm "La topología con PC1 y S1" "Esta es la topología." "finestra"
+titol "1" "Abrir Command Prompt en PC1 y ejecutar ipconfig"
+pc_obre "PC1" "Desktop" "Command Prompt"
+executa "ipconfig"
+captura_vm "El Command Prompt de PC1 con ipconfig" "Ejecuto ipconfig en PC1." "finestra"
+titol "2" "Abrir la consola CLI del switch S1"
+pc_obre "S1" "CLI"
+captura_vm "La consola CLI de S1 abierta" "Abro la consola de S1." "finestra"
+titol "3" "Ejecutar show vlan brief en S1"
+executa "show vlan brief"
+captura_vm "La consola de S1 con show vlan brief" "Ejecuto show vlan brief en S1." "finestra"
+final
+"""
 SSH_MIRAR = """PRACTICA="ISO-SSH"
 TITOL="Estado del servicio ssh"
 context "Ubuntu Server en consola. Se mira el estado del servicio ssh."
@@ -2378,6 +2398,49 @@ class ReparacionRD(Base):
         otro_modo = CALC_REPETIDA.replace('"Se ve la calculadora." "finestra"', '"Se ve la calculadora." "pantalla"')
         self.assertEqual(H.capturas_repetidas(otro_modo), [])
         self.assertEqual(H.errores_relleno(CODIGO), [])
+
+    # ------------------------------------------------ capturas que el alumno no ha pedido (Packet Tracer, 4 en vez de 2)
+    def test_capturas_no_pedidas_sin_orden_sobran_si_el_alumno_las_nombra(self):
+        self.assertEqual(H.capturas_nombradas(PT_PETICION), 2)
+        self.assertEqual(H.capturas_no_pedidas(PT_DE_MAS, PT_PETICION), [1, 3])
+        self.assertEqual(H.errores_relleno(PT_DE_MAS, PT_PETICION, PT_PETICION),
+                         [H.TEXTO_CAPTURA_NO_PEDIDA.format(k=1), H.TEXTO_CAPTURA_NO_PEDIDA.format(k=3)])
+        limpio = H.quitar_relleno(PT_DE_MAS, PT_PETICION, PT_PETICION)
+        caps = [ws for _, ws in H._pasos_de(limpio) if ws[0] == "captura_vm"]
+        self.assertEqual([c[1] for c in caps], ["El Command Prompt de PC1 con ipconfig", "La consola de S1 con show vlan brief"])
+        self.assertEqual(H.errores_relleno(limpio, PT_PETICION, PT_PETICION), [])
+        # en catalán y en inglés, lo mismo
+        self.assertEqual(H.capturas_nombradas("Al PC1 executa ipconfig i fes-ne una captura."), 1)
+        self.assertEqual(H.capturas_nombradas("Run ipconfig on PC1 and take a screenshot."), 1)
+
+    def test_capturas_no_pedidas_guardas(self):
+        # sin decir cuántas, o con un antes y un después: no se toca nada
+        for peticion in ("Haz las capturas de ipconfig en PC1 y show vlan brief en S1.",
+                         "Haz una captura antes de ejecutar show vlan brief y otra después.", ""):
+            self.assertEqual(H.capturas_no_pedidas(PT_DE_MAS, peticion), [], peticion)
+        # tantas capturas como pide: aunque una vaya sin orden, se queda
+        dos = "Abre la consola CLI de S1 y haz una captura. Luego ejecuta show vlan brief y haz otra captura."
+        solo_s1 = PT_DE_MAS.split('titol "1"', 1)[0].replace(
+            'captura_vm "La topología con PC1 y S1" "Esta es la topología." "finestra"\n', "") + \
+            'titol "2"' + PT_DE_MAS.split('titol "2"', 1)[1]
+        self.assertEqual(H.capturas_no_pedidas(solo_s1, dos), [])
+        # pide una y hay más: solo se quitan las que no van detrás de una orden
+        self.assertEqual(H.capturas_no_pedidas(PT_DE_MAS, "Haz una captura."), [1, 3])
+        self.assertEqual(H.capturas_no_pedidas(CODIGO, "Crea prova1 y haz una captura."), [])
+
+    def test_dos_capturas_con_solo_una_comprobacion_en_medio_se_repiten(self):
+        con_mirar = CALC_REPETIDA.replace('titol "2" "Capturar la ventana de la calculadora"\n',
+                                          'ha_de_sortir "Básico"\n')
+        self.assertEqual(H.capturas_repetidas(con_mirar), [2])
+
+    def test_capturas_no_pedidas_se_quitan_al_leer_sin_otra_vuelta(self):
+        self.ctx.peticion = PT_PETICION
+        with tka.conversar_por_guion([bloque(PT_DE_MAS)]) as llamadas:
+            e = H.escribir_codigo(self.ctx, "ipconfig en PC1 y show vlan brief en S1", ["packet_tracer"], [])
+        self.assertEqual(len(llamadas), 1)      # (sin gastar otra vuelta del escritor)
+        self.assertTrue(e["ok"], e)
+        doc = self.puesto.cargar_doc(self.tarea["doc_id"])
+        self.assertEqual(sum(st["fn"] == "captura_vm" for st in doc["steps"]), 2)
 
     # ------------------------------------------------ HR-14 y punto 1: de punta a punta con el peligro de verdad
     def test_hr14_limpiar_y_crear_sin_tarjeta_si_se_sabe_la_sesion(self):

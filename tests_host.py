@@ -219,6 +219,33 @@ class PantallaDelPC(unittest.TestCase):
         finally:
             host.Window, host.windows = old_window, old_windows
 
+    def test_sin_alumno_la_ventana_que_falta_se_espera_acotado_y_falla_en_llano(self):
+        # (sin alumno) con `hazlo_tu` False no hay tarjeta: se espera como mucho SOLO_PC_SECS y el paso falla en llano
+        import host
+        import testkit
+        old_window = host.Window
+
+        def window(title):
+            raise vm.VMError("No encuentro la ventana")
+        host.Window = window
+        try:
+            run, _ = fake_run('pc "PC0"', {"a": []}, {})
+            run.__class__ = type("Asistente", (type(run),), {"hazlo_tu": False})
+            run._pc_ok = True
+            with pt_abierto(), testkit.clock() as c, self.assertRaises(core.Stuck) as e:
+                run.sleep = c.sleep
+                t0 = c.now
+                try:
+                    run.open_pc("PC0")
+                finally:
+                    secs = c.now - t0
+            self.assertEqual(run.asked, [])      # ni tarjeta de espera ni manual
+            self.assertIn("«PC0»", str(e.exception))
+            self.assertIn(f"{steps_pc.SOLO_PC_SECS} s", str(e.exception))
+            self.assertTrue(steps_pc.SOLO_PC_SECS <= secs < steps_pc.SOLO_PC_SECS + 5, secs)
+        finally:
+            host.Window = old_window      # (con `hazlo_tu` True: la prueba de arriba, «se espera sin pedir continuar»)
+
     def test_en_el_pc_no_se_abren_programas_ni_se_rescata(self):
         run, _ = fake_run('pc "Router0"\nobre "gnome-terminal"', {"a": []}, {})
         run._dead = run._ended = None

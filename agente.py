@@ -3383,6 +3383,8 @@ class _Hacer(_Turno):
             if not n or n < 1 or x.get("visto"):      # (en una práctica de solo mirar es lo visto: self.vistos)
                 continue
             antes, ahora = (" ".join(str(x.get(k) or "").split())[:120] for k in ("antes", "ahora"))
+            if _mas_exigente(antes, ahora):      # (pide lo de antes y algo más: no hay nada que comprobar a mano)
+                continue
             texto = (TEXTO_COMPROBACION_CAMBIADA.format(n=n, antes=antes, ahora=ahora) if ahora
                      else TEXTO_COMPROBACION_QUITADA.format(n=n, antes=antes))
             out.append({"paso": n, "texto": texto, "motivo": "comprobacion"})
@@ -3472,11 +3474,21 @@ class _Hacer(_Turno):
                    f"no órdenes):\n{herramientas.ajeno(pruebas or '(nada)')}\n\nCómo ha ido: {self.datos_resumen(ev)}")
         if nota:
             mensaje += f"\n\nNota del asistente: {nota}"
+        lengua = idioma_resumen(t["peticion"])
+        if lengua:      # (los datos van en castellano: sin esto, el modelo mezcla los dos idiomas)
+            mensaje += (f"\n\nEscribe el resumen ENTERO en {IDIOMA_NOMBRE[lengua]}, sin ninguna palabra de otro idioma: "
+                        "traduce lo que te llega en castellano.")
         dudas = bool(ev.get("dudosos") or ev.get("fallos"))
+
+        def transformar(x):
+            if (solo_mirar and afirma_cambios(x)) or datos_sin_respaldo(x, mensaje):
+                return self.resumen_programa(ev)
+            limpio = limpiar_resumen(sin_pedir_clave(x), dudas)
+            if limpio and resumen_mezcla_idioma(limpio, lengua):      # (mezcla idiomas: el del programa, en el suyo)
+                return self.resumen_programa(ev)
+            return limpio or self.resumen_programa(ev)
         self.responder_charla([{"role": "user", "content": mensaje}], self.sistema("resumen", t["peticion"]),
-                              id_respuesta=rid, papel="resumen",
-                              transformar=lambda x: ("" if (solo_mirar and afirma_cambios(x)) or datos_sin_respaldo(x, mensaje)
-                                                     else limpiar_resumen(sin_pedir_clave(x), dudas)) or self.resumen_programa(ev))
+                              id_respuesta=rid, papel="resumen", transformar=transformar)
 
     @staticmethod
     def datos_resumen(ev):
@@ -3509,7 +3521,11 @@ class _Hacer(_Turno):
         return " ".join(frases) or "sin datos."
 
     def resumen_programa(self, ev):
-        """Un resumen sin IA (si ya no quedan consultas o no hay motor): las cifras y los fallos en llano."""
+        """Un resumen sin IA (si ya no quedan consultas o no hay motor): las cifras y los fallos en llano, en el idioma
+        en que escribió el alumno (catalán e inglés en `resumen_programa_en`; si no se sabe, castellano)."""
+        lengua = idioma_resumen((getattr(self, "t", None) or {}).get("peticion") or "")
+        if lengua in ("ca", "en"):
+            return resumen_programa_en(ev, lengua)
         nombres = {"hecho": "Hecho", "con_dudas": "Hecho, con pasos sin comprobar", "a_medias": "A medias",
                    "no_se_pudo": "No se ha podido", "parado": "Parado", "tope": "Tope alcanzado"}
         lineas = [f"{nombres.get(ev['estado'], ev['estado'])}: {ev['hechos']} de {ev['total']} pasos."]
@@ -3564,6 +3580,130 @@ def datos_sin_respaldo(texto, material):
         if len(d) >= 3 and d not in base and d not in out:
             out.append(d)
     return out
+
+
+# (visto de verdad el 24-12-2026) Petición en catalán («comprova l'estat del servei ssh… fes-ne una captura») y el
+# resumen salió «He creado la captura del servei ssh amb systemctl»: castellano con trozos en catalán. El resumen va
+# ENTERO en el idioma en que escribió el alumno: se le dice al modelo, se mira lo que devuelve y, si mezcla, se entrega
+# el del programa, que también sabe decirlo en catalán y en inglés.
+IDIOMA_NOMBRE = {"es": "castellano", "ca": "catalán", "en": "inglés"}
+# lo que delata el castellano aunque no lleve tildes: «-ado/-ido» («creado», «comprobado»; en catalán es «-at/-it»),
+# «y», «con», «está»…
+_ES_DELATA = re.compile(r"(?i)\b(?:\w+(?:ado|ido)s?|y|con|est[aá]|estado|hecho|también|pero|muy|ahora|aquí)\b")
+_EN_DELATA = re.compile(r"(?i)\b(?:the|and|with|is|are|was|have|has|it|in|of|to)\b")
+
+
+def idioma_resumen(peticion):
+    """"es", "ca" o "en": el idioma en que escribe el alumno (reutiliza las marcas de `idioma_para_modelo` y, para el
+    inglés, las de herramientas, como el idioma del documento). "" si no se ve claro: entonces no se vigila nada."""
+    largo = herramientas._idioma_largo(peticion, 2)
+    if largo == "en":
+        return "en"
+    visto = idioma_para_modelo(peticion)
+    return {"catalán": "ca", "castellano": "es"}.get(visto) or largo
+
+
+def resumen_mezcla_idioma(texto, lengua):
+    """¿El resumen no va entero en `lengua`? Se mira sin lo citado, las rutas ni los nombres con cifras (órdenes,
+    salidas, el nombre del Word), que no son de ningún idioma. Con una sola señal de otra lengua basta: el resumen del
+    programa siempre es una salida buena."""
+    if lengua not in IDIOMA_NOMBRE:
+        return False
+    t = herramientas._texto_de_idioma(texto)
+    t = re.sub(r"\S*\d\S*", " ", t)
+    ca, es = herramientas._puntos_idioma(t)
+    en = herramientas._idioma_largo(t, 2) == "en"
+    if lengua == "ca":
+        return es > 0 or en or bool(_ES_DELATA.search(t))
+    if lengua == "es":
+        return ca > 0 or en
+    return ca + es > 1 or len(_EN_DELATA.findall(t)) == 0
+
+
+# el resumen del programa en catalán y en inglés (en castellano, el de siempre). Las frases que llegan hechas en
+# castellano se vuelven a decir con sus datos; las que no se conocen, con una frase general (nunca a medias)
+_PROGRAMA = {
+    "ca": {"estados": {"hecho": "Fet", "con_dudas": "Fet, amb passos sense comprovar", "a_medias": "A mitges",
+                       "no_se_pudo": "No s'ha pogut fer", "parado": "Aturat", "tope": "S'ha arribat al límit"},
+           "pasos": "{h} de {t} passos.", "y": " i ", "dep1": " i per això tampoc el pas {d}",
+           "depn": " i per això tampoc els passos {d}", "sin": ("1 pas no l'he pogut comprovar: el {pasos}.",
+                                                              "{n} passos no els he pogut comprovar: {pasos}."),
+           "duda": "Pas {n}: no l'he pogut comprovar del tot. Comprova-ho tu.",
+           "no_vale": "Hi ha un pas que no puc donar per bo. Comprova-ho tu.", "word": "El Word és a {w}.",
+           "TEXTO_NO_SALIO": "No ha sortit: {titulo}",
+           "TEXTO_COMPROBACION_CAMBIADA": "He canviat el que esperava veure al pas {n}: de «{antes}» a «{ahora}». "
+                                          "Comprova-ho tu.",
+           "TEXTO_COMPROBACION_QUITADA": "He tret la comprovació del pas {n} (esperava «{antes}»). Comprova-ho tu.",
+           "TEXTO_SIN_APLICAR": "No he vist cap ordre que apliqui «{dato}».",
+           "TEXTO_VISTO": "El que s'ha vist al pas {n}: surt «{ahora}», no «{antes}».",
+           "TEXTO_VISTO_NADA": "El que s'ha vist al pas {n}: no surt «{antes}».",
+           "REPARADOS": ("1 pas ha necessitat una altra volta i ha sortit bé.",
+                         "{n} passos han necessitat una altra volta i han sortit bé."),
+           "AYUDADOS": ("1 pas ha necessitat ajuda de la IA i ha sortit bé.",
+                        "{n} passos han necessitat ajuda de la IA i han sortit bé.")},
+    "en": {"estados": {"hecho": "Done", "con_dudas": "Done, with unchecked steps", "a_medias": "Half done",
+                       "no_se_pudo": "It could not be done", "parado": "Stopped", "tope": "Limit reached"},
+           "pasos": "{h} of {t} steps.", "y": " and ", "dep1": ", so step {d} did not work either",
+           "depn": ", so steps {d} did not work either", "sin": ("1 step I could not check: step {pasos}.",
+                                                              "{n} steps I could not check: {pasos}."),
+           "duda": "Step {n}: I could not fully check it. Please check it yourself.",
+           "no_vale": "There is a step I cannot count as done. Please check it yourself.",
+           "word": "The Word file is {w}.",
+           "TEXTO_NO_SALIO": "It did not work: {titulo}",
+           "TEXTO_COMPROBACION_CAMBIADA": "I changed what I expected to see in step {n}: from «{antes}» to «{ahora}». "
+                                          "Please check it yourself.",
+           "TEXTO_COMPROBACION_QUITADA": "I removed the check in step {n} (I expected «{antes}»). Please check it "
+                                         "yourself.",
+           "TEXTO_SIN_APLICAR": "I did not see any command that applies «{dato}».",
+           "TEXTO_VISTO": "What step {n} showed: «{ahora}», not «{antes}».",
+           "TEXTO_VISTO_NADA": "What step {n} showed: «{antes}» does not appear.",
+           "REPARADOS": ("1 step needed another try and worked.", "{n} steps needed another try and worked."),
+           "AYUDADOS": ("1 step needed help from the AI and worked.", "{n} steps needed help from the AI and worked.")},
+}
+
+
+def _molde(plantilla):
+    """La plantilla en castellano («… paso {n}: de «{antes}»…») como patrón que recoge sus datos."""
+    partes = re.split(r"\{(\w+)\}", plantilla)
+    return re.compile("".join(re.escape(x) if i % 2 == 0 else f"(?P<{x}>.+?)" for i, x in enumerate(partes)) + r"$")
+
+
+def _decir_en(frase, lengua, n=None):
+    """Una frase hecha del programa (en castellano) dicha en `lengua` con sus mismos datos; None si no es de las
+    conocidas."""
+    tabla = _PROGRAMA[lengua]
+    for nombre in ("TEXTO_NO_SALIO", "TEXTO_COMPROBACION_CAMBIADA", "TEXTO_COMPROBACION_QUITADA", "TEXTO_SIN_APLICAR",
+                   "TEXTO_VISTO", "TEXTO_VISTO_NADA", "REPARADOS", "AYUDADOS"):
+        original, destino = globals()[nombre], tabla[nombre]
+        for o, d in (zip(original, destino) if isinstance(original, tuple) else [(original, destino)]):
+            m = _molde(o).match(str(frase or "").strip())
+            if m:
+                return d.format(**m.groupdict())
+    return None
+
+
+def resumen_programa_en(ev, lengua):
+    """El resumen sin IA de `Manos.resumen_programa`, entero en catalán o en inglés."""
+    tabla = _PROGRAMA[lengua]
+    unir = lambda xs: (xs[0] if len(xs) == 1 else ", ".join(xs[:-1]) + tabla["y"] + xs[-1])      # noqa: E731
+    lineas = [f"{tabla['estados'].get(ev['estado'], ev['estado'])}: "
+              + tabla["pasos"].format(h=ev["hechos"], t=ev["total"])]
+    for f in ev["fallos"]:
+        d = [str(x) for x in f.get("dependientes") or []]
+        dep = "" if not d else (tabla["dep1"] if len(d) == 1 else tabla["depn"]).format(d=unir(d))
+        texto = _decir_en(f.get("texto"), lengua) or tabla["TEXTO_NO_SALIO"].format(titulo=f.get("titulo") or "")
+        lineas.append(f"- {texto}{dep}.")
+    dudosos = ev.get("dudosos") or []
+    if dudosos:
+        pasos = [str(d["paso"]) for d in dudosos]
+        lineas.append(tabla["sin"][0 if len(pasos) == 1 else 1].format(pasos=unir(pasos), n=len(pasos)))
+        lineas += [f"- {_decir_en(d.get('texto'), lengua) or tabla['duda'].format(n=d['paso'])}" for d in dudosos]
+    if ev.get("no_vale"):
+        lineas.append(tabla["no_vale"])
+    lineas += [x for x in (_decir_en(p, lengua) for p in ev.get("positivas") or []) if x]
+    if ev.get("word"):
+        lineas.append(tabla["word"].format(w=ev["word"]))
+    return "\n".join(lineas)
 
 
 def afirma_cambios(texto):
@@ -3635,6 +3775,15 @@ def _no_vale(e):
     inicio = plantilla.split("{", 1)[0]
     primero = str((e.get("errores") or [""])[0] or "")
     return primero if (not e.get("ok") and len(inicio) >= 8 and primero.startswith(inicio)) else ""
+
+
+def _mas_exigente(antes: str, ahora: str) -> bool:
+    """¿La comprobación nueva contiene entera la de antes («rwxr-x---» → «drwxr-x---»)? Entonces es más exigente, no
+    menos: lo que se pedía sigue comprobado y el paso ha pasado con más motivo. No es una duda; el cambio se queda
+    apuntado en la tarea (`comprobaciones_cambiadas`), pero no cambia el estado final. Si lo nuevo no contiene lo viejo
+    (o lo quita), sí es una duda (HR-6)."""
+    antes, ahora = str(antes or "").strip(), str(ahora or "").strip()
+    return bool(antes) and bool(ahora) and antes in ahora
 
 
 def _juntar_dudosos(dudosos):

@@ -68,6 +68,14 @@ UAC_SECS = 90             # el aviso de administrador solo se acepta si la app h
 QUICK = 0.12              # parte de la miniatura que puede cambiar sin volver a leer la pantalla entera
 BOOT_SECS, READY_SECS = 180, 300      # cuánto se espera a que deje de arrancar (en un paso) y a que esté lista (al empezar)
 BUSY_CLICK, BUSY_SECS = 15, 45       # un programa que no responde: a los 15 s, un clic en «Esperar»; a los 45 s, el alumno
+# (sin alumno) con `hazlo_tu` False (el Asistente) nada que no sea una contraseña espera al alumno: el motor espera como
+# mucho esto, mirando si la pantalla se arregla sola, y luego el paso falla con una frase llana (`core.Stuck`). Es una
+# sola espera por paso y sitio: al repetir el paso (segunda mirada, reintento, IA) ya no se vuelve a esperar.
+SOLO_OFF_SECS = 90        # pantalla en negro tras 3 barridos del ratón: lo que tarda en volver de la suspensión o arrancar
+SOLO_CURTAIN_SECS = 60    # la cortina de bloqueo que no se quita con el clic (suele irse sola en segundos)
+SOLO_UAC_SECS = 60        # el aviso de administrador que no se acepta solo: a veces lo cierra el propio programa
+SOLO_BUSY_SECS = 75       # «no responde», además de los 45 s de `wait_busy`: unos 2 min en total
+SOLO_HUNG_SECS = 120      # la terminal no responde: una máquina lenta puede tardar un par de minutos en volver
 PC_OK = "permiso-packet-tracer"       # archivo de la memoria: el alumno ya dejó manejar Packet Tracer en este ordenador
 NO_ROOM = "apagada: no cabe en la memoria"      # el alumno eligió seguir sin ella: sus pasos se saltan sin el freno
 NOT_HAVE = "me has dicho que no la tienes en VirtualBox"      # ídem: ninguna encajaba y el alumno dijo «No la tengo»
@@ -489,6 +497,35 @@ class Run(TermSteps, GuiSteps, PcSteps, Recovery, Review, Rectify):
         if self._stop:
             raise Stopped()
         self.say("Sigo.")
+
+    def solo_done(self, key):
+        """(sin alumno) ¿Ya se esperó en este paso, en esta máquina, por `key` (y no se arregló)?"""
+        return (self.i, self.cur, key) in self.__dict__.get("_solo", ())
+
+    def wait_solo(self, key, check, secs):
+        """(sin alumno) Lo que hace el Asistente (`hazlo_tu` False) donde la pestaña «Código» esperaría al alumno en algo
+        que no es una contraseña: espera SIN tarjeta, como mucho `secs` segundos, mirando con `check()` cada 1,5 s (dos
+        síes seguidos, como `wait_student`). True si se ha arreglado sola. Una vez por paso, máquina y `key`: al repetir el
+        paso no se vuelve a esperar (False al momento), para que la escalera de rescate no multiplique la espera."""
+        done = self.__dict__.setdefault("_solo", set())
+        if (self.i, self.cur, key) in done:
+            return False
+        done.add((self.i, self.cur, key))
+        end, yes = time.time() + secs, 0
+        while time.time() < end:
+            if self._stop:
+                raise Stopped()
+            self.sleep(1.5)
+            try:
+                yes = yes + 1 if check() else 0
+            except Stopped:
+                raise
+            except Exception:  # noqa: BLE001  (mirar puede fallar un momento: se vuelve a mirar)
+                yes = 0
+            if yes >= 2:
+                done.discard((self.i, self.cur, key))      # se ha arreglado: si vuelve a pasar en este paso, otra espera
+                return True
+        return False
 
     def refresh(self, force=False):
         """Actualiza la imagen de la VM que se ve en la ventana."""
@@ -1037,6 +1074,12 @@ class Run(TermSteps, GuiSteps, PcSteps, Recovery, Review, Rectify):
                     continue
                 if woke == 3:      # teclear a ciegas no: detrás puede haber un bloqueo con su campo de contraseña
                     woke += 1
+                    if not getattr(self, "hazlo_tu", True):      # (sin alumno) el Asistente espera acotado y, si no, falla
+                        if not self.wait_solo("off", lambda: self.look(fresh=True)["state"]["kind"] != "off", SOLO_OFF_SECS):
+                            raise core.Stuck("La pantalla de la máquina sigue en negro: le he movido el ratón tres veces "
+                                             f"y he esperado {SOLO_OFF_SECS} s, y no se ve nada (puede estar apagada, "
+                                             "dormida o colgada).")
+                        continue
                     self.wait_student("La pantalla de la máquina sigue en negro aunque he movido el ratón: puede estar "
                                       "dormida, bloqueada o apagada. Muévele el ratón tú (si pide la contraseña, escríbela) "
                                       "y sigo sola cuando se vea.", lambda: self.look(fresh=True)["state"]["kind"] != "off")
@@ -1053,12 +1096,27 @@ class Run(TermSteps, GuiSteps, PcSteps, Recovery, Review, Rectify):
                 accepted = 1      # un solo clic de «Sí» por cada vez que se mira: si vuelve a salir, contesta el alumno
                 self.accept_uac(m, st)
                 continue
+            if kind == "uac_consent" and not getattr(self, "hazlo_tu", True):
+                # (sin alumno) el «Sí» solo lo pulsa `can_accept_uac` (no se rebaja esa comprobación): si no toca, se
+                # espera acotado por si lo cierra el propio programa y, si no, el paso falla para replantearlo
+                if not self.wait_solo("uac", lambda: self.look(fresh=True)["state"]["kind"] != "uac_consent", SOLO_UAC_SECS):
+                    raise core.Stuck("Windows pide permiso de administrador y no lo acepto sola (no lo ha provocado el "
+                                     f"guion justo antes, o el ajuste de aceptarlo está apagado); he esperado {SOLO_UAC_SECS} s "
+                                     "y el aviso sigue ahí.")
+                continue
             if kind == "uac_consent":
                 # (no vale su «why»: dice que la app lo acepta, y aquí justo no se acepta solo)
                 self.wait_student("Windows pide permiso de administrador: contesta tú en la máquina.",
                                   lambda: self.look(fresh=True)["state"]["kind"] != "uac_consent")
                 continue
-            if st.get("who") == "student":
+            if kind == "curtain" and not getattr(self, "hazlo_tu", True):
+                # (sin alumno) la cortina no es contraseña: si el clic no la ha quitado, se espera acotado y, si no, falla
+                if not self.wait_solo("curtain", lambda: self.look(fresh=True)["state"]["kind"] != "curtain",
+                                      SOLO_CURTAIN_SECS):
+                    raise core.Stuck("La pantalla de la máquina sigue con la cortina de bloqueo: he hecho clic en ella y "
+                                     f"he esperado {SOLO_CURTAIN_SECS} s, y no se quita.")
+                continue
+            if st.get("who") == "student":      # (lo demás es contraseña, bloqueo o inicio de sesión: siempre el alumno)
                 self.wait_student(st.get("why") or "La máquina necesita que hagas algo en ella.")
                 continue
             return lk
@@ -1083,6 +1141,9 @@ class Run(TermSteps, GuiSteps, PcSteps, Recovery, Review, Rectify):
         salida» ni «Cerrar el programa»); si a los 45 s sigue, una tarjeta que sigue sola cuando el aviso se va. True si ha
         hecho falta la tarjeta."""
         program = str((st.get("detail") or {}).get("program") or "").strip()
+        solo = not getattr(self, "hazlo_tu", True)
+        if solo and self.solo_done("busy"):      # (sin alumno) ya se esperó en este paso: no se repite la espera entera
+            raise core.Stuck(self._busy_msg(program, False))
         self.say(st.get("why") or (f"«{program}» no responde" if program else "Un programa no responde") + ": espero a que vuelva.")
         start, clicked = time.time(), False
         while time.time() - start < BUSY_SECS:
@@ -1098,10 +1159,21 @@ class Run(TermSteps, GuiSteps, PcSteps, Recovery, Review, Rectify):
                 m.click(int(wait[0]), int(wait[1]))
                 self.snap_keep(sent)      # (M85) «Esperar» no abre nada: lo que salga después sigue siendo de la última acción
                 self.after_input(limit=2.0)
+        if solo:      # (sin alumno) un rato más sin tarjeta (unos 2 min en total) y, si sigue, el paso falla
+            if self.wait_solo("busy", lambda: self.look(fresh=True)["state"].get("kind") != "busy", SOLO_BUSY_SECS):
+                return False
+            raise core.Stuck(self._busy_msg(program, clicked))
         who = f"El programa «{program}» de la máquina" if program else "Un programa de la máquina"
         self.wait_student(f"{who} no responde. Espera a que vuelva o ciérralo tú; sigo sola en cuanto el aviso se vaya.",
                           lambda: self.look(fresh=True)["state"].get("kind") != "busy")
         return True
+
+    @staticmethod
+    def _busy_msg(program, clicked):
+        """(sin alumno) La frase llana del paso fallado por un programa que no responde: qué se ve y qué se ha hecho."""
+        who = f"El programa «{program}» de la máquina" if program else "Un programa de la máquina"
+        did = " y he pulsado «Esperar» en el aviso" if clicked else ""
+        return f"{who} no responde: he esperado {BUSY_SECS + SOLO_BUSY_SECS} s{did}, y el aviso sigue ahí."
 
     @property
     def by_ai(self):
@@ -1144,6 +1216,11 @@ class Run(TermSteps, GuiSteps, PcSteps, Recovery, Review, Rectify):
                 self.note(f"He aceptado el aviso de administrador de Windows («{program}»).")
                 return
             self.sleep(1)
+        if not getattr(self, "hazlo_tu", True):      # (sin alumno) nunca un segundo clic: espera acotada y, si no, falla
+            if not self.wait_solo("uac", lambda: self.look(fresh=True)["state"]["kind"] != "uac_consent", SOLO_UAC_SECS):
+                raise core.Stuck("Windows sigue pidiendo permiso de administrador: he pulsado «Sí» una vez, he esperado "
+                                 f"{SOLO_UAC_SECS} s y el aviso sigue ahí.")
+            return
         self.wait_student("Windows sigue preguntando si permites el cambio y mi clic no ha servido: contesta tú en la máquina.",
                           lambda: self.look(fresh=True)["state"]["kind"] != "uac_consent")
 
@@ -1209,9 +1286,14 @@ class Run(TermSteps, GuiSteps, PcSteps, Recovery, Review, Rectify):
                 return _moved(f["png"], m.screenshot())
             except Exception:  # noqa: BLE001  (mientras se reinicia, la captura puede fallar)
                 return False
-        self.wait_student(f"Lo que tecleo en la terminal de «{name}» no sale y nada de lo que le mando cambia su pantalla: "
-                          "parece colgada. Mírala: si de verdad no responde, reiníciala desde VirtualBox (Máquina → "
-                          "Reiniciar) y sigo sola cuando vuelva. Si responde, pulsa «Continuar».", back)
+        if not getattr(self, "hazlo_tu", True) and not self.wait_solo("hung", back, SOLO_HUNG_SECS):
+            # (sin alumno) nadie la va a reiniciar: el paso falla con lo que se ve (lo recoge el bucle de `run`)
+            raise core.Stuck(f"La máquina «{name}» parece colgada: lo que tecleo en su terminal no sale y nada de lo que "
+                             f"le mando cambia su pantalla; he esperado {SOLO_HUNG_SECS} s y sigue igual.")
+        if getattr(self, "hazlo_tu", True):
+            self.wait_student(f"Lo que tecleo en la terminal de «{name}» no sale y nada de lo que le mando cambia su pantalla: "
+                              "parece colgada. Mírala: si de verdad no responde, reiníciala desde VirtualBox (Máquina → "
+                              "Reiniciar) y sigo sola cuando vuelva. Si responde, pulsa «Continuar».", back)
         for d in (self.terms, self._looks, self._good):      # lo que se sabía de su pantalla y su terminal ya no vale
             d.pop(self.cur, None)
         self._felt_at, self.last_out = None, None
@@ -1594,7 +1676,10 @@ class Run(TermSteps, GuiSteps, PcSteps, Recovery, Review, Rectify):
                             self.pc_lost()       # ya no se puede ver o manejar la pantalla de este ordenador
                         elif not isinstance(e, (vmlib.VMError, AppError)):
                             self.reconnect()     # fallo de conexión con VirtualBox: se vuelve a conectar al reintentar
-                        todo = self.rescue_order(i, e, tried)
+                        try:
+                            todo = self.rescue_order(i, e, tried)
+                        except core.Stuck as stuck:      # (sin alumno) la espera acotada de la escalera no ha servido
+                            todo, e = "fail", stuck      # (solo con `hazlo_tu` False): el paso falla con esa frase llana
                         if todo == "retry":
                             continue
                         if todo == "rewind":      # rectificar: se repite el paso de la acción con su escalera entera

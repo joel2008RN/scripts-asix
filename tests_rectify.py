@@ -1393,6 +1393,24 @@ class LaIAyLaMemoria(unittest.TestCase):
             self.assertEqual(("Pregunto a la IA cómo se hace bien el paso 1…" in said(run), len(fake_ai.seen) > 0),
                              (asked, asked), (calls, closed))
 
+    def test_sin_alumno_la_tarjeta_que_no_es_contrasena_es_una_espera_acotada(self):
+        # (sin alumno) con `hazlo_tu` False, lo que no se ha podido cerrar sin riesgo (C2-C6) no enseña tarjeta: se espera
+        # como mucho SOLO_RECT_SECS a que se cierre solo; la de la contraseña (C1) sigue siendo del alumno
+        for flow in (False, True):
+            run, fake = fake_run('clic_text "Red"', {"a": BASE}, {})
+            if not flow:
+                run.__class__ = type("Asistente", (type(run),), {"hazlo_tu": False})
+            cards = []
+            run.wait_student = lambda msg, check=None, extra=None: cards.append(msg)
+            with testkit.clock() as c:
+                run.sleep = c.sleep
+                waited = run._wait_card("Ciérralo tú", lambda: False, solo=True)
+                self.assertEqual(cards, [] if not flow else ["Ciérralo tú"], flow)
+                if not flow:
+                    self.assertTrue(rectify.SOLO_RECT_SECS <= waited < rectify.SOLO_RECT_SECS + 5, waited)
+                run._wait_card(C1, lambda: False)      # (la contraseña: tarjeta en los dos flujos)
+                self.assertEqual(cards[-1], C1, flow)
+
     def test_lo_que_se_espera_en_una_tarjeta_al_rectificar_no_cuenta_para_el_tope_de_tiempo(self):
         # (MPR-9, hueco Q_MPR9rect del revisor) lo que tarda el alumno en una tarjeta de rectificar (`_wait_card`) se suma a
         # `recover.PAUSED`: el tope de tiempo de la IA en el paso (`_ai_late`) no lo cuenta; lo que tarda la IA, sí

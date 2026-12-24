@@ -3177,6 +3177,54 @@ class Z6AResumen(Base):
         self.assertIn("Ejemplo bueno", md)
         self.assertIn("Ejemplo malo", md)
 
+    # ------------------------------------------------ el resumen, entero en el idioma del alumno (visto el 24-12)
+    def test_idioma_del_resumen_y_mezcla(self):
+        ca = "Al UbuntuServer comprova l'estat del servei ssh amb systemctl i fes-ne una captura."
+        self.assertEqual([agente.idioma_resumen(p) for p in (ca, "Crea el usuario prova7 y haz una captura.",
+                                                             "Check the ssh service and take a screenshot.")],
+                         ["ca", "es", "en"])
+        self.assertEqual(agente.idioma_resumen("Apaga el servidor"), "")      # (no se sabe: no se vigila)
+        mezcla = "He creado la captura del servei ssh amb systemctl. El Word està a ISO-SSH-ESTAT-Prova.docx."
+        self.assertTrue(agente.resumen_mezcla_idioma(mezcla, "ca"))
+        for texto, lengua in (("He comprovat l'estat del servei ssh amb systemctl: està actiu. La captura és al Word "
+                               "ISO-SSH-ESTAT-Prova.docx.", "ca"),
+                              ("He comprobado el estado del servicio ssh con systemctl: está activo.", "es"),
+                              ("I checked the ssh service with systemctl: it is active.", "en")):
+            self.assertFalse(agente.resumen_mezcla_idioma(texto, lengua), texto)
+        self.assertTrue(agente.resumen_mezcla_idioma("He comprobado el servicio: está activo.", "en"))
+        self.assertFalse(agente.resumen_mezcla_idioma(mezcla, ""))
+
+    def test_resumen_del_programa_en_catalan_y_en_ingles(self):
+        f = {"estado": "a_medias", "hechos": 3, "total": 5, "word": "X.docx", "no_vale": "",
+             "fallos": [{"paso": 4, "titulo": "Crear la carpeta", "dependientes": [5],
+                         "texto": agente.TEXTO_NO_SALIO.format(titulo="Crear la carpeta")}],
+             "dudosos": [{"paso": 2, "texto": agente.TEXTO_COMPROBACION_CAMBIADA.format(n=2, antes="x", ahora="y")}],
+             "positivas": [agente.REPARADOS[1].format(n=2)]}
+        manos = mock.Mock(t={"peticion": "Al servidor crea la carpeta i fes-ne una captura, si us plau."})
+        ca = agente._Hacer.resumen_programa(manos, f)
+        self.assertIn("A mitges: 3 de 5 passos.", ca)
+        self.assertIn("He canviat el que esperava veure al pas 2: de «x» a «y». Comprova-ho tu.", ca)
+        self.assertIn("2 passos han necessitat una altra volta i han sortit bé.", ca)
+        self.assertIn("El Word és a X.docx.", ca)
+        self.assertFalse(agente.resumen_mezcla_idioma(ca.replace("Crear la carpeta", ""), "ca"), ca)
+        manos.t = {"peticion": "Create the folder on the server and take a screenshot."}
+        en = agente._Hacer.resumen_programa(manos, f)
+        self.assertIn("Half done: 3 of 5 steps.", en)
+        self.assertIn("2 steps needed another try and worked.", en)
+        manos.t = {"peticion": "Crea la carpeta en el servidor y haz una captura."}
+        self.assertIn("A medias: 3 de 5 pasos.", agente._Hacer.resumen_programa(manos, f))
+
+    def test_resumen_que_mezcla_idiomas_se_cambia_por_el_del_programa(self):
+        self.manos()
+        mezcla = "He creado la captura de l'usuari amb id. El Word està a la carpeta."      # (sin datos: no salta otra red)
+        guion = [J("escribir_codigo", ENCARGO, plan=PLAN, paso=1), bloque(CODIGO), mezcla]
+        with tka.conversar_por_guion(guion) as ll:
+            evs = self.enviar("Al servidor crea l'usuari prova1 i fes-ne una captura, si us plau.")
+        self.assertIn("ENTERO en catalán", ll[-1]["mensajes"][0]["content"])
+        r = self.de(evs, "respuesta")[-1]["texto"]
+        self.assertNotIn("He creado", r)
+        self.assertTrue(r.startswith("Fet"), r)
+
 
 PLAN_APACHE = {"objetivo": "Saber si Apache va", "hecho_si": "Veo active",
                "pasos": ["Mirar si apache2 está activo"]}
@@ -3573,6 +3621,17 @@ class RAComprobacionCambiada(Base):
         self.assertEqual(f["dudosos"][0]["texto"],
                          "He quitado la comprobación del paso 8 (esperaba «drwxr-x---»). Compruébalo tú.")
         self.assertEqual(f["reparados"], [])
+
+    def test_comprobacion_mas_exigente_no_es_duda(self):
+        """Lo nuevo contiene entero lo de antes («rwxr-x---» → «drwxr-x---»): es más exigente, no una duda. Queda
+        apuntado en la tarea, pero el final no lo marca dudoso ni cambia el estado."""
+        m, _, _, f = self.correr({"paso": 8, "antes": "rwxr-x---", "ahora": "drwxr-x---"})
+        self.assertEqual(f["estado"], "hecho")
+        self.assertEqual(f["dudosos"], [])
+        self.assertFalse(any("Compruébalo tú" in str(x) for x in f["positivas"]))
+        self.assertTrue(agente._mas_exigente("rwxr-x---", "drwxr-x---"))
+        self.assertFalse(agente._mas_exigente("drwxr-x---", "rwxr-x---"))      # (menos exigente: sigue siendo duda)
+        self.assertFalse(agente._mas_exigente("drwxr-x---", ""))
 
     def test_guarda_reparacion_de_verdad_como_siempre(self):
         """Sin el campo (la ronda cambió una ORDEN, aunque cambiara también la comprobación): reparado y «hecho»."""

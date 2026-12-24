@@ -45,6 +45,9 @@ RETRY_FN = ("clic_text", "doble_clic_text", "clic_dret_text", "clic_prop", "clic
 WANTED = ("marca", "desmarca", "marca_cella", "desmarca_cella", "tria")      # el paso quería cambiar un control
 RECT_RUN, RECT_CHECKS = 4, 4         # acciones rectificadas y preguntas de sí o no por práctica
 UNDO_MOVES, UNDO_SECS = 4, 20        # movimientos y segundos para volver atrás (sin contar lo que espera al alumno)
+# (sin alumno) con `hazlo_tu` False (el Asistente), lo que se espera sin tarjeta a que se cierre solo lo que no se ha podido
+# cerrar sin riesgo (C2-C6; la petición de contraseña C1 sigue siendo del alumno): un diálogo lento suele irse antes
+SOLO_RECT_SECS = 60
 SPAN = 4                             # pasos, como mucho, entre la acción y lo que la comprueba
 AVOID_PX = 20                        # a esta distancia (o menos) de un sitio malo no se vuelve a pulsar
 TRAPS, TRAP_MAX = "evitar.json", 5  # la trampa en la memoria: los renglones malos de cada paso, como mucho 5
@@ -708,11 +711,15 @@ class Rectify:
                 return False
         return True
 
-    def _wait_card(self, msg, check):
+    def _wait_card(self, msg, check, solo=False):
         """Una tarjeta para el alumno (`wait_student`): sigue sola cuando `check()` da dos síes. Devuelve lo que ha esperado.
-        Lo esperado tampoco cuenta para el tope de tiempo de la IA (MPR-9: `recover.PAUSED`)."""
+        Lo esperado tampoco cuenta para el tope de tiempo de la IA (MPR-9: `recover.PAUSED`). `solo`: la tarjeta no es de
+        una contraseña; en el Asistente (`hazlo_tu` False) no se enseña: se espera sin ella, como mucho `SOLO_RECT_SECS`."""
         t = time.time()
         try:
+            if solo and not getattr(self, "hazlo_tu", True):
+                self.wait_solo("rect", check, SOLO_RECT_SECS)
+                return time.time() - t
             self.wait_student(msg, check)
         finally:
             self.__dict__[recover.PAUSED] = self.__dict__.get(recover.PAUSED, 0.0) + max(0.0, time.time() - t)
@@ -1045,10 +1052,14 @@ class Rectify:
                 else:
                     msg = self._card(s, dict(eff, kind="closed") if closed else eff)
                 if msg:
-                    waited += self._wait_card(msg, lambda: self.back(s, eff))
+                    waited += self._wait_card(msg, lambda: self.back(s, eff), solo=True)
                     ok = self.back(s, eff)
                     if ok:
-                        how.append("a mano (lo has hecho tú)")
+                        how.append("a mano (lo has hecho tú)" if getattr(self, "hazlo_tu", True) else ALREADY)
+                    elif not getattr(self, "hazlo_tu", True):      # (sin alumno) nadie lo ha cerrado: se dice y sigue la escalera
+                        self.note(f"No he podido volver atrás del paso {s['i'] + 1}: {undo.what(eff)} sigue abierto "
+                                  "y no lo cierro sin aceptar nada.", i=s["i"], interno=True)
+                        return "left"
                     else:
                         self.note(LEFT, i=s["i"])
                         return "left"

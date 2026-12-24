@@ -23,6 +23,9 @@ PROOF = {"CLI": "IOS Command Line Interface|Command Line Interface",
 CMD_OPEN = "Cisco Packet Tracer PC Command Line 1.0|Packet Tracer PC Command Line"
 STARTED = "Press RETURN to get started!"
 LAUNCH_WAIT = 90      # segundos que se espera a que salga la ventana de un Packet Tracer recién abierto
+# (sin alumno) con `hazlo_tu` False (el Asistente), cuánto se espera, sin tarjeta, a que la ventana de Packet Tracer quede
+# lista (una que tarda en abrirse o en dibujarse) antes de dar el paso por fallado: lo mismo que a uno recién abierto
+SOLO_PC_SECS = LAUNCH_WAIT
 
 
 def size_of(png):
@@ -191,6 +194,12 @@ class PcSteps:
                              "sola en cuanto lo vea" if title == MAIN
                         else f"{e} Ábrela (en Packet Tracer, haz clic en ese aparato), déjala a la vista. Sigo sola en "
                              "cuanto la vea")
+                if not getattr(self, "hazlo_tu", True):      # (sin alumno) espera acotada y, si no, el paso falla en llano
+                    if not self.wait_solo(f"pc {title}", lambda: self.pc_window_ready(title), SOLO_PC_SECS):
+                        raise core.Stuck(f"No encuentro lista la ventana «{title}» de Packet Tracer en este ordenador: "
+                                         f"he esperado {SOLO_PC_SECS} s y sigue igual"
+                                         + (f" (hay {many} con ese nombre)." if many > 1 else "."))
+                    continue
                 self.wait_student(f"{what}.", check=lambda: self.pc_window_ready(title))
         self.say(f"Manejo la ventana «{title}» de este ordenador.")
         return w

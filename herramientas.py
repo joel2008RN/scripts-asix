@@ -2712,7 +2712,8 @@ TEXTO_APARTADO_RELLENO = ("El apartado {n} no hace nada en la máquina (solo tex
                           "captura va en el apartado de la orden que enseña; el documento lo hace el programa.")
 TEXTO_CAPTURA_REPETIDA = ("La captura {k} repite la anterior: entre las dos no hay ningún paso que cambie lo que se ve. "
                           "Quita una.")
-_ENTRE_CAPTURAS_QUIETOS = frozenset({"titol", "text", "context", "espera", "espera_calma"})
+# (ha_de_sortir solo mira: no cambia lo que se ve, así que dos capturas con solo eso en medio también se repiten)
+_ENTRE_CAPTURAS_QUIETOS = frozenset({"titol", "text", "context", "espera", "espera_calma", "ha_de_sortir"})
 
 
 def _palabras_plan(texto: str) -> list[str]:
@@ -2818,9 +2819,66 @@ def capturas_repetidas(codigo: str) -> list[int]:
     return out
 
 
-def errores_relleno(codigo: str, pedido: str = "") -> list[str]:
-    """Los errores de la vuelta del validador por apartados de relleno y capturas repetidas (HR-13, HR-22)."""
+# (capturas no pedidas) lo que no es una orden: abrir o elegir una ventana, esperar, mirar o rotular. Todo lo demás
+# (executa, teclas, clics, archivos…) sí lo es: en la duda cuenta como orden, para no quitar una captura buena
+_PASOS_SIN_ORDEN = frozenset({"titol", "text", "context", "vm", "terminal", "sessio", "sessio_alumne", "pc", "pc_obre",
+                              "obre", "obre_admin", "espera", "espera_text", "espera_no_text", "espera_calma",
+                              "ha_de_sortir", "ressalta", "ip_de"})
+# un antes y un después: la captura sin orden es la de «antes» y el alumno sí la pide
+_RE_ANTES_DESPUES = re.compile(r"(?i)\bantes\b|\babans\b|\bbefore\b|\binicial\b|\binitial\b|\bprimer[ao]?\s+estado\b")
+TEXTO_CAPTURA_NO_PEDIDA = ("La captura {k} no la pide el alumno: no va detrás de ninguna orden (solo abre o enseña una "
+                           "ventana). Pon solo las capturas que pide, detrás de la orden que enseña cada una; quita esta.")
+
+
+def capturas_nombradas(texto: str) -> int | None:
+    """Cuántas capturas nombra el alumno una a una («ejecuta ipconfig y haz una captura… haz otra captura»): las veces
+    que dice «captura», «pantallazo» o «screenshot» en singular. None si habla en plural («las capturas», «captures»:
+    no se sabe cuántas) o de un antes y un después (la captura sin orden es la de «antes»)."""
+    t = str(texto or "").lower()
+    if re.search(r"\bcapturas\b|\bcaptures\b|\bpantallazos\b|\bscreenshots\b", t) or _RE_ANTES_DESPUES.search(t):
+        return None
+    return len(re.findall(r"\bcaptura\b|\bpantallazo\b|\bscreenshot\b", t))
+
+
+def capturas_no_pedidas(codigo: str, peticion: str = "") -> list[int]:
+    """Las capturas (su número, de 1) que el alumno no ha pedido: cuando nombra sus capturas una a una y el código
+    lleva más, sobran las que no van detrás de ninguna orden desde la captura anterior (la de la topología al abrir
+    Packet Tracer, la de la consola recién abierta antes de su orden). Solo tantas como sobren, y sin contar las que
+    ya salen como repetidas (HR-22): una práctica con más capturas que órdenes pedidas se queda como está."""
+    n = capturas_nombradas(peticion)
+    if not n or not _hay_maquina(codigo):
+        return []
+    repetidas = set(capturas_repetidas(codigo))
+    sin_orden, cap, orden = [], 0, False
+    for _, ws in _pasos_de(codigo):
+        if ws[0] == "captura_vm":
+            cap += 1
+            if not orden and cap not in repetidas:
+                sin_orden.append(cap)
+            orden = False
+        elif ws[0] not in _PASOS_SIN_ORDEN:
+            orden = True
+    sobran = cap - len(repetidas) - n
+    return sin_orden[:sobran] if sobran > 0 else []
+
+
+def sin_capturas_no_pedidas(codigo: str, peticion: str = "") -> str:
+    """El código sin las capturas que el alumno no ha pedido (capturas_no_pedidas). Se quitan al leer lo que escribe
+    la IA, con cualquier motor y sin gastar otra vuelta del escritor (la vuelta se queda para lo que no es seguro
+    arreglar solo, como el idioma): quitar una captura sin orden no cambia nada de lo que se hace en la máquina."""
+    quitar = set(capturas_no_pedidas(codigo, peticion))
+    if not quitar:
+        return codigo
+    fuera = {k for i, (k, _) in enumerate((k, ws) for k, ws in _pasos_de(codigo) if ws[0] == "captura_vm")
+             if i + 1 in quitar}
+    return "".join(x for k, x in enumerate(str(codigo).splitlines(keepends=True)) if k not in fuera)
+
+
+def errores_relleno(codigo: str, pedido: str = "", peticion: str = "") -> list[str]:
+    """Los errores de la vuelta del validador por apartados de relleno, capturas repetidas (HR-13, HR-22) y capturas
+    que el alumno no ha pedido (`peticion`: solo su mensaje; el enunciado no cuenta capturas)."""
     return ([TEXTO_CAPTURA_REPETIDA.format(k=k) for k in capturas_repetidas(codigo)]
+            + [TEXTO_CAPTURA_NO_PEDIDA.format(k=k) for k in capturas_no_pedidas(codigo, peticion)]
             + [TEXTO_APARTADO_RELLENO.format(n=n) for n in apartados_de_relleno(codigo, pedido)])
 
 
@@ -2835,12 +2893,13 @@ def _renumerar_titols(codigo: str) -> str:
     return "".join(lineas)
 
 
-def quitar_relleno(codigo: str, pedido: str = "") -> str:
-    """Si el escritor insiste (HR-13, HR-22), lo que es seguro quitar: la segunda de dos capturas iguales seguidas y
-    los apartados que solo llevan `titol` y `text` (con sus `text`); después, los `titol` renumerados."""
+def quitar_relleno(codigo: str, pedido: str = "", peticion: str = "") -> str:
+    """Si el escritor insiste (HR-13, HR-22), lo que es seguro quitar: la segunda de dos capturas iguales seguidas, las
+    capturas sin orden que el alumno no ha pedido (se quedan las de detrás de sus órdenes) y los apartados que solo
+    llevan `titol` y `text` (con sus `text`); después, los `titol` renumerados."""
     lineas = str(codigo or "").splitlines(keepends=True)
     fuera, cap = set(), 0
-    repetidas = set(capturas_repetidas(codigo))
+    repetidas = set(capturas_repetidas(codigo)) | set(capturas_no_pedidas(codigo, peticion))
     for k, ws in _pasos_de(codigo):
         if ws[0] == "captura_vm":
             cap += 1
@@ -3343,7 +3402,10 @@ def _redes_escritor(ctx, modelo: str, errores: list, avisos: list, mapa: dict, r
                 r = consultar(texto)
             except (Tope, motores.SinMotor):
                 return
-            otro = _cambiar_varias(modelo, sin_relleno_cabecera(extraer_codigo(r.texto)), fns, mismas)
+            leido = sin_relleno_cabecera(extraer_codigo(r.texto))
+            if not correccion:      # (la reescritura vuelve con la captura no pedida que ya se quitó: fuera también,
+                leido = sin_capturas_no_pedidas(leido, str(getattr(ctx, "peticion", "") or ""))  # para que casen)
+            otro = _cambiar_varias(modelo, leido, fns, mismas)
             if otro is None or sigue_mal(otro):
                 return
             nuevo = restaurar_codigo(otro, mapa)
@@ -3446,22 +3508,24 @@ def _ronda_honrada(ctx, viejo: dict, n: int, modelo: str, codigo: str, errores: 
     return modelo, codigo, errores, avisos, cambio, ""
 
 
-_INICIOS_RELLENO = (TEXTO_APARTADO_RELLENO.split("{", 1)[0], TEXTO_CAPTURA_REPETIDA.split("{", 1)[0])
+_INICIOS_RELLENO = (TEXTO_APARTADO_RELLENO.split("{", 1)[0], TEXTO_CAPTURA_REPETIDA.split("{", 1)[0],
+                    TEXTO_CAPTURA_NO_PEDIDA.split("{", 1)[0])
 
 
-def _quitar_relleno_insiste(modelo: str, errores: list, avisos: list, mapa: dict, revisar, pedido: str) -> tuple:
+def _quitar_relleno_insiste(modelo: str, errores: list, avisos: list, mapa: dict, revisar, pedido: str,
+                            peticion: str = "") -> tuple:
     """El escritor ha insistido en apartados de relleno o capturas repetidas (HR-13, HR-22): se quita lo seguro
     (quitar_relleno) y se vuelve a validar. Lo que no se ha podido quitar queda como aviso: nunca impide ejecutar.
     Devuelve (modelo, codigo, errores, avisos)."""
     propios = [e for e in errores if e.startswith(_INICIOS_RELLENO)]
     resto = [e for e in errores if e not in propios]
-    otro = quitar_relleno(modelo, pedido)
+    otro = quitar_relleno(modelo, pedido, peticion)
     if otro != modelo:
         codigo2 = restaurar_codigo(otro, mapa)
         e2, a2 = revisar(codigo2)
         e2 = [e for e in e2 if not e.startswith(INICIO_SIN_APLICAR)]
         if len(e2) <= len(resto):
-            quedan = errores_relleno(otro, pedido)
+            quedan = errores_relleno(otro, pedido, peticion)
             guardar = [a for a in avisos if a.startswith((TEXTO_FALTAN_APARTADOS[:17], INICIO_SIN_APLICAR))]
             return otro, codigo2, list(e2), list(a2) + guardar + quedan
     return modelo, restaurar_codigo(modelo, mapa), resto, list(avisos) + propios
@@ -3626,6 +3690,8 @@ def escribir_codigo(ctx, encargo: str, temas: list[str], maquinas=(), *, corregi
             if una_sola:
                 modelo_ = una_captura(modelo_)
             modelo_ = clear_antes_de_captura(modelo_)
+        if not correccion:      # (capturas que el alumno no ha pedido: fuera, con cualquier motor; en una corrección
+            modelo_ = sin_capturas_no_pedidas(modelo_, str(ctx.peticion or ""))      # no, que movería los pasos)
         codigo_ = restaurar_codigo(modelo_, mapa)
         errores_, avisos_ = revisar(codigo_)
         if getattr(r, "servicio", "") == LOCAL and not correccion and modelo_.strip():
@@ -3636,7 +3702,7 @@ def escribir_codigo(ctx, encargo: str, temas: list[str], maquinas=(), *, corregi
         # (HR-7, todos los motores: un dato del alumno que ninguna orden aplica; la vuelta del validador lo pide)
         errores_ = list(errores_) + [texto_sin_aplicar(d, pedidos) for d in sin_aplicar(codigo_, pedidos)]
         if not correccion and modelo_.strip():      # (HR-13, HR-22: apartados de relleno y capturas repetidas)
-            errores_ = list(errores_) + errores_relleno(modelo_, pedido_teoria)
+            errores_ = list(errores_) + errores_relleno(modelo_, pedido_teoria, str(ctx.peticion or ""))
         return modelo_, codigo_, (errores_, avisos_)
     versiones = []      # [(errores, avisos, codigo restaurado, codigo del modelo, rapido)]
     h = ctx.ev("herramienta", texto=TEXTO_ESCRIBIENDO, estado="en_marcha")
@@ -3675,7 +3741,7 @@ def escribir_codigo(ctx, encargo: str, temas: list[str], maquinas=(), *, corregi
             errores, avisos = [e for e in errores if e not in faltan], list(avisos) + faltan
         if any(e.startswith(_INICIOS_RELLENO) for e in errores):      # (HR-13, HR-22: insiste → se quita lo seguro)
             modelo, codigo, errores, avisos = _quitar_relleno_insiste(modelo, errores, avisos, mapa, revisar,
-                                                                     pedido_teoria)
+                                                                     pedido_teoria, str(ctx.peticion or ""))
         # las redes (R19 limpieza sin rm -r, R17 títulos en el idioma del documento): una vuelta más cada una, como mucho
         modelo, codigo, errores, avisos, extra = _redes_escritor(ctx, modelo, errores, avisos, mapa, revisar,
                                                                 lambda t: consultar(t, t, sistema_v), idioma=idioma,

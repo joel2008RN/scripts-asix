@@ -120,7 +120,9 @@ Dicho con honradez:
 
 ## Instalar desde cero
 
-1. Descarga la carpeta de la aplicación: con `git clone` y la dirección del repositorio que te hayan pasado, o en un `.zip` (descomprímelo). Abre una terminal dentro de la carpeta.
+**El paso a paso completo**, orden a orden y empezando por un Ubuntu recién instalado (paquetes del sistema, VirtualBox y la aplicación), está en [INSTALAR.md](INSTALAR.md). En corto, si ya tienes VirtualBox de virtualbox.org:
+
+1. Descarga la carpeta de la aplicación: con `git clone https://github.com/joel2008RN/scripts-asix.git`, o en un `.zip` (descomprímelo). Abre una terminal dentro de la carpeta.
 2. Ejecuta el instalador:
 
    ```bash
@@ -393,6 +395,7 @@ Si no está instalado, la aplicación funciona igual: salta esas capas. Para apa
 |---|---|
 | `abrir.sh`, `ventana.py` | Abrir la aplicación en su propia ventana (con el Python del sistema) y apagarla al cerrar |
 | `instalar.sh` | Instalar o actualizar: paquetes, piezas de Python, pruebas rápidas, acceso directo e icono |
+| `INSTALAR.md` | El manual de instalación paso a paso, por órdenes, para un Ubuntu recién instalado |
 | `server.py` | Servidor local de la ventana |
 | `motores.py` | El motor del Asistente: habla con NVIDIA y con Gemini, reparte las consultas y cambia de uno a otro |
 | `agente.py`, `herramientas.py` | El Asistente: la charla, el plan y las herramientas con las que trabaja en las máquinas |

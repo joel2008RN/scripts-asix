@@ -27,6 +27,13 @@ class NoRetry(vmlib.VMError):
     """Un fallo que repetir no arregla (por ejemplo, el programa no está instalado en esa máquina)."""
 
 
+class Stuck(vmlib.VMError):
+    """(sin alumno) Con `hazlo_tu` False (el Asistente) la máquina necesita algo que no es una contraseña (pantalla en negro,
+    un programa que no responde, el aviso de administrador que no se acepta solo…), el motor ya lo ha intentado él solo y
+    ha esperado un tiempo acotado: el paso falla con esta frase llana (qué se ve y qué se ha intentado), sin tarjeta para
+    el alumno, y el Asistente lo replantea por otro camino (el mismo final que HR-15)."""
+
+
 class Vetoed(vmlib.VMError):
     """El único sitio donde se ve el texto del paso es uno que ya se pulsó y abrió algo que no tocaba (rectify, J): buscarlo
     de otras maneras (Alt+Tab, rueda, Escape) no sirve; la escalera va directa a la IA o a dar el paso por perdido."""

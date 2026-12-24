@@ -53,8 +53,16 @@ echo "3/5 · VirtualBox"
 if ! command -v VBoxManage >/dev/null; then
   warn "VirtualBox no está instalado. Instálalo desde https://www.virtualbox.org/wiki/Linux_Downloads y vuelve a ejecutar esto."
 elif ! python3 -c 'import vboxapi' 2>/dev/null; then
-  warn "VirtualBox está, pero le falta su pieza de Python (vboxapi). La trae el instalador de virtualbox.org:"
-  warn "desinstala el de la tienda de Ubuntu e instala el de https://www.virtualbox.org/wiki/Linux_Downloads"
+  warn "VirtualBox está, pero le falta su pieza de Python (vboxapi)."
+  case "$(VBoxManage --version 2>/dev/null)" in
+    *_Ubuntu*|*_Debian*)      # el de la tienda de Ubuntu lleva esa palabra en su número de versión
+      warn "Es el VirtualBox de la tienda de Ubuntu, que no la trae: desinstálalo e instala el de"
+      warn "https://www.virtualbox.org/wiki/Linux_Downloads (el paso a paso está en INSTALAR.md, paso 2)." ;;
+    *)                        # el paquete de virtualbox.org la trae dentro, hecha para el Python de UNA versión de Ubuntu
+      warn "La trae dentro el paquete de virtualbox.org hecho para tu versión de Ubuntu: suele faltar si se instaló"
+      warn "el de otra versión o si Ubuntu se actualizó después. Vuelve a instalar VirtualBox encima (no pierdes"
+      warn "tus máquinas): INSTALAR.md, paso 2, «Comprueba la pieza de Python»." ;;
+  esac
 else
   ok "VirtualBox $(VBoxManage --version 2>/dev/null | cut -d_ -f1 | cut -dr -f1) con su pieza de Python"
 fi
