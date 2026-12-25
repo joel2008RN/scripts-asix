@@ -12,6 +12,16 @@ Scripts ASIX es una aplicación para tu ordenador, pensada para 1.º de ASIX. Ti
 ### Qué hace
 
 - **Preguntar.** Contesta dudas de sistemas, redes, seguridad, bases de datos, hardware o de la propia aplicación. La respuesta va saliendo poco a poco, con títulos, listas y bloques de código con botón «Copiar». Las conversaciones se guardan en tu PC. Puedes adjuntar el enunciado de una práctica (`.docx`, `.pdf`, `.txt`, `.md`) o pegar una imagen.
+- **Buscar.** El Asistente busca en internet, gratis y sin clave, para hacerlo bien y no inventar:
+  - **Antes de escribir la práctica**, la IA piensa qué necesita confirmar y el programa lo busca: en Wikipedia, la teoría (lo que usa sale en el documento con su fuente, su enlace y su licencia, CC BY-SA 4.0); en los foros de Stack Exchange (Ask Ubuntu, Server Fault, Super User…), cómo se hace algo, que solo le sirve de pista.
+  - **Cada vez que un paso falla**, antes de corregirlo vuelve a buscar en los foros el error que ha salido y cómo se hace bien. Lo verás en el chat («Buscando en los foros cómo arreglar el paso 12…» y de dónde ha sacado la pista).
+  - **Mientras ejecuta**, si un paso se atasca con un error conocido, busca ese error en los foros antes de decidir cómo seguir (una búsqueda por paso y cuatro por ejecución como mucho).
+  - **En el chat**, antes de contestar una duda piensa si le hace falta consultar algo y lo busca en Wikipedia y en los foros. La respuesta acaba con «He consultado: …» y los enlaces (tres como mucho), para que puedas ir a leerlo.
+  - Al acabar una tarea, el resumen dice qué ha consultado (por ejemplo «He consultado: Viquipèdia («Secure Shell»)…»). Si no ha consultado nada, no dice nada.
+  - Las pistas de los foros a veces no vienen al caso: por eso son solo pistas, nunca se citan en el documento y lo que manda es lo que se ve en la pantalla de la máquina.
+  - **Qué sale de tu PC**: solo frases cortas y limpias. Nunca tus datos, los nombres de tus máquinas, direcciones IP ni contraseñas.
+  - **Cómo apagarlo**: en Ajustes, apaga «Buscar». Entonces no sale nada y el Asistente trabaja igual, sin buscar.
+  - **Límite**: los foros dan unas 300 consultas al día por conexión, y la aplicación tiene sus propios topes por tarea y por día. Si se acaban, sigue sin buscar.
 - **Hacer.** Le pides una tarea («¿qué IP tiene el servidor?», «crea el usuario prova1 en el servidor y haz una captura», o le adjuntas el enunciado entero). Entonces:
   1. Te enseña un **plan** corto antes de tocar nada.
   2. Si es una práctica, escribe él mismo el código de la práctica, lo revisa con el validador y te lo enseña. Lo puedes abrir y cambiar en la pestaña «Código».
@@ -81,7 +91,8 @@ Es la tercera salida del Asistente: una IA que vive **dentro de tu PC**. Es Nemo
 
 ### Privacidad: qué sale de tu PC y qué no
 
-- **Sale de tu PC**: lo que escribes, los adjuntos y el texto que el Asistente lee en tus máquinas (lo que sale en la terminal, lo que se lee en la pantalla). Va al servicio que estés usando (Google o NVIDIA), con tu propia clave. **Con la IA integrada, nada de esto sale de tu PC.**
+- **Sale de tu PC**: lo que escribes, los adjuntos y el texto que el Asistente lee en tus máquinas (lo que sale en la terminal, lo que se lee en la pantalla). Va al servicio que estés usando (Google o NVIDIA), con tu propia clave. **Con la IA integrada, nada de esto sale de tu PC, salvo las frases cortas de «Buscar» (más abajo).**
+- **«Buscar»**: si está encendido «Buscar» (Ajustes), salen a Wikipedia y a Stack Exchange frases cortas sin tus datos ni los de tus máquinas, también con la IA integrada. No hace falta clave. Puedes apagarlo en Ajustes y entonces no sale nada.
 - **No sale de tu PC**: las conversaciones (se guardan solo en `~/.local/share/scripts-asix/asistente`) y tus claves. Al Asistente le llega el texto leído en la pantalla de las máquinas, no la imagen.
 - **Una excepción**: cuando el Asistente ejecuta una práctica, la IA que revisa cada paso (la misma de la pestaña «Código») puede recibir alguna captura de la pantalla de la **máquina virtual**, si el modelo sabe mirar imágenes. Nunca de tu ordenador.
 - **Las claves** se guardan solo en `~/.config/scripts-asix-ia.json`, fuera de esta carpeta. La aplicación nunca las enseña enteras: solo «…» y las 4 últimas letras.
@@ -399,6 +410,7 @@ Si no está instalado, la aplicación funciona igual: salta esas capas. Para apa
 | `server.py` | Servidor local de la ventana |
 | `motores.py` | El motor del Asistente: habla con NVIDIA y con Gemini, reparte las consultas y cambia de uno a otro |
 | `agente.py`, `herramientas.py` | El Asistente: la charla, el plan y las herramientas con las que trabaja en las máquinas |
+| `buscar.py` | Buscar en Wikipedia y Stack Exchange (gratis, sin clave, con frases limpias, caché y topes) |
 | `peligro.py` | Lo que pide permiso antes de hacerse y lo que parece una contraseña o una clave |
 | `conversaciones.py` | Las conversaciones, los adjuntos y los ajustes del Asistente (en `~/.local/share/scripts-asix/asistente`) |
 | `instrucciones/` | Lo que se le explica a la IA en cada papel (charlar, trabajar, escribir código, resumir) |

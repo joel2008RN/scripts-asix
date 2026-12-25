@@ -19,6 +19,7 @@ from unittest import mock
 
 import dsl
 import engine
+import buscar
 import herramientas as H
 import motores
 import peligro
@@ -63,6 +64,9 @@ class Base(unittest.TestCase):
             p.start()
             self.addCleanup(p.stop)
         p = mock.patch("fleet.inventory", lambda: [dict(m) for m in INV])
+        p.start()
+        self.addCleanup(p.stop)
+        p = mock.patch("buscar.apagado", return_value=True)      # (PENSAR-A: sin buscar, como siempre; nunca a la red)
         p.start()
         self.addCleanup(p.stop)
         H.olvidar_inventario()
@@ -2934,9 +2938,13 @@ class A2Enunciado(Base):
                         'titol "5.a" "Instal·lar l\'eina B"\nexecuta "sudo apt-get install -y eina-b" 300\n'
                         'titol "5.b" "Configurar l\'eina B"\nexecuta "sudo eina-b --configura"\nfinal\n')
         self.assertEqual(H.apartados_sin_hacer(codigo, us2), [])
-        # al escritor: cada apartado con su [opción N] y que haga solo una
-        e, llamadas = self.escribir([bloque(codigo)], peticion=reinicia)
-        m = llamadas[0]["mensajes"][0]["content"]
+        # al escritor: cada apartado con su [opción N] y que haga solo una (X1: con dos ejercicios, el 5 va en su
+        # propia consulta «AÑADIR», la segunda)
+        primero = cab + codigo.split(cab, 1)[1].split('titol "5.a"')[0] + "final\n"
+        quinto = 'vm srv "Ubuntu Server" ubuntu-server\nterminal\ntitol "5.a"' + codigo.split('titol "5.a"', 1)[1]
+        e, llamadas = self.escribir([bloque(primero), bloque(quinto.replace("final\n", ""))], peticion=reinicia)
+        self.assertNotIn("5.a", llamadas[0]["mensajes"][0]["content"])
+        m = llamadas[1]["mensajes"][0]["content"]
         self.assertIn("5.a [opción 1]. Instal·la l'eina A.", m)
         self.assertIn("5.a [opción 2]. Instal·la l'eina B.", m)
         self.assertIn(H.TEXTO_OPCIONES_ENUNCIADO.strip(), m)
@@ -3056,6 +3064,783 @@ class A2Enunciado(Base):
         self.assertEqual(len(llamadas), 2)
         self.assertTrue(e["ok"], e)      # (la primera, que se podía ejecutar)
         self.assertEqual([f["id"] for f in e["apartados_falta"]], ["4", "5"])
+
+
+# ---------------------------------------------------------------- X: la práctica entera, ejercicio a ejercicio
+
+# un enunciado INVENTADO de 3 ejercicios: letras a., b., c.; una pregunta de teoría; una pista «→»; un punto «de
+# navegador»; y un ejercicio con OPCIÓ 1 / OPCIÓ 2
+ENUNCIADO_X = """ASIX1: Mòdul de prova
+A2.1: Pràctica de prova
+Exercici 1 – Usuaris i grups (fes-los tots)
+a. Crea el grup «equip».
+b. Crea l'usuari «prova7» dins del grup «equip».
+c. Què és un grup secundari?
+Exercici 2 – Servidor web
+a. Instal·la el servei apache2.
+b. Comprova amb curl que el port 80 està obert.
+→ Si no funciona, mira l'estat del servei
+c. Des del navegador del client, obre la pàgina i comprova que es veu.
+Exercici 3 – Còpies
+OPCIÓ 1: Còpia amb tar
+a. Fes una còpia de /srv/web amb tar.
+b. Comprova el contingut de la còpia.
+OPCIÓ 2: Còpia amb una eina gràfica
+a. Instal·la una eina gràfica de còpies.
+b. Fes la còpia des de la seva finestra.
+"""
+X_EJ1 = """PRACTICA="ASIX-A2"
+TITOL="Pràctica de prova"
+context "Objectiu: crear el grup equip i l'usuari prova7, instal·lar apache2 i fer una còpia amb tar."
+vm srv "Ubuntu Server" ubuntu-server
+terminal
+titol "1.a" "Crear el grup equip"
+executa "sudo groupadd equip"
+executa "getent group equip"
+ha_de_sortir "equip"
+titol "1.b" "Crear l'usuari prova7 dins del grup equip"
+executa "sudo useradd -m -G equip prova7"
+executa "id prova7"
+ha_de_sortir "equip"
+titol "1.c" "Què és un grup secundari"
+text "Un grup secundari és un grup més al qual pertany l'usuari, a part del seu grup principal. Dona permisos als fitxers del grup."
+final
+"""
+X_EJ2 = """vm srv "Ubuntu Server" ubuntu-server
+terminal
+titol "2.a" "Instal·lar el servei apache2"
+executa "sudo apt-get install -y apache2" 300
+executa "systemctl is-active apache2"
+ha_de_sortir "active"
+titol "2.b" "Comprovar amb curl que el port 80 està obert"
+executa "curl -sI http://localhost:80"
+ha_de_sortir "200"
+titol "2.c" "Obrir la pàgina des del navegador del client"
+text "Aquest pas es fa amb el navegador del client: s'obre l'adreça del servidor i es comprova que es veu la pàgina."
+"""
+X_EJ3 = """vm srv "Ubuntu Server" ubuntu-server
+terminal
+titol "3.a" "[opció 1] Fer una còpia de /srv/web amb tar"
+executa "sudo tar -czf /tmp/web.tgz /srv/web"
+titol "3.b" "Comprovar el contingut de la còpia"
+executa "tar -tzf /tmp/web.tgz"
+ha_de_sortir "srv/web"
+"""
+
+
+class XPorEjercicios(Base):
+    """X1-X3: con 2 o más ejercicios, la primera escritura va ejercicio a ejercicio (AÑADIR), con LO YA ESCRITO, la
+    opción elegida apuntada, el padre de cada ejercicio, sin la marca [opción N] y lo de navegador «a mano»."""
+
+    def escribir(self, guion, peticion=ENUNCIADO_X, encargo="Fer la pràctica sencera a l'Ubuntu Server"):
+        self.ctx.peticion = peticion
+        with tka.conversar_por_guion(guion) as llamadas:
+            e = H.escribir_codigo(self.ctx, encargo, ["linux"], ["Ubuntu Server"])
+        return e, llamadas
+
+    def codigo_guardado(self):
+        return dsl.build_doc(self.puesto.cargar_doc(self.tarea["doc_id"]))[2]
+
+    def test_tres_ejercicios_tres_consultas(self):
+        e, llamadas = self.escribir([bloque(X_EJ1), bloque(X_EJ2), bloque(X_EJ3)])
+        self.assertEqual(len(llamadas), 3)
+        m1, m2, m3 = (ll["mensajes"][0]["content"] for ll in llamadas)
+        # 1: el primer ejercicio, como hoy, pidiendo SOLO sus apartados
+        self.assertIn("1.a. Crea el grup «equip».", m1)
+        self.assertNotIn("2.a.", m1)
+        self.assertIn("ahora escribe SOLO el ejercicio 1", m1.replace("Ahora", "ahora"))
+        # 2: AÑADIR con el trozo de su ejercicio (con la pista), sus apartados y LO YA ESCRITO
+        self.assertIn("AÑADIR", m2)
+        self.assertIn("Exercici 2 – Servidor web", m2)
+        self.assertIn("→ Si no funciona", m2)
+        self.assertNotIn("Còpia amb tar", m2)
+        self.assertNotIn("Crea el grup «equip»", m2)
+        self.assertIn("2.c. Des del navegador", m2)
+        self.assertIn("LO YA ESCRITO (no lo repitas ni lo cambies)", m2)
+        hecho = m2.split("LO YA ESCRITO (no lo repitas ni lo cambies)", 1)[1]
+        for cosa in ("srv = «Ubuntu Server»", "prova7", "equip", "1.c"):
+            self.assertIn(cosa, hecho)
+        # 3: las dos opciones a la vista y que haga solo una
+        self.assertIn("3.a [opción 1]. Fes una còpia", m3)
+        self.assertIn("3.a [opción 2]. Instal·la una eina gràfica", m3)
+        self.assertIn(H.TEXTO_OPCIONES_ENUNCIADO.strip(), m3)
+        self.assertIn("apache2", m3.split("LO YA ESCRITO", 1)[1])
+        # un solo documento, entero, con lo anterior intacto, los padres y sin la marca
+        self.assertTrue(e["ok"], e)
+        self.assertEqual(len(self.puesto.docs), 1)
+        self.assertEqual(e["ejercicios"], 3)
+        self.assertEqual(self.tarea["ejercicios"], 3)
+        codigo = self.codigo_guardado()
+        self.assertNotIn("[opció", codigo)
+        self.assertIn('titol "3.a" "Fer una còpia de /srv/web amb tar"', codigo)
+        tits = [ws[1:3] for _, ws in H._pasos_de(codigo) if ws[0] == "titol"]
+        self.assertEqual([t[0] for t in tits], ["1", "1.a", "1.b", "1.c", "2", "2.a", "2.b", "2.c", "3", "3.a", "3.b"])
+        self.assertEqual(dict(tits)["1"], "Usuaris i grups")
+        self.assertEqual(dict(tits)["2"], "Servidor web")
+        self.assertEqual(dict(tits)["3"], "Còpies")
+        primero = H.huellas_pasos(nuevo_doc(H.poner_padres(X_EJ1, {"1": "Usuaris i grups"})))
+        self.assertEqual(H.huellas_pasos(self.puesto.cargar_doc(self.tarea["doc_id"]))[:len(primero)], primero)
+        # la opción elegida, lo de navegador «a mano» y nada falta
+        self.assertEqual(self.tarea["opciones"], {"3": "1"})
+        self.assertEqual([x["id"] for x in self.tarea["apartados_a_mano"]], ["2.c"])
+        self.assertEqual(self.tarea["apartados_falta"], [])
+        # un evento por ejercicio
+        textos = [ev.get("texto") for ev in self.eventos if ev["tipo"] == "herramienta"]
+        for t_ in ("Escribiendo el ejercicio 1 de 3: Usuaris i grups", "Escribiendo el ejercicio 2 de 3: Servidor web",
+                   "Escribiendo el ejercicio 3 de 3: Còpies"):
+            self.assertTrue(any(t_ in str(x) for x in textos), (t_, textos))
+
+    def test_un_ejercicio_que_no_sale_no_rompe_los_demas(self):
+        e, llamadas = self.escribir([bloque(X_EJ1), "No sé fer-ho.", "Tampoc.", bloque(X_EJ3)])
+        self.assertEqual(len(llamadas), 4)      # (sin mejora, no gasta la segunda vuelta)
+        self.assertTrue(e["ok"], e)
+        codigo = self.codigo_guardado()
+        self.assertNotIn('"2.a"', codigo)
+        self.assertIn('titol "3.b"', codigo)
+        self.assertEqual([f["id"] for f in self.tarea["apartados_falta"]], ["2.a", "2.b", "2.c"])
+        # un bloque con un error de verdad, corregido en su vuelta: al escritor solo le va lo de su bloque
+        self.puesto.docs.clear()
+        self.tarea.update(doc_id=None, version=0)
+        malo = X_EJ2.replace('ha_de_sortir "active"', 'ha_de_sortir "active"\nespera_text')
+        e, llamadas = self.escribir([bloque(X_EJ1), bloque(malo), bloque(X_EJ2), bloque(X_EJ3)])
+        self.assertEqual(len(llamadas), 4)
+        vuelta = llamadas[2]["mensajes"][0]["content"]
+        self.assertIn("BLOQUE DEL EJERCICIO 2", vuelta)
+        self.assertNotIn("groupadd", vuelta.split("LO YA ESCRITO")[0])
+        self.assertTrue(e["ok"], e)
+        self.assertIn('"2.a"', self.codigo_guardado())
+
+    def test_parar_o_sin_motor_a_mitad_guarda_lo_escrito(self):
+        with self.assertRaises(motores.SinMotor):
+            self.escribir([bloque(X_EJ1), bloque(X_EJ2), motores.SinMotor("no hay")])
+        codigo = self.codigo_guardado()
+        self.assertIn('"2.c"', codigo)
+        self.assertNotIn('"3.a"', codigo)
+        self.assertEqual([f["id"] for f in self.tarea["apartados_falta"]], ["3.a", "3.b"])
+
+    def test_un_ejercicio_o_ninguno_va_como_hoy(self):
+        e, llamadas = self.escribir([bloque(CODIGO_5)], peticion=ENUNCIADO_5, encargo="Fer l'activitat 5")
+        self.assertEqual(len(llamadas), 1)
+        m = llamadas[0]["mensajes"][0]["content"]
+        us = H.apartados_enunciado(ENUNCIADO_5)
+        linea = H.TEXTO_APARTADOS_ENUNCIADO + "; ".join(f"{u['id']}. {H._texto_corto(u['texto'])}"
+                                                       + (" (pregunta)" if u["pregunta"] else "") for u in us) + "."
+        self.assertIn(linea, m)
+        self.assertNotIn("AÑADIR", m)
+        self.assertNotIn("ejercicios. Ahora escribe SOLO", m)
+        self.assertEqual(e["ejercicios"], 1)
+        self.assertNotIn('titol "5" "Activitat', self.codigo_guardado())
+        # sin ejercicios: una sola consulta
+        self.puesto.docs.clear()
+        self.tarea.update(doc_id=None, version=0)
+        e, llamadas = self.escribir([bloque(CODIGO)], peticion="Crea el usuario prova1 y comprueba que existe.")
+        self.assertEqual(len(llamadas), 1)
+        # un límite a un solo ejercicio: como hoy, pero con su padre
+        self.puesto.docs.clear()
+        self.tarea.update(doc_id=None, version=0)
+        solo_2 = X_EJ1.split('titol "1.a"')[0] + X_EJ2.split("terminal\n", 1)[1] + "final\n"
+        e, llamadas = self.escribir([bloque(solo_2)] * 3, peticion="Fes només l'exercici 2.\n" + ENUNCIADO_X)
+        self.assertNotIn("AÑADIR", " ".join(ll["mensajes"][0]["content"] for ll in llamadas))
+        self.assertIn('titol "2" "Servidor web"', self.codigo_guardado())
+
+    def test_hecho_hasta_ahora(self):
+        codigo = X_EJ1.replace("final\n", 'executa "sudo passwd prova7"\nescriu "Clau1234"\nescriu "Clau1234"\n'
+                                          'ip_de IP_SRV srv\nexecuta "curl http://$IP_SRV:8080"\nfinal\n')
+        t = H.hecho_hasta_ahora(codigo)
+        self.assertIn("srv = «Ubuntu Server»", t)
+        self.assertIn("Usuarios creados: prova7", t)
+        self.assertIn("Grupos creados: equip", t)
+        self.assertIn("8080", t)
+        self.assertIn("$IP_SRV (ip_de srv)", t)
+        self.assertIn("1.b «Crear l'usuari prova7", t)
+        self.assertNotIn("Clau1234", t)
+        self.assertLessEqual(len(H.hecho_hasta_ahora(codigo * 40)), H.MAX_HECHO)
+        self.assertEqual(H.hecho_hasta_ahora(nuevo_doc(codigo)), t)
+
+    def test_trozo_titulo_y_marca(self):
+        t2 = H.trozo_ejercicio(ENUNCIADO_X, "2")
+        self.assertTrue(t2.startswith("Exercici 2 – Servidor web"))
+        self.assertIn("→ Si no funciona", t2)
+        self.assertNotIn("Exercici 3", t2)
+        t3 = H.trozo_ejercicio(ENUNCIADO_X, "3")
+        self.assertIn("OPCIÓ 1: Còpia amb tar", t3)
+        self.assertIn("OPCIÓ 2: Còpia amb una eina gràfica", t3)
+        self.assertEqual(H.trozo_ejercicio(ENUNCIADO_X, "9"), "")
+        self.assertEqual(H.titulo_ejercicio(ENUNCIADO_X, "1"), "Usuaris i grups")
+        self.assertEqual(H.titulo_ejercicio("Exercici 5 – OPCIÓ 2: Eina B\na. x", "5", "2"), "Eina B")
+        for marca in ("[opción 1]", "[opció 2]", "[ Option 1 ]", "[OPCIO  3]", "[option 1]"):
+            c = f'titol "3.a" "{marca} Fer còpia"\ntitol "3.b {marca}" "Comprovar"\n'
+            self.assertEqual(H.sin_marca_opcion(c), 'titol "3.a" "Fer còpia"\ntitol "3.b" "Comprovar"\n', marca)
+        self.assertEqual(H.sin_marca_opcion('text "[opción 1] no és un títol"\n'), 'text "[opción 1] no és un títol"\n')
+        # el padre: solo si falta, justo delante de su primer apartado
+        c = 'titol "1.a" "A"\nexecuta "ls"\ntitol "2" "Ja hi és"\ntitol "2.a" "B"\n'
+        self.assertEqual(H.poner_padres(c, {"1": "Primer", "2": "Segon"}),
+                         'titol "1" "Primer"\ntitol "1.a" "A"\nexecuta "ls"\ntitol "2" "Ja hi és"\ntitol "2.a" "B"\n')
+
+    def test_navegador_a_mano_y_opciones(self):
+        us = H.apartados_enunciado(ENUNCIADO_X)
+        codigo = H.juntar_bloque(H.juntar_bloque(X_EJ1, X_EJ2), H.sin_marca_opcion(X_EJ3))
+        self.assertEqual([x["id"] for x in H.apartados_a_mano(codigo, us)], ["2.c"])
+        self.assertEqual(H.opciones_hechas(codigo, us), {"3": "1"})
+        self.assertEqual(H.apartados_sin_hacer(codigo, us), [])
+        # el apartado de navegador no es «relleno»: se queda (y el final lo dice «a mano»)
+        self.assertNotIn("2.c", H.apartados_de_relleno(codigo, ENUNCIADO_X))
+
+
+# ---------------------------------------------------------------- PENSAR-A: pensar qué consultar y buscarlo antes
+
+WIKI_1C = {"sitio": "Wikipedia (ca)", "titulo": 'Grup "secundari"', "url": "https://ca.wikipedia.org/wiki/Grup_secundari",
+           "idioma": "ca", "extracto": "Un grup secundari és un grup addicional de l'usuari.", "licencia": "CC BY-SA 4.0"}
+PISTA_2A = {"sitio": "Ask Ubuntu (Stack Exchange)", "titulo": "How to install apache2", "url": "https://askubuntu.com/q/42",
+            "autor": "alumne", "extracto": "sudo apt-get install -y apache2", "licencia": "CC BY-SA 4.0", "pista": True}
+CONSULTAS_X = json.dumps({"1.c": {"wiki": "Grup secundari Windows 10", "como": None},
+                          "2.a": {"wiki": None, "como": "install apache2 module anna"}, "9.z": {"wiki": "Res"}})
+CODIGO_TEORIA = '''PRACTICA="ISO-PROVA1"
+TITOL="Usuari prova1"
+context "Ubuntu Server en consola. Es crea l'usuari prova1."
+vm srv "Ubuntu Server" ubuntu-server
+terminal
+titol "1" "Crear l'usuari"
+executa "sudo useradd -m prova1"
+executa "id prova1"
+ha_de_sortir "uid="
+titol "2" "Què és un usuari"
+text "Un usuari és una identitat del sistema amb el seu directori i els seus permisos."
+final
+'''
+
+
+class PensarA(Base):
+    """PENSAR-A: antes de la primera escritura, UNA consulta «qué consultar», la búsqueda limpia con tope de tiempo, los
+    apuntes por apartado (por ejercicio) y la red de las fuentes al leer el código (primera escritura y correcciones)."""
+
+    def setUp(self):
+        super().setUp()
+        for nombre, valor in (("buscar.apagado", mock.Mock(return_value=False)),
+                              ("core.load_student", mock.Mock(return_value={"nom": "anna"}))):
+            p = mock.patch(nombre, valor)
+            p.start()
+            self.addCleanup(p.stop)
+        (H.INSTRUCCIONES / "consultar.md").write_text("Decides qué consultar. Devuelve SOLO un JSON.", encoding="utf-8")
+        self.teoria = mock.Mock(side_effect=lambda *a, **k: [dict(WIKI_1C)])
+        self.como = mock.Mock(side_effect=lambda *a, **k: [dict(PISTA_2A)])
+        for nombre, valor in (("buscar.teoria", self.teoria), ("buscar.como", self.como)):
+            p = mock.patch(nombre, valor)
+            p.start()
+            self.addCleanup(p.stop)
+
+    def escribir(self, guion, peticion=ENUNCIADO_X):
+        self.ctx.peticion = peticion
+        with tka.conversar_por_guion(guion) as llamadas:
+            e = H.escribir_codigo(self.ctx, "Fer la pràctica sencera a l'Ubuntu Server", ["linux"], ["Ubuntu Server"])
+        return e, [re.sub(r"⟦[^⟧]*⟧", "⟦⟧", ll["mensajes"][0]["content"]) for ll in llamadas], llamadas
+
+    def textos_herramienta(self):
+        return [str(ev.get("texto")) for ev in self.eventos if ev["tipo"] == "herramienta"]
+
+    def test_consulta_busqueda_limpia_apuntes_por_ejercicio_y_cita_anadida(self):
+        e, ms, llamadas = self.escribir([CONSULTAS_X, bloque(X_EJ1), bloque(X_EJ2), bloque(X_EJ3)])
+        self.assertTrue(e["ok"], e)
+        self.assertEqual(len(llamadas), 4)      # (UNA consulta «qué consultar» para toda la práctica, la primera)
+        self.assertEqual(llamadas[0]["papel"], "escritor")
+        self.assertIn("Decides qué consultar", llamadas[0]["sistema"])
+        self.assertIn("SISTEMA DE LA MÁQUINA: Linux (Ubuntu)", ms[0])
+        self.assertIn("1.c. Què és un grup secundari? (pregunta)", ms[0])
+        # lo propuesto sale limpio: ni el nombre de una máquina ni un dato del alumno
+        self.assertEqual(self.teoria.call_count, 1)
+        a, k = self.teoria.call_args
+        self.assertEqual((a[1], k["titulo"]), ("ca", "Grup secundari"))
+        self.assertIs(a[2], self.tarea)
+        (frase, sistema, tarea), _ = self.como.call_args
+        self.assertEqual((frase, sistema), ("install apache2 module", "Linux (Ubuntu)"))
+        # en la tarea: las fuentes (citables, sin comillas dobles) y las pistas (nunca se citan)
+        self.assertEqual(list(self.tarea["fuentes"]), ["1.c"])
+        self.assertEqual(self.tarea["fuentes"]["1.c"][0]["titulo"], "Grup 'secundari'")
+        self.assertEqual(list(self.tarea["pistas"]), ["2.a"])
+        self.assertTrue(self.tarea["pistas"]["2.a"][0]["pista"])
+        # cada consulta lleva solo los apuntes de su ejercicio, en su valla
+        self.assertIn(H.ENCABEZADO_APUNTES, ms[1])
+        self.assertIn("=== Apartado 1.c ===", ms[1])
+        self.assertIn("FUENTES COMPROBADAS", ms[1])
+        self.assertNotIn("Apartado 2.a", ms[1])
+        self.assertIn("=== Apartado 2.a ===", ms[2])
+        self.assertIn("PISTAS DE FOROS", ms[2])
+        self.assertNotIn("Apartado 1.c", ms[2])
+        self.assertNotIn(H.ENCABEZADO_APUNTES, ms[3])
+        # la cita que faltaba en el 1.c (contestado con `text`), añadida al final de su bloque y válida
+        cita = buscar.cita(self.tarea["fuentes"]["1.c"][0], "ca")
+        codigo = dsl.build_doc(self.puesto.cargar_doc(self.tarea["doc_id"]))[2]
+        self.assertIn(cita, codigo)
+        self.assertNotIn("askubuntu", codigo)
+        self.assertIn(f'fitxers del grup."\ntext "{cita}"\n', codigo)
+        self.assertEqual(buscar.validar_citas([cita], self.tarea["fuentes"]["1.c"], "ca"), [True])
+        textos = self.textos_herramienta()
+        self.assertIn(H.TEXTO_PENSANDO, textos)
+        self.assertTrue(any(t.startswith("He encontrado información para 2 apartados (Wikipedia: 1.c; foros: 2.a)")
+                            for t in textos), textos)
+
+    def test_sin_apuntes_el_mensaje_es_identico(self):
+        with mock.patch("buscar.apagado", return_value=True):
+            _, base, ll = self.escribir([bloque(X_EJ1), bloque(X_EJ2), bloque(X_EJ3)])
+        self.assertEqual(len(ll), 3)      # (apagado: ni consulta al modelo ni a buscar)
+        self.assertNotIn("fuentes", self.tarea)
+        self.teoria.assert_not_called()
+        self.como.assert_not_called()
+        for primera in ("esto no es JSON", "{}", '{"1.c": {"wiki": null, "como": null}}', "[1, 2]",
+                        motores.SinMotor("sin motor")):
+            with self.subTest(primera=primera):
+                self.puesto.docs.clear()
+                self.tarea.update(doc_id=None, version=0)
+                for k in ("fuentes", "pistas"):
+                    self.tarea.pop(k, None)
+                e, ms, ll = self.escribir([primera, bloque(X_EJ1), bloque(X_EJ2), bloque(X_EJ3)])
+                self.assertTrue(e["ok"], e)      # (no es un error de la tarea)
+                self.assertEqual(len(ll), 4)
+                self.assertEqual(ms[1:], base)
+                self.assertEqual((self.tarea["fuentes"], self.tarea["pistas"]), ({}, {}))
+        self.teoria.assert_not_called()
+        self.como.assert_not_called()
+
+    def test_tope_de_tiempo(self):
+        def lenta(*a, **k):
+            time.sleep(1.5)
+            return [dict(WIKI_1C)]
+        self.teoria.side_effect = lenta
+        with mock.patch.object(H, "TOPE_APUNTES", 0.2):
+            t0 = time.monotonic()
+            e, ms, _ = self.escribir([CONSULTAS_X, bloque(X_EJ1), bloque(X_EJ2), bloque(X_EJ3)])
+        self.assertLess(time.monotonic() - t0, 1.2)
+        self.assertTrue(e["ok"], e)
+        self.assertEqual(self.tarea["fuentes"], {})      # (lo que llega tarde se tira)
+        self.como.assert_not_called()
+
+    def test_un_fallo_de_red_no_para(self):
+        self.teoria.side_effect = OSError("sin red")
+        e, ms, _ = self.escribir([CONSULTAS_X, bloque(X_EJ1), bloque(X_EJ2), bloque(X_EJ3)])
+        self.assertTrue(e["ok"], e)
+        self.assertEqual(list(self.tarea["pistas"]), ["2.a"])
+        self.assertNotIn("Apartado 1.c", ms[1])
+
+    def test_la_etiqueta_de_la_fuente_va_en_el_idioma_del_documento(self):
+        """(Práctica real del 25-12.) Documento en catalán y fuente de la Wikipedia en castellano: el modelo copió
+        «Fuente: …». La etiqueta es la del documento («Font:»), la escriba el modelo o la añada el programa."""
+        f = H._fuente_segura(dict(WIKI_1C, sitio="Wikipedia (es)", idioma="es", titulo="Passwd",
+                                  url="https://es.wikipedia.org/wiki/Passwd"))
+        fuentes = {"2": [f]}
+        self.assertTrue(buscar.cita(f, "es").startswith("Fuente: "))
+        self.assertTrue(buscar.cita(f, "ca").startswith("Font: "))
+        codigo = CODIGO_TEORIA.replace("final\n", f'text "{buscar.cita(f, "es")}"\nfinal\n')
+        out, avisos = H.citas_seguras(codigo, fuentes, {}, True, "ca")
+        self.assertIn(f'text "{buscar.cita(f, "ca")}"\nfinal', out)
+        self.assertNotIn("Fuente:", out)
+        self.assertEqual(avisos, [])
+        self.assertFalse(dsl.import_script(out)[1])
+        self.assertEqual(H.citas_seguras(out, fuentes, {}, True, "ca"), (out, []))      # (ya está bien: no se toca)
+        out2, _ = H.citas_seguras(CODIGO_TEORIA, fuentes, {}, True, "ca")      # (la que añade el programa, igual)
+        self.assertIn(f'text "{buscar.cita(f, "ca")}"\nfinal', out2)
+        self.assertEqual(H.citas_seguras(codigo, fuentes, {}, True, "es"), (codigo, []))      # (documento en castellano)
+        self.assertEqual(H.citas_seguras(codigo, fuentes, {}, True, ""), (codigo, []))      # (poca prosa: como venga)
+
+    def test_red_de_citas(self):
+        f = H._fuente_segura(WIKI_1C)
+        p = dict(PISTA_2A)
+        fuentes, pistas = {"2": [f]}, {"1": [p]}
+        buena = buscar.cita(f, "ca")
+        inventada = "Font: Viquipèdia, «Inventat» (CC BY-SA 4.0), https://ca.wikipedia.org/wiki/Inventat"
+        codigo = CODIGO_TEORIA.replace('executa "id prova1"', f'text "{buscar.cita(p, "ca")}"\nexecuta "id prova1"')
+        codigo = codigo.replace("final\n", f'text "{inventada}"\nfinal\n')
+        out, avisos = H.citas_seguras(codigo, fuentes, pistas)
+        self.assertNotIn("askubuntu", out)
+        self.assertNotIn("Inventat", out)
+        self.assertIn(f'text "{buena}"\nfinal', out)      # (la que faltaba, al final de su bloque)
+        self.assertEqual(avisos, [H.TEXTO_PISTA_CITADA, H.TEXTO_CITA_QUITADA])
+        self.assertFalse(dsl.import_script(out)[1])
+        self.assertEqual(H.citas_seguras(out, fuentes, pistas), (out, []))      # (la buena no se toca ni se duplica)
+        self.assertEqual(H.citas_seguras(CODIGO_TEORIA, {}, {}), (CODIGO_TEORIA, []))
+
+    def test_correccion_ni_pierde_ni_inventa(self):
+        f = H._fuente_segura(WIKI_1C)
+        buena = buscar.cita(f, "ca")
+        con_cita = CODIGO_TEORIA.replace("final\n", f'text "{buena}"\nfinal\n')
+        self.guardar(con_cita)
+        self.tarea.update(fuentes={"2": [f]}, pistas={})
+        respuesta = CODIGO_TEORIA.replace("final\n", 'text "Font: Viquipèdia, «Fals» (CC BY-SA 4.0), https://x.org"\nfinal\n')
+        self.ctx.peticion = "Canvia el text de l'apartat 2."
+        with tka.conversar_por_guion([bloque(respuesta)]) as ll:
+            e = H.escribir_codigo(self.ctx, "Usuari prova1", ["linux"], ["Ubuntu Server"], corregir="Millora el text.")
+        self.assertEqual(len(ll), 1)      # (en una corrección no se vuelve a pensar ni a buscar)
+        self.teoria.assert_not_called()
+        self.assertTrue(e["correccion"], e)
+        codigo = dsl.build_doc(self.puesto.cargar_doc(self.tarea["doc_id"]))[2]
+        self.assertIn(buena, codigo)
+        self.assertNotIn("Fals", codigo)
+        self.assertIn(H.TEXTO_CITA_QUITADA, e["avisos"])
+
+
+# ---------------------------------------------------------------- Z: pensar sin apartados, heredoc, capturas vacías y repaso
+
+PIDE_LIBRE = "Instala y configura un servidor web en el servidor y enséñame que funciona"
+CAB_Z = 'PRACTICA="ISO-Z"\nTITOL="Prova"\ncontext "Prova."\nvm srv "Ubuntu Server" ubuntu-server\nterminal\n'
+HEREDOC_TEE = r'''executa "sudo tee /srv/x/llista.txt > /dev/null <<'EOF'\ntornavisos 12\nalicates 7\nEOF"'''
+CODIGO_HEREDOC = (CAB_Z + 'titol "1" "Crear la llista"\n' + HEREDOC_TEE + '\nexecuta "clear"\nexecuta "cat /srv/x/llista.txt"\n'
+                  'ha_de_sortir "alicates 7"\ncaptura_vm "la llista" "Comprovo la llista."\nfinal\n')
+CODIGO_PASSWD = (CAB_Z + 'titol "1" "Crear l\'usuari"\nexecuta "sudo useradd -m prova7"\nexecuta "id prova7"\n'
+                 'ha_de_sortir "uid="\ntitol "2" "Què és el fitxer /etc/passwd"\n'
+                 'text "El fitxer /etc/passwd guarda els comptes del sistema."\n'
+                 'captura_vm "contingut del fitxer /etc/passwd" "Mostro el fitxer /etc/passwd."\nfinal\n')
+CODIGO_CA_MAL = (CAB_Z + 'titol "1" "Afegir l\'usuari al grup"\nexecuta "sudo usermod -aG equip prova7"\n'
+                 'executa "id prova7"\nha_de_sortir "equip"\n'
+                 'captura_vm "els grups de prova7" "Amb usermod l\'afegisco al grup equip."\n'
+                 'titol "2" "Permisos"\nexecuta "sudo chmod 770 /srv/equip"\nexecuta "ls -ld /srv/equip"\n'
+                 'ha_de_sortir "drwxrwx---"\ntext "Els altres usuari no hi poden entrar: té 3 permisos."\nfinal\n')
+REPASO_BUENO = "2. Amb usermod l'afegeixo al grup equip.\n4. Els altres usuaris no hi poden entrar: té 3 permisos."
+GEMINI = [{"servicio": "gemini", "modelo": "g", "rapido": False}]
+
+
+def firmas_ejecutables(doc):
+    """Las huellas de los pasos que no son prosa (lo que se ejecuta), en orden."""
+    return [H._firma_paso(st) for st in doc["steps"] if st.get("fn") not in ("titol", "text", "captura_vm")]
+
+
+class ZPensarSinApartados(Base):
+    """Z0: una petición de texto libre también piensa qué consultar (UN apartado, «1»); lo trivial, no."""
+
+    def setUp(self):
+        super().setUp()
+        for nombre, valor in (("buscar.apagado", mock.Mock(return_value=False)),
+                              ("core.load_student", mock.Mock(return_value={"nom": "anna"}))):
+            p = mock.patch(nombre, valor)
+            p.start()
+            self.addCleanup(p.stop)
+        (H.INSTRUCCIONES / "consultar.md").write_text("Decides qué consultar. Devuelve SOLO un JSON.", encoding="utf-8")
+        self.como = mock.Mock(side_effect=lambda *a, **k: [dict(PISTA_2A)])
+        self.teoria = mock.Mock(return_value=[])
+        for nombre, valor in (("buscar.teoria", self.teoria), ("buscar.como", self.como)):
+            p = mock.patch(nombre, valor)
+            p.start()
+            self.addCleanup(p.stop)
+
+    def escribir(self, guion, peticion, maquinas=("Ubuntu Server",)):
+        self.ctx.peticion = peticion
+        with tka.conversar_por_guion(guion) as llamadas:
+            e = H.escribir_codigo(self.ctx, peticion, ["linux"], list(maquinas))
+        return e, [ll["mensajes"][0]["content"] for ll in llamadas]
+
+    def test_texto_libre_es_un_apartado(self):
+        e, ms = self.escribir([json.dumps({"1": {"wiki": None, "como": "install apache2"}}), bloque(CODIGO)], PIDE_LIBRE)
+        self.assertTrue(e["ok"], e)
+        self.assertEqual(len(ms), 2)
+        self.assertIn("1. " + PIDE_LIBRE, ms[0])
+        self.assertEqual(self.como.call_args[0][0], "install apache2")
+        self.assertEqual(list(self.tarea["pistas"]), ["1"])
+        self.assertIn("=== Apartado 1 ===", ms[1])
+        self.assertIn("PISTAS DE FOROS", ms[1])
+
+    def test_su_fuente_no_se_pega_en_el_titol_1(self):
+        """Rev4: sin apartados, la fuente va con un «1» que no es ningún titol: no se añade en el titol "1" (otro tema)
+        y la cita que el escritor ya puso donde toca se queda, una sola vez."""
+        wiki = {"sitio": "Wikipedia (es)", "titulo": "Protocolo web", "url": "https://es.wikipedia.org/wiki/Protocolo_web",
+                "idioma": "es", "extracto": "Un protocolo web sirve para pedir páginas.", "licencia": "CC BY-SA 4.0"}
+        self.teoria.return_value = [dict(wiki)]
+        buena = buscar.cita(H._fuente_segura(wiki), "es")
+        codigo = (CAB_Z.replace('"Prova."', '"Prueba."') + 'titol "1" "Actualizo los paquetes"\n'
+                  'executa "sudo apt update"\ntext "Primero actualizo la lista de paquetes."\n'
+                  'titol "2" "Qué es un protocolo web"\nexecuta "curl -sI http://localhost"\n'
+                  f'text "El navegador lo usa para pedir las páginas al servidor."\ntext "{buena}"\nfinal\n')
+        self.escribir([json.dumps({"1": {"wiki": "Protocolo web", "como": None}}), bloque(codigo)], PIDE_LIBRE)
+        self.assertEqual((list(self.tarea["fuentes"]), self.tarea["fuentes_sin_apartados"]), (["1"], True))
+        guardado = dsl.build_doc(self.puesto.cargar_doc(self.tarea["doc_id"]))[2]
+        self.assertEqual(guardado.count("Wikipedia"), 1, guardado)
+
+    def test_lo_trivial_no_consulta(self):
+        for peticion, maquinas in (("Crea el usuario prova1", ("Ubuntu Server",)), (PIDE_LIBRE, ())):
+            with self.subTest(peticion=peticion, maquinas=maquinas):
+                self.tarea.update(doc_id=None, version=0)
+                for k in ("fuentes", "pistas"):
+                    self.tarea.pop(k, None)
+                e, ms = self.escribir([bloque(CODIGO)], peticion, maquinas)
+                self.assertEqual(len(ms), 1)
+                self.assertNotIn(H.ENCABEZADO_APUNTES, ms[0])
+        self.como.assert_not_called()
+
+
+class ZHeredoc(Base):
+    """Z5: el «<<EOF» dentro de executa pasa solo a fitxer / linia / fi_fitxer; lo que no se puede, se pide."""
+
+    def convertir(self, orden, antes="", despues='executa "ls /tmp"\n'):
+        codigo = CAB_Z + antes + 'titol "1" "Fitxer"\n' + orden + "\n" + despues + "final\n"
+        otro, malos = H.heredocs_a_fitxer(codigo)
+        return otro[len(CAB_Z + antes) + len('titol "1" "Fitxer"\n'):].replace(despues + "final\n", ""), malos, otro
+
+    def test_formas_que_se_convierten(self):
+        casos = {
+            HEREDOC_TEE: 'fitxer "/srv/x/llista.txt"\nlinia "tornavisos 12"\nlinia "alicates 7"\nfi_fitxer\n',
+            r'executa "tee -a ~/notes.txt <<EOF\nhola\n\nadeu\nEOF"':
+                'fitxer "~/notes.txt" "afegeix"\nlinia "hola"\nlinia ""\nlinia "adeu"\nfi_fitxer\n',
+            r'executa "cat > /tmp/a.txt <<\"FIN\"\ndiu \"hola\" \$HOME\nFIN"':
+                'fitxer "/tmp/a.txt"\nlinia "diu \\"hola\\" \\$HOME"\nfi_fitxer\n',
+            r'executa "sudo cat >> /etc/hosts <<-EOF\n10.0.0.5 srv\nEOF"':
+                'fitxer "/etc/hosts" "afegeix"\nlinia "10.0.0.5 srv"\nfi_fitxer\n',
+            r'executa "cat <<EOF > /srv/b.txt\nx\nEOF" 20': 'fitxer "/srv/b.txt"\nlinia "x"\nfi_fitxer\n',
+            r'executa "sudo tee /srv/c.conf <<EOF\nport 80\nEOF"': 'fitxer "/srv/c.conf"\nlinia "port 80"\nfi_fitxer\n',
+        }
+        for orden, esperado in casos.items():
+            with self.subTest(orden=orden):
+                trozo, malos, otro = self.convertir(orden)
+                self.assertEqual((trozo, malos), (esperado, []))
+                self.assertEqual(dsl.check_code(otro)[0], [])
+
+    def test_barra_al_final_de_renglon_no_junta_renglones(self):
+        """Rev4: un guion con «\\» al final de renglón son 3 renglones, como los escribe bash, no 2."""
+        orden = (r'''executa "cat > /home/alumne/instala.sh <<'EOF'\napt-get install -y \\\n  apache2 php\n'''
+                 r'systemctl enable apache2\nEOF"')
+        trozo, malos, otro = self.convertir(orden)
+        self.assertEqual((trozo, malos), ('fitxer "/home/alumne/instala.sh"\nlinia "apt-get install -y \\\\"\n'
+                                          'linia "  apache2 php"\nlinia "systemctl enable apache2"\nfi_fitxer\n', []))
+        self.assertEqual(dsl.check_code(otro)[0], [])
+
+    def test_barras_sin_comillas_y_cierre_en_medio_se_piden(self):
+        """Rev4: sin comillas en el cierre bash cambia «\\\\» por «\\»; y un «EOF» en medio corta el archivo ahí."""
+        for orden in (r'executa "cat > /etc/samba/extra.conf <<EOF\npath = \\\\\\\\srv\\\\comu\nEOF"',
+                      r'executa "cat > /tmp/a.txt <<EOF\nuno\nEOF\ndos\nEOF"',
+                      r'''executa "cat > /tmp/a.txt <<-'EOF'\nuno\n''' + "\t" + r'''EOF\ndos\nEOF"'''):
+            with self.subTest(orden=orden):
+                self.assertEqual(self.convertir(orden)[:2], (orden + "\n", [7]))
+        con_comillas = r'''executa "cat > /etc/samba/extra.conf <<'EOF'\npath = \\\\\\\\srv\\\\comu\nEOF"'''
+        self.assertEqual(self.convertir(con_comillas)[:2],
+                         ('fitxer "/etc/samba/extra.conf"\n' + r'linia "path = \\\\\\\\srv\\\\comu"' + '\nfi_fitxer\n', []))
+
+    def test_formas_que_dan_error_y_las_que_no_se_tocan(self):
+        for orden in (r'executa "cat > notes.txt <<EOF\nx\nEOF"',             # (ruta relativa)
+                      r'executa "cat > /tmp/a <<EOF\nvalor \$HOME\nEOF"',      # (sin comillas y con $)
+                      r'executa "cat <<EOF | sudo tee /srv/x\nx\nEOF"',        # (tubería)
+                      r'''executa "sudo bash -c 'cat > /srv/x <<EOF\nx\nEOF'"''',
+                      r'executa "sudo tee /srv/x <<EOF\nx\nEOF && ls"',
+                      r'executa "ssh anna@srv cat > /tmp/x <<EOF\nx\nEOF"',
+                      r'si_falla executa "tee /srv/x <<EOF\nx\nEOF"'):
+            with self.subTest(orden=orden):
+                trozo, malos, _ = self.convertir(orden)
+                self.assertEqual((trozo, malos), (orden + "\n", [7]))
+                self.assertTrue(H.errores_heredoc(CAB_Z + 'titol "1" "F"\n' + orden + "\nfinal\n")[0].startswith(
+                    "Línea 7: para escribir un archivo de varios renglones usa fitxer / linia / fi_fitxer"))
+        # en Windows, en la sesión de otro usuario o con un ha_de_sortir detrás: tampoco
+        win = 'vm w10 "Windows 10" windows\nterminal\n'
+        self.assertEqual(self.convertir(HEREDOC_TEE, antes=win)[1], [9])
+        self.assertEqual(self.convertir(HEREDOC_TEE, antes='sessio "anna" "Clau1234"\n')[1], [8])
+        self.assertEqual(self.convertir(HEREDOC_TEE, despues='ha_de_sortir "x"\n')[1], [7])
+        for orden in (r'executa "grep hola <<< \"hola\""', r"executa \"printf 'a\nb\n' > /tmp/x\"",
+                      r'executa "echo -e \"a\nb\" > /tmp/x"'):
+            with self.subTest(orden=orden):
+                self.assertEqual(self.convertir(orden)[:2], (orden + "\n", []))
+
+    def test_al_escribir_se_convierte_y_lo_que_no_se_pide(self):
+        self.ctx.peticion = "Crea la llista /srv/x/llista.txt"
+        malo = CODIGO_HEREDOC.replace(HEREDOC_TEE, r'executa "cat > /srv/x/llista.txt <<EOF\n\$USER\nEOF"')
+        with tka.conversar_por_guion([bloque(malo), bloque(CODIGO_HEREDOC)]) as llamadas:
+            e = H.escribir_codigo(self.ctx, "Crear la llista", ["linux"], ["Ubuntu Server"])
+        self.assertTrue(e["ok"], e)
+        self.assertEqual(len(llamadas), 2)      # (el de $ sin comillas se pide; el bueno se convierte solo)
+        self.assertIn("usa fitxer / linia / fi_fitxer", llamadas[1]["mensajes"][0]["content"])
+        codigo = dsl.build_doc(self.puesto.cargar_doc(self.tarea["doc_id"]))[2]
+        self.assertIn('fitxer "/srv/x/llista.txt"\nlinia "tornavisos 12"\nlinia "alicates 7"\nfi_fitxer\n', codigo)
+        self.assertNotIn("<<", codigo)
+        # en una corrección, el «<<EOF» de nuevo cuenta como la misma orden (se compara ya convertido)
+        otra = CODIGO_HEREDOC.replace('captura_vm "la llista" "Comprovo la llista."',
+                                      'captura_vm "la llista" "Comprovo la llista sencera."')
+        with tka.conversar_por_guion([bloque(otra)]):
+            e = H.escribir_codigo(self.ctx, "Crear la llista", ["linux"], ["Ubuntu Server"], corregir="x",
+                                  no_tocar_antes_de=12)
+        self.assertTrue(e["ok"] and e["mismo_inicio"] and not e["igual"], e)
+
+
+class ZCapturaVacia(Base):
+    """Z4: la captura de terminal sin ninguna orden delante en su apartado no enseña nada."""
+
+    def test_que_capturas_estan_vacias(self):
+        self.assertEqual(H.capturas_vacias(CODIGO_PASSWD), [(1, 11, "2")])
+        self.assertEqual(H.capturas_vacias(CODIGO), [])
+        ventana = CODIGO_PASSWD.replace('"Mostro el fitxer /etc/passwd."', '"Mostro el fitxer /etc/passwd." "finestra"')
+        clic = CODIGO_PASSWD.replace('text "El fitxer', 'clic_text "Fitxers"\ntext "El fitxer')
+        clear = CODIGO_PASSWD.replace('text "El fitxer', 'executa "head -5 /etc/passwd"\ntext "El fitxer')
+        tras_clear = CODIGO_PASSWD.replace('text "El fitxer', 'executa "clear"\ntext "El fitxer')
+        escritorio = CAB_Z.replace("terminal\n", "") + 'titol "1" "Escriptori"\ncaptura_vm "l\'escriptori" "Mostro."\nfinal\n'
+        for codigo, esperado in ((ventana, []), (clic, []), (clear, []), (tras_clear, [(1, 12, "2")]), (escritorio, [])):
+            with self.subTest(codigo=codigo):
+                self.assertEqual(H.capturas_vacias(codigo), esperado)
+
+    def test_tras_titol_sigue_lo_ya_comprobado(self):
+        """Rev4: titol no borra la pantalla; si la captura pide lo que el apartado de antes ya enseñó, no está vacía."""
+        codigo = (CAB_Z + 'titol "1.e" "Inicia el servei"\nexecuta "curl -sI http://localhost"\n'
+                  'captura_vm "200 OK" "El servidor respon"\ntitol "1.f" "El codi 200"\n'
+                  'text "El codi 200 de la captura anterior vol dir que va bé."\n'
+                  'captura_vm "HTTP/1.1 200 OK" "Capçalera de la resposta"\nfinal\n')
+        self.assertEqual(H.capturas_vacias(codigo), [])
+        self.assertEqual(H.capturas_vacias(codigo.replace('titol "1.f"', 'executa "clear"\ntitol "1.f"')),
+                         [(2, 11, "1.f")])
+
+    def test_no_pedida_se_quita_y_pedida_se_pide(self):
+        otro, errores, avisos = H.red_capturas_vacias(CODIGO_PASSWD, [], "Explica què és el fitxer /etc/passwd")
+        self.assertNotIn("captura_vm", otro)
+        self.assertEqual(errores, [])
+        self.assertEqual(avisos, [H.TEXTO_CAPTURA_VACIA_QUITADA.format(n="una captura")])
+        unidades = [{"id": "2", "texto": "Què és el fitxer /etc/passwd? Fes una captura del seu contingut."}]
+        otro, errores, avisos = H.red_capturas_vacias(CODIGO_PASSWD, unidades, "")
+        self.assertEqual((otro, avisos), (CODIGO_PASSWD, []))
+        self.assertIn('antes de la captura del apartado 2 pon la orden', errores[0].lower())
+        self.assertIn('executa \\"head -5 /etc/passwd\\"'.replace("\\", ""), errores[0])
+
+    def test_al_escribir_se_quita_con_cualquier_motor(self):
+        self.ctx.peticion = "Crea l'usuari prova7 i explica què és el fitxer /etc/passwd"
+        with tka.conversar_por_guion([bloque(CODIGO_PASSWD)] * 2):      # (la vuelta es por el apartado de solo texto)
+            e = H.escribir_codigo(self.ctx, "Usuari i teoria", ["linux"], ["Ubuntu Server"])
+        self.assertTrue(e["ok"], e)
+        self.assertEqual(e["capturas"], 0)
+        self.assertIn(H.TEXTO_CAPTURA_VACIA_QUITADA.format(n="una captura"), e["avisos"])
+
+    def test_ronda_mete_la_orden_delante_de_la_captura_dudosa(self):
+        """La duda del motor («La captura N no enseña…») llega a la ronda; el escritor mete `executa` justo delante de
+        la captura y se acepta: el inicio es el mismo y se ejecuta desde la orden nueva."""
+        self.guardar(CODIGO_PASSWD)
+        self.runs_falsos(dudosos={9: "La captura 1 no enseña «contingut del fitxer /etc/passwd»: en la pantalla no "
+                                      "se ve. Hay que hacer antes la orden que lo enseña y repetir la captura."})
+        res = H.ejecutar_practica(self.ctx)
+        self.assertEqual([d["paso"] for d in res.get("dudosos") or []], [10])
+        nuevo = CODIGO_PASSWD.replace('captura_vm "contingut', 'executa "clear"\nexecuta "head -5 /etc/passwd"\n'
+                                                               'captura_vm "contingut')
+        with tka.conversar_por_guion([bloque(nuevo)]):
+            e = H.escribir_codigo(self.ctx, "Usuari i teoria", ["linux"], ["Ubuntu Server"], corregir="La captura 1 no "
+                                  "enseña…", no_tocar_antes_de=10, fallo=10)
+        self.assertTrue(e["ok"] and e["mismo_inicio"] and not e["igual"], e)
+        self.assertEqual((e["motivo"], e["pasos"]), ("", 12))
+        self.assertLessEqual(e["ejecutar_desde"], 10)
+
+
+class ZRepaso(Base):
+    """Z1: el repaso de la ortografía en la primera escritura, con su red por renglón."""
+
+    def setUp(self):
+        super().setUp()
+        (H.INSTRUCCIONES / "repasar.md").write_text("Repasas la ortografía.", encoding="utf-8")
+        p = mock.patch("motores.candidatos", lambda papel, imagen=False: [dict(c) for c in GEMINI])
+        p.start()
+        self.addCleanup(p.stop)
+        self.ctx.peticion = "Afegeix prova7 al grup equip i posa permisos 770 a /srv/equip"
+
+    def escribir(self, guion, codigo_doc=None, **kw):
+        with tka.conversar_por_guion(guion) as llamadas:
+            e = H.escribir_codigo(self.ctx, "Grup i permisos", ["linux"], ["Ubuntu Server"], **kw)
+        return e, llamadas
+
+    def guardado(self):
+        return dsl.build_doc(self.puesto.cargar_doc(self.tarea["doc_id"]))[2]
+
+    def test_parar_durante_el_repaso_guarda_y_luego_para(self):
+        """Rev4: Parar justo cuando empieza el repaso: lo escrito se guarda (sin repasar) y después sale con Parado."""
+        ev = self.ctx.ev
+
+        def ev_que_para(*a, **k):
+            if k.get("texto") == H.TEXTO_REPASANDO:
+                self.ctx.parar.set()
+            return ev(*a, **k)
+        self.ctx.ev = ev_que_para
+        with self.assertRaises(H.Parado):
+            self.escribir([bloque(CODIGO_CA_MAL)])
+        self.assertEqual(self.guardado(), dsl.build_doc(nuevo_doc(CODIGO_CA_MAL))[2])
+
+    def test_primera_escritura_repasa_y_acepta(self):
+        e, llamadas = self.escribir([bloque(CODIGO_CA_MAL), REPASO_BUENO])
+        self.assertTrue(e["ok"], e)
+        self.assertEqual(len(llamadas), 2)
+        self.assertEqual((llamadas[1]["papel"], llamadas[1]["sistema"]), ("escritor", "Repasas la ortografía."))
+        m = llamadas[1]["mensajes"][0]["content"]
+        self.assertIn("IDIOMA DEL DOCUMENTO: catalán", m)
+        for t in ("1. Afegir l'usuari al grup", "2. Amb usermod l'afegisco al grup equip.", "3. Permisos",
+                  "4. Els altres usuari no hi poden entrar: té 3 permisos."):      # (títulos, textos y capturas)
+            self.assertIn(t, m)
+        codigo = self.guardado()
+        self.assertIn("l'afegeixo al grup equip", codigo)
+        self.assertIn("Els altres usuaris no hi poden", codigo)
+        self.assertEqual(firmas_ejecutables(nuevo_doc(codigo)), firmas_ejecutables(nuevo_doc(CODIGO_CA_MAL)))
+        self.assertEqual(len(nuevo_doc(codigo)["steps"]), len(nuevo_doc(CODIGO_CA_MAL)["steps"]))
+        textos = [ev.get("texto") for ev in self.eventos if ev["tipo"] == "herramienta"]
+        self.assertIn(H.TEXTO_REPASANDO, textos)
+        self.assertIn(H.TEXTO_REPASO_HECHO.format(n="2 renglones"), textos)
+
+    def test_rechaza_lo_que_cambia_ordenes_numeros_rutas_o_citas(self):
+        ordenes = {"usermod", "id", "chmod", "ls"}
+        v = "Amb usermod l'afegisco al grup equip."
+        self.assertTrue(H.correccion_aceptable(v, "Amb usermod l'afegeixo al grup equip.", ordenes))
+        for nuevo in ("Amb adduser l'afegeixo al grup equip.",             # (cambia la orden)
+                      "Amb usermod l'afegeixo al grup equip 2.",            # (un número de más)
+                      "Amb usermod l'afegeixo al grup /srv/equip.",          # (una ruta)
+                      "Amb usermod l'afegeixo al grup «equip».",             # (lo citado)
+                      'Amb usermod l\'afegeixo al grup "equip".',            # (comillas que romperían la línea)
+                      "Ho faig.",                                          # (cambia demasiado)
+                      "Amb usermod l'afegeixo al grup equip, que és el grup on hi ha tots els usuaris del sistema."):
+            with self.subTest(nuevo=nuevo):
+                self.assertFalse(H.correccion_aceptable(v, nuevo, ordenes))
+        self.assertFalse(H.correccion_aceptable("Apartat 3.a: permisos 770 a /srv/equip.",
+                                                "Apartat 3.b: permisos 770 a /srv/equip.", ordenes))
+        self.assertFalse(H.correccion_aceptable("Té «sept» camps.", "Té «set» camps.", ordenes))
+        self.assertTrue(H.correccion_aceptable("Té sept camps.", "Té set camps.", ordenes))
+        # Rev4: nombres de archivo, usuario, grupo u opción de la máquina se quedan tal cual (mayúsculas incluidas)
+        codigo = (CAB_Z + 'titol "1" "U"\nexecuta "sudo groupadd ventas"\nexecuta "sudo useradd -m -G ventas pere"\n'
+                  'executa "touch notas.txt"\nexecuta "sudo systemctl enable apache2"\nfinal\n')
+        prot = H._palabras_protegidas(self.ctx, codigo)
+        for v, nuevo in (("Creo el fitxer notas.txt amb tres línies.", "Creo el fitxer notes.txt amb tres línies."),
+                         ("He afegit l'usuari pere al grup.", "He afegit l'usuari Pere al grup."),
+                         ("He creat el grup ventas avui.", "He creat el grup vendes avui."),
+                         ("Activo el servei amb systemctl enable apache2.",
+                          "Activo el servei amb systemctl habilita apache2.")):
+            with self.subTest(v=v):
+                self.assertFalse(H.correccion_aceptable(v, nuevo, ordenes | {"systemctl"}, prot))
+        self.assertTrue(H.correccion_aceptable("He creat el grup ventas avuy.", "He creat el grup ventas avui.",
+                                               ordenes, prot))
+        # de punta a punta: lo rechazado se queda como estaba
+        e, _ = self.escribir([bloque(CODIGO_CA_MAL), "2. Amb adduser l'afegeixo al grup equip.\n4. Els altres usuaris "
+                                                    "no hi poden entrar: té 4 permisos."])
+        self.assertEqual(self.guardado(), dsl.build_doc(nuevo_doc(CODIGO_CA_MAL))[2])
+
+    def test_no_toca_las_lineas_de_fuente_ni_los_ids(self):
+        cita = buscar.cita(dict(WIKI_1C, titulo="Grup secundari"), "ca")
+        codigo = CODIGO_CA_MAL.replace("final\n", f'text "{cita}"\nfinal\n')
+        enviados = [t for _, _, _, t in H.renglones_prosa(codigo)]
+        self.assertNotIn(cita, enviados)
+        self.assertEqual(enviados[0], "Afegir l'usuari al grup")      # (el título, sin su id «1»)
+
+    def test_correccion_solo_ia_integrada_sin_motor_o_error_sigue_igual(self):
+        self.guardar(CODIGO_CA_MAL)
+        e, llamadas = self.escribir([bloque(CODIGO_CA_MAL.replace("770", "750"))] * 3, corregir="Pon 750.")
+        self.assertNotIn("Repasas la ortografía.", [ll["sistema"] for ll in llamadas])      # (en una corrección, no)
+        limpia = lambda: self.tarea.update(doc_id=None, version=0)  # noqa: E731
+        for falla in (motores.SinMotor("sin motor"), "esto no se entiende", "NADA"):
+            with self.subTest(falla=falla):
+                limpia()
+                e, llamadas = self.escribir([bloque(CODIGO_CA_MAL), falla])
+                self.assertTrue(e["ok"], e)
+                self.assertEqual(len(llamadas), 2)
+                self.assertEqual(self.guardado(), dsl.build_doc(nuevo_doc(CODIGO_CA_MAL))[2])
+        with mock.patch("motores.candidatos", lambda papel, imagen=False: [{"servicio": "local", "modelo": "m"}]):
+            with tka.conversar_por_guion([]) as llamadas:
+                self.assertEqual(H.repasar_ortografia(self.ctx, CODIGO_CA_MAL, "ca", {}, H.revisar_codigo), CODIGO_CA_MAL)
+            self.assertEqual(llamadas, [])
+        with tka.conversar_por_guion([{"texto": REPASO_BUENO, "servicio": "local"}]):
+            self.assertEqual(H.repasar_ortografia(self.ctx, CODIGO_CA_MAL, "ca", {}, H.revisar_codigo), CODIGO_CA_MAL)
+
+    def test_papel_y_por_ejercicios_un_solo_repaso(self):
+        por_papel = {"escritor": "nvidia", "resumen": "gemini", "agente": "nvidia", "compactar": "nvidia"}
+        with mock.patch("motores.candidatos", lambda papel, imagen=False: [{"servicio": por_papel.get(papel, "nvidia")}]):
+            self.assertEqual(H._papel_repaso(), "resumen")
+        with mock.patch("motores.candidatos", lambda papel, imagen=False: [{"servicio": "nvidia"}]):
+            self.assertEqual(H._papel_repaso(), "escritor")
+        self.ctx.peticion = ENUNCIADO_X
+        with tka.conversar_por_guion([bloque(X_EJ1), bloque(X_EJ2), bloque(X_EJ3), "NADA"]) as llamadas:
+            e = H.escribir_codigo(self.ctx, "Fer la pràctica sencera a l'Ubuntu Server", ["linux"], ["Ubuntu Server"])
+        self.assertEqual(len(llamadas), 4)
+        self.assertEqual(llamadas[3]["sistema"], "Repasas la ortografía.")
+        m = llamadas[3]["mensajes"][0]["content"]
+        self.assertIn("2.a", self.guardado())
+        self.assertGreater(m.count("\n"), 8)      # (todos los renglones de los tres ejercicios en una sola consulta)
 
 
 if __name__ == "__main__":

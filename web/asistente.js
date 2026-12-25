@@ -2207,6 +2207,7 @@
     if (todo) {
       $("aj-arranque").value = aj.arranque === "clic" ? "clic" : "cuenta";
       $("aj-segundos").value = aj.segundos || 5;
+      $("aj-buscar").checked = aj.buscar !== false;
       $("aj-tema").value = guardado("sa-tema", "auto");
     }
     $("aj-segundos").disabled = $("aj-arranque").value === "clic";
@@ -2280,6 +2281,9 @@
   }
   $("aj-arranque").addEventListener("change", guardarArranque);
   $("aj-segundos").addEventListener("change", guardarArranque);
+  $("aj-buscar").addEventListener("change", async () => {
+    try { await pedir("/api/asistente/ajustes", { buscar: $("aj-buscar").checked }); } catch (e) { $("aj-buscar").checked = !$("aj-buscar").checked; }
+  });
   $("aj-tema").addEventListener("change", () => { guardar("sa-tema", $("aj-tema").value); aplicarTema($("aj-tema").value); });
 
   // ------------------------------------------------------------------ IA integrada (Ajustes y primer uso)

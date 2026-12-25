@@ -43,18 +43,32 @@ MARK = re.compile(r"\{\{\s*(\w+)\s*\}\}")
 STUFF = ".//w:br[@w:type] | .//w:drawing | .//w:pict | .//w:object"     # lo que ocupa sitio en un párrafo sin ser texto
 BAD = re.compile(r"[\x00-\x08\x0b-\x1f\ud800-\udfff\ufffe\uffff]")     # lo que un .docx no admite (y el retorno de carro)
 CARD = "Fitxa de l'activitat"
+# los rótulos fijos del documento propio, por idioma (el catalán es el de siempre; `CARD` es el suyo para las pruebas)
+LABELS = {
+    "ca": {"index": "Índex", "card": CARD, "rows": ("Curs", "Mòdul", "RA", "Activitat", "Alumne", "Professor", "Data"),
+           "teacher": "Professor: ", "page": "Pàgina ", "title": "Pràctica", "lang": "ca-ES"},
+    "es": {"index": "Índice", "card": "Ficha de la actividad",
+           "rows": ("Curso", "Módulo", "RA", "Actividad", "Alumno", "Profesor", "Fecha"),
+           "teacher": "Profesor: ", "page": "Página ", "title": "Práctica", "lang": "es-ES"},
+    "en": {"index": "Contents", "card": "Activity sheet",
+           "rows": ("Course", "Module", "RA", "Activity", "Student", "Teacher", "Date"),
+           "teacher": "Teacher: ", "page": "Page ", "title": "Practice", "lang": "en-GB"},
+}
 
 
 def build(meta, entries, out_path, template=None):
     """Escribe el documento y devuelve la ruta donde ha quedado.
 
     `meta`: titol, practica, modul, ra, alumne, professor, curs y data (texto ya formateado); puede faltar cualquiera.
+    `meta["idioma"]`: "ca" (el de siempre), "es" o "en": el idioma de los rótulos fijos del documento propio.
     `entries`: (i, "h", nivel, texto) · (i, "p", texto) · (i, "img", ruta) · (i, "code", texto) · (i, "note", texto).
     `template`: un .docx del alumno; si no se puede abrir, sale el documento propio (ver `template_ok`)."""
+    lang = meta.get("idioma")
+    lang = lang if isinstance(lang, str) and lang in LABELS else "ca"        # otra cosa, vacío o sin la clave: catalán
     meta = {k: _clean(meta.get(k)).strip() for k in FIELDS}
     d = _open(template) if template else None
     if d is None:
-        d = _own(meta, entries)
+        d = _own(meta, entries, LABELS[lang])
     else:
         _fill(d, meta, entries)
     path = Path(out_path)
@@ -166,36 +180,36 @@ def _heads(entries):
 
 # ---------------------------------------------------------------- el documento propio
 
-def _own(meta, entries):
+def _own(meta, entries, lab):
     d = Document()
-    _styles(d)
+    _styles(d, lab["lang"])
     section = d.sections[0]
     section.page_width, section.page_height = Cm(21), Cm(29.7)
     section.left_margin = section.right_margin = section.top_margin = section.bottom_margin = Cm(2.5)
     activity = meta["titol"] or meta["practica"]
-    title = activity or "Pràctica"
+    title = activity or lab["title"]
     props = d.core_properties
     props.title, props.author, props.comments = title[:255], meta["alumne"][:255], ""       # no admiten más de 255 letras
     props.created = props.modified = datetime.datetime.now(datetime.timezone.utc)
-    _cover(d, title, meta)
-    rows = [row for row in (("Curs", meta["curs"]), ("Mòdul", meta["modul"]), ("RA", meta["ra"]), ("Activitat", activity),
-                            ("Alumne", meta["alumne"]), ("Professor", meta["professor"]), ("Data", meta["data"])) if row[1]]
+    _cover(d, title, meta, lab["teacher"])
+    rows = [row for row in zip(lab["rows"], (meta["curs"], meta["modul"], meta["ra"], activity, meta["alumne"],
+                                             meta["professor"], meta["data"])) if row[1]]
     heads = _heads(entries)
     front = []          # los párrafos con los que empiezan el índice y la ficha
     if heads:
-        front.append(_line(d, "Índex", 16, True, BLUE, align=None))
-        _index(d, ([(1, CARD)] if rows else []) + heads)
+        front.append(_line(d, lab["index"], 16, True, BLUE, align=None))
+        _index(d, ([(1, lab["card"])] if rows else []) + heads)
     if rows:
-        front.append(_card(d, rows))
+        front.append(_card(d, rows, lab["card"]))
     body = _content(d, entries)
     for p in front[:1] + body[:1]:      # tres páginas: la portada, el índice con la ficha y el contenido
         p.paragraph_format.page_break_before = True
-    _edges(d, " · ".join(x for x in (meta["modul"], meta["practica"]) if x) or meta["titol"])
+    _edges(d, " · ".join(x for x in (meta["modul"], meta["practica"]) if x) or meta["titol"], lab["page"])
     return d
 
 
-def _styles(d):
-    """Letra, tamaños y colores del documento propio, y el catalán como idioma (para el corrector de Word)."""
+def _styles(d, lang="ca-ES"):
+    """Letra, tamaños y colores del documento propio, y el idioma del documento (para el corrector de Word; catalán si no se dice)."""
     styles = d.styles
     styles["Normal"].font.name, styles["Normal"].font.size = FONT, Pt(11)
     styles["Normal"].paragraph_format.space_after = Pt(8)
@@ -206,7 +220,7 @@ def _styles(d):
         style.paragraph_format.space_before, style.paragraph_format.space_after = Pt(20 if level == 1 else 12), Pt(6)
     for name in ("Header", "Footer"):
         styles[name].font.size, styles[name].font.color.rgb = Pt(9), GREY
-    styles.element.find(f"{qn('w:docDefaults')}/{qn('w:rPrDefault')}/{qn('w:rPr')}/{qn('w:lang')}").set(qn("w:val"), "ca-ES")
+    styles.element.find(f"{qn('w:docDefaults')}/{qn('w:rPrDefault')}/{qn('w:rPr')}/{qn('w:lang')}").set(qn("w:val"), lang)
 
 
 def _line(d, text, size, bold=False, color=None, before=None, align=ALIGN.CENTER):
@@ -220,11 +234,11 @@ def _line(d, text, size, bold=False, color=None, before=None, align=ALIGN.CENTER
     return p
 
 
-def _cover(d, title, meta):
+def _cover(d, title, meta, teacher="Professor: "):
     """Portada: arriba el título, la práctica y el módulo; más abajo el alumno, el profesor y la fecha."""
     top = [(title, 28, True, BLUE), (meta["practica"] if meta["titol"] else "", 15, False, GREY),
            (" · ".join(x for x in (meta["modul"], meta["ra"]) if x), 13, False, GREY)]
-    bottom = [(meta["alumne"], 16, True, None), (meta["professor"] and "Professor: " + meta["professor"], 12, False, None),
+    bottom = [(meta["alumne"], 16, True, None), (meta["professor"] and teacher + meta["professor"], 12, False, None),
               (meta["data"], 12, False, GREY)]
     for gap, group in ((Cm(7), top), (Cm(5), bottom)):
         for text, size, bold, color in group:
@@ -244,9 +258,9 @@ def _index(d, heads):
     return made
 
 
-def _card(d, rows):
+def _card(d, rows, card=CARD):
     """La tabla «Fitxa de l'activitat», con una fila por cada dato que se sabe. Devuelve el párrafo de su título."""
-    title = d.add_paragraph(CARD, "Heading 1")
+    title = d.add_paragraph(card, "Heading 1")
     table = d.add_table(rows=0, cols=2, style="Table Grid")
     table.columns[0].width, table.columns[1].width = Cm(4.5), Cm(11.5)      # LibreOffice mira el ancho de la columna
     for label, value in rows:
@@ -260,7 +274,7 @@ def _card(d, rows):
     return title
 
 
-def _edges(d, text):
+def _edges(d, text, page="Pàgina "):
     """Cabecera (módulo · práctica) y pie con el número de página. La portada va sin ninguno de los dos."""
     section = d.sections[0]
     section.different_first_page_header_footer = True
@@ -268,7 +282,7 @@ def _edges(d, text):
     head.text, head.alignment = text, ALIGN.RIGHT
     foot = section.footer.paragraphs[0]
     foot.alignment = ALIGN.CENTER
-    foot.add_run("Pàgina ")
+    foot.add_run(page)
     field = OxmlElement("w:fldSimple")      # el campo PAGE: Word y LibreOffice ponen ahí el número de cada página
     field.set(qn("w:instr"), "PAGE")
     field.append(foot.add_run("1")._r)

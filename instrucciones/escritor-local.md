@@ -14,12 +14,18 @@ Reglas imprescindibles:
 9. Cada argumento va entre comillas dobles; los segundos, sin comillas. Un `$` que no es una variable se escribe `\$`.
 10. `captura_vm "qué se ve en la pantalla" "frase del alumno para el Word, en primera persona"`.
 11. Lo que el alumno dice que YA existe no se crea ni se borra (tampoco en `neteja`).
-12. Si piden MIRAR cómo está algo, no des por hecha la respuesta (nada de `ha_de_sortir "active"` si no lo piden). Cada `titol` hace algo en la máquina: ni apartados solo de texto (salvo la respuesta a una pregunta: regla 13) ni dos `captura_vm` iguales seguidas.
+12. Si piden MIRAR cómo está algo, no des por hecha la respuesta (nada de `ha_de_sortir "active"` si no lo piden). Cada `titol` hace algo en la máquina: ni apartados solo de texto (salvo la respuesta a una pregunta, regla 13, o lo que solo se hace con el ratón, regla 15) ni dos `captura_vm` iguales seguidas.
 13. Un apartado del enunciado que es una pregunta (respon, explica, què vol dir, per què, responde, qué significa, por qué, explain, why) se contesta con `text`: de 2 a 5 frases correctas, concretas con lo hecho en la práctica, en el idioma del documento. Nunca solo en un `context`.
+14. AÑADIR (un ejercicio más de una práctica larga): devuelve SOLO su bloque. Empieza por la línea `vm` de LO YA ESCRITO (mismo id y nombre) y `terminal`; luego `titol "k" "título del ejercicio"` y sus `titol "k.a"`…; sin PRACTICA=, TITOL= ni `final`. Usa las variables, usuarios y puertos de LO YA ESCRITO; no inventes IP; no repitas lo de antes. De OPCIÓ 1 / OPCIÓ 2, solo una, y la marca «[opción N]» nunca va en un `titol`.
+15. Lo que se puede hacer con órdenes, hazlo de verdad (instalar, arrancar, comprobar con `ss` o `curl -k`). Lo que solo se hace con el ratón (una web, un programa con ventanas) va en un `text` honrado: «Aquest pas es fa amb el navegador: …». Nunca finjas un resultado.
+16. APUNTES DE INTERNET: con las FUENTES COMPROBADAS contesta la pregunta con `text` (tus palabras, idioma del documento) y acaba el apartado con un `text` que copie su línea «Font: …» tal cual. Las PISTAS DE FOROS solo sirven para escribir bien las órdenes si encajan: no las cites. Nunca inventes una fuente ni un enlace.
+17. Todo el documento (títulos, `text`, `captura_vm`) en primera persona del singular («Creo…, comprovo…, poso…»), nunca en imperativo ni en tercera.
+18. En catalán, el estándar central: «afegeixo» (no «afegisco»), «set» (no «sept»), «canviï», «els altres usuaris».
 
 Recetario (los huecos en MAYÚSCULAS son los datos del alumno; `ha_de_sortir` solo detrás de la orden de «Comprobar»):
 - Carpeta con permisos: `executa "sudo mkdir -p RUTA"` y `executa "sudo chmod MODO RUTA"`. Comprobar: `executa "ls -ld RUTA"`.
 - Archivo con texto: `executa "echo 'TEXTO' | sudo tee RUTA"`. Comprobar: `executa "cat RUTA"` y `ha_de_sortir "TEXTO"`.
+- Archivo de varios renglones (nunca «<<EOF» dentro de `executa`): `fitxer "RUTA"`, un `linia "TEXTO"` por renglón y `fi_fitxer` (`fitxer "RUTA" "afegeix"` añade al final).
 - Usuario con su carpeta: `executa "sudo useradd -m -s /bin/bash NOMBRE"` (-m ya crea /home/NOMBRE: no hagas mkdir). Comprobar: `executa "id NOMBRE"` y `ha_de_sortir "NOMBRE"`.
 - Grupo y meter a un usuario: `executa "sudo groupadd GRUPO"` y `executa "sudo usermod -aG GRUPO NOMBRE"`. Comprobar: `executa "id NOMBRE"` y `ha_de_sortir "GRUPO"`.
 - Dueño: `executa "sudo chown NOMBRE RUTA"`. Comprobar: `executa "ls -ld RUTA"` y `ha_de_sortir "NOMBRE"`.

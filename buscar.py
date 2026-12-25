@@ -1,0 +1,1099 @@
+"""Buscar en internet, gratis y sin clave: Wikipedia para la teoría y Stack Exchange para los errores y para saber
+cómo se hace algo.
+
+Lo usan las IA del Asistente (también la IA integrada) cuando una pregunta de teoría o un error pide un dato que el modelo
+no tiene. Reglas que aquí se cumplen siempre:
+- Una sola puerta a la red (`_abrir`): solo https, solo a los dominios de la lista, sin seguir redirecciones a otro dominio,
+  con plazo corto, y NUNCA lanza: si algo falla devuelve `{}` y el Asistente sigue como si no hubiera buscado.
+- Nada personal sale: todo lo que se envía pasa antes por `limpiar` (sin IP, correos, rutas, nombres de máquinas, datos del
+  alumno ni contraseñas, y como mucho 120 letras).
+- Si el alumno apaga el ajuste «buscar», no se llama a nada.
+- Lo ya buscado se guarda en disco (30 días): no gasta cupo ni sale otra vez a internet.
+- Topes por tarea y por día, y se respetan el `backoff` de Stack Exchange y el 429/`Retry-After` de Wikipedia.
+Los textos son CC BY-SA 4.0: cada fuente lleva título, enlace, autor y licencia para citarla (`cita`)."""
+import gzip
+import html
+import json
+import os
+import re
+import tempfile
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import zlib
+from html.parser import HTMLParser
+from pathlib import Path
+
+VERSION = "1.0"
+URL_REPO = "https://github.com/joel2008RN/scripts-asix"      # la misma de la orden «git clone» del README (sin el .git)
+AGENTE = f"ScriptsASIX/{VERSION} (+{URL_REPO}) python-urllib"      # Wikimedia exige que el User-Agent lleve un contacto
+
+PLAZO = 6               # segundos que se espera a una respuesta: pasado, se sigue sin ella
+TOPE_TAREA = 20         # búsquedas de verdad (las de la caché no cuentan) que puede hacer una tarea
+TOPE_ERRORES = 10       # de esas, las que pueden ir a los foros (errores y «cómo se hace»: Stack Exchange)
+TOPE_DIA = 80           # búsquedas de verdad al día en todo el PC (Stack Exchange da 300 peticiones al día por IP)
+MAX_TEXTO = 120         # letras de lo que sale a internet
+MAX_EXTRACTO = 800      # letras de cada extracto
+DIAS_CACHE = 30         # lo guardado en disco caduca a los 30 días
+MAX_CACHE = 500         # entradas como mucho en el archivo de la caché
+ESPERA_REPETIR = 60     # segundos antes de repetir una consulta que falló (Stack Exchange lo pide)
+ESPERA_429 = 60         # segundos sin llamar a Wikipedia tras un 429 sin `Retry-After`
+MAX_PALABRAS_TEMA = 4    # un tema («protocolo HTTP») cabe en esto; si es más largo es una frase y se buscan sus claves
+MAX_BYTES = 1_000_000   # lo máximo que se lee de una respuesta (ya descomprimida)
+LICENCIA = "CC BY-SA 4.0"
+
+SITIOS_SE = {"askubuntu": ("Ask Ubuntu", "askubuntu.com"), "serverfault": ("Server Fault", "serverfault.com"),
+             "unix": ("Unix & Linux", "unix.stackexchange.com"), "superuser": ("Super User", "superuser.com")}
+IDIOMAS = ("ca", "es", "en")
+NOMBRE_WIKI = {"ca": "Viquipèdia", "es": "Wikipedia", "en": "Wikipedia"}
+ENCABEZADO_PISTAS = "PISTAS DE FOROS (pueden no venir al caso: úsalas solo si encajan con lo que se ve en la pantalla)"
+ETIQUETAS = {"ca": ("Font", "resposta de"), "es": ("Fuente", "respuesta de"), "en": ("Source", "answer by")}
+
+_CERROJO = threading.RLock()
+_hasta = {}         # sitio ("wikipedia" / "stackexchange") → hora (time.time) hasta la que no se vuelve a llamar
+_recientes = {}     # clave de caché → hora de la última búsqueda que falló (no se repite antes de ESPERA_REPETIR)
+
+
+def _ahora():
+    return time.time()
+
+
+# ---------------------------------------------------------------- lo que sale: limpiar y términos
+
+_PROMPT = re.compile(r"[\w.\-]+@[\w.\-]+:[~/\w.\-]*[$#]?")
+_CORREO = re.compile(r"[\w.+\-]+@[\w\-]+(?:\.[\w\-]+)+")
+# (REV5: también «C:/Users/x» con la barra al revés y «/Users/x» de un Mac)
+_RUTA = re.compile(r"/home/[^\s/\"']+|(?:[A-Za-z]:)?[\\/]+(?:Users|Usuarios|Usuaris)[\\/]+[^\s\\/\"']+", re.I)
+_MAC = re.compile(r"(?<![0-9A-Fa-f])(?:[0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}(?![0-9A-Fa-f])")
+_IPV4 = re.compile(r"(?<![\d.])\d{1,3}(?:\.\d{1,3}){3}(?:/\d{1,2})?(?![\d.]*\d)")
+_IPV6 = re.compile(r"(?<![0-9A-Fa-f:])(?:[0-9A-Fa-f]{0,4}:){2,7}[0-9A-Fa-f]{0,4}(?![0-9A-Fa-f:])")
+# variables de entorno con un secreto: «PGPASSWORD=…», «GITHUB_TOKEN=…» (REV5)
+_SECRETO_ENTORNO = re.compile(r"\b[A-Z][A-Z0-9_]*(?:PASS|PWD|SECRET|TOKEN|KEY)[A-Z0-9_]*=\S+")
+# (REV5: «MYSQL_PWD=…» salía entero: la «\b» no corta detrás de «_»)
+_SECRETO = re.compile(r"(?i)(?<![^\W_])(?:password|passwd|passw|pwd|contrasenya|contrase[ñn]a|clave|clau|token|secret|api[_-]?key)"
+                      r"\w*\s*[=:]\s*\S+")
+_SECRETO_FRASE = re.compile(r"(?i)\b(?:password|contrasenya|contrase[ñn]a|clave|clau)\s+(?:es|és|is|:)?\s*\S+")
+# «la contraseña de alumne es X», «contrasenya per a root és X», «password for root is X», «la de siempre, que es X»
+_SECRETO_DE = re.compile(r"(?i)\b(?:password|contrasenya|contrase[ñn]a|clave|clau)(?:\W+\w+){0,5}?\W+(?:es|és|is|era|was)\s+\S+")
+# «mysql -pHola1234», «sshpass -p Hola1234», «--password Hola1234»
+_SECRETO_OPCION = re.compile(r"(?<![\w-])(?:-p\S+|(?<=sshpass )-p\s*\S+|--pass(?:word)?\s+\S+)", re.I)
+_USUARIO_EQUIPO = re.compile(r"[\w.+\-]+@[\w.\-]+")      # «anna@portatil-anna» (sin punto ni dos puntos)
+# el nombre del equipo o del dominio que sale en los errores de red más corrientes («unable to resolve host X:», «Could not
+# resolve host: X», «connect to host X port 22»): no hace falta para buscar el error y es de la red del alumno. Limpiar dos
+# veces da lo mismo (no se come «port» ni lo que viene detrás de los dos puntos).
+_TRAS_HOST = re.compile(r"(?i)\b((?:resolve|unknown|connect to) host(?:name)?:?)\s+(?!(?:port|name|temporary|nombre|nom)\b)[^\s:]+(?=\s*(?::|$|\s+port\b))")
+_CLAVE_LARGA = re.compile(r"(?<![\w])(?=[\w\-+/=]*\d)(?=[\w\-+/=]*[A-Za-z])[\w\-+/=]{20,}(?![\w])")
+_NUM_LARGO = re.compile(r"\d{7,}")
+
+
+def _quitar_palabras(texto, palabras):
+    """Quita cada palabra (sin distinguir mayúsculas) cuando va suelta: «srv» no se come las letras de «servidor». El
+    guion bajo cuenta como separador: de «nombre_apellido» se quitan los dos."""
+    for p in sorted({str(x).strip() for x in palabras if x and len(str(x).strip()) >= 2}, key=len, reverse=True):
+        texto = re.sub(_INICIO + "(?i:" + _patron_palabra(p) + ")" + _FINAL, " ", texto)
+    return texto
+
+
+# REV5: un dato del alumno salía si lo escribían sin su acento («PUJOLRAS»), pegado a una cifra («usuario2») o pegado a otra
+# palabra con mayúscula («NombreApellido»).
+_VARIANTES = {"a": "aàáâäãå", "e": "eèéêë", "i": "iìíîï", "o": "oòóôöõ", "u": "uùúûü", "n": "nñ", "c": "cç"}
+_MINUS, _MAYUS = "a-zà-öø-ÿ", "A-ZÀ-ÖØ-Þ"
+# principio y final de palabra: sin letra pegada (una cifra o un «_» no cuentan), o un paso de minúscula a mayúscula
+_INICIO = "(?:(?<![^\\W\\d_])|(?<=[" + _MINUS + "])(?=[" + _MAYUS + "]))"
+_FINAL = "(?:(?![^\\W\\d_])|(?<=[" + _MINUS + "])(?=[" + _MAYUS + "]))"
+
+
+def _patron_palabra(p):
+    """La palabra, la escriban con sus acentos o sin ellos."""
+    return "".join("[" + _VARIANTES[c] + "]" if c in _VARIANTES else re.escape(c) for c in _sin_acentos(p).lower())
+
+
+# nombres tan corrientes que quitarlos estropearía cualquier búsqueda (y no dicen nada de nadie)
+_CORRIENTES = frozenset(("root", "ubuntu", "kali", "debian", "linux", "windows", "server", "admin", "administrador", "user",
+                         "usuario", "usuari", "alumne", "alumno", "alumna", "student", "prova", "prueba", "test", "localhost"))
+
+
+def _de_este_pc():
+    """El usuario y el nombre de este ordenador: no salen nunca, los pase o no quien llama."""
+    out = []
+    try:
+        import getpass
+        out.append(getpass.getuser())
+    except Exception:
+        pass
+    try:
+        import socket
+        nombre = socket.gethostname()
+        out += [nombre, nombre.split(".")[0]]
+    except Exception:
+        pass
+    return [x for x in out if isinstance(x, str) and len(x.strip()) >= 3 and x.strip().lower() not in _CORRIENTES]
+
+
+def _datos_alumno():
+    """Los datos del alumno guardados (red de seguridad: aunque quien llama no los pase, no salen). Si falla, sigue."""
+    try:
+        import core
+        valores = [v.strip() for v in core.load_student().values()
+                   if isinstance(v, str) and len(v.strip()) >= 3 and v.strip().lower() not in _CORRIENTES]
+    except Exception:
+        return []
+    # también cada palabra suelta (el nombre de pila, el segundo apellido…): quien propone la frase es una IA
+    sueltas = [w for v in valores for w in re.split(r"[^\w]+|_", v) if len(w) >= 3 and w.lower() not in _CORRIENTES]
+    return valores + sueltas
+
+
+def limpiar(texto, quitar=()):
+    """Lo que se puede enviar fuera de este PC: sin IP ni MAC, correos, rutas personales, «usuario@equipo», las palabras de
+    `quitar` (máquinas, datos del alumno), contraseñas o claves ni números largos, y con 120 letras como mucho sin partir
+    una palabra."""
+    t = str(texto or "")
+    t = _PROMPT.sub(" ", t)
+    t = _CORREO.sub(" ", t)
+    t = _RUTA.sub(" ", t)
+    t = _SECRETO_ENTORNO.sub(" ", t)
+    t = _SECRETO.sub(" ", t)
+    t = _SECRETO_DE.sub(" ", t)
+    t = _SECRETO_FRASE.sub(" ", t)
+    t = _SECRETO_OPCION.sub(" ", t)
+    t = _USUARIO_EQUIPO.sub(" ", t)
+    t = _TRAS_HOST.sub(r"\1", t)
+    t = _MAC.sub(" ", t)
+    t = _IPV4.sub(" ", t)
+    t = _IPV6.sub(" ", t)
+    # lo que pasa quien llama se quita siempre; a eso se suma, pase lo que pase, lo del alumno y lo de este ordenador
+    t = _quitar_palabras(t, list(quitar or ()) + _datos_alumno() + _de_este_pc())
+    t = re.sub(r"(?<!\S)[_\-–—]+(?!\S)", " ", t)      # (lo que queda suelto al quitar «nombre_apellido»)
+    t = _CLAVE_LARGA.sub(" ", t)
+    t = _NUM_LARGO.sub(" ", t)
+    t = re.sub(r"\s+", " ", t).strip()
+    if len(t) > MAX_TEXTO:
+        corte = t[:MAX_TEXTO]
+        if t[MAX_TEXTO] != " " and " " in corte:
+            corte = corte.rsplit(" ", 1)[0]
+        t = corte.strip()
+    return t
+
+
+_FRASES = {
+    "ca": [r"explica(?:['’]m|['’]ns)?", r"descriu", r"defineix", r"què\s+(?:és|son|són)", r"que\s+és", r"com\s+funcion(?:a|en)",
+           r"per\s+a?\s*qu[èé]\s+serveix(?:en)?", r"per\s+a?\s*qu[èé]\s+s['’]utilitza", r"quin(?:a|s|es)?\s+(?:és|són)",
+           r"en\s+què\s+consisteix", r"què\s+significa", r"què\s+fa"],
+    "es": [r"explica(?:me|nos)?", r"describe", r"define", r"qué\s+(?:es|son)", r"que\s+es", r"cómo\s+funciona(?:n)?",
+           r"para\s+qué\s+sirve(?:n)?", r"para\s+que\s+sirve(?:n)?", r"cu[aá]l(?:es)?\s+(?:es|son)", r"en\s+qué\s+consiste",
+           r"qué\s+significa"],
+    "en": [r"explain", r"describe", r"define", r"what\s+(?:is|are|'s)", r"what['’]s", r"how\s+(?:does|do)", r"how\s+it\s+works?",
+           r"\bwork(?:s)?\b(?=\s*\?*$)", r"what\s+is\s+the\s+purpose\s+of", r"what\s+is\s+(?:it\s+)?used\s+for", r"which\s+is"],
+}
+_ARTICULOS = {"ca": r"(?:el|la|l['’]|els|les|un|una|uns|unes|d['’])", "es": r"(?:el|la|los|las|un|una|unos|unas)",
+              "en": r"(?:the|a|an)"}
+
+_ORDEN_SIGUIENTE = re.compile(r"(?i)(?:\b(?:la|el|l['’])\s*)?(?<!\w)(?:següent|seguent|siguiente|following|aquesta|esta|aquest|este|this)\s+"
+                              r"(?:comanda|comando|command|ordre|orden)\b.*$")
+_SUDO = re.compile(r"(?i)(?<!\w)sudo\b.*$")
+_NOMBRE_PROGRAMA = re.compile(r"^[A-Za-z0-9._+-]{1,40}$")
+_ES_ARCHIVO_CONF = re.compile(r"(?i)\b(?:fitxer|fichero|archivo|arxiu|file)\s+(?:de\s+)?(?:configuraci[óo]|configuration|config)")
+_NOMBRE_CONF = re.compile(r"(?<![\w/.-])([\w.+-]*(?:_config|\.conf|\.cnf|\.cfg))(?![\w])")
+_NO_PROGRAMA = {"sudo", "env", "time", "nohup", "command", "comanda", "comando", "la", "el", "the", "if", "for", "while"}
+
+
+def _programa_de(texto):
+    """El primer programa de una orden suelta («sudo systemctl enable ssh» → «systemctl»); None si no hay."""
+    for tok in re.findall(r"[^\s;|&]+", texto or ""):
+        if "=" in tok and not tok.startswith("-") or tok.startswith("-"):
+            continue
+        tok = tok.strip("`'\"$#")
+        if tok.lower() in _NO_PROGRAMA:
+            continue
+        return tok if _NOMBRE_PROGRAMA.match(tok) else None
+    return None
+
+
+def es_de_manual(pregunta):
+    """Si la pregunta es sobre una ORDEN o un archivo de configuración, devuelve el programa o archivo por el que se
+    pregunta («Per a què serveix la següent comanda? sudo systemctl enable ssh» → «systemctl»; «…fitxer de configuració de
+    sshd_config» → «sshd_config»); si no, None. Regla prudente: con «sudo X» sale X; con «la siguiente orden» sale el primer
+    programa de lo que va detrás; un archivo de configuración solo si la pregunta lo nombra (algo con `_config`, `.conf`…).
+    Eso lo contesta el manual de la máquina, no Wikipedia."""
+    q = str(pregunta or "")
+    m = re.search(r"(?i)(?<!\w)sudo\s+(.*)$", q)
+    if m:
+        return _programa_de(m.group(1))
+    m = _ORDEN_SIGUIENTE.search(q)
+    if m:
+        resto = q[m.end(0) - len(m.group(0)):]
+        if re.search(r"[?:]", resto):
+            resto = re.split(r"[?:]", resto, maxsplit=1)[1]
+        else:
+            resto = re.sub(r"(?is)^.*?(?:comanda|comando|command|ordre|orden)\b", "", resto, count=1)
+        return _programa_de(resto)
+    if _ES_ARCHIVO_CONF.search(q):
+        m = _NOMBRE_CONF.search(q)
+        return m.group(1) if m else None
+    return None
+
+
+def _pregunta_de_archivo(pregunta):
+    """¿Pregunta por «el archivo de configuración de…» (lo nombre o no)? Eso tampoco es de Wikipedia."""
+    return bool(_ES_ARCHIVO_CONF.search(str(pregunta or "")))
+
+
+# palabras que van en mayúscula solo por empezar frase («La», «Qué»): no son claves
+_ARTICULO_SUELTO = {"la", "el", "els", "les", "los", "las", "the", "un", "una", "uno", "lo", "qué", "què", "que", "what",
+                    "cómo", "com", "how", "por", "per", "para", "why", "y", "i", "and"}
+_NOMBRE_EQUIPO = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)+$")     # «prova7-portatil»: un nombre de equipo, no un tema
+
+
+def claves(pregunta):
+    """Los términos distintivos de una pregunta de teoría: siglas y palabras con mayúsculas o cifras (SSH, X11, HTTP, IPv4…);
+    si no hay ninguna, el término más largo que queda tras `terminos`. Sirven para descartar lo que no viene al caso."""
+    t = terminos(limpiar(pregunta), "ca")
+    vistas, out = set(), []
+    for w in re.findall(r"[\w+#.-]+", t):
+        w = w.strip(".-")
+        if len(w) >= 2 and (re.search(r"\d", w) or re.search(r"[A-ZÀ-Ý]", w)) and w.lower() not in vistas | _ARTICULO_SUELTO \
+                and not _NOMBRE_EQUIPO.match(w):
+            vistas.add(w.lower())
+            out.append(w)
+    if not out:
+        pal = [w.strip(".-") for w in re.findall(r"[\w+#.-]+", t) if len(w.strip(".-")) >= 3]
+        if pal:
+            out = [max(pal, key=len)]
+    return out
+
+
+def terminos(pregunta, idioma):
+    """De una pregunta de teoría («Explica què és el protocol HTTP, com funciona…») saca lo que hay que buscar («protocol HTTP»):
+    quita las palabras de pregunta en catalán, castellano o inglés, los artículos de delante y los signos."""
+    idioma = idioma if idioma in IDIOMAS else "es"
+    t = " " + str(pregunta or "").replace("\n", " ") + " "
+    recortada = False
+    for rx in (_ORDEN_SIGUIENTE, _SUDO):      # lo que viene detrás de «la siguiente orden» o de «sudo» es una orden, no un tema
+        t, n = rx.subn(" ", t)
+        recortada = recortada or n > 0
+    for f in _FRASES[idioma]:
+        t = re.sub(r"(?<!\w)" + f + r"(?!\w)" if not f.startswith(r"\b") else f, " ", t, flags=re.I)
+    t = re.sub(r"[¿?¡!;:,.«»\"()]", " ", t)
+    t = re.sub(r"(?i)(?:^|\s)(?:i|y|and|o|or|e)(?=\s|$)", " ", t)
+    t = re.sub(r"\s+", " ", t).strip()
+    t = re.sub(r"(?i)^" + _ARTICULOS[idioma] + r"\s*", "", t).strip()
+    t = re.sub(r"(?i)\s+(?:i|y|and)$", "", t).strip()
+    if not t and recortada:
+        return ""
+    return t or re.sub(r"[¿?¡!]", "", str(pregunta or "")).strip()
+
+
+# ---------------------------------------------------------------- la puerta a la red
+
+class _SoloMismoDominio(urllib.request.HTTPRedirectHandler):
+    """Solo sigue una redirección si va a https y a otro sitio de la lista: nunca a un dominio ajeno."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if not _url_permitida(newurl):
+            return None
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+_opener = urllib.request.build_opener(_SoloMismoDominio())      # (como motores y ai: respeta el proxy del sistema)
+
+
+def _sitio_de(host):
+    host = (host or "").lower()
+    if host == "api.stackexchange.com":
+        return "stackexchange"
+    if host == "wikipedia.org" or host.endswith(".wikipedia.org"):
+        return "wikipedia"
+    return None
+
+
+def _url_permitida(url):
+    """¿Es https, sin usuario ni puerto raro y de un dominio de la lista?"""
+    try:
+        p = urllib.parse.urlsplit(str(url))
+        return p.scheme == "https" and "@" not in p.netloc and p.port in (None, 443) and _sitio_de(p.hostname) is not None
+    except ValueError:
+        return False
+
+
+def _segundos_espera(cabecera):
+    try:
+        return max(1, min(3600, int(str(cabecera).strip())))
+    except (TypeError, ValueError):
+        return ESPERA_429
+
+
+def _descomprimir(datos, codificacion):
+    """gzip con tope de tamaño (una respuesta enorme o una «bomba» no llena la memoria)."""
+    if codificacion == "gzip" or datos[:2] == b"\x1f\x8b":
+        d = zlib.decompressobj(16 + zlib.MAX_WBITS)
+        return d.decompress(datos, MAX_BYTES)
+    return datos[:MAX_BYTES]
+
+
+def _leer_con_plazo(r, fin):
+    """Lee la respuesta a trozos hasta `fin` (reloj monotónico) y MAX_BYTES: el plazo de urllib es por cada lectura, y una
+    respuesta que llega letra a letra lo alargaría sin fin. Pasado el plazo, lanza TimeoutError."""
+    leer = getattr(r, "read1", None) or r.read
+    sock = getattr(getattr(getattr(r, "fp", None), "raw", None), "_sock", None)
+    datos = b""
+    while len(datos) < MAX_BYTES:
+        queda = fin - time.monotonic()
+        if queda <= 0:
+            raise TimeoutError("plazo total")
+        if sock is not None:
+            try:
+                sock.settimeout(max(0.05, queda))
+            except (OSError, ValueError):
+                # (de verdad, 25-12) con https urllib deja el enchufe «cerrado» y esto lanza «Bad file descriptor»: sin este
+                # `except`, `_abrir` devolvía {} siempre. Se sigue con el plazo por lectura que ya lleva (el de `open`): el
+                # total queda acotado igual, porque el reloj se mira entre lectura y lectura.
+                sock = None
+        trozo = leer(min(65536, MAX_BYTES - len(datos)))
+        if not trozo:
+            break
+        datos += trozo
+    return datos
+
+
+def _abrir(url, timeout=PLAZO):
+    """La ÚNICA puerta a la red. Devuelve el JSON como dict; ante cualquier fallo (dirección no permitida, sin red, plazo, 429,
+    respuesta rota) devuelve `{}` y no lanza nada. Un 429 apunta cuánto hay que esperar para ese sitio."""
+    try:
+        if not _url_permitida(url):
+            return {}
+        sitio = _sitio_de(urllib.parse.urlsplit(url).hostname)
+        req = urllib.request.Request(url, headers={"User-Agent": AGENTE, "Accept": "application/json",
+                                                   "Accept-Encoding": "gzip"})
+        try:
+            plazo = min(float(timeout), PLAZO)
+            fin = time.monotonic() + plazo
+            with _opener.open(req, timeout=plazo) as r:
+                if not _url_permitida(r.geturl()):
+                    return {}
+                datos = _descomprimir(_leer_con_plazo(r, fin), (r.headers.get("Content-Encoding") or "").lower())
+        except urllib.error.HTTPError as e:
+            if e.code == 429:
+                with _CERROJO:
+                    _hasta[sitio] = _ahora() + _segundos_espera(e.headers.get("Retry-After") if e.headers else None)
+            return {}
+        d = json.loads(datos.decode("utf-8"))
+        return d if isinstance(d, dict) else {}
+    except Exception:
+        return {}
+
+
+def _llamar(sitio, url):
+    """`_abrir` más el `backoff` de Stack Exchange: si la respuesta lo trae, ese sitio descansa esos segundos."""
+    d = _abrir(url, timeout=PLAZO)
+    b = d.get("backoff") if isinstance(d, dict) else None
+    if isinstance(b, (int, float)) and not isinstance(b, bool) and b > 0:
+        with _CERROJO:
+            _hasta[sitio] = max(_hasta.get(sitio, 0), _ahora() + min(float(b), 3600) + 1)
+    return d
+
+
+def _en_espera(sitio):
+    with _CERROJO:
+        return _hasta.get(sitio, 0) > _ahora()
+
+
+# ---------------------------------------------------------------- ajuste, caché y topes
+
+def apagado():
+    """¿El alumno ha apagado «Buscar en internet»? Si no se puede leer el ajuste, vale el de por defecto (encendido).
+    También se apaga con la variable SCRIPTS_ASIX_BUSCAR=0 (el banco de medida la pone: mide sin salir a internet)."""
+    if os.environ.get("SCRIPTS_ASIX_BUSCAR", "").strip().lower() in ("0", "no", "off"):
+        return True
+    try:
+        import conversaciones
+        return conversaciones.ajustes().get("buscar", True) is False
+    except Exception:
+        return False
+
+
+def _carpeta():
+    import conversaciones
+    return conversaciones.carpeta()
+
+
+def _leer_json(nombre):
+    try:
+        d = json.loads((_carpeta() / nombre).read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+    return d if isinstance(d, dict) else {}
+
+
+def _escribir_json(nombre, obj):
+    """Temporal en la misma carpeta y `os.replace`: el archivo está entero o como antes. Si falla, no pasa nada."""
+    try:
+        ruta = _carpeta() / nombre
+        fd, tmp = tempfile.mkstemp(dir=str(ruta.parent), prefix=".", suffix=".tmp")
+        try:
+            os.fchmod(fd, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(obj, f, ensure_ascii=False)
+            os.replace(tmp, ruta)
+        except BaseException:
+            Path(tmp).unlink(missing_ok=True)
+            raise
+    except Exception:
+        pass
+
+
+def _clave(sitio, idioma, consulta):
+    return "|".join((sitio, idioma, consulta.lower()))
+
+
+def _cache_leer(clave):
+    """Lo guardado para esa clave si no ha caducado (una lista de fuentes, quizá vacía); si no, None."""
+    with _CERROJO:
+        e = _leer_json("busquedas.json").get("entradas", {}).get(clave)
+    if not isinstance(e, dict) or not isinstance(e.get("r"), list):
+        return None
+    t = e.get("t")
+    if not isinstance(t, (int, float)) or _ahora() - t > DIAS_CACHE * 86400 or t > _ahora() + 86400:
+        return None
+    return [f for f in e["r"] if isinstance(f, dict)]
+
+
+def _cache_guardar(clave, fuentes):
+    with _CERROJO:
+        ent = _leer_json("busquedas.json").get("entradas", {})
+        if not isinstance(ent, dict):
+            ent = {}
+        ahora = _ahora()
+        ent = {k: v for k, v in ent.items() if isinstance(v, dict) and isinstance(v.get("t"), (int, float))
+               and 0 <= ahora - v["t"] <= DIAS_CACHE * 86400}
+        ent[clave] = {"t": ahora, "r": fuentes}
+        if len(ent) > MAX_CACHE:
+            ent = dict(sorted(ent.items(), key=lambda kv: kv[1]["t"])[-MAX_CACHE:])
+        _escribir_json("busquedas.json", {"v": 1, "entradas": ent})
+
+
+def _hoy():
+    return time.strftime("%Y-%m-%d", time.localtime(_ahora()))
+
+
+def _gastadas_hoy():
+    d = _leer_json("busquedas-dia.json")
+    return d.get("n", 0) if d.get("dia") == _hoy() and isinstance(d.get("n"), int) else 0
+
+
+def _contar_dia():
+    with _CERROJO:
+        _escribir_json("busquedas-dia.json", {"dia": _hoy(), "n": _gastadas_hoy() + 1})
+
+
+def _hay_cupo(tarea, error):
+    """¿Quedan búsquedas de verdad hoy y, si hay `tarea`, en ella (y en errores si es de errores)?"""
+    if _gastadas_hoy() >= TOPE_DIA:
+        return False
+    if tarea is not None:
+        hechas = tarea.get("consultas_web") or []
+        if len(hechas) >= TOPE_TAREA:
+            return False
+        if error and sum(1 for c in hechas if not str(c.get("sitio", "")).startswith("Wikipedia")) >= TOPE_ERRORES:
+            return False
+    return True
+
+
+def _buscar_con_cache(sitio, nombre, idioma, consulta, tarea, error, url_busqueda, hacer, extra=""):
+    """Pasa por la caché y los topes. `hacer()` devuelve (fuentes, bien). Solo se guarda en caché lo que salió bien."""
+    clave = _clave(sitio, idioma, consulta + ("#" + extra if extra else ""))
+    guardado = _cache_leer(clave)
+    if guardado is not None:
+        return guardado
+    if _en_espera(sitio):
+        return []
+    with _CERROJO:
+        if _ahora() - _recientes.get(clave, 0) < ESPERA_REPETIR or not _hay_cupo(tarea, error):
+            return []
+        _contar_dia()
+        if tarea is not None:
+            tarea.setdefault("consultas_web", []).append({"sitio": nombre, "consulta": consulta, "url": url_busqueda})
+    fuentes, bien = hacer()
+    if bien:
+        _cache_guardar(clave, fuentes)
+    else:
+        with _CERROJO:
+            _recientes[clave] = _ahora()
+    return fuentes
+
+
+# ---------------------------------------------------------------- texto llano
+
+class _APlano(HTMLParser):
+    """HTML de Stack Exchange → texto llano: párrafos y listas en renglones, el código tal cual."""
+    SALTO = {"p", "br", "li", "pre", "div", "h1", "h2", "h3", "h4", "ul", "ol", "tr", "blockquote"}
+
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.trozos = []
+
+    def handle_starttag(self, tag, attrs):
+        if tag in self.SALTO:
+            self.trozos.append("\n")
+        if tag == "li":
+            self.trozos.append("- ")
+
+    def handle_endtag(self, tag):
+        if tag in self.SALTO:
+            self.trozos.append("\n")
+
+    def handle_data(self, data):
+        self.trozos.append(data)
+
+
+def a_texto(codigo):
+    """Quita las etiquetas HTML y deja renglones limpios."""
+    p = _APlano()
+    try:
+        p.feed(str(codigo or ""))
+        p.close()
+        t = "".join(p.trozos)
+    except Exception:
+        t = re.sub(r"<[^>]+>", " ", str(codigo or ""))
+    t = html.unescape(t)
+    t = re.sub(r"[\x00-\x08\x0b-\x1f\x7f]", "", t)
+    t = "\n".join(re.sub(r"[ \t]+", " ", r).strip() for r in t.split("\n"))
+    return re.sub(r"\n{2,}", "\n", t).strip()
+
+
+def _recortar(t, n):
+    """Como mucho n letras, sin partir una palabra (y con «…» si se ha cortado)."""
+    if len(t) <= n:
+        return t
+    c = t[:n]
+    if t[n] not in " \n" and " " in c:
+        c = c.rsplit(" ", 1)[0]
+    return c.rstrip(" ,;:") + "…"
+
+
+# ---------------------------------------------------------------- Wikipedia
+
+MAX_RESUMENES = 5       # resúmenes que se piden como mucho por búsqueda (cada uno es una petición)
+
+
+def _entero(clave, texto):
+    return re.search(r"(?<!\w)" + re.escape(clave) + r"(?!\w)", texto, flags=re.I) is not None
+
+
+def _resumen(host, idioma, clave_pagina, consulta, titulo_pedido=None):
+    """Pide `page/summary/{clave}` (el servidor sigue la redirección al título canónico, dentro de wikipedia.org).
+    Devuelve (fuente o None, bien): bien=False si no contestó nada."""
+    r = _llamar("wikipedia", f"{host}/api/rest_v1/page/summary/{urllib.parse.quote(str(clave_pagina).replace(' ', '_'), safe='')}")
+    if not r:
+        return None, False
+    texto = a_texto(r.get("extract") or "")
+    if r.get("type") == "disambiguation" or len(texto) < 40:
+        return None, True
+    titulo = a_texto(r.get("title") or titulo_pedido or clave_pagina)
+    url = ((r.get("content_urls") or {}).get("desktop") or {}).get("page") or f"{host}/wiki/{urllib.parse.quote(str(clave_pagina))}"
+    return {"sitio": "Wikipedia", "titulo": titulo, "url": url, "licencia": LICENCIA, "autor": "",
+            "extracto": _recortar(texto, MAX_EXTRACTO), "idioma": idioma, "consulta": consulta}, True
+
+
+def _sin_acentos(texto):
+    import unicodedata
+    return "".join(c for c in unicodedata.normalize("NFD", str(texto or "")) if unicodedata.category(c) != "Mn")
+
+
+# finales con los que dos palabras son la misma, en singular y en plural (ca, es, en)
+_PLURALES = frozenset(tuple(sorted(p)) for p in (("", ""), ("", "s"), ("", "es"), ("a", "es"), ("", "os"), ("", "ns"), ("y", "ies")))
+
+
+def _mismo_lexema(a, b):
+    """¿La misma palabra, en singular o en plural? («sistemes»/«sistema», «còpies»/«còpia», «fitxers»/«fitxer»; no
+    «grup»/«grupo» ni «port»/«portal».) REV5: el plural de la pregunta dejaba fuera la página buena."""
+    a, b = _sin_acentos(a).lower(), _sin_acentos(b).lower()
+    n = 0
+    while n < min(len(a), len(b)) and a[n] == b[n]:
+        n += 1
+    return n >= 3 and tuple(sorted((a[n:], b[n:]))) in _PLURALES
+
+
+def _titulo_lleva(titulo, palabra):
+    """¿El título lleva esa palabra, entera, en singular o en plural (sin distinguir mayúsculas ni acentos)?"""
+    return any(_mismo_lexema(palabra, w) for w in re.findall(r"[^\W\d_]+", str(titulo or "")))
+
+
+PRINCIPIO = 80      # letras del principio del extracto donde una página dice de qué trata («Secure Shell (SSH) és…»)
+
+
+def _pasa(f, ks):
+    """Relevancia de una página que NO eligió la IA por su título: tiene que tratar de lo que se pregunta, no solo nombrarlo.
+    Una sigla (SSH, IPv4) tiene que estar, entera, en el título o al principio del extracto; cualquier otra palabra, entera en
+    el título. (Con que el texto llevara la palabra más larga pasaban «Goya al millor actor secundari» para «grup secundari» y
+    «Diferencias de sexo» para una pregunta de contraseñas: visto de verdad el 25-12; el programa las habría citado.)"""
+    princ = f["extracto"][:PRINCIPIO]
+    for k in ks:
+        if _es_sigla(k):
+            # con sus mayúsculas («AD» no es el «ad» de «Argumento ad hominem») y en una página de informática
+            tal_cual = re.compile(r"(?<!\w)" + re.escape(k) + r"(?!\w)")
+            if not (tal_cual.search(f["titulo"]) or tal_cual.search(princ)):
+                return False
+            if not _DE_INFORMATICA.search(f["titulo"] + " " + f["extracto"]):
+                return False
+        elif not _titulo_lleva(f["titulo"], k):
+            return False
+    return True
+
+
+def _orden_relevancia(f, ks):
+    """Menor es mejor: primero la página cuyo título ES la clave; luego la que la define al principio sin llevarla en el
+    título (el artículo de la cosa: «Secure Shell (SSH) és…»); luego las que la llevan en el título con más palabras («Clau
+    SSH», «SSH file transfer protocol»); a igualdad, el título más corto."""
+    tit = f["titulo"].strip().lower()
+    if any(tit == k.lower() for k in ks):
+        return (0, len(tit))
+    siglas = [k for k in ks if _es_sigla(k)]
+    if siglas and not any(_entero(k, f["titulo"]) for k in siglas):
+        return (1, len(tit))
+    return (2, len(tit))
+
+
+# Señales de que una página es de informática (ca, es, en). Solo para la página a la que lleva una sigla sola: «AD» lleva a
+# «Anno Domini», y esa no es la que busca un alumno de sistemas.
+_DE_INFORMATICA = re.compile(
+    r"(?i)inform[àa]tic|comput|ordinador|ordenador|programari|software|maquinari|hardware|\bxarx|\bred(?:es)?\b|network|"
+    r"protocol|internet|servidor|server|sistem(?:a|es|as) operati|operating system|fitxer|archivo|fichero|\bfiles?\b|unix|linux|"
+    r"windows|xifra|cifra|encrypt|criptogr|cryptogr|base de da|database|kernel|\bnucli\b|l[ií]n[ie]a d['e ]\s?(?:ordres|comand)|"
+    r"command|\bbytes?\b|\bbits?\b|\bweb\b|contrasenya|contraseña|password|digital|electr[òo]nic|dispositiu|dispositivo|device|"
+    r"storage|emmagatzem|almacenam|\bdis[ck]|mem[oò]ri|memory|firmware|c[oò]pi[ae]s? de segur|backup|virtual|processador|"
+    r"procesador|processor")
+
+
+def _wiki_de_sigla(host, idioma, consulta, ks):
+    """La página a la que lleva cada sigla («SSH» → «Secure Shell», «DNS» → «Domain Name System»): es el artículo de la cosa,
+    y el buscador a veces ni lo trae. Solo vale si es una página normal (no una de desambiguación) y es de informática."""
+    fuentes = []
+    for k in [k for k in ks if _es_sigla(k)][:2]:
+        f, _bien = _resumen(host, idioma, k, consulta)
+        if f and _DE_INFORMATICA.search(f["titulo"] + " " + f["extracto"]) and f["titulo"] not in [x["titulo"] for x in fuentes]:
+            fuentes.append(f)
+    return fuentes
+
+
+def _wiki(idioma, consulta, ks):
+    """Si se pregunta por unas siglas, primero la página a la que llevan. Si no hay, busca por título y por texto en esa
+    Wikipedia, junta los candidatos sin repetir, pide el resumen de los primeros y se queda con los que pasan el filtro de
+    relevancia, ordenados. Devuelve (fuentes, bien)."""
+    host = f"https://{idioma}.wikipedia.org"
+    directas = _wiki_de_sigla(host, idioma, consulta, ks)
+    if directas:
+        return directas, True
+    cands, bien_alguna = [], False
+    for ruta, n in (("search/title", 5), ("search/page", 3)):
+        busq = _llamar("wikipedia", f"{host}/w/rest.php/v1/{ruta}?" + urllib.parse.urlencode({"q": consulta, "limit": n}))
+        if not busq:
+            continue
+        bien_alguna = True
+        for p in busq.get("pages") or []:
+            if isinstance(p, dict) and p.get("key") and p["key"] not in [c["key"] for c in cands]:
+                cands.append({"key": p["key"], "title": str(p.get("title") or p["key"]),
+                              "recorte": a_texto(f"{p.get('excerpt') or ''} {p.get('description') or ''}")})
+    if not bien_alguna:
+        return [], False
+    cl = consulta.lower()
+
+    def cerca(c):
+        """Qué resúmenes se piden antes (solo se piden MAX_RESUMENES): el del título igual a la consulta; luego los que
+        llevan todas las claves en el título o en el recorte del buscador (con «protocolo SSH» el buscador por título daba
+        cinco «Protocolo …» que no eran, y los de SSH se quedaban sin mirar); luego los de título parecido."""
+        tit = c["title"].lower()
+        if tit == cl:
+            return 0
+        if ks and all(_entero(k, c["title"]) or _entero(k, c["recorte"]) or _titulo_lleva(c["title"], k) for k in ks):
+            return 1
+        return 2 if tit in cl or cl in tit else 3
+    cands.sort(key=cerca)
+    fuentes = []
+    for c in cands[:MAX_RESUMENES]:
+        f, bien = _resumen(host, idioma, c["key"], consulta)
+        if not bien:
+            return [], False
+        if f and _pasa(f, ks):
+            fuentes.append(f)
+    fuentes.sort(key=lambda f: _orden_relevancia(f, ks))
+    return fuentes[:3], True
+
+
+def _wiki_titulo(idioma, titulo, consulta):
+    """El título lo eligió la IA: va directo al resumen (sin buscar ni filtrar). (fuentes, bien)"""
+    f, bien = _resumen(f"https://{idioma}.wikipedia.org", idioma, titulo, consulta, titulo)
+    return ([f] if f else []), bien
+
+
+# palabras de tres letras que no dicen de qué va una frase («sistema de fitxers amb permisos»)
+_SIN_PESO = frozenset(("del", "dels", "per", "amb", "con", "una", "uns", "unes", "unos", "unas", "los", "las", "les", "els", "the",
+                       "and", "for", "que", "què", "qué", "com", "por", "son", "són", "més", "más", "sus", "seu", "seva", "its"))
+
+
+def _es_sigla(palabra):
+    """«SSH», «IPv4», «X11», «OpenSSH»: lleva una cifra o una mayúscula que no es la primera letra."""
+    w = str(palabra or "")
+    return bool(re.search(r"\d", w) or re.search(r"[A-ZÀ-Ý]", w[1:]))
+
+
+def teoria(pregunta, idioma, tarea=None, titulo=None, cuantas=2):
+    """Busca la teoría en Wikipedia, en el idioma pedido; si no hay nada útil, en castellano y luego en inglés.
+    Con `titulo` (lo elige la IA, p. ej. «Secure Shell») va directo a ese artículo; sin él busca por título y por texto y solo
+    deja lo que contiene los términos distintivos de la pregunta. Si la pregunta es de una orden o de un archivo de
+    configuración no busca (eso es del manual de la máquina). Devuelve hasta `cuantas` fuentes; apagado, sin red o sin
+    cupo: lista vacía."""
+    if apagado():
+        return []
+    if es_de_manual(pregunta) or _pregunta_de_archivo(pregunta):
+        return []
+    idioma = idioma if idioma in IDIOMAS else "es"
+    limpio = limpiar(pregunta)
+    if titulo:
+        consulta = limpiar(titulo)
+        ks, extra = [], "titulo"
+    else:
+        consulta = limpiar(terminos(limpio, idioma))
+        ks = claves(limpio)
+        if len(consulta.split()) > MAX_PALABRAS_TEMA:
+            # una frase larga (charla, petición libre) no sale entera: solo sus siglas (SSH, IPv4, X11). Sin siglas no se
+            # busca: con una palabra suelta cualquiera («diferencia», «informació») Wikipedia devuelve páginas que no vienen
+            # al caso y acabarían citadas en el documento (visto de verdad el 25-12: «Diferencias de sexo» para una pregunta
+            # de contraseñas). Para eso está el título que propone la IA (`titulo`).
+            ks = [k for k in ks if _es_sigla(k)]
+            if not ks:
+                return []
+            consulta = " ".join(ks)
+        elif not any(re.search(r"[A-ZÀ-Ý\d]", k) for k in ks):
+            # frase corta sin siglas ni nombres propios («grup secundari»; no «protocol Gopher»): el título de la página tiene
+            # que llevar TODAS sus palabras con peso, no solo la más larga (visto de verdad el 25-12: salía «Goya al millor
+            # actor secundari», y el programa la habría citado)
+            ks = [w for w in re.findall(r"[^\W\d_]{3,}", consulta) if w.lower() not in _SIN_PESO] or ks
+        extra = ",".join(ks)
+    if not consulta:
+        return []
+    for lang in dict.fromkeys((idioma, "es", "en")):
+        url = f"https://{lang}.wikipedia.org/w/rest.php/v1/search/page?" + urllib.parse.urlencode({"q": consulta, "limit": 3})
+        hacer = ((lambda lang=lang: _wiki_titulo(lang, consulta, consulta)) if titulo
+                 else (lambda lang=lang: _wiki(lang, consulta, ks)))
+        res = _buscar_con_cache("wikipedia", f"Wikipedia ({lang})", lang, consulta, tarea, False, url, hacer, extra)
+        if res:
+            return res[:max(1, int(cuantas))]
+    return []
+
+
+# ---------------------------------------------------------------- Stack Exchange
+
+def _sitio_se(sistema):
+    s = str(sistema or "").lower()
+    if "windows" in s:
+        return "superuser"
+    if "server" in s and "ubuntu" not in s:
+        return "serverfault"
+    if "ubuntu" in s or "debian" in s or "mint" in s or "kali" in s:
+        return "askubuntu"
+    return "unix"
+
+
+_POCO_UTILES = {"error", "failed", "with", "from", "that", "this", "there", "have", "cannot", "could", "when", "while", "what"}
+_PROG_MENSAJE = re.compile(r"^\s*([A-Za-z][\w.+-]*):\s")
+
+
+def _viene_al_caso(mensaje, titulo):
+    """Filtro de las pistas de foros: si el mensaje empieza por «programa:» («E:» es apt), el título de la pregunta tiene que
+    nombrar ese programa; y tiene que compartir al menos la mitad de las palabras distintivas del mensaje."""
+    m = _PROG_MENSAJE.match(mensaje)
+    prog = m.group(1) if m else None
+    if prog:
+        prog = "apt" if prog.lower() == "e" else prog
+        if not _entero(prog, titulo):
+            return False
+    resto = _PROG_MENSAJE.sub("", mensaje, count=1)
+    palabras = {w for w in re.findall(r"[a-záéíóúñç]{4,}", " ".join(x for x in resto.lower().split() if "/" not in x))
+                if w not in _POCO_UTILES}
+    if not palabras:
+        return True
+    t = titulo.lower()
+    return 2 * sum(1 for w in palabras if w in t) >= len(palabras)
+
+
+def _se(sitio, consulta, encaja=None, puntos=None, preferir=None):
+    """Busca preguntas con respuesta aceptada y pide el cuerpo de esas respuestas (2 peticiones). (fuentes, bien).
+    `encaja(consulta, titulo)`: el filtro de las preguntas (por defecto, el de los mensajes de error). Con `puntos(consulta,
+    titulo, pregunta)` se miran más preguntas y se eligen las dos de más puntos."""
+    encaja = encaja or _viene_al_caso
+    nombre, dominio = SITIOS_SE[sitio]
+    q = urllib.parse.urlencode({"site": sitio, "q": consulta, "accepted": "True", "sort": "relevance", "order": "desc",
+                                "pagesize": 10 if puntos else 3})
+    busq = _llamar("stackexchange", f"https://api.stackexchange.com/2.3/search/advanced?{q}")
+    if not busq:
+        return [], False
+    items = [i for i in (busq.get("items") or []) if isinstance(i, dict) and isinstance(i.get("accepted_answer_id"), int)
+             and encaja(consulta, a_texto(i.get("title") or ""))]
+    if preferir:      # (si alguna pregunta cumple lo preferido —nombra el programa del error—, solo esas; si no, las demás)
+        items = [i for i in items if preferir(consulta, a_texto(i.get("title") or ""))] or items
+    if puntos:
+        items.sort(key=lambda i: puntos(consulta, a_texto(i.get("title") or ""), i), reverse=True)
+    items = items[:2]
+    if not items:
+        return [], True
+    ids = ";".join(str(i["accepted_answer_id"]) for i in items)
+    resp = _llamar("stackexchange", f"https://api.stackexchange.com/2.3/answers/{ids}?" +
+                   urllib.parse.urlencode({"site": sitio, "filter": "withbody"}))
+    if not resp:
+        return [], False
+    por_id = {a.get("answer_id"): a for a in (resp.get("items") or []) if isinstance(a, dict)}
+    fuentes = []
+    for i in items:
+        a = por_id.get(i["accepted_answer_id"])
+        texto = a_texto((a or {}).get("body") or "")
+        if not texto:
+            continue
+        autor = a_texto(((a or {}).get("owner") or {}).get("display_name") or "")
+        fuentes.append({"sitio": f"{nombre} (Stack Exchange)", "titulo": a_texto(i.get("title") or ""),
+                        "url": f"https://{dominio}/a/{i['accepted_answer_id']}", "licencia": LICENCIA, "autor": autor,
+                        "extracto": _recortar(texto, MAX_EXTRACTO), "idioma": "en", "consulta": consulta,
+                        "pista": True})
+    return fuentes, True
+
+
+# Los mensajes de error que una máquina en castellano o en catalán escribe traducidos, en el inglés original: los foros
+# están en inglés y con el mensaje traducido no se encuentra nada (visto de verdad el 25-12 con «No existe el archivo o
+# directorio»). Los más concretos van antes que los generales.
+_ERRORES_EN = [(re.compile(p, re.I), r) for p, r in (
+    (r"no existe el (?:archivo|fichero) o (?:el )?directorio|no existeix el fitxer o (?:el )?directori", "No such file or directory"),
+    (r"permiso denegado|s['’]ha denegat el perm[ií]s|perm[ií]s denegat", "Permission denied"),
+    (r"(?:orden|comando|instrucci[oó]n) no encontrad[ao]|no se (?:ha encontrado|encontr[oó]) la orden|"
+     r"no s['’]ha trobat l['’]ordre|ordre no trobada", "command not found"),
+    (r"no se puede acceder a|no es pot accedir a|no s['’]ha pogut accedir a", "cannot access"),
+    (r"no se puede crear el directorio|no es pot crear el directori", "cannot create directory"),
+    (r"no se puede (?:borrar|eliminar)|no es pot (?:esborrar|suprimir|eliminar)", "cannot remove"),
+    (r"no se puede abrir|no es pot obrir|no s['’]ha pogut obrir", "cannot open"),
+    (r"el (?:archivo|fichero) ya existe|el fitxer ja existeix", "File exists"),
+    (r"no es un directorio|no és un directori", "Not a directory"),
+    (r"es un directorio|és un directori", "Is a directory"),
+    (r"el directorio no est[aá] vac[ií]o|el directori no és buit", "Directory not empty"),
+    (r"operaci[oó]n no permitida|operació no permesa", "Operation not permitted"),
+    (r"no se (?:ha podido|pudo) localizar el paquete|no s['’]ha pogut (?:localitzar|trobar) el paquet", "Unable to locate package"),
+    (r"no se pudo (?:bloquear|obtener (?:un|el) bloqueo)", "Could not get lock"),
+    (r"no est[aá] en el archivo sudoers|no és al fitxer sudoers", "is not in the sudoers file"),
+    (r"conexi[oó]n (?:rehusada|rechazada)|connexi[oó] (?:refusada|rebutjada)|s['’]ha refusat la connexi[oó]", "Connection refused"),
+    (r"no (?:hay|existe ninguna) ruta (?:al|hasta el) (?:«host»|host|equipo)", "No route to host"),
+    (r"nombre o servicio desconocido|nom o servei desconegut", "Name or service not known"),
+    (r"fallo temporal en la resoluci[oó]n del nombre", "Temporary failure in name resolution"),
+    (r"la red es inaccesible|la xarxa és inaccessible", "Network is unreachable"),
+    (r"(?:expir[oó]|se agot[oó]) el tiempo de (?:espera de la )?conexi[oó]n", "Connection timed out"),
+    (r"no queda espacio en el dispositivo|no queda espai (?:al|en el) dispositiu", "No space left on device"),
+    (r"sistema de (?:archivos|ficheros) de s[oó]lo lectura", "Read-only file system"),
+    (r"dispositivo o recurso ocupado", "Device or resource busy"),
+    (r"argumento inv[aá]lido", "Invalid argument"),
+    (r"opci[oó]n (?:inv[aá]lida|incorrecta)", "invalid option"),
+    (r"falta un operando", "missing operand"),
+    (r"usuario (?:inv[aá]lido|desconocido)|usuari (?:no v[aà]lid|desconegut)", "invalid user"),
+    (r"\bya existe\b|\bja existeix\b", "already exists"),
+    (r"\bno existe\b|\bno existeix\b", "does not exist"),
+    (r"\bel usuario\b|\bl['’]usuari\b", "user"),
+    (r"\bel grupo\b|\bel grup\b", "group"),
+)]
+
+
+# Las frases hechas de los errores, en inglés: lo que de verdad hay que preguntar al foro. Con el mensaje entero (la ruta
+# del archivo, el nombre del paquete, lo que va entre comillas) el foro no encuentra nada, porque eso es de ESTE caso; y
+# pedir que el título nombre el programa («ls», «cat») lo descartaba todo (comprobado de verdad el 25-12 con cinco
+# errores corrientes: 0 pistas de 40 preguntas buenas).
+_FRASES_ERROR = sorted({ingles for _, ingles in _ERRORES_EN if " " in ingles} | {
+    "Unable to locate package", "Could not get lock", "command not found", "has no installation candidate",
+    "unable to resolve host", "Temporary failure resolving", "Host key verification failed", "Connection timed out",
+    "Failed to start", "could not be found", "is not running", "Address already in use", "unmet dependencies",
+    "dpkg was interrupted", "Authentication failure", "authentication failed", "Access denied"}, key=len, reverse=True)
+_ENTRE_COMILLAS = re.compile(r"'[^']*'|\"[^\"]*\"|«[^»]*»|‘[^’]*’|`[^`]*`")
+
+
+def _consulta_error(limpio, cuantas=1):
+    """Lo que se le pregunta al foro por un error ya limpio: el programa y su primera frase hecha («sudo unable to resolve
+    host», «cat Permission denied»), sin lo que es de este caso. El foro exige todas las palabras: con una frase encuentra;
+    con el mensaje entero, casi nunca. Si la primera frase es un «cannot …» (que solo dice lo que no se pudo), va también
+    la segunda, que es el motivo («ls cannot access No such file or directory»). Con `cuantas=2`, siempre las dos (para
+    elegir entre lo encontrado). Si no lleva ninguna frase conocida, el mensaje sin lo que va entre comillas ni las rutas."""
+    limpio = str(limpio or "").strip()
+    m = _PROG_MENSAJE.match(limpio)
+    prog = m.group(1) if m else ""
+    prog = "apt" if prog.lower() in ("e", "w") else prog
+    bajo = limpio.lower()
+    frases = sorted((f for f in _FRASES_ERROR if f.lower() in bajo), key=lambda f: bajo.index(f.lower()))      # por orden
+    frases = [f for k, f in enumerate(frases) if not any(f.lower() in g.lower() for g in frases[:k])]
+    frases = frases[:2 if frases and frases[0].lower().startswith("cannot ") else max(1, cuantas)]
+    if frases:
+        return " ".join(([prog] if prog else []) + frases)
+    sin = " ".join(w for w in _ENTRE_COMILLAS.sub(" ", limpio).split() if "/" not in w and "\\" not in w)
+    return re.sub(r"\s+", " ", sin).strip(" :")
+
+
+def _palabras_error(consulta):
+    return {w for w in re.findall(r"[a-z]{4,}", str(consulta or "").lower()) if w not in _POCO_UTILES}
+
+
+def _encaja_error(consulta, titulo):
+    """Filtro de las pistas por un error: el título comparte al menos la mitad de las palabras con peso de la consulta. Son
+    pistas (no se citan y el modelo sabe que pueden no venir al caso): mejor una parecida que ninguna."""
+    pal = _palabras_error(consulta)
+    t = str(titulo or "").lower()
+    return not pal or 2 * sum(1 for w in pal if w in t) >= len(pal)
+
+
+def _nombra_programa(consulta, titulo):
+    """¿El título nombra el programa del error (la primera palabra de la consulta: «ssh», «apt», «useradd»)?"""
+    partes = str(consulta or "").split()
+    prog = partes[0].strip(":") if partes else ""
+    return bool(prog) and _entero(prog, str(titulo or ""))
+
+
+def _puntos_error(consulta, titulo, pregunta):
+    """Primero la pregunta que comparte más palabras con la consulta; a igualdad, la más votada."""
+    pal = _palabras_error(consulta)
+    t = str(titulo or "").lower()
+    try:
+        votos = int((pregunta or {}).get("score") or 0)
+    except (TypeError, ValueError):
+        votos = 0
+    return (sum(1 for w in pal if w in t), votos)
+
+
+def en_ingles(mensaje):
+    """El renglón de error con sus frases hechas en el inglés original («No existe el archivo o el directorio» → «No such
+    file or directory»). Lo que no conoce lo deja como está."""
+    t = str(mensaje or "")
+    for rx, ingles in _ERRORES_EN:
+        t = rx.sub(ingles, t)
+    return t
+
+
+def error(mensaje, sistema="ubuntu", tarea=None):
+    """Busca un mensaje de error (ya limpio; se vuelve a limpiar) en Stack Exchange, solo preguntas con respuesta aceptada.
+    Si la máquina lo escribe en castellano o en catalán, se busca en el inglés original (`en_ingles`). 2 peticiones como
+    mucho. Devuelve hasta 2 fuentes."""
+    if apagado():
+        return []
+    limpio = limpiar(en_ingles(mensaje))
+    consulta = _consulta_error(limpio)
+    if not consulta:
+        return []
+    entera = _consulta_error(limpio, 2) or consulta      # (para elegir: la que se parece al error entero)
+    sitio = _sitio_se(sistema)
+    nombre = f"{SITIOS_SE[sitio][0]} (Stack Exchange)"
+    url = "https://api.stackexchange.com/2.3/search/advanced?" + urllib.parse.urlencode({"site": sitio, "q": consulta})
+    return _buscar_con_cache("stackexchange", nombre, sitio, consulta, tarea, True, url,
+                             lambda: _se(sitio, consulta, lambda _c, t: _encaja_error(entera, t),
+                                         lambda _c, t, i: _puntos_error(entera, t, i), _nombra_programa))[:2]
+
+
+_VACIAS_COMO = frozenset((
+    "how", "to", "the", "a", "an", "in", "on", "of", "for", "and", "or", "with", "using", "use", "do", "does", "i", "can", "is",
+    "are", "what", "my", "from", "into", "by", "at", "it", "be", "new", "way", "best", "ubuntu", "linux", "debian", "server",
+    "windows", "command", "line", "terminal", "como", "com", "de", "del", "la", "el", "en", "un", "una", "per", "para", "amb", "con"))
+MIN_PALABRAS_COMO = 2      # una frase de «cómo se hace» con menos palabras con peso no se busca (traería cualquier cosa)
+
+
+def _palabras_como(frase):
+    return {w for w in re.findall(r"[a-z][a-z0-9+_-]{1,}", str(frase or "").lower()) if w not in _VACIAS_COMO}
+
+
+def _misma_palabra(a, b):
+    """«users» y «user», «permissions» y «permission», «install» e «installing»: la misma para buscar."""
+    if a == b:
+        return True
+    corta, larga = sorted((a, b), key=len)
+    return len(corta) >= 4 and larga.startswith(corta) and len(larga) - len(corta) <= 3
+
+
+def _en_titulo(frase, titulo):
+    """Cuántas palabras con peso de la frase lleva el título de la pregunta."""
+    del_titulo = set(re.findall(r"[a-z][a-z0-9+_-]{1,}", str(titulo or "").lower()))
+    return sum(1 for w in _palabras_como(frase) if any(_misma_palabra(w, x) for x in del_titulo))
+
+
+def _encaja_como(frase, titulo):
+    """Filtro de «cómo se hace». El buscador del foro ya exige que la pregunta (título, cuerpo o respuestas) lleve TODAS las
+    palabras de la frase: aquí solo se pide que el título nombre al menos una de las que pesan."""
+    return len(_palabras_como(frase)) >= MIN_PALABRAS_COMO and _en_titulo(frase, titulo) >= 1
+
+
+def _puntos_como(frase, titulo, pregunta):
+    """Primero la pregunta cuyo título lleva más palabras de la frase; a igualdad, la más votada."""
+    try:
+        votos = int((pregunta or {}).get("score") or 0)
+    except (TypeError, ValueError):
+        votos = 0
+    return (_en_titulo(frase, titulo), votos)
+
+
+def como(frase, sistema="ubuntu", tarea=None):
+    """Busca CÓMO SE HACE algo en Stack Exchange (frase corta, mejor en inglés: «add user to group»): preguntas con respuesta
+    aceptada cuyo título encaja con la frase. Son PISTAS (`"pista": True`), como las de `error`: pueden ser de otro caso.
+    2 peticiones como mucho. Devuelve hasta 2 fuentes. Cuenta en el tope de los foros."""
+    if apagado():
+        return []
+    consulta = limpiar(frase)
+    if not consulta or len(_palabras_como(consulta)) < MIN_PALABRAS_COMO:
+        return []
+    sitio = _sitio_se(sistema)
+    nombre = f"{SITIOS_SE[sitio][0]} (Stack Exchange)"
+    url = "https://api.stackexchange.com/2.3/search/advanced?" + urllib.parse.urlencode({"site": sitio, "q": consulta})
+    return _buscar_con_cache("stackexchange", nombre, sitio, consulta, tarea, True, url,
+                             lambda: _se(sitio, consulta, _encaja_como, _puntos_como), extra="como")[:2]
+
+
+# ---------------------------------------------------------------- lo que se le da al modelo y al documento
+
+def cita(fuente, idioma):
+    """La línea de fuente del documento, en el idioma del documento (ca, es o en)."""
+    idioma = idioma if idioma in ETIQUETAS else "es"
+    etiqueta, de = ETIQUETAS[idioma]
+    sitio = str(fuente.get("sitio") or "")
+    titulo = str(fuente.get("titulo") or "")
+    lic = fuente.get("licencia") or LICENCIA
+    url = fuente.get("url") or ""
+    if sitio.startswith("Wikipedia"):
+        return f"{etiqueta}: {NOMBRE_WIKI.get(fuente.get('idioma'), 'Wikipedia')}, «{titulo}» ({lic}), {url}"
+    autor = fuente.get("autor")
+    quien = f", {de} {autor}" if autor else ""
+    return f"{etiqueta}: {sitio}, «{titulo}»{quien} ({lic}), {url}"
+
+
+def apuntes(fuentes, tope=2500):
+    """El texto que se le da al modelo, en dos bloques: FUENTES COMPROBADAS (Wikipedia) y PISTAS DE
+    FOROS (pueden no venir al caso). Cada fuente con su título, su extracto y su cita. Como mucho `tope` letras."""
+    bloques = {False: [], True: []}
+    for f in fuentes or []:
+        if isinstance(f, dict):
+            idi = f.get("idioma") if f.get("idioma") in ETIQUETAS else "es"
+            bloques[bool(f.get("pista"))].append(f"{f.get('sitio', '')}: «{f.get('titulo', '')}»\n{f.get('extracto', '')}\n{cita(f, idi)}")
+    partes, n = [], 0
+    for pista, cab in ((False, "FUENTES COMPROBADAS"), (True, ENCABEZADO_PISTAS)):
+        if bloques[pista]:
+            lineas = []
+            for texto in bloques[pista]:
+                n += 1
+                lineas.append(f"[{n}] {texto}")
+            partes.append(cab + ":\n" + "\n\n".join(lineas))
+    return _recortar("\n\n".join(partes), tope)
+
+
+_ES_CITA = re.compile(r"(?i)^\s*(?:font|fonts|fuente|fuentes|source|sources)\s*:")
+
+
+def es_cita(linea):
+    """¿Es una línea de fuente («Font:», «Fuente:», «Source:», «Fonts:», «Fuentes:»…)?"""
+    return bool(_ES_CITA.match(str(linea or "")))
+
+
+def _sin_espacios(t):
+    return re.sub(r"\s+", "", str(t or "")).lower()
+
+
+def validar_citas(lineas, fuentes, idioma):
+    """Para cada línea de fuente que escribió el modelo: ¿es legítima? Lo es si, sin contar espacios ni mayúsculas, coincide
+    con `cita(f, idioma)` de alguna de las fuentes dadas. Sirve para quitar fuentes inventadas."""
+    buenas = {_sin_espacios(cita(f, idioma)) for f in fuentes or [] if isinstance(f, dict)}
+    return [_sin_espacios(l) in buenas for l in lineas or []]

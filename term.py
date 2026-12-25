@@ -1154,7 +1154,42 @@ def expected(out, wanted):
     for alt in (a.strip() for a in wanted.split("|")):
         if alt and any(_has(line, alt) for line in lines):
             return True
-    return any(_perm_seen(out, alt.strip()) for alt in wanted.split("|"))
+        if alt and _ANYTHING.search(alt):
+            # (práctica real del 25-12: `ha_de_sortir "1.*tornavisos 12"` tras `cat -n`) un «.*» en medio no es texto que
+            # vaya a salir: quiere decir «lo que sea». Vale si TODOS los trozos están en un mismo renglón.
+            parts = [p for p in _ANYTHING.split(alt) if p.strip()]
+            if parts and any(_in_order(line, parts) for line in lines):
+                return True
+    if any(_perm_seen(out, alt.strip()) for alt in wanted.split("|")):
+        return True
+    return _expected_translated(lines, wanted)
+
+
+def _expected_translated(lines, wanted):
+    """(Práctica real del 25-12: se esperaba «No such file or directory» y el servidor, que está en castellano, escribió «No
+    existe el archivo o el directorio»: paso dudoso sin motivo.) Un mensaje de error del sistema es el mismo en el idioma
+    que sea: se mira también la salida con sus frases de error puestas en inglés. Solo cambia renglones que las lleven."""
+    try:
+        import buscar
+        moved = [en for line, en in ((line, buscar.en_ingles(line)) for line in lines) if en != line]
+    except Exception:
+        return False
+    return any(alt and any(_has(line, alt) for line in moved) for alt in (a.strip() for a in wanted.split("|")))
+
+
+def _in_order(line, parts):
+    """¿Están los trozos en el renglón, cada uno DETRÁS del anterior? (REV5: «root.*1000» se daba por bueno con «1000 x
+    root», y «ok.*ok» con un solo «ok».) Se corta por palabras enteras, que es como compara `_has`."""
+    rest = line
+    for p in parts:
+        cut = next((m.end() for m in re.finditer(r"\S+", rest) if _has(rest[:m.end()], p)), None)
+        if cut is None:
+            return False
+        rest = rest[cut:]
+    return True
+
+
+_ANYTHING = re.compile(r"\s*\.[*+]\??\s*")      # «.*», «.+», «.*?» escritos en una comprobación como si fuera una expresión regular
 
 
 _PERM_FIELD = re.compile(r"^\s*([-dlbcps1|][-rwxsStT5—–]{9})[.+@]?(?=\s|$)")

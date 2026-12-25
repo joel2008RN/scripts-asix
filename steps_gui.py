@@ -1718,7 +1718,13 @@ class GuiSteps:
         finally:
             self.marks = []
         if answer == "no" and conf >= 0.9:      # (un aviso que asusta: solo si la IA está muy segura)
-            self.note(f"La captura {self.n + 1} no parece enseñar «{a[0][:80]}»: repásala.")      # (se guarda: el alumno decide)
+            if getattr(self, "hazlo_tu", True):
+                self.note(f"La captura {self.n + 1} no parece enseñar «{a[0][:80]}»: repásala.")      # (se guarda: el alumno decide)
+            else:
+                # el Asistente (práctica real del 25-12: una captura VACÍA acabó en el documento y la tarea dijo «hecho»):
+                # nadie la va a repasar a mano, así que queda como paso sin comprobar; el final lo dice y una ronda la repite
+                self.doubt(f"La captura {self.n + 1} no enseña «{a[0][:80]}»: en la pantalla no se ve. Hay que hacer antes "
+                           "la orden que lo enseña y repetir la captura.")
         self.shot(png, a[1])
 
     def do_captura(self, a, st):

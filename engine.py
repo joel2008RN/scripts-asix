@@ -1809,11 +1809,24 @@ class Run(TermSteps, GuiSteps, PcSteps, Recovery, Review, Rectify):
         except Exception as e:  # noqa: BLE001  (el documento a medias es un extra)
             self.say(f"No he podido hacer el documento a medias: {e}", "error")
 
+    def doc_language(self):
+        """El idioma de los rótulos del Word ("ca", "es" o "en"), deducido de la prosa del documento: el título de la
+        práctica y los títulos y párrafos de sus entradas. No cuentan las órdenes ni lo que sale por pantalla, ni los pies
+        de las capturas (el párrafo que va justo antes de una imagen). En la duda, "ca"."""
+        prose = [self.doc.get("titol") or ""]
+        for n, e in enumerate(self.entries):
+            if e[1] == "h":
+                prose.append(e[3])
+            elif e[1] == "p" and not (n + 1 < len(self.entries) and self.entries[n + 1][1] == "img"):
+                prose.append(e[2])
+        return core.idioma_de_prosa(prose)
+
     def write_docx(self):
         """El documento Word con `report.build`: portada y ficha con los datos de la cabecera del guion, y la plantilla
         propia del alumno si la ha elegido en los ajustes (si no se puede usar, el documento propio y un aviso)."""
         meta = {k: self.doc.get(k) or "" for k in ("titol", "practica", "modul", "ra", "professor", "curs")}
         meta.update(alumne=self.vars.get("ALUMNE", ""), data=datetime.date.today().strftime("%d/%m/%Y"))
+        meta["idioma"] = self.doc_language()
         template = str(self.settings.get("plantilla") or "").strip() or None
         if template and not report.template_ok(template):
             self.note(f"No puedo usar la plantilla «{Path(template).name}» (no se abre como documento de Word): "

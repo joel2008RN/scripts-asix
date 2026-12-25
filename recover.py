@@ -4,9 +4,11 @@ import json
 import os
 import re
 import shlex
+import threading
 import time
 
 import ai
+import buscar
 import core
 import dsl
 import eyes
@@ -412,6 +414,25 @@ def _program(cmd):
     while words and (words[0] == "sudo" or (words[0].startswith("-") and words[0] != "-")):
         words = words[1:]
     return words[0].lower() if words else ""
+
+
+# (PENSAR-M) Antes de preguntar a la IA de rescate por una orden de terminal que ha fallado, se busca el renglón del error
+# en los foros (`buscar.error`) y lo encontrado va en la consulta como datos. Una búsqueda por paso y 4 por ejecución (las
+# de la caché no cuentan). En las pruebas (SCRIPTS_ASIX_PRUEBAS) solo se busca si `buscar.error` es uno de mentira: así
+# ninguna prueba sale nunca a internet (como `host.launch_pt` con el Packet Tracer).
+SEARCHES_PER_RUN = 4
+PLAZO_FOROS = 12          # segundos como mucho que el paso espera a los foros (como la charla del Asistente)
+_REAL_ERROR = buscar.error
+
+
+def _error_row(text):
+    """El primer renglón de la salida con un error conocido (los de `term.ERRORS` o los de permisos, `term.ROOT_ERRORS`):
+    es lo único de la pantalla que puede buscarse en internet. "" si no hay ninguno."""
+    for line in str(text or "").split("\n"):
+        flat = ocr.norm(line).replace(" ", "")
+        if line.strip() and (term.errors_in(line) or any(rx.search(flat) for rx in term._ROOT_RX)):
+            return line.strip()
+    return ""
 
 
 class Recovery:
@@ -1245,6 +1266,7 @@ class Recovery:
         self._hist_close(tried, error, front, lk.get("png"))
         goal, title = self.ai_goal(i), str((front or {}).get("title") or "")[:60]
         self._ai_title = title      # (lo que había delante antes de la acción, para la historia: `ai_do`)
+        hints = self.forum_hints(i)      # (PENSAR-M) lo de los foros sobre el error, si lo hay: la IA solo recibe más datos
         first = True
         while True:      # una respuesta que no se puede hacer se le cuenta (con su motivo) en la consulta siguiente del paso
             if not first:      # (MPR-5) los topes, otra vez: quien contesta puede haber cambiado (NVIDIA → Gemini)
@@ -1258,7 +1280,8 @@ class Recovery:
             fn, arg, who = self.cancellable(ai.advise, self.safe_line(self.steps[i]), error, nxt,
                                             [e["text"] for e in els if e["text"]], self.tried_text(i, tried) + extra, image, 0,
                                             self.hidden(), context=context, elements=els, seen=seen, objetivo=goal,
-                                            historia=self.ai_story(tried), **({"ordenes": True} if target else {}))
+                                            historia=self.ai_story(tried), **({"ordenes": True} if target else {}),
+                                            **({"pistas": hints} if hints else {}))
             if ai.small and not self.__dict__.get("_ai_small_said"):      # los listos sin cupo hoy: una vez por práctica
                 self._ai_small_said = True
                 self.say("Hoy ya se ha gastado el cupo gratis de los modelos más listos de Gemini; sigo con el pequeño "
@@ -1322,6 +1345,108 @@ class Recovery:
         self.note(f"IA ({who}): " + (f"{fn.replace('_n', '').replace('_', ' ')} en «{el['text'] or 'un icono'}»" if el else action),
                   interno=True)
         return self.ai_do(i, fn, arg, action, tried, lk, by_n, who)
+
+    def _failed_out(self, i):
+        """(PENSAR-M) La salida de la orden de terminal de la que depende el paso `i`: la del propio `executa`, o la del
+        `executa` anterior si el paso mira su salida (`ha_de_sortir`, la captura…). None si el paso no va de una orden."""
+        out = self.last_out if isinstance(self.last_out, dict) else None
+        if not out or not out.get("cmd") or not 0 <= i < len(self.steps):
+            return None
+        st, k = self.steps[i], out.get("i")
+        if st["fn"] == "executa" and k == i:
+            return out
+        if (st["fn"] in LOOK_STEPS and getattr(self, "last_kind", "") == "orden" and isinstance(k, int) and 0 <= k < i
+                and self.steps[k]["fn"] == "executa"):
+            return out
+        return None
+
+    def _private_words(self):
+        """(PENSAR-M) Lo que nunca sale a internet aunque esté en el renglón del error: el usuario y el equipo del indicador
+        (el de ahora y el del principio, de cada terminal), los nombres y usuarios de las máquinas del inventario y todo lo
+        que se tacha para la IA (`hidden`: contraseñas, nombre del alumno)."""
+        words = []
+        for ts in (getattr(self, "terms", None) or {}).values():
+            if isinstance(ts, dict):
+                words += [ts.get("user"), ts.get("host"), ts.get("user0"), *(ts.get("who0") or ())]
+        words += [v for v in (getattr(self, "vms", None) or {}) if not str(v).startswith("pc:")]
+        words += list((getattr(self, "vm_names", None) or {}).values())
+        for c in (getattr(self, "cards", None) or {}).values():
+            if isinstance(c, dict):
+                words += [c.get(k) for k in ("name", "label", "user", "host")]
+        words += list(self.hidden())
+        return [str(w) for w in words if isinstance(w, str) and w.strip() and w != "vm"]
+
+    def _system_name(self):
+        """(PENSAR-M) El sistema de la máquina actual, para elegir el foro (Ask Ubuntu, Server Fault…)."""
+        try:
+            return str(self.card().get("system") or self.vm_os.get(self.cur) or self.os_kind() or "ubuntu")
+        except Exception:  # noqa: BLE001
+            return "ubuntu"
+
+    def _con_plazo(self, plazo, fn, *args):
+        """Como `cancellable` (mira «Parar»), pero con un plazo total: la búsqueda en los foros no puede dejar el paso
+        esperando. Pasado el plazo se sigue sin ella (None) y el hilo, que acabará solo, se abandona."""
+        box, fin = {}, time.monotonic() + plazo
+
+        def work():
+            try:
+                box["r"] = fn(*args)
+            except Exception as e:  # noqa: BLE001
+                box["e"] = e
+        t = threading.Thread(target=work, daemon=True)
+        t.start()
+        while t.is_alive() and time.monotonic() < fin:
+            if getattr(self, "_stop", False):
+                raise core.Stopped()
+            t.join(min(0.2, max(0.0, fin - time.monotonic())))
+        if getattr(self, "_stop", False):
+            raise core.Stopped()
+        if "e" in box:
+            raise box["e"]
+        return box.get("r")
+
+    def forum_hints(self, i):
+        """(PENSAR-M) Para que la IA de rescate sepa cómo arreglarlo: si el paso `i` va de una orden de terminal que ha
+        dejado un renglón de error conocido, se busca ESE renglón en los foros y se devuelve el bloque de pistas
+        (`buscar.apuntes`) para la consulta. "" si no hay nada que buscar o no se ha encontrado nada.
+
+        Lo que sale a internet es solo el renglón del error pasado por `buscar.limpiar` sin el usuario, el equipo, las
+        máquinas ni lo tachado (`_private_words`): nunca la orden entera ni la pantalla. Nunca en este ordenador (solo en
+        las máquinas). Una búsqueda por paso (la segunda consulta del mismo paso reutiliza lo encontrado) y
+        `SEARCHES_PER_RUN` por ejecución, contando solo las de verdad (`consultas_web` de `buscar`: las de la caché no
+        cuentan). Un fallo o un retraso de la red no hace fallar el paso: se pregunta sin pistas."""
+        done = self.__dict__.setdefault("_hints_done", {})
+        if i in done:
+            return done[i]
+        if self.on_pc():
+            return ""
+        out = self._failed_out(i)
+        row = _error_row(out.get("text")) if out else ""
+        if not row:
+            return ""
+        try:
+            if buscar.apagado() or (os.environ.get("SCRIPTS_ASIX_PRUEBAS") and buscar.error is _REAL_ERROR):
+                return ""
+            cuenta = self.__dict__.setdefault("busquedas", {})
+            if len(cuenta.get("consultas_web") or []) >= SEARCHES_PER_RUN:
+                return ""
+            line = buscar.limpiar(row, quitar=self._private_words())
+            if not line:
+                return ""
+            done[i] = ""      # una sola búsqueda por paso, salga lo que salga
+            found = [f for f in (self._con_plazo(PLAZO_FOROS, buscar.error, line, self._system_name(), cuenta) or [])
+                     if isinstance(f, dict)]
+            hints = buscar.apuntes(found).strip() if found else ""
+        except core.Stopped:
+            raise
+        except Exception:  # noqa: BLE001  (la red o una respuesta rara: se pregunta a la IA sin pistas)
+            return ""
+        if hints:
+            site = str(found[0].get("sitio") or "los foros").replace(" (Stack Exchange)", "")
+            name = ai.mask(str(found[0].get("titulo") or ""), self.hidden())[:100]
+            self.say(f"He buscado el error en los foros ({site}: «{name}»).", "info")
+        done[i] = hints
+        return hints
 
     def ai_rest(self, why):
         """La IA no tiene cupo: se dice una sola vez en la práctica (no en cada paso que falla). Devuelve False."""

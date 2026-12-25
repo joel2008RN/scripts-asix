@@ -479,16 +479,16 @@ class Conversaciones(Base):
 
     def test_estado_y_ajustes(self):
         r = self.call("/api/asistente/estado")[1]
-        self.assertEqual((r["ajustes"], r["ocupado"], r["pdf"]), ({"arranque": "cuenta", "segundos": 5},
+        self.assertEqual((r["ajustes"], r["ocupado"], r["pdf"]), ({"arranque": "cuenta", "segundos": 5, "buscar": True},
                                                                   {"conv": None, "tarea": None, "practica": False},
                                                                   bool(shutil.which("pdftotext"))))
         self.assertEqual(r["preferido"], "nvidia")
         code, r, _ = self.call("/api/asistente/ajustes", {"preferido": "gemini", "arranque": "clic", "segundos": 7})
-        self.assertEqual(r, {"ok": True, "ajustes": {"arranque": "clic", "segundos": 7}, "preferido": "gemini"})
+        self.assertEqual(r, {"ok": True, "ajustes": {"arranque": "clic", "segundos": 7, "buscar": True}, "preferido": "gemini"})
         code, r, _ = self.call("/api/asistente/ajustes", {"preferido": "nvidia", "segundos": 99})
         self.assertEqual((code, self.motores.preferido), (400, "gemini"))      # lo malo no deja nada a medias
         self.assertEqual(self.call("/api/asistente/ajustes", {"preferido": "openai"})[0], 400)
-        self.assertEqual(self.call("/api/asistente/ajustes", {})[1]["ajustes"], {"arranque": "clic", "segundos": 7})
+        self.assertEqual(self.call("/api/asistente/ajustes", {})[1]["ajustes"], {"arranque": "clic", "segundos": 7, "buscar": True})
         conversaciones.guardar_ajustes({"arranque": "cuenta", "segundos": 5})
 
 

@@ -20,6 +20,7 @@ integrada se apunta además si ha ido en la gráfica o en el procesador y su con
 Usa el bucle de verdad del Asistente (`agente.py`) con las herramientas cambiadas por unas de mentira en este proceso;
 no guarda conversaciones ni toca la carpeta de datos más que para contar las consultas de hoy, como la app.
 """
+import os
 import argparse
 import contextlib
 import copy
@@ -249,6 +250,19 @@ def _caso_hacer(letra, grab):
 
 
 def medir(servicio, modelo=None, casos="ABC", carpeta=None, guardar=True, decir=print):
+    """Mide con «Buscar en internet» apagado: el banco compara motores con las mismas consultas y no sale a la red."""
+    antes = os.environ.get("SCRIPTS_ASIX_BUSCAR")
+    os.environ["SCRIPTS_ASIX_BUSCAR"] = "0"
+    try:
+        return _medir(servicio=servicio, modelo=modelo, casos=casos, carpeta=carpeta, guardar=guardar, decir=decir)
+    finally:
+        if antes is None:
+            os.environ.pop("SCRIPTS_ASIX_BUSCAR", None)
+        else:
+            os.environ["SCRIPTS_ASIX_BUSCAR"] = antes
+
+
+def _medir(servicio, modelo=None, casos="ABC", carpeta=None, guardar=True, decir=print):
     """Pasa los casos a ese modelo (si no se dice, el primero que usaría la app para el agente). Devuelve el resultado y,
     con `guardar`, lo deja en <carpeta>/<modelo>.json y rehace <carpeta>/RESUMEN.md."""
     if modelo is None:

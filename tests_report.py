@@ -455,5 +455,77 @@ class Capturas(unittest.TestCase):
         self.assertEqual(report.crop(self.png, (50, 50, 50, 50), pad=0), self.png)
 
 
+class Idioma(unittest.TestCase):
+    """Los rótulos fijos del documento propio, en el idioma de `meta["idioma"]` (catalán si no se dice o no se entiende)."""
+    ROWS = {"ca": ["Curs", "Mòdul", "RA", "Activitat", "Alumne", "Professor", "Data"],
+            "es": ["Curso", "Módulo", "RA", "Actividad", "Alumno", "Profesor", "Fecha"],
+            "en": ["Course", "Module", "RA", "Activity", "Student", "Teacher", "Date"]}
+    CARD = {"ca": "Fitxa de l'activitat", "es": "Ficha de la actividad", "en": "Activity sheet"}
+    INDEX = {"ca": "Índex", "es": "Índice", "en": "Contents"}
+    TEACHER = {"ca": "Professor: ", "es": "Profesor: ", "en": "Teacher: "}
+    PAGE = {"ca": "Pàgina ", "es": "Página ", "en": "Page "}
+    LANG = {"ca": "ca-ES", "es": "es-ES", "en": "en-GB"}
+
+    def make(self, name, **extra):
+        return Document(report.build(META | extra, entries(), TMP / f"idioma-{name}.docx"))
+
+    def lang_of(self, d):
+        return d.styles.element.find(f"{qn('w:docDefaults')}/{qn('w:rPrDefault')}/{qn('w:rPr')}/{qn('w:lang')}").get(qn("w:val"))
+
+    def check(self, d, code):
+        first = [p.text for p in d.paragraphs]
+        self.assertIn(self.INDEX[code], first)
+        self.assertEqual([p.text for p in d.paragraphs if p.style.name == "Heading 1"][0], self.CARD[code])
+        self.assertEqual([row.cells[0].text for row in d.tables[0].rows], self.ROWS[code])
+        self.assertIn(self.TEACHER[code] + META["professor"], first)
+        self.assertEqual(d.sections[0].footer.paragraphs[0].runs[0].text, self.PAGE[code])
+        self.assertEqual(self.lang_of(d), self.LANG[code])
+        for other in {"ca", "es", "en"} - {code}:       # y ningún rótulo de los otros idiomas
+            self.assertNotIn(self.CARD[other], first)
+            self.assertNotIn(self.INDEX[other], first)
+
+    def test_castellano_e_ingles(self):
+        for code in ("es", "en"):
+            self.check(self.make(code, idioma=code), code)
+
+    def test_catalan_con_la_clave_y_sin_ella(self):
+        self.check(self.make("ca", idioma="ca"), "ca")
+        self.check(self.make("sense"), "ca")
+
+    def test_titulo_por_defecto(self):
+        for code, title in (("ca", "Pràctica"), ("es", "Práctica"), ("en", "Practice")):
+            d = Document(report.build({"idioma": code}, [], TMP / f"idioma-titol-{code}.docx"))
+            self.assertEqual(d.core_properties.title, title)
+            self.assertEqual(d.paragraphs[0].text, title)
+
+    def test_valores_raros_son_catalan(self):
+        for rare in ("fr", None, 7, "", "ES", ["es"]):
+            d = self.make("rar", idioma=rare)
+            self.check(d, "ca")
+
+    def test_catalan_identico_con_y_sin_la_clave(self):
+        import zipfile
+        outs = {}
+        for key, extra in (("sense", {}), ("ca", {"idioma": "ca"}), ("rar", {"idioma": "fr"})):
+            path = report.build(META | extra, entries(), TMP / f"ident-{key}.docx")
+            with zipfile.ZipFile(path) as z:
+                outs[key] = {n: z.read(n) for n in z.namelist()
+                             if n in ("word/document.xml", "word/styles.xml") or n.startswith(("word/header", "word/footer"))}
+        self.assertTrue(any(n.startswith("word/footer") for n in outs["sense"]))
+        self.assertEqual(outs["sense"], outs["ca"])
+        self.assertEqual(outs["sense"], outs["rar"])
+
+    def test_la_plantilla_no_cambia_con_el_idioma(self):
+        base = Document()
+        base.add_paragraph("{{TITOL}}")
+        base.add_paragraph("{{CONTINGUT}}")
+        base.save(str(TMP / "idioma-plantilla.docx"))
+        outs = [texts(Document(report.build(META | extra, entries(), TMP / f"idioma-pl-{n}.docx",
+                                            template=TMP / "idioma-plantilla.docx")))
+                for n, extra in enumerate(({}, {"idioma": "es"}, {"idioma": "en"}))]
+        self.assertEqual(outs[0], outs[1])
+        self.assertEqual(outs[0], outs[2])
+
+
 if __name__ == "__main__":
     unittest.main()

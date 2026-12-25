@@ -105,3 +105,73 @@ def icon_file(desc):
 def num(v, d):
     """El número que trae un paso («2,5» o «2.5»); `d` si viene vacío."""
     return float(v.replace(",", ".")) if v else d
+
+
+# ---- el idioma de lo que se escribe (catalán, castellano o inglés): las mismas señales que `herramientas.idioma_texto`
+
+PALABRAS_CA = set("""amb i els dels als pels usuari usuaris grup grups fitxer fitxers contrasenya contrasenyes comprovar
+comprova comprovo comprovem afegir afegeixo sortida ordre ordres existeix mostra veig faig aquest aquesta aquests també
+però perquè què és són seu seva nou nova poso instal·lar instal·lo paquet paquets xarxa finestra obrir obro tancar tanco
+propietari només dins sense fer fet apartat activitat carpetes directori permisos surt servei
+captures comanda comandes resultat resultats connectat connectats muntat recull veu veuen adreça""".split())
+PALABRAS_ES = set("""los las con y usuario usuarios grupo grupos archivo archivos fichero ficheros contraseña contraseñas
+comprobar compruebo comprueba comprobamos añadir añado salida orden órdenes existe muestra veo hago este esta estos
+también pero porque qué está nuevo nueva pongo instalar instalo paquete paquetes red ventana abrir abro cerrar cierro
+propietario solo sólo dentro sin hacer hecho apartado actividad carpetas directorio sale servicio
+capturas comando comandos resultado resultados conectado conectados montado recoge dirección""".split())
+PALABRAS_EN = set("""the and with of to is are this that create check folder file user users group permissions show
+screenshot then for into from your it in on make sure""".split())
+
+PROSA_MIN_PALABRAS = 30     # menos palabras de prosa que estas no dicen el idioma de un documento
+PROSA_MIN_ES = 4            # señales de castellano que hacen falta (y el triple que las de catalán)
+PROSA_MIN_EN = 6            # señales de inglés que hacen falta (y el triple que las de catalán y castellano juntas)
+
+
+def puntos_idioma(texto):
+    """(señales de catalán, señales de castellano) de un texto: palabras que solo existen en uno de los dos, l'/d'…,
+    ç, à, è, ò, l·l, -ció (catalán) y ñ, á, ¿, ¡, -ción (castellano)."""
+    t = str(texto or "").lower()
+    ca = len(re.findall(r"\b[ldsmtn]['’](?=\w)", t)) + len(re.findall(r"[çàèòï]|l·l", t))
+    es = len(re.findall(r"[ñá¿¡]", t))
+    for w in re.findall(r"[a-zà-ÿ·]+", t.replace("'", " ").replace("’", " ")):
+        ca += (w in PALABRAS_CA) + w.endswith(("ció", "cions"))
+        es += (w in PALABRAS_ES) + w.endswith(("ción", "ciones"))
+    return ca, es
+
+
+def idioma_texto(texto, minimo=2):
+    """"ca", "es" o "" (no se sabe): un idioma solo si tiene al menos `minimo` señales y el triple que el otro."""
+    ca, es = puntos_idioma(texto)
+    if ca >= minimo and ca >= 3 * es:
+        return "ca"
+    if es >= minimo and es >= 3 * ca:
+        return "es"
+    return ""
+
+
+def idioma_largo(texto, minimo=2):
+    """Como `idioma_texto`, pero también ve el inglés ("en"): al menos `minimo` (y 3) palabras solo inglesas y el triple
+    que las de catalán y castellano juntas. "" si no se sabe."""
+    t = str(texto or "")
+    en = sum(w in PALABRAS_EN for w in re.findall(r"[a-z]+", t.lower()))
+    ca, es = puntos_idioma(t)
+    if en >= max(minimo, 3) and en >= 3 * (ca + es):
+        return "en"
+    return idioma_texto(t, minimo)
+
+
+def idioma_de_prosa(textos):
+    """El idioma ("ca", "es" o "en") en que está escrito un documento, a partir de su prosa (`textos`: una lista de
+    cadenas; ni órdenes ni salidas de pantalla). Prudente: "ca" salvo que el castellano o el inglés ganen con claridad
+    y haya texto de sobra: al menos `PROSA_MIN_PALABRAS` palabras; castellano con `PROSA_MIN_ES` señales y el triple
+    que el catalán; inglés con `PROSA_MIN_EN` y el triple que catalán y castellano juntos. Corto, mezclado o vacío: "ca"."""
+    t = " . ".join(str(x) for x in (textos or ()) if x)
+    if len(re.findall(r"[^\W\d_]{2,}", t)) < PROSA_MIN_PALABRAS:
+        return "ca"
+    en = sum(w in PALABRAS_EN for w in re.findall(r"[a-z]+", t.lower()))
+    ca, es = puntos_idioma(t)
+    if en >= PROSA_MIN_EN and en >= 3 * (ca + es):
+        return "en"
+    if es >= PROSA_MIN_ES and es >= 3 * ca and es > en:
+        return "es"
+    return "ca"

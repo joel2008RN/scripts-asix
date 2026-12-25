@@ -46,7 +46,7 @@ E_VACIO = "El archivo está vacío o no se puede leer."
 E_GRANDE = "Demasiado grande."
 A_CORTE = "cortado: solo uso las primeras 30.000 letras"
 A_CLAVE = "He quitado del adjunto algo que parecía una clave."
-AJUSTES = {"arranque": "cuenta", "segundos": 5}
+AJUSTES = {"arranque": "cuenta", "segundos": 5, "buscar": True}
 
 _CERROJO = threading.RLock()
 
@@ -572,6 +572,8 @@ def ajustes():
             out["arranque"] = d["arranque"]
         if isinstance(d.get("segundos"), int) and not isinstance(d["segundos"], bool) and 3 <= d["segundos"] <= 15:
             out["segundos"] = d["segundos"]
+        if isinstance(d.get("buscar"), bool):
+            out["buscar"] = d["buscar"]
     return out
 
 
@@ -588,6 +590,10 @@ def guardar_ajustes(d):
             if isinstance(s, bool) or not isinstance(s, (int, float)) or s != int(s) or not 3 <= s <= 15:
                 raise ValueError("La cuenta atrás tiene que ser de 3 a 15 segundos.")
             nuevo["segundos"] = int(s)
+        if "buscar" in d:
+            if not isinstance(d["buscar"], bool):
+                raise ValueError("«Buscar» tiene que ser sí o no.")
+            nuevo["buscar"] = d["buscar"]
         _json(carpeta() / "ajustes.json", nuevo)
         return nuevo
 

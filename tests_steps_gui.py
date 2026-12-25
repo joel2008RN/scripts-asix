@@ -1471,6 +1471,23 @@ class RevisionCaptura(unittest.TestCase):
         run.step(run.steps[0])
         self.assertTrue([n for n in run.notes if "no parece enseñar" in n["msg"]])
 
+    def test_en_el_asistente_la_captura_que_no_ensena_lo_que_dice_queda_sin_comprobar(self):
+        """(Práctica real del 25-12.) Con el Asistente nadie repasa la captura a mano: no basta una nota en el registro."""
+        self.answer = ("no", 0.95, "Mía")
+        run = self.correr('captura_vm "El diálogo" "Diálogo"', Maquina({"a": dialogo()}, "a"))
+        run.misstep_now = lambda why: False
+        run.hazlo_tu = False
+        paso(run)
+        self.assertFalse([n for n in run.notes if "no parece enseñar" in n["msg"]])
+        self.assertEqual([d["i"] for d in run.doubts()], [0])
+        self.assertIn("no enseña «El diálogo»", run.doubts()[0]["msg"])
+        self.answer = ("no", 0.85, "Mía")      # (poco segura: ni nota ni duda)
+        otro = self.correr('captura_vm "El diálogo" "Diálogo"', Maquina({"a": dialogo()}, "a"))
+        otro.misstep_now = lambda why: False
+        otro.hazlo_tu = False
+        paso(otro)
+        self.assertEqual(otro.doubts(), [])
+
     def test_en_modo_preguntar_una_sola_consulta_por_captura(self):
         """S5c-9: en «parar y preguntarme» no se deshace nada (`misstep_now` no actúa): a la IA se le pregunta una vez por
         captura, también si el alumno ha tocado algo tras un aviso del revisor (entonces, por la captura de después)."""

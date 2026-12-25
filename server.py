@@ -876,7 +876,7 @@ class Handler(BaseHTTPRequestHandler):
             preferido = d.get("preferido")
             if "preferido" in d and preferido not in motores.SERVICIOS:
                 raise ValueError(NO_VALE)
-            cambios = {k: d[k] for k in ("arranque", "segundos") if k in d}
+            cambios = {k: d[k] for k in ("arranque", "segundos", "buscar") if k in d}
             aj = conversaciones.guardar_ajustes(cambios) if cambios else conversaciones.ajustes()
             if "preferido" in d:
                 motores.poner_preferido(preferido)

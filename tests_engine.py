@@ -1424,3 +1424,81 @@ class SinAlumno(unittest.TestCase):
         self.assertEqual([a[0] for a in run.asked if a[0] == "espera"], [])
         self.assertEqual(len(run.failed), 1)
         self.assertIn("sigue en negro", run.failed[0]["msg"])
+
+
+ES = ["Primero compruebo los usuarios que existen en el servidor y miro a qué grupo pertenece cada uno de ellos.",
+      "Después creo un grupo nuevo para los alumnos y añado a los usuarios, porque así los permisos se pueden dar a todos a la vez.",
+      "También cambio el propietario de la carpeta y compruebo que el servicio sigue funcionando sin problemas."]
+CA = ["Primer comprovo els usuaris que existeixen al servidor i miro a quin grup pertany cadascun d'ells.",
+      "Després creo un grup nou per als alumnes i afegeixo els usuaris, perquè així els permisos es poden donar a tots alhora.",
+      "També canvio el propietari de la carpeta i comprovo que el servei continua funcionant sense problemes."]
+EN = ["First I check the users that exist on the server and look at the group each one of them belongs to.",
+      "Then I create a new group for the students and add the users to it, so that the permissions are given to all of them.",
+      "I also change the owner of the folder and check that the service is still running with no problems at all."]
+PANTALLA = ["Permission denied", "active (running) since Mon 2026-12-21", "Failed to start the service: unit not found",
+            "uid=1003(daw1) gid=1004(DAW) groups=1004(DAW),27(sudo)", "the file is not in the group and this is for the user"]
+
+
+class IdiomaDelDocumento(unittest.TestCase):
+    """El idioma de los rótulos del Word sale de la prosa del documento (`Run.doc_language` y `core.idioma_de_prosa`)."""
+
+    def entradas(self, prosa, pantalla=()):
+        out = [(0, "h", 1, "1 " + prosa[0][:20])]
+        for n, t in enumerate(prosa):
+            out += [(n * 3 + 1, "p", t)]
+        for n, t in enumerate(pantalla):
+            out += [(50 + n, "p", t), (51 + n, "img", "/x.png")]      # pies de captura: no cuentan
+        return out
+
+    def meta_enviada(self, entries, titol="Prova"):
+        seen = {}
+
+        def build(meta, entries, out_path, template=None):
+            seen.update(meta)
+            return out_path
+        with loop('text "Hola"', {}, ["Ana Pi"]) as run:
+            run.doc["titol"] = titol
+            run.entries = entries
+            with mock.patch.object(engine.report, "build", build):
+                run.write_docx()
+        return seen["idioma"]
+
+    def test_cada_idioma(self):
+        for prosa, want in ((ES, "es"), (CA, "ca"), (EN, "en")):
+            self.assertEqual(self.meta_enviada(self.entradas(prosa)), want)
+
+    def test_catalan_con_ordenes_y_salidas_en_ingles(self):
+        entries = self.entradas(CA, PANTALLA)
+        entries += [(90, "code", "sudo systemctl status ssh the and with of to is are"), (91, "note", " ".join(PANTALLA))]
+        self.assertEqual(self.meta_enviada(entries), "ca")
+
+    def test_los_pies_de_captura_no_cuentan(self):
+        self.assertEqual(self.meta_enviada(self.entradas(CA[:1], PANTALLA * 4)), "ca")
+
+    def test_dos_renglones_son_catalan(self):
+        self.assertEqual(self.meta_enviada([(0, "h", 1, "1 Usuarios"), (1, "p", "Compruebo los usuarios.")]), "ca")
+
+    def test_catalan_que_cita_castellano(self):
+        entries = self.entradas(CA + ["La pantalla muestra: «los usuarios del grupo no pueden entrar sin permisos».",
+                                      "Y también: «el archivo está dentro de la carpeta de este servicio»."])
+        self.assertEqual(self.meta_enviada(entries), "ca")
+
+    def test_el_titulo_de_la_practica_cuenta(self):
+        entries = self.entradas(ES)[:-1]
+        self.assertEqual(self.meta_enviada(entries, "Usuarios y permisos en el servidor, también sin contraseña"), "es")
+
+    def test_detector_casos_limite(self):
+        f = core.idioma_de_prosa
+        self.assertEqual(f([]), "ca")
+        self.assertEqual(f(None), "ca")
+        self.assertEqual(f([""]), "ca")
+        self.assertEqual(f(ES), "es")
+        self.assertEqual(f(EN), "en")
+        self.assertEqual(f(CA), "ca")
+        self.assertEqual(f(ES[:1]), "ca")                      # un solo párrafo: sin texto de sobra
+        self.assertEqual(f(ES + CA), "ca")                     # mezclado
+        self.assertEqual(f(EN + CA), "ca")
+        self.assertEqual(f(ES + EN), "ca")
+        self.assertEqual(f(["Apache DHCP SSH " * 20]), "ca")   # solo nombres propios
+        self.assertEqual(f(["12 34 56 " * 30]), "ca")          # solo números
+        self.assertEqual(f([None, 7, ""] + ES), "es")          # lo que no es texto no estorba

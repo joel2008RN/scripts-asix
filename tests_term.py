@@ -1119,6 +1119,32 @@ class SudoBienPuestoREV(unittest.TestCase):
         self.assertFalse(term.expected("", "644"))
         self.assertTrue(term.expected("  File: /srv/copias7\nAccess: (2770/drwxrws---)  Uid: (0/root)", "2770"))      # (stat)
 
+    def test_un_error_del_sistema_vale_igual_en_el_idioma_de_la_maquina(self):
+        """De verdad (25-12): la comprobación esperaba el mensaje en inglés y el servidor lo escribió en castellano."""
+        salida = "ls: no se puede acceder a '/srv/noexisteix8/notes.txt': No existe el archivo o el directorio\n"
+        self.assertTrue(term.expected(salida, "No such file or directory|No s'ha trobat el fitxer o el directori"))
+        self.assertTrue(term.expected("bash: /srv/x/y.txt: Permiso denegado\n", "Permission denied"))
+        self.assertFalse(term.expected(salida, "Permission denied"))
+        self.assertFalse(term.expected("total 0\n", "No such file or directory"))
+
+    def test_el_punto_asterisco_pide_los_trozos_en_orden_y_distintos(self):
+        """REV5: con «.*» se daba por bueno un renglón con los trozos al revés, o con uno solo repetido."""
+        self.assertFalse(term.expected("1000 x root\n", "root.*1000"))
+        self.assertTrue(term.expected("root x 1000\n", "root.*1000"))
+        self.assertFalse(term.expected("todo ok\n", "ok.*ok"))
+        self.assertTrue(term.expected("ok y otra vez ok\n", "ok.*ok"))
+        self.assertFalse(term.expected("root\n1000\n", "root.*1000"))      # (cada uno en su renglón: no)
+
+    def test_un_punto_asterisco_en_la_comprobacion_es_lo_que_sea(self):
+        """(Práctica real del 25-12.) `cat -n` + `ha_de_sortir "1.*tornavisos 12"`: no es una expresión regular, pero el que
+        lo escribe quiere decir «un 1 y, más allá, tornavisos 12» en el mismo renglón."""
+        out = "     1  tornavisos 12\n     2  alicates 7"
+        for wanted in ("1.*tornavisos 12", "2.*alicates 7", "2 .* alicates", "1.+tornavisos", "x|2.*?alicates 7"):
+            self.assertTrue(term.expected(out, wanted), wanted)
+        for wanted in ("3.*alicates 7", "1.*alicates 7", "2.*tornavisos 12", "1.*martell", ".*", "9.*"):
+            self.assertFalse(term.expected(out, wanted), wanted)
+        self.assertTrue(term.expected("patron: a.*b", "a.*b"))      # (y si de verdad sale escrito así, también)
+
     def test_output_dice_si_ha_encontrado_el_renglon_de_la_orden(self):
         if not glyphs._console_font():
             self.skipTest("faltan los tipos de la consola")
