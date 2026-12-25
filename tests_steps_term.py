@@ -2289,3 +2289,181 @@ class IndicadorPowerShellPegadoNotaRP4(unittest.TestCase):
                                  prompt)
                 self.assertTrue(steps_term.TermSteps._wrong_kind(Fake(prompt), None, (0, 50, 10, 60), "admin"), prompt)
             self.assertTrue(steps_term.TermSteps._wrong_kind(Fake("C:\\Users\\anna>"), None, (0, 0, 10, 10), "powershell"))
+
+
+class PermisoDenegadoConSudoM1(unittest.TestCase):
+    """(M1) En el Asistente (`hazlo_tu` False), una orden de Linux que acaba con «Permission denied» (o lo mismo en
+    castellano o catalán) y no llevaba sudo se repite UNA vez con sudo delante, sin preguntar a ninguna IA: lo que mira el
+    paso siguiente es la salida nueva, el revisor solo ve la repetida y queda una nota llana en el registro. En la pestaña
+    «Código» (`hazlo_tu` True), todo como siempre. Donde sudo delante no es correcto, tampoco cambia nada."""
+    DENIED = (["cat: /srv/projecte5/notes.txt: Permission denied"], "alumne@srv:~$")
+    CODE = 'executa "cat /srv/projecte5/notes.txt"\nha_de_sortir "Reunio dilluns a les 10" 1'
+
+    def run_it(self, code, answers, hazlo_tu=False):
+        cons, reviewed = Consola(prompt="alumne@srv:~$", answers=answers), []
+        with ready(code, cons) as (run, go):
+            run.hazlo_tu = hazlo_tu
+            run.review_command = lambda cmd, *a, **k: reviewed.append(cmd)
+            errors = go()
+        return cons, run, errors, reviewed
+
+    def test_el_caso_real_se_repite_con_sudo_y_el_paso_siguiente_mira_la_salida_nueva(self):
+        cons, run, errors, reviewed = self.run_it(self.CODE, {
+            "cat /srv/projecte5/notes.txt": self.DENIED,
+            "sudo cat /srv/projecte5/notes.txt": (["Reunio dilluns a les 10"], "alumne@srv:~$")})
+        self.assertEqual(errors, [])
+        self.assertEqual(cons.ran, ["cat /srv/projecte5/notes.txt", "sudo cat /srv/projecte5/notes.txt"])
+        self.assertEqual(run.last_out["cmd"], "sudo cat /srv/projecte5/notes.txt")
+        self.assertEqual(run.last_out["text"], "Reunio dilluns a les 10")
+        self.assertEqual(reviewed, ["sudo cat /srv/projecte5/notes.txt"])      # la del error no la juzga el revisor
+        self.assertIn("Para «cat /srv/projecte5/notes.txt» hacían falta permisos de administrador: la repito con sudo.",
+                      notes(run))
+        self.assertFalse(any("Permission denied" in n or "permission denied" in n for n in notes(run)))
+
+    def test_una_sola_vez_aunque_con_sudo_siga_fallando(self):
+        cons, run, errors, _ = self.run_it(self.CODE, {
+            "cat /srv/projecte5/notes.txt": self.DENIED,
+            "sudo cat /srv/projecte5/notes.txt": (["cat: /srv/projecte5/notes.txt: Permission denied"], "alumne@srv:~$")})
+        self.assertEqual(cons.ran, ["cat /srv/projecte5/notes.txt", "sudo cat /srv/projecte5/notes.txt"])
+        self.assertEqual(len(errors), 1)      # el ha_de_sortir sigue sin cumplirse: lo trata el rescate, como siempre
+
+    def test_en_catalan_y_en_castellano_tambien(self):
+        for said in ("cat: /srv/projecte5/notes.txt: S'ha denegat el permis", "cat: /srv/projecte5/notes.txt: Permiso denegado"):
+            cons, _, errors, _ = self.run_it(self.CODE, {
+                "cat /srv/projecte5/notes.txt": ([said], "alumne@srv:~$"),
+                "sudo cat /srv/projecte5/notes.txt": (["Reunio dilluns a les 10"], "alumne@srv:~$")})
+            self.assertEqual((errors, cons.ran[-1]), ([], "sudo cat /srv/projecte5/notes.txt"), said)
+
+    def test_si_sudo_pide_la_contrasena_la_escribe_el_alumno(self):
+        cons, run, errors, _ = self.run_it(self.CODE, {
+            "cat /srv/projecte5/notes.txt": self.DENIED,
+            "sudo cat /srv/projecte5/notes.txt": [([], "[sudo] password for alumne:"),
+                                                  (["Reunio dilluns a les 10"], "alumne@srv:~$")]})
+        self.assertEqual(errors, [])
+        self.assertEqual(len(run.cards_seen), 1)      # la única tarjeta: la contraseña de sudo
+        self.assertEqual(run.last_out["cmd"], "sudo cat /srv/projecte5/notes.txt")
+
+    def test_en_la_pestana_codigo_como_siempre(self):
+        cons, run, errors, reviewed = self.run_it(self.CODE, {
+            "cat /srv/projecte5/notes.txt": self.DENIED,
+            "sudo cat /srv/projecte5/notes.txt": (["Reunio dilluns a les 10"], "alumne@srv:~$")}, hazlo_tu=True)
+        self.assertEqual(cons.ran, ["cat /srv/projecte5/notes.txt"])
+        self.assertEqual(len(errors), 1)
+        self.assertEqual(reviewed, ["cat /srv/projecte5/notes.txt"])
+        self.assertFalse(any("la repito con sudo" in n for n in notes(run)))
+
+    def test_donde_sudo_delante_no_es_correcto_no_se_repite(self):
+        for cmd in ("cd /srv/projecte5", "echo hola > /srv/projecte5/notes.txt", "cat /srv/projecte5/notes.txt | wc -l",
+                    "mkdir /srv/projecte5/a && ls /srv/projecte5", "./notes.sh", "ssh alumne@10.0.0.2",
+                    "sudo cat /srv/projecte5/notes.txt"):
+            cons, run, _, _ = self.run_it(f'executa "{cmd}"', {cmd: (["bash: algo: Permission denied"], "alumne@srv:~$")})
+            self.assertEqual(cons.ran, [cmd], cmd)
+            self.assertFalse(any("la repito con sudo" in n for n in notes(run)), cmd)
+
+    def test_con_sudo_peligrosa_no_se_repite(self):
+        cmd = "rm -rf /srv/projecte5"
+        cons, _, _, _ = self.run_it(f'executa "{cmd}"', {cmd: (["rm: cannot remove '/srv/projecte5/notes.txt': "
+                                                                "Permission denied"], "alumne@srv:~$")})
+        self.assertEqual(cons.ran, [cmd])
+
+    def test_sin_error_de_permisos_no_se_repite(self):
+        cons, _, _, _ = self.run_it('executa "cat /srv/x"', {"cat /srv/x": (["cat: /srv/x: No such file or directory"],
+                                                                          "alumne@srv:~$")})
+        self.assertEqual(cons.ran, ["cat /srv/x"])
+
+
+class SudoSoloCuandoTocaREV(unittest.TestCase):
+    """(REV-1, REV-10, REV-12) La repetición con sudo de M1 NO salta cuando la denegación es lo que enseña la práctica,
+    cuando la terminal ya es de otro usuario o equipo, ni cuando el «Permission denied» no es de ESA orden. Y la pestaña
+    «Código» ve exactamente los mismos errores que antes de M1."""
+    CAT = "cat /srv/projecte5/notes.txt"
+    DENIED = (["cat: /srv/projecte5/notes.txt: Permission denied"], "alumne@srv:~$")
+    OK = (["Reunio dilluns a les 10"], "alumne@srv:~$")
+
+    def run_it(self, code, answers, hazlo_tu=False, prompt="alumne@srv:~$"):
+        cons, reviewed = Consola(prompt=prompt, answers=answers), []
+        with ready(code, cons) as (run, go):
+            run.hazlo_tu = hazlo_tu
+            run.review_command = lambda cmd, sent, png, pr, errs, *a, **k: reviewed.append((cmd, list(errs)))
+            errors = go()
+        return cons, run, errors, reviewed
+
+    def test_la_denegacion_esperada_no_se_repite_con_sudo(self):
+        for after in ('ha_de_sortir "Permission denied"', 'captura_vm "el missatge de permís denegat" "alumne2 no pot llegir"',
+                      'text "Com que no té permís, alumne2 no pot llegir el fitxer."'):
+            code = f'executa "{self.CAT}"\n{after}'
+            cons, run, _, _ = self.run_it(code, {self.CAT: self.DENIED, "sudo " + self.CAT: self.OK})
+            self.assertEqual(cons.ran, [self.CAT], after)
+            self.assertFalse(any("la repito con sudo" in n for n in notes(run)), after)
+        code = f'titol "3" "Comprovar que alumne2 no pot llegir"\nexecuta "{self.CAT}"'      # lo dice el título de antes
+        cons, _, _, _ = self.run_it(code, {self.CAT: self.DENIED, "sudo " + self.CAT: self.OK})
+        self.assertEqual(cons.ran, [self.CAT])
+
+    def test_la_terminal_de_otro_usuario_no_se_repite_con_sudo(self):
+        code = f'executa "su - alumne2"\nexecuta "{self.CAT}"\nha_de_sortir "Reunio"'
+        other = "alumne2@srv:~$"      # (la consola de mentira, con otro indicador, contesta por etapas)
+        cons, run, _, _ = self.run_it(code, {"su - alumne2": [([], other), (self.DENIED[0], other),
+                                                              (["alumne2 is not in the sudoers file."], other)]})
+        self.assertEqual(cons.ran, ["su - alumne2", self.CAT])
+        self.assertFalse(any("la repito con sudo" in n for n in notes(run)))
+
+    def test_dentro_de_otro_sistema_aunque_el_indicador_se_lea_igual(self):
+        code = f'executa "docker exec -it web bash"\nexecuta "{self.CAT}"\nha_de_sortir "Reunio"'
+        cons, _, _, _ = self.run_it(code, {"docker exec -it web bash": ([], "alumne@srv:~$"), self.CAT: self.DENIED,
+                                           "sudo " + self.CAT: self.OK})
+        self.assertEqual(cons.ran, ["docker exec -it web bash", self.CAT])
+
+    def test_una_orden_que_va_bien_y_cuya_salida_lleva_la_frase_no_se_repite(self):
+        cmd = 'grep "Permission denied" /var/log/auth.log'
+        cons, _, _, _ = self.run_it(f"executa '{cmd}'", {cmd: (["Dec 25 10:00:01 srv sshd[812]: error: Permission denied "
+                                                               "(publickey) for alumne"], "alumne@srv:~$"),
+                                                         "sudo " + cmd: self.OK})
+        self.assertEqual(cons.ran, [cmd])
+
+    def test_restos_de_otra_orden_en_la_pantalla_no_se_repite(self):
+        cons, run, _, _ = self.run_it(f'executa "{self.CAT}"', {self.CAT: self.OK})
+        run.i = 0
+        stale = {"found": False, "text": "cat: /srv/projecte5/notes.txt: Permission denied\nalumne@srv:~$ ls",
+                 "rows": [{"text": "cat: /srv/projecte5/notes.txt: Permission denied"}]}
+        self.assertEqual(run._with_sudo("ls /srv", stale), "")      # sin el renglón de la orden: no se sabe de quién es
+        self.assertEqual(run._with_sudo(self.CAT, dict(stale, found=True)), "sudo " + self.CAT)      # el caso bueno sigue
+
+    def test_en_la_pestana_codigo_los_errores_de_siempre(self):
+        cmd = "ufw status"
+        for said in ("ERROR: You need to be root to run this script", "mount: only root can do that"):
+            cons, run, errors, reviewed = self.run_it(f'executa "{cmd}"', {cmd: ([said], "alumne@srv:~$")}, hazlo_tu=True)
+            self.assertEqual(reviewed, [(cmd, [])], said)      # antes de M1, ni el revisor ni las notas lo veían
+            self.assertFalse(any("sale en la terminal" in n for n in notes(run)), said)
+        cons, run, errors, reviewed = self.run_it(f'executa "{self.CAT}"', {self.CAT: self.DENIED}, hazlo_tu=True)
+        self.assertEqual(reviewed, [(self.CAT, ["permission denied"])])      # el que ya estaba sigue
+
+
+
+
+
+class SudoConMensajePartidoREV2(unittest.TestCase):
+    """(REV2-M1) En una consola de 80 columnas el mensaje de permisos sale partido en dos renglones («…Permission deni» +
+    «ed»): se mira unido al de arriba (que llega al borde) y la orden se repite con sudo, como antes de FIX-MOTOR."""
+    P = "alumne@srv:~$"
+
+    def run_it(self, code, answers):
+        cons = Larga(prompt=self.P, answers=answers)
+        with ready(code, cons) as (run, go):
+            run.hazlo_tu = False
+            run.review_command = lambda *a, **k: None
+            errors = go()
+        return cons, errors
+
+    def test_cat_con_ruta_larga(self):
+        cmd = "cat /srv/projecte5/documentacio/departament/informes/notes.txt"
+        cons, errors = self.run_it(f'executa "{cmd}"\nha_de_sortir "Reunio"',
+                                   {cmd: ([f"cat: {cmd[4:]}: Permission denied"], self.P), "sudo " + cmd: (["Reunio"], self.P)})
+        self.assertEqual(cons.ran, [cmd, "sudo " + cmd])
+        self.assertEqual(errors, [])
+
+    def test_apt_update(self):
+        lock = "E: Could not open lock file /var/lib/apt/lists/lock - open (13: Permission denied)"
+        cons, _ = self.run_it('executa "apt update"', {"apt update": (["Reading package lists... Done", lock,
+                                                                       "E: Unable to lock directory /var/lib/apt/lists/"], self.P),
+                                                       "sudo apt update": (["Done"], self.P)})
+        self.assertEqual(cons.ran, ["apt update", "sudo apt update"])

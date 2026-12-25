@@ -1019,5 +1019,115 @@ class TestIndicadorPeladoHR19(unittest.TestCase):
         for t in ("Nota: mira >", "C:ab>", "IP: 1>2", "Reply from 10.0.0.1: bytes=32 time<1ms TTL=128", "a: b: c >"):
             self.assertFalse(term.is_prompt(t), t)
 
+
+class FaltanPermisosM1(unittest.TestCase):
+    """(M1) Reconocer que a una orden le faltaban permisos de administrador y saber si poner sudo delante es correcto."""
+
+    def test_los_mensajes_de_ubuntu_en_tres_idiomas(self):
+        for t in ("cat: /srv/projecte5/notes.txt: Permission denied", "cat: /srv/x: Permiso denegado",
+                  "cat: /srv/x: S'ha denegat el permís", "kill: (812) - Operation not permitted",
+                  "kill: (812) - Operación no permitida", "kill: (812) - L'operació no és permesa",
+                  "E: Unable to acquire the dpkg frontend lock (/var/lib/dpkg/lock-frontend), are you root?",
+                  "E: No se pudo bloquear el directorio de administración, ¿es usted superusuario?",
+                  "mount: only root can do that", "ERROR: You need to be root to run this script"):
+            self.assertTrue(term.needs_root(t), t)
+            # (REV-10) ya no se mira aquí `errors_in`: el aviso de errores de siempre ve solo lo que veía antes de M1
+            # (`SudoBienPuestoREV.test_los_errores_nuevos_de_m1_no_estan_en_errors`)
+        for t in ("Reunió dilluns a les 10", "cat: /srv/x: No such file or directory", "drwxrwx--- 2 root projecte"):
+            self.assertFalse(term.needs_root(t), t)
+
+    def test_sudo_delante_solo_donde_es_correcto(self):
+        self.assertEqual(term.with_sudo("cat /srv/projecte5/notes.txt"), "sudo cat /srv/projecte5/notes.txt")
+        self.assertEqual(term.with_sudo("ls -ld '/srv/a b'"), "sudo ls -ld '/srv/a b'")
+        self.assertEqual(term.with_sudo("useradd -m alumne5"), "sudo useradd -m alumne5")
+        for cmd in ("sudo cat x", "su - alumne5", "cd /srv/projecte5", "source ~/.bashrc", ". ~/.profile", "export A=1",
+                    "alias x=ls", "ll /root", "echo hola > /srv/x", "echo hola >> /srv/x", "sort < /srv/x",
+                    "cat /srv/x | wc -l", "mkdir /srv/a && ls", "ls; id", "sleep 9 &", "echo $(cat /srv/x)",
+                    "echo `id`", "./guion.sh", "/srv/x/notes.txt", "LANG=C ls /root", "ssh alumne@10.0.0.2",
+                    "cat 'sin cerrar", "", "cat a\nid"):
+            self.assertEqual(term.with_sudo(cmd), "", cmd)
+
+
+
+class SudoBienPuestoREV(unittest.TestCase):
+    """(REV-10, REV-11, REV-1b, REV-12) Lo que la pestaña «Código» ve como error no cambia; sudo nunca delante de
+    intérpretes, editores ni órdenes que preguntan; saber cuándo la terminal pasa a ser de otro usuario o equipo; y si la
+    lectura ha encontrado el renglón de la orden."""
+
+    def test_los_errores_nuevos_de_m1_no_estan_en_errors(self):
+        for t in ("ERROR: You need to be root to run this script", "mount: only root can do that",
+                  "E: Unable to acquire the dpkg frontend lock (/var/lib/dpkg/lock-frontend), are you root?",
+                  "cat: /srv/x: S'ha denegat el permís", "kill: (812) - L'operació no és permesa"):
+            self.assertEqual(term.errors_in(t), [], t)
+            self.assertTrue(term.needs_root(t), t)
+        self.assertEqual(term.errors_in("cat: /srv/x: Permission denied"), ["permission denied"])      # ya estaban
+        self.assertEqual(term.errors_in("cat: /srv/x: Permiso denegado"), ["permiso denegado"])
+
+    def test_nunca_sudo_delante_de_interpretes_editores_ni_lo_que_pregunta(self):
+        for cmd in ("bash script.sh", "sh -c 'echo hola'", "dash x.sh", "zsh", "python3 x.py", "python x.py",
+                    "python3.12 x.py", "perl x.pl", "ruby x.rb", "node x.js", "visudo", "vipw", "vigr", "crontab -e",
+                    "passwd alumne5", "nano /etc/hosts", "vi /etc/hosts", "vim /etc/hosts", "less /var/log/syslog",
+                    "more /etc/passwd", "man ls", "apt install apache2", "apt-get remove apache2", "apt purge x",
+                    "apt upgrade", "apt full-upgrade", "apt-get dist-upgrade", "apt autoremove", "dpkg -i x.deb",
+                    "dpkg --purge x"):
+            self.assertEqual(term.with_sudo(cmd), "", cmd)
+        for cmd in ("apt install -y apache2", "apt-get --yes remove x", "apt --assume-yes upgrade", "apt-get -qy install x",
+                    "apt update", "apt list --installed", "dpkg -l"):
+            self.assertEqual(term.with_sudo(cmd), "sudo " + cmd, cmd)
+
+    def test_ordenes_que_cambian_la_sesion(self):
+        for cmd in ("su", "su - alumne2", "sudo -i", "sudo -s", "sudo su", "sudo su - alumne2", "sudo bash", "sudo",
+                    "ssh alumne@10.0.0.2", "docker exec -it web bash", "lxc exec c1 -- bash", "newgrp projecte",
+                    "cat 'sin cerrar"):
+            self.assertTrue(term.changes_session(cmd), cmd)
+        for cmd in ("cat /srv/x", "sudo cat /srv/x", "sudo -u alumne2 cat /srv/x", "docker ps", "ls -l /home"):
+            self.assertFalse(term.changes_session(cmd), cmd)
+
+    def test_lo_que_hace_su_trabajo_y_vuelve_no_cambia_la_sesion(self):
+        """(Práctica real del 25-12.) Tras `sudo sh -c "echo … > archivo"` la terminal sigue siendo la del alumno: si
+        contara como cambio de sesión, ya no se repetiría nada con sudo en lo que queda de terminal."""
+        for cmd in ('sudo sh -c "echo \'Reunió dilluns a les 10\' > /srv/projecte5/notes.txt"', "sudo bash -c 'ls /root'",
+                    "sudo bash guion.sh", "su -c 'id' alumne2", "su alumne2 -c id", "ssh alumne@10.0.0.2 hostname",
+                    "ssh -p 2222 alumne@10.0.0.2 'ls -l'", "sudo -i ls /root", "docker exec web ls",
+                    "kubectl exec pod -- ls", "echo x | sudo tee /srv/a", "runuser -u alumne2 -- id", "chroot /mnt ls",
+                    "docker run -d --name web nginx", "sudo sh -c 'a && b; c'", "", "ssh alumne@10.0.0.2 -p 22 hostname",
+                    "LANG=C sudo cat /srv/x", "sudo env LANG=C cat /srv/x", "timeout 10 ls /srv", "tmux"):
+            self.assertFalse(term.changes_session(cmd), cmd)
+        for cmd in ("cd /tmp && sudo -i", "ssh -t alumne@10.0.0.2 sudo -i", "sudo -u alumne2 bash", "sudo -u alumne2 -i",
+                    "sudo bash -l", "runuser -l alumne2", "chroot /mnt", "/usr/bin/sudo -i", "sudo sh",
+                    "ssh alumne@10.0.0.2 bash", "kubectl exec -it pod -- bash", "ls; su - alumne2", "sudo -E bash",
+                    "ssh alumne@10.0.0.2 -t", "ssh alumne@10.0.0.2 -p 22", "sudo env bash", "LANG=C su -", "time sudo -i",
+                    "nohup sudo -s", "timeout 10 su - alumne2", "sudo tmux", "sudo nice -n 5 bash", "env sudo su"):
+            self.assertTrue(term.changes_session(cmd), cmd)
+
+    def test_permisos_en_numero_son_los_que_ls_escribe_con_letras(self):
+        """(Práctica real del 25-12.) `ls -ld carpeta` + `ha_de_sortir "2770"`: `ls` lo enseña como «drwxrws---»."""
+        self.assertEqual([term.perm_string(x) for x in ("2770", "644", "1777", "4755", "750", "0770", "6644")],
+                         ["rwxrws---", "rw-r--r--", "rwxrwxrwt", "rwsr-xr-x", "rwxr-x---", "rwxrwx---", "rwSr-Sr--"])
+        self.assertEqual([term.perm_string(x) for x in ("99", "abc", "", "27700", "8")], [""] * 5)
+        una = "drwxrws--- 2 root copias 4096 Dec 25 01:31 /srv/copias7"
+        self.assertTrue(term.expected(una, "2770"))
+        self.assertTrue(term.expected({"rows": [{"text": una}], "text": una}, "2770"))
+        self.assertTrue(term.expected(una, "755|2770"))
+        self.assertTrue(term.expected("total 4\n-rw-r--r-- 1 root root 5 Dec 25 01:31 a.txt", "644"))
+        self.assertTrue(term.expected("drwxrw5--- 2 root copias 4096 Dec 25 01:31 /srv/copias7", "2770"))      # (s leída 5)
+        for otra in ("770", "2775", "750", "0770"):      # otros permisos: no
+            self.assertFalse(term.expected(una, otra), otra)
+        varios = una + "\n-rw-r--r-- 1 root root 5 Dec 25 01:31 a.txt"      # no se sabe de cuál se habla
+        self.assertFalse(term.expected(varios, "2770"))
+        self.assertFalse(term.expected("cat: /srv/x: Permission denied", "644"))
+        self.assertFalse(term.expected("", "644"))
+        self.assertTrue(term.expected("  File: /srv/copias7\nAccess: (2770/drwxrws---)  Uid: (0/root)", "2770"))      # (stat)
+
+    def test_output_dice_si_ha_encontrado_el_renglon_de_la_orden(self):
+        if not glyphs._console_font():
+            self.skipTest("faltan los tipos de la consola")
+        box = (0, 0, 640, 400)
+        shot = console([PROMPT + "cat /srv/x", "cat: /srv/x: Permission denied", PROMPT])
+        self.assertTrue(term.output(None, shot, box, "cat /srv/x")["found"])
+        shot = console(["cat: /srv/x: Permission denied", PROMPT])      # restos de otra orden; la de ahora no se ve
+        self.assertFalse(term.output(None, shot, box, "ls /srv")["found"])
+
+
 if __name__ == "__main__":
     unittest.main()

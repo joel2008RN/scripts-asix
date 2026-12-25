@@ -17,10 +17,12 @@ import unicodedata
 
 import ai
 import core
+import dsl
 import fleet
 import glyphs
 import gui
 import ocr
+import peligro
 import screen
 import steps_pc
 import term
@@ -55,6 +57,14 @@ def _limit(cmd, kind):
     if re.search(r"\b(nmap|wget|curl)\b|\bgit\s+clone\b|\bsystemctl\s+restart\b", c):
         return 60.0
     return 12.0
+
+
+# (REV-1a) pasos que explican o comprueban lo que sale de una orden, y lo que dicen cuando se espera una denegación
+_SAYS = ("ha_de_sortir", "espera_text", "ressalta", "captura_vm", "text", "context")
+_DENIAL = re.compile(r"\b(denegat|denegada|denegado|denied|not permitted|no permes|no permitid[oa]|no pot|no poden|"
+                     r"no puc|no puede|no pueden|no puedo|no podra|no te permis|no tenen permis|no tiene permiso|"
+                     r"no tienen permiso|sense permis|sin permiso|ha de fallar|han de fallar|tiene que fallar|"
+                     r"debe fallar|should fail|must fail|not allowed|cannot|can't)\b")
 
 
 def _who(rows, cisco=False):
@@ -303,6 +313,27 @@ def _alike(seen, text, exact=None, cells=False, blind_ok=False):
     return not (gone & rows[0]) and not (set(swaps) & set(rows[1])) and (blind_ok or seen_ok == set(rows[2]))
 
 
+def _logical_lines(out):
+    """(REV2-M1) Los renglones de una salida tal como los escribió la orden: cada renglón junto con los de debajo que lo
+    continúan (el de arriba llega al borde, `full`). De cada mensaje partido salen dos versiones, unido sin nada y con un
+    espacio (la lectura puede haber perdido el del borde); también cada renglón suelto."""
+    rows = out.get("rows") or []
+    if not rows:
+        return (out.get("text") or "").splitlines()
+    lines, cur = [], []
+    for r in rows:
+        t = r.get("text") or ""
+        lines.append(t)
+        cur.append(t)
+        if not r.get("full"):
+            if len(cur) > 1:
+                lines += ["".join(cur), " ".join(cur)]
+            cur = []
+    if len(cur) > 1:
+        lines += ["".join(cur), " ".join(cur)]
+    return lines
+
+
 class TermSteps:
     """La parte del ejecutor que trabaja en una terminal. Se mezcla en `engine.Run`."""
 
@@ -409,6 +440,8 @@ class TermSteps:
         user, host = _who([{"text": ts["prompt"]}] if guess else rows, cisco)
         ts["user"], ts["host"] = user or ts["user"], host or ts["host"]
         ts["user0"] = ts.get("user0") or ts["user"] or None      # el primero que se ve en la máquina: el del alumno
+        if not ts.get("who0") and (user or host):      # (REV-1b) quién era el indicador al abrirse ESTA terminal
+            ts["who0"] = (ts["user"], ts["host"])
         if cisco:
             ts["cisco"] = ts["prompt"]
 
@@ -726,7 +759,7 @@ class TermSteps:
         png = self.guard()["png"]
         if glyphs.console_text(png) is not None:
             return
-        ts.update(box=None, photo=None, open=False, prompt="", at=None, grown=[])      # la que se abra será otra
+        ts.update(box=None, photo=None, open=False, prompt="", at=None, grown=[], who0=None, hops=0)      # la que se abra será otra
         launch = ts.get("launch")
         if launch and launch["mode"] == mode and self._appeared(launch["png"], png):
             # la que se lanzó antes SÍ se abrió, aunque aún no se haya visto su indicador: nunca otra encima
@@ -1200,6 +1233,11 @@ class TermSteps:
             return self.last_out
         if back:
             self._ended = "cmd"      # ha terminado sin preguntar nada: un escriu detrás sobra
+            if not quiet and self.__dict__.get("_sudo_for") == cmd:
+                again = self._with_sudo(cmd, out)
+                if again:      # (M1) ni revisor ni aviso de esta: la que cuenta es la repetida con sudo (`do_executa`)
+                    self._sudo_again = again
+                    return self.last_out
         elif w is None:
             self.note(f"Pasados {int(limit)} s, «{cmd[:50]}» no había terminado: el último renglón de la terminal era "
                       f"«{out['last'][:80]}». He seguido.")
@@ -1219,10 +1257,11 @@ class TermSteps:
         out = {"rows": [], "text": "", "errors": [], "back": w == "prompt", "last": rows[-1]["text"] if rows else "",
                "waiting": w if box else None}
         if box and w == "prompt":
+            ts["hops"] = max(0, ts.get("hops", 0) - 1)      # (REV-1b) se ha vuelto a la sesión de antes del su / ssh
             self._learn(png, box, rows)
             self._ended = "cmd"
         else:
-            ts.update(box=None, photo=None, open=False, prompt="", at=None)      # la ventana se ha cerrado
+            ts.update(box=None, photo=None, open=False, prompt="", at=None, who0=None, hops=0)      # la ventana se ha cerrado
         self.last_out = dict(out, cmd=cmd, png=png, sent=sent, i=self.i)
         return self.last_out
 
@@ -1246,7 +1285,7 @@ class TermSteps:
                 break      # durante el reinicio la captura puede fallar: es que ya se ha ido
             if gui.changed(sent, png) > 0.3 or screen.state(png, None, self.os_kind())["kind"] != "desktop":
                 break
-        ts.update(box=None, photo=None, prompt="", open=False, tty=None, first=True, at=None)
+        ts.update(box=None, photo=None, prompt="", open=False, tty=None, first=True, at=None, who0=None, hops=0)
         self.last_out = None
         if kind == "reboot":
             self.sleep(5)
@@ -1268,6 +1307,8 @@ class TermSteps:
         ts = self.ts()
         ts["sent"] = cmd      # la última orden de la app en esta terminal, y si alguna se quedó en segundo plano
         ts["bg"] = ts.get("bg") or bool(re.search(r"(?<!&)&\s*$", cmd))
+        if term.changes_session(cmd):      # (REV-1b) su, ssh, sudo -i…: desde aquí la terminal es de otro usuario o equipo
+            ts["hops"] = ts.get("hops", 0) + 1
         limit = max(core.num(secs, 0), _limit(cmd, self.os_kind()))      # el guion da el máximo; nunca menos de lo normal
         return self.after_command(cmd, self._next_fn(), limit, sent, quiet=quiet)
 
@@ -1277,7 +1318,75 @@ class TermSteps:
         self.term_ready(mode)
 
     def do_executa(self, a, st):
-        self._exec(a[0], (a[1:2] or [""])[0])
+        """Escribe la orden y espera a que acabe. (M1) Si le faltaban permisos de administrador y poner sudo delante es
+        correcto (`_with_sudo`), se repite UNA vez con sudo: lo que mira el paso siguiente es la salida nueva. Si sudo pide
+        la contraseña, la escribe el alumno (`after_command`), como siempre."""
+        secs = (a[1:2] or [""])[0]
+        self._sudo_for, self._sudo_again = a[0], None
+        try:
+            self._exec(a[0], secs)
+        finally:
+            self._sudo_for, again, self._sudo_again = None, self._sudo_again, None
+        if again:
+            self.note(f"Para «{a[0][:50]}» hacían falta permisos de administrador: la repito con sudo.")
+            self._exec(again, secs)
+
+    def _with_sudo(self, cmd, out):
+        """(M1) La orden con sudo delante si hay que repetirla así, o "": solo en el Asistente (`hazlo_tu` False; en la
+        pestaña «Código» todo sigue como siempre), en una máquina Linux (ni Windows, ni Cisco, ni este ordenador), si su
+        salida dice que faltaban permisos (`term.needs_root`), si poner sudo delante es correcto (`term.with_sudo`) y si
+        con sudo no es peligrosa (`peligro.peligrosa`: lo que pide permiso al alumno no se hace solo).
+        No se apunta en ningún sitio para la próxima vez: la regla vuelve a saltar sola cada vez (una orden de más) y el
+        código de la práctica lo cambia quien lo escribe, que ve esta nota en el registro."""
+        if getattr(self, "hazlo_tu", True) or self.on_pc() or self.os_kind() != "linux":
+            return ""
+        if not self._own_denial(cmd, out) or self._denial_wanted() or self._other_session():
+            return ""
+        again = term.with_sudo(cmd)
+        return again if again and not peligro.peligrosa(again) else ""
+
+    def _own_denial(self, cmd, out):
+        """(REV-1c, REV-12) ¿La denegación es de ESTA orden? Solo si se ha encontrado su renglón en la lectura (si no,
+        `out` son todos los renglones de la pantalla, con restos de órdenes de antes) y si el renglón que la dice es un
+        mensaje de error de la orden: empieza por su nombre («cat: …: Permission denied»), por «E:» (apt) o por «ERROR».
+        Una orden que va bien y cuya salida contiene la frase (`grep "Permission denied" auth.log`) no cuenta. (REV2-M1) Un
+        mensaje partido en varios renglones (el de arriba llega al borde, `full`) se mira unido (`_logical_lines`)."""
+        if not out.get("found"):
+            return False
+        prog = re.escape((cmd.split() or [""])[0].rsplit("/", 1)[-1].lower())
+        head = re.compile(rf"^\W{{0,2}}({prog}|e|w|err|error)\b")
+        return any(term.needs_root(t) and head.match(t.strip().lower()) for t in _logical_lines(out))
+
+    def _denial_wanted(self):
+        """(REV-1a) ¿La denegación es justo lo que enseña la práctica? Sí si el paso es `executa_error` o si alguno de los
+        pasos que la explican o la comprueban (`_SAYS`) del mismo apartado —los de antes desde la orden anterior o el
+        título, y los de después hasta la orden siguiente— nombra una denegación («Permission denied», «no pot», «ha de
+        fallar»…). Entonces no se repite con sudo: haría lo que se quería demostrar que no se puede."""
+        steps, i = self.steps, self.i
+        if not 0 <= i < len(steps) or steps[i]["fn"] == "executa_error":
+            return 0 <= i < len(steps)
+        said, j = [], i - 1
+        while j >= 0 and steps[j]["fn"] not in dsl.SHELL:
+            if steps[j]["fn"] in _SAYS + ("titol",):
+                said += steps[j].get("a") or []
+            if steps[j]["fn"] == "titol":
+                break
+            j -= 1
+        j = i + 1
+        while j < len(steps) and steps[j]["fn"] not in dsl.SHELL + ("titol",):
+            if steps[j]["fn"] in _SAYS:
+                said += steps[j].get("a") or []
+            j += 1
+        flat = ocr.norm(" ".join(str(x) for x in said))
+        return term.needs_root(flat) or bool(_DENIAL.search(flat))
+
+    def _other_session(self):
+        """(REV-1b) ¿La terminal ya no es la de la sesión? Desde que se abrió se ha hecho `su`, `ssh`, `sudo -i`… sin
+        volver (`hops`), o el indicador (usuario o equipo) no es el que tenía al abrirse (`who0`). Ahí sudo pediría la
+        contraseña de otro usuario, o haría como root lo que la práctica quería enseñar con él."""
+        ts = self.ts()
+        who0 = ts.get("who0")
+        return bool(ts.get("hops")) or bool(who0 and tuple(who0) != (ts.get("user"), ts.get("host")))
 
     def do_executa_error(self, a, st):
         out = self._exec(a[0], (a[2:3] or [""])[0], quiet=True)

@@ -169,6 +169,12 @@ TEXTO_SIN_ENTREGA = "No he hecho la captura en un documento: lo he hecho con ór
 TEXTO_COMPROBACION_CAMBIADA = "He cambiado lo que esperaba ver en el paso {n}: de «{antes}» a «{ahora}». Compruébalo tú."
 TEXTO_COMPROBACION_QUITADA = "He quitado la comprobación del paso {n} (esperaba «{antes}»). Compruébalo tú."  # (HR-6)
 TEXTO_SIN_APLICAR = "No he visto ninguna orden que aplique «{dato}»."
+# (E1) un apartado numerado del enunciado que el código no hace, o una pregunta suya sin contestar en el documento
+TEXTO_APARTADO_FALTA_EJ = "El apartado {punto} del ejercicio {ejercicio} del enunciado («{texto}») no está en el documento."
+TEXTO_APARTADO_SIN_RESPUESTA_EJ = ("El apartado {punto} del ejercicio {ejercicio} del enunciado («{texto}») no está "
+                                   "contestado en el documento.")
+TEXTO_APARTADO_FALTA = "El apartado {id} del enunciado («{texto}») no está en el documento."
+TEXTO_APARTADO_SIN_RESPUESTA = "El apartado {id} del enunciado («{texto}») no está contestado en el documento."
 TEXTO_VISTO = "Lo que se ha visto en el paso {n}: sale «{ahora}», no «{antes}»."                       # (HR-15, regla 4)
 TEXTO_VISTO_NADA = "Lo que se ha visto en el paso {n}: no sale «{antes}»."                                        # (HR-7)
 # (HR-6, HR-7) lo que se le dice al modelo del resumen de esos pasos, para que no cuente que todo ha ido bien
@@ -2907,11 +2913,14 @@ class _Hacer(_Turno):
         if self.bien(r) and not honrados:
             self.marcar(k, "hecho", y_siguientes=True)
             return
-        n = _a_reparar(r) or min(d["paso"] for d in honrados)
-        resto, aps = plan[k - 1:], []
-        if n and len(resto) > 1:
+        # (E1: un apartado del enunciado que falta no es un paso que reparar: lo dice el final)
+        de_codigo = [d for d in honrados if d.get("motivo") != "apartado"]
+        n = _a_reparar(r) or min((d["paso"] for d in de_codigo), default=None)
+        resto, aps, steps = plan[k - 1:], [], []
+        if len(resto) > 1:
             try:
-                aps = herramientas.apartados(self.ctx.puesto.cargar_doc(self.t["doc_id"]))
+                doc = self.ctx.puesto.cargar_doc(self.t["doc_id"])
+                aps, steps = herramientas.apartados(doc), list(doc.get("steps") or [])
             except Exception:
                 aps = []
         if n and len(aps) == len(resto) > 1:
@@ -2925,7 +2934,37 @@ class _Hacer(_Turno):
                     p["estado"] = "pendiente"
             self.emitir_plan()
             return
+        if (n or self.bien(r)) and len(aps) > 1 and self.marcar_por_contenido(resto, aps, steps, n, r):
+            return
         self.marcar(k, "pendiente" if honrados else self.estado_paso(r))
+
+    def marcar_por_contenido(self, resto, aps, steps, n, r):
+        """Los pasos del plan cuando no hay un apartado por paso (E1-d: el plan tiene 7 pasos y el código 4 apartados, y
+        los pasos 2 a 7 se quedaban ○ en silencio aunque se hubieran hecho o aunque ningún apartado los hiciera): cada
+        paso va con el apartado que lleva al menos la mitad de sus palabras (herramientas.parecido_apartado). ✓ si su
+        apartado acaba antes del paso por reparar `n`, ✕ el del paso que falla (○ si solo está sin comprobar), ○ los de
+        después, y ✕ el que no hace ningún apartado: no se ha hecho. Si no casan ni la mitad, False (como antes)."""
+        textos = [" ".join([ap.get("titulo") or ""] + [" ".join(str(v) for v in st.get("a") or [])
+                                                       for st in steps[ap["desde"] - 1:ap["hasta"]]]) for ap in aps]
+        casados = []
+        for p in resto:
+            notas = [(herramientas.parecido_apartado(p["texto"], t), -i) for i, t in enumerate(textos)]
+            nota, i = max(notas)
+            casados.append(aps[-i] if nota >= 0.5 else None)
+        if sum(1 for ap in casados if ap) * 2 < len(resto):
+            return False
+        solo_duda = r.get("primer_fallo") != n
+        for p, ap in zip(resto, casados):
+            if ap is None:
+                p["estado"] = "fallo"
+            elif not n or ap["hasta"] < n:
+                p["estado"] = "hecho"
+            elif ap["desde"] <= n:
+                p["estado"] = "pendiente" if solo_duda else "fallo"
+            else:
+                p["estado"] = "pendiente"
+        self.emitir_plan()
+        return True
 
     # ---------------------------------------------------------------- pasos que solo dio por buenos la IA (ACUERDOS A1)
 
@@ -3002,7 +3041,11 @@ class _Hacer(_Turno):
     def rondas(self, r):
         """Reparación automática (P2): hasta RONDAS veces, el escritor corrige SOLO desde el primer paso por reparar (un
         fallo, o un paso que solo dio por bueno la IA: ACUERDOS A1) por otro camino y se ejecuta desde ahí, sin cuenta
-        atrás ni preguntas. Devuelve la última ejecución."""
+        atrás ni preguntas. Devuelve la última ejecución.
+        Con `fallo`, herramientas deja cambiar desde el principio del bloque del paso (una comprobación se arregla en la
+        orden de antes), pega lo anterior tal cual se ejecutó y dice desde dónde ejecutar (`ejecutar_desde`, nunca más
+        tarde que el paso, y nunca en uno ya hecho que no se puede repetir: si no, motivo "no_repetible"). Una ronda que no
+        se ejecuta deja su motivo en la tarea (`rondas_motivos`) y en su suceso."""
         c, t = self.t["contadores"], self.t
         ronda = 0
         while _a_reparar(r) and ronda < RONDAS:
@@ -3020,13 +3063,14 @@ class _Hacer(_Turno):
                 duda = next((str(d.get("texto") or "") for d in r.get("dudosos") or [] if _entero(d.get("paso")) == n), "")
                 corregir = TEXTO_DUDA_CORREGIR.format(n=n, texto=duda[:300] or "la IA dice que ya estaba")[:800]
             h = self.ev("herramienta", texto=TEXTO_RONDA.format(n=n, r=ronda, de=RONDAS), estado="en_marcha")
-            bien = False
+            bien, motivo = False, {}
             try:
                 c["escribir"] += 1
                 version = t["version"]
                 enc = t["encargo"]
                 e = herramientas.escribir_codigo(self.ctx, enc.get("encargo", ""), enc.get("temas") or ["linux"],
-                                                 enc.get("maquinas") or [], corregir=corregir, no_tocar_antes_de=n)
+                                                 enc.get("maquinas") or [], corregir=corregir, no_tocar_antes_de=n,
+                                                 fallo=n)
                 self.anotar_codigo(e, version)
                 self.guardar()
                 no_vale = _no_vale(e)
@@ -3035,13 +3079,19 @@ class _Hacer(_Turno):
                     # por bueno nunca ni se intenta otra ronda; la tarea acaba «no_se_pudo» diciéndolo (final)
                     self.no_vale = no_vale
                     break
-                if not (e.get("ok") and e.get("mismo_inicio") and not e.get("igual")):
+                if not (e.get("ok") and e.get("mismo_inicio") and not e.get("igual")) or e.get("motivo") == "no_repetible":
+                    # (antes no quedaba en ningún sitio si era por errores, por el inicio o por ser igual; REV-3: ni
+                    # se ejecuta una ronda que volvería a hacer un paso ya hecho que no se puede repetir)
+                    motivo = _motivo_ronda(e, ronda, n)
+                    t.setdefault("rondas_motivos", []).append(motivo)
+                    self.guardar()
                     continue
                 self.mirar_parar()
                 if self.tope_total():
                     raise _Fin("tope")
+                desde = min(n, _entero(e.get("ejecutar_desde")) or n)
                 c["ejecuciones"] += 1
-                r2 = herramientas.ejecutar_practica(self.ctx, n, ronda=ronda, cuenta=False)
+                r2 = herramientas.ejecutar_practica(self.ctx, desde, ronda=ronda, cuenta=False)
                 if not r2.get("ejecutada"):
                     c["ejecuciones"] -= 1
                     if r2.get("parado"):
@@ -3054,7 +3104,7 @@ class _Hacer(_Turno):
                 self.prueba(r2)
                 if not self.bien(r2):
                     t["ejecuciones_fallidas"].append(f"{t['version']}|{n}")
-                self.t["turnos"].append({"json": {"accion": "ejecutar_practica", "args": {"desde": n}, "programa": True,
+                self.t["turnos"].append({"json": {"accion": "ejecutar_practica", "args": {"desde": desde}, "programa": True,
                                                   "ronda": ronda},
                                          "resultado": f"RESULTADO de ejecutar_practica ({'ok' if r2.get('ok') else 'fallo'}): "
                                                       + (r2.get("texto") or "")})
@@ -3065,7 +3115,8 @@ class _Hacer(_Turno):
                     break
             finally:
                 self.ev("herramienta", h.get("id"), texto=TEXTO_RONDA.format(n=n, r=ronda, de=RONDAS),
-                        estado="ok" if bien else "fallo")
+                        estado="ok" if bien else "fallo",
+                        **({"motivo": motivo["motivo"], "detalle": motivo["texto"]} if motivo else {}))
         return r
 
     def responder(self):
@@ -3399,10 +3450,38 @@ class _Hacer(_Turno):
                 n = next((i for i, st in enumerate(steps, 1) if dato in " ".join(str(v) for v in st.get("a") or [])), 1)
                 out.append({"paso": max(1, min(n, total)), "texto": TEXTO_SIN_APLICAR.format(dato=dato),
                             "motivo": "sin_aplicar"})
+        out += self.apartados_honrados(ult)      # (E1: lo que el enunciado pide y el documento no lleva)
         mal = t.get("idioma_mal")      # (HR-3/HR-21: el documento ha quedado en otro idioma que el pedido)
         if isinstance(mal, dict) and mal.get("pedido") and mal.get("visto"):
             texto = herramientas.TEXTO_IDIOMA_MAL.format(visto=mal["visto"], pedido=mal["pedido"])
             out.append({"paso": 1, "texto": texto, "motivo": "idioma"})
+        return out
+
+    def apartados_honrados(self, ult):
+        """Los apartados numerados del enunciado que el código no hace o que no contesta (E1: `apartados_falta`, lo
+        escribe herramientas.py): un dudoso por cada uno, con `motivo` "apartado", en el paso de su `titol` si lo tiene
+        (la pregunta sin `text`) o en el último. Así la tarea no acaba «hecho» a secas y el resumen dice cuál falta."""
+        faltan = [f for f in self.t.get("apartados_falta") or [] if isinstance(f, dict) and f.get("id")]
+        if not faltan:
+            return []
+        try:
+            steps = list((self.ctx.puesto.cargar_doc(self.t["doc_id"]) or {}).get("steps") or [])
+        except Exception:
+            steps = []
+        total = max(1, int((ult or {}).get("total") or len(steps) or 1))
+        out = []
+        for f in faltan:
+            ident, texto = str(f["id"]), " ".join(str(f.get("texto") or "").split())[:100]
+            n = next((i for i, st in enumerate(steps, 1) if st.get("fn") == "titol"
+                      and herramientas._id_apartado((st.get("a") or [""])[0]) == herramientas._id_apartado(ident)), total)
+            sin_text = f.get("falta") == "text"
+            if "." in ident:
+                ej, punto = ident.split(".", 1)
+                frase = (TEXTO_APARTADO_SIN_RESPUESTA_EJ if sin_text else TEXTO_APARTADO_FALTA_EJ).format(
+                    punto=punto, ejercicio=ej, texto=texto)
+            else:
+                frase = (TEXTO_APARTADO_SIN_RESPUESTA if sin_text else TEXTO_APARTADO_FALTA).format(id=ident, texto=texto)
+            out.append({"paso": min(n if sin_text else total, total), "texto": frase, "motivo": "apartado"})
         return out
 
     def vistos(self):
@@ -3635,6 +3714,12 @@ _PROGRAMA = {
                                           "Comprova-ho tu.",
            "TEXTO_COMPROBACION_QUITADA": "He tret la comprovació del pas {n} (esperava «{antes}»). Comprova-ho tu.",
            "TEXTO_SIN_APLICAR": "No he vist cap ordre que apliqui «{dato}».",
+           "TEXTO_APARTADO_FALTA_EJ": "L'apartat {punto} de l'exercici {ejercicio} de l'enunciat («{texto}») no és al "
+                                      "document.",
+           "TEXTO_APARTADO_SIN_RESPUESTA_EJ": "L'apartat {punto} de l'exercici {ejercicio} de l'enunciat («{texto}») no "
+                                              "està contestat al document.",
+           "TEXTO_APARTADO_FALTA": "L'apartat {id} de l'enunciat («{texto}») no és al document.",
+           "TEXTO_APARTADO_SIN_RESPUESTA": "L'apartat {id} de l'enunciat («{texto}») no està contestat al document.",
            "TEXTO_VISTO": "El que s'ha vist al pas {n}: surt «{ahora}», no «{antes}».",
            "TEXTO_VISTO_NADA": "El que s'ha vist al pas {n}: no surt «{antes}».",
            "REPARADOS": ("1 pas ha necessitat una altra volta i ha sortit bé.",
@@ -3655,6 +3740,12 @@ _PROGRAMA = {
            "TEXTO_COMPROBACION_QUITADA": "I removed the check in step {n} (I expected «{antes}»). Please check it "
                                          "yourself.",
            "TEXTO_SIN_APLICAR": "I did not see any command that applies «{dato}».",
+           "TEXTO_APARTADO_FALTA_EJ": "Part {punto} of exercise {ejercicio} of the assignment («{texto}») is not in the "
+                                      "document.",
+           "TEXTO_APARTADO_SIN_RESPUESTA_EJ": "Part {punto} of exercise {ejercicio} of the assignment («{texto}») is not "
+                                              "answered in the document.",
+           "TEXTO_APARTADO_FALTA": "Part {id} of the assignment («{texto}») is not in the document.",
+           "TEXTO_APARTADO_SIN_RESPUESTA": "Part {id} of the assignment («{texto}») is not answered in the document.",
            "TEXTO_VISTO": "What step {n} showed: «{ahora}», not «{antes}».",
            "TEXTO_VISTO_NADA": "What step {n} showed: «{antes}» does not appear.",
            "REPARADOS": ("1 step needed another try and worked.", "{n} steps needed another try and worked."),
@@ -3673,7 +3764,8 @@ def _decir_en(frase, lengua, n=None):
     conocidas."""
     tabla = _PROGRAMA[lengua]
     for nombre in ("TEXTO_NO_SALIO", "TEXTO_COMPROBACION_CAMBIADA", "TEXTO_COMPROBACION_QUITADA", "TEXTO_SIN_APLICAR",
-                   "TEXTO_VISTO", "TEXTO_VISTO_NADA", "REPARADOS", "AYUDADOS"):
+                   "TEXTO_APARTADO_FALTA_EJ", "TEXTO_APARTADO_SIN_RESPUESTA_EJ", "TEXTO_APARTADO_FALTA",
+                   "TEXTO_APARTADO_SIN_RESPUESTA", "TEXTO_VISTO", "TEXTO_VISTO_NADA", "REPARADOS", "AYUDADOS"):
         original, destino = globals()[nombre], tabla[nombre]
         for o, d in (zip(original, destino) if isinstance(original, tuple) else [(original, destino)]):
             m = _molde(o).match(str(frase or "").strip())
@@ -3764,6 +3856,20 @@ def limpiar_resumen(texto, dudas=False):
         if x or (out and out[-1]):
             out.append(x)
     return "\n".join(out).strip()
+
+
+def _motivo_ronda(e, ronda, paso):
+    """Por qué una ronda no se ha ejecutado, para la tarea y el suceso: {"ronda", "paso", "motivo", "texto"}, con motivo
+    "errores", "inicio_cambiado", "igual" o "no_repetible" (lo dice escribir_codigo; si no, se saca de sus campos)."""
+    motivo, texto = str(e.get("motivo") or ""), str(e.get("motivo_texto") or "")
+    if not motivo:
+        if e.get("igual"):
+            motivo = "igual"
+        elif not e.get("ok"):
+            motivo, texto = "errores", texto or str((e.get("errores") or [""])[0])
+        else:
+            motivo = "inicio_cambiado"
+    return {"ronda": ronda, "paso": paso, "motivo": motivo, "texto": texto[:300]}
 
 
 def _no_vale(e):
@@ -4242,7 +4348,7 @@ def reintentar(conv_id: str, desde: int, tarea: str | None = None) -> dict:
         for campo in ("doc_id", "version", "codigo_escritor", "modelo_rapido", "huella", "encargo", "codigo_valido",
                       "mismo_inicio", "objetivo", "hecho_si", "primer_mensaje", "ejecutado", "ia_integrada",
                       "clic_ia_integrada", "comprobaciones_cambiadas", "sin_aplicar",
-                      "idioma_mal"):      # (HR-6, HR-7: es el mismo código)
+                      "idioma_mal", "apartados_falta"):      # (HR-6, HR-7, E1: es el mismo código)
             if campo in vieja:
                 t[campo] = vieja[campo]
         t["codigo_valido"] = True if vieja.get("codigo_valido") is None else bool(vieja.get("codigo_valido"))

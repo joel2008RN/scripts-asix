@@ -64,6 +64,7 @@ SEGUNDOS_SOLO_LECTURA = 3     # cuenta atrás cuando todo es de solo lectura
 MAX_SALIDA_INICIO = 1000      # de una orden, al agente: las primeras…
 MAX_SALIDA_FIN = 2000         # …y las últimas letras
 MAX_SALIDA_GUARDADA = 4000    # lo que se guarda de cada salida en run.salidas (las últimas)
+MAX_SALIDA_PASO = 1500        # lo que queda de cada salida en el resumen de la ejecución (para las rondas)
 MAX_PANTALLA = 2000           # renglones de una pantalla mirada
 MAX_PANTALLA_FINAL = 1500     # renglones de la pantalla al acabar una práctica
 MAX_RESUMEN = 3500            # resumen de ejecución (DISENO 4.6)
@@ -143,6 +144,22 @@ TEXTO_CORREGIR = ("No cambies PRACTICA= ni los pasos 1 a {n1}: tienen que quedar
 OTRO_CAMINO = ("Por OTRO camino: lo que falló con clics, por la terminal; si el texto esperado no sale, usa el que sí sale "
                "en la pantalla; si faltaba un paso previo, añádelo antes del paso {n}; los pasos posteriores se repiten: que "
                "repetirlos no falle.")      # lo manda la ronda (agente.py) como `corregir`, con .format(n=…)
+# (ronda de reparación con `fallo`: qué paso falló y desde dónde se puede cambiar; prueba real de «sudo cat»)
+TEXTO_FALLO_DESDE = ("Ha fallado el paso {f}: {linea}. Lo que lo arregla suele estar en la orden de antes o en otra de su "
+                     "apartado: puedes cambiar desde el paso {n} (el principio del apartado «{titulo}»), no antes.")
+TEXTO_FALLO_EN = "Ha fallado el paso {f}: {linea}. Puedes cambiar desde ese paso, no antes."      # (no es comprobación)
+# (REV-3) el arreglo no puede tocar ni repetir un paso que ya se hizo y no se puede repetir (tee -a, useradd…)
+TEXTO_FALLO_FIJO = ("Ha fallado el paso {f}: {linea}. El paso {k} ({linea_k}) ya se hizo y no se puede repetir: puedes "
+                    "cambiar o añadir desde el paso {n}, no antes, y no lo repitas. Si dejó algo mal, arréglalo con "
+                    "órdenes nuevas detrás de él.")
+TEXTO_PISTA_SUDO = ("PISTA: ha salido «Permission denied» (permiso denegado): a la orden le falta sudo delante "
+                    "(por ejemplo «sudo {orden}»).")
+# por qué una ronda no se ha podido ejecutar (queda en la tarea y en el suceso de la ronda; agente.rondas)
+MOTIVO_NO_ALINEA = ("El código nuevo cambia lo anterior al paso {n} y no he sabido juntarlo con lo que ya se ejecutó: "
+                    "{por_que}.")
+MOTIVO_INICIO = "El código nuevo cambia el paso {k}, anterior al paso {n} desde el que se podía cambiar."
+MOTIVO_NO_REPETIBLE = ("El arreglo volvería a hacer el paso {k} ({linea}), que ya se hizo y no se puede repetir: lo que "
+                       "dejó mal se arregla con órdenes nuevas detrás, no repitiéndolo.")
 TEXTO_ORDEN = "▸ Ejecutando «{orden}» en {maquina}…"
 TEXTO_MIRAR = "▸ Mirando la pantalla de {maquina}…"
 TEXTO_ESCRIBIENDO = "▸ Escribiendo el código de la práctica…"
@@ -1783,9 +1800,13 @@ def resumen_ejecucion(run, desde: int = 1, extra=()) -> dict:
         texto = texto[:MAX_RESUMEN - 1] + "…"
         if texto.count(MARCA) % 2:      # (no dejar una marca abierta)
             texto += MARCA
+    # (la salida de CADA orden, de 1: la ronda mira la de la orden del fallo, no toda la pantalla; REV-3 y REV-8)
+    por_paso = [{"paso": i + 1, "texto": L(s.get("texto", ""))[-MAX_SALIDA_PASO:],
+                 "errores": [L(e) for e in s.get("errores") or []]} for i, s in sorted(salidas.items())
+                if isinstance(i, int)]
     return {"estado": estado, "total": total, "hechos": hechos, "fallidos": fallidos, "primer_fallo": primer,
             "ayudados": ayudados, "dudosos": dudosos, "capturas": capturas, "word": word, "carpeta": carpeta,
-            "pantalla": pantalla,
+            "pantalla": pantalla, "salidas": por_paso,
             "texto": texto, "prueba": {"tipo": "practica", "texto": texto.replace(MARCA, "")}}
 
 
@@ -2230,6 +2251,229 @@ def mismo_inicio(viejo: dict, nuevo: dict, n: int) -> bool:
         return False
     a, b = _firmas(viejo), _firmas(nuevo)
     return len(a) >= n - 1 and len(b) >= n - 1 and a[:n - 1] == b[:n - 1]
+
+
+# Pasos que comprueban o capturan lo que ha dejado una orden anterior: si fallan, el arreglo casi siempre está antes
+# (la orden cuya salida se mira, u otra de su apartado), no en ellos (prueba real: «cat» sin sudo y luego ha_de_sortir).
+PASOS_MIRAN = ("ha_de_sortir", "espera_text", "espera_no_text", "espera_calma", "ressalta", "captura_vm", "captura",
+               "llegeix")
+
+
+def inicio_bloque(doc: dict, fallo: int | None, fallados=()) -> int | None:
+    """Desde qué paso (de 1) puede cambiar el escritor cuando ha fallado el paso `fallo`. Si es una comprobación o una
+    captura (PASOS_MIRAN), el principio de su apartado (el paso que sigue a su `titol`); sin `titol` delante, la última
+    orden de antes (la que da la salida que se mira). Cualquier otro paso, él mismo. Nunca antes del último paso ya
+    hecho que no se puede repetir (ultimo_fijo; REV-3): si no, la ronda lo volvía a ejecutar (tee -a dos veces)."""
+    base = _inicio_bloque_base(doc, fallo)
+    k = ultimo_fijo(doc, base, fallo, fallados) if base and fallo else None
+    return k + 1 if k else base
+
+
+def _inicio_bloque_base(doc: dict, fallo: int | None) -> int | None:
+    """inicio_bloque sin mirar los pasos que no se pueden repetir: el principio del apartado de una comprobación."""
+    steps = list((doc or {}).get("steps") or [])
+    if not fallo or not 1 <= fallo <= len(steps) or steps[fallo - 1].get("fn") not in PASOS_MIRAN:
+        return fallo
+    for k in range(fallo - 2, -1, -1):
+        if steps[k].get("fn") == "titol":
+            return k + 2
+    for k in range(fallo - 2, -1, -1):
+        if steps[k].get("fn") in dsl.SHELL and steps[k].get("fn") != "neteja":
+            return k + 1
+    return fallo
+
+
+def orden_del_fallo(doc: dict, fallo: int | None) -> str:
+    """La orden cuya salida mira el paso `fallo` (la última `executa` de antes, dentro de su apartado), o ""."""
+    k = paso_orden_del_fallo(doc, fallo)
+    return str((doc["steps"][k - 1].get("a") or [""])[0]) if k else ""
+
+
+def paso_orden_del_fallo(doc: dict, fallo: int | None) -> int | None:
+    """El número (de 1) del paso de orden_del_fallo (él mismo si es una orden), o None."""
+    steps = list((doc or {}).get("steps") or [])
+    for k in range(min(len(steps), int(fallo or 0)) - 1, -1, -1):
+        fn = steps[k].get("fn")
+        if fn == "titol":
+            break
+        if fn in dsl.SHELL and fn != "neteja":
+            return k + 1
+    return None
+
+
+# lo que dice que una orden NO hizo lo suyo: entonces se puede cambiar y repetir aunque no sea repetible (REV-3)
+_RE_ERROR_CONOCIDO = re.compile(r"(?i)permission denied|permiso denegado|perm[ií]s denegat|already exists|ya existe|"
+                                r"ja existeix|no such file|no existe el|command not found|orden no encontrada|"
+                                r"operation not permitted|is not in the sudoers|\bcannot\b|failed to\b")
+
+
+def pasos_fallados(ult: dict | None, doc_id=None) -> set:
+    """Los pasos (de 1) de la última ejecución que NO hicieron lo suyo: los que el motor dio por fallados (o que
+    dependían de uno fallado) y aquellos cuya salida trae un error conocido. Esos sí se pueden cambiar y repetir; los
+    demás ya están hechos. Sin ejecución de este código, ninguno."""
+    if not isinstance(ult, dict) or (doc_id and ult.get("doc_id") not in (None, doc_id)):
+        return set()
+    out = {int(x["paso"]) for x in ult.get("fallidos") or [] if isinstance(x, dict) and str(x.get("paso", "")).isdigit()}
+    for s in ult.get("salidas") or []:
+        if isinstance(s, dict) and (s.get("errores") or _RE_ERROR_CONOCIDO.search(str(s.get("texto") or ""))):
+            try:
+                out.add(int(s.get("paso")))
+            except (TypeError, ValueError):
+                pass
+    return out
+
+
+def ultimo_fijo(doc: dict, desde: int | None, hasta: int | None, fallados=()) -> int | None:
+    """El último paso (de 1) entre `desde` y `hasta`-1 que ya se hizo bien (no está en `fallados`) y no se puede repetir
+    (paso_repetible), o None. Lo de antes de él no se puede tocar en una ronda."""
+    steps = list((doc or {}).get("steps") or [])
+    fallados = set(fallados or ())
+    for k in range(min(int(hasta or 0), len(steps) + 1) - 1, max(1, int(desde or 1)) - 1, -1):
+        if k not in fallados and not paso_repetible(steps[k - 1]):
+            return k
+    return None
+
+
+def repite_hecho(viejo: dict, nuevo: dict, desde: int, fallo: int | None, fallados=()) -> int | None:
+    """¿Ejecutar `nuevo` desde `desde` vuelve a hacer un paso de `viejo` ya hecho (antes de `fallo`, no en `fallados`)
+    que no se puede repetir? Devuelve ese paso (de 1) o None. Cuenta las veces: un paso igual que ya venía detrás del
+    fallo (sin ejecutar todavía) no cuenta como repetido (REV-3)."""
+    sv = list((viejo or {}).get("steps") or [])
+    fv, fn_ = _firmas(viejo), _firmas(nuevo)
+    fallo = int(fallo or len(sv) + 1)
+    fallados = set(fallados or ())
+    for k in range(1, min(fallo, len(sv) + 1)):
+        if k in fallados or paso_repetible(sv[k - 1]):
+            continue
+        f = fv[k - 1]
+        if fn_[max(0, desde - 1):].count(f) > fv[fallo - 1:].count(f):
+            return k
+    return None
+
+
+# Órdenes que hacen algo pero que, repetidas, dejan lo mismo (no fallan ni duplican nada la segunda vez). Corto a
+# propósito: con la duda, no se repite (y se ejecuta desde el primer paso cambiado).
+_RE_REPETIBLE = re.compile(r"""(?x)^(?:
+    (?:chmod|chown|chgrp)\s+\S.* |
+    mkdir\s+(?:-\w*p\w*\s+)+\S.* |
+    touch\s+\S.* |
+    (?:echo|printf)\s+[^>|;&`$]*[^>|;&`$\s2]\s*>\s*[^>\s]+ |
+    usermod\s+-aG\s+\S+\s+\S+ |
+    gpasswd\s+-a\s+\S+\s+\S+ |
+    systemctl\s+(?:start|restart|reload|enable)\s+\S.*
+)$""")
+_RE_SH_C = re.compile(r"""^(?:sh|bash)\s+-c\s+(['"])(.*)\1$""", re.S)
+
+
+def orden_repetible(orden: str) -> bool:
+    """¿Se puede repetir la orden sin miedo? Las de solo mirar (`peligro.solo_lectura`) y las de _RE_REPETIBLE (también
+    tras sudo, dentro de «sh -c '…'» y en cadenas con && o ;). Nunca una que pide permiso (`peligro.peligrosa`)."""
+    orden = str(orden or "").strip()
+    if not orden or peligro.peligrosa(orden):
+        return False
+    if peligro.solo_lectura(orden):
+        return True
+    o = re.sub(r"^sudo\s+", "", orden)
+    m = _RE_SH_C.match(o)
+    if m:
+        o = m.group(2)
+    trozos = [x.strip() for x in re.split(r"&&|;", o) if x.strip()]
+    return bool(trozos) and all(peligro.solo_lectura(x) or (">>" not in x and _RE_REPETIBLE.match(
+        re.sub(r"^sudo\s+", "", x))) for x in trozos)
+
+
+def paso_repetible(st: dict) -> bool:
+    """¿Repetir el paso no hace daño? Los que no tocan nada (`peligro.PASOS_QUIETOS`) y las órdenes repetibles."""
+    fn = st.get("fn")
+    if fn in peligro.PASOS_QUIETOS:
+        return True
+    if fn in ("executa", "executa_tot", "executa_error"):
+        return orden_repetible(str((st.get("a") or [""])[0]))
+    return False
+
+
+def desde_donde_ejecutar(viejo: dict, nuevo: dict, n: int, fallo: int | None) -> int:
+    """Desde qué paso se ejecuta una ronda: el primer paso que ha cambiado respecto a lo que falló (nunca más tarde que
+    `fallo`). Si todo lo que hay desde `n` (el principio del bloque) hasta ahí se puede repetir (paso_repetible), desde
+    `n`: así la captura del apartado sale entera, con su `clear`, y no a medias."""
+    a, b = _firmas(viejo), _firmas(nuevo)
+    cambio = next((k for k, (x, y) in enumerate(zip(a, b)) if x != y), min(len(a), len(b))) + 1
+    desde = max(1, min(cambio, fallo or cambio, len(b) or 1))
+    steps = list((nuevo or {}).get("steps") or [])
+    if n and 1 <= n < desde and all(paso_repetible(st) for st in steps[n - 1:desde - 1]):
+        return n
+    return desde
+
+
+def _renglones_pasos(codigo: str) -> list[int]:
+    """Los renglones del código que son pasos del doc (sin `final`), en orden: uno por paso de dsl.import_script."""
+    return [k for k, ws in _pasos_de(codigo) if ws[0] in dsl.SPEC and ws[0] != "final"]
+
+
+def pegar_inicio(modelo_viejo: str, modelo: str, n: int) -> tuple[str, str]:
+    """Deja los pasos 1..n-1 de `modelo_viejo` (lo que ya se ejecutó, tachado como lo vio el escritor) y toma `modelo`
+    (lo nuevo) desde el paso que corresponde al n: los modelos gratuitos reescriben el código entero y cambian alguna
+    palabra de un apartado anterior, y por eso no se podía seguir desde n (prueba real: rondas tiradas por mismo_inicio).
+    Se alinea por el número del `titol` del apartado (si el paso n-1 es un `titol` y el nuevo tiene uno, y solo uno, con
+    ese número y su título se parece al viejo: si no, es otro apartado, REV-15) o, si no, por posición cuando los pasos
+    1..n-1 nuevos son los mismos (fn) que los viejos. No pega si lo juntado mezclaría nombres viejos y nuevos (_mezcla;
+    REV-9). Devuelve (modelo pegado, "") o, si no hace falta, (modelo, ""); si no se puede, (modelo, por qué)."""
+    if not n or n <= 1:
+        return modelo, ""
+    dv, dn = dsl.import_script(modelo_viejo)[0], dsl.import_script(modelo)[0]
+    sv, sn = list(dv.get("steps") or []), list(dn.get("steps") or [])
+    lv, ln = _renglones_pasos(modelo_viejo), _renglones_pasos(modelo)
+    if len(sv) < n - 1:
+        return modelo, ""
+    fv, fn_ = _firmas(dv), _firmas(dn)
+    if len(fn_) >= n - 1 and fv[:n - 1] == fn_[:n - 1]:
+        return modelo, ""
+    if len(lv) != len(sv) or len(ln) != len(sn):
+        return modelo, "no sé qué renglón es cada paso"
+    j = None
+    if sv[n - 2].get("fn") == "titol":
+        num = str((sv[n - 2].get("a") or [""])[0]).strip()
+        iguales = [k for k, st in enumerate(sn) if st.get("fn") == "titol" and str((st.get("a") or [""])[0]).strip() == num]
+        if len(iguales) == 1:
+            viejo_t = str((list(sv[n - 2].get("a") or []) + ["", ""])[1])
+            nuevo_t = str((list(sn[iguales[0]].get("a") or []) + ["", ""])[1])
+            if _palabras_apartado(viejo_t) and max(parecido_apartado(viejo_t, nuevo_t),
+                                                   parecido_apartado(nuevo_t, viejo_t)) < 0.5:
+                return modelo, "el apartado «{num}» del código nuevo ya no es el mismo («{v}» → «{t}»)".format(
+                    num=num, v=_texto_corto(viejo_t), t=_texto_corto(nuevo_t))
+            j = iguales[0] + 1
+    if j is None and len(sn) >= n - 1 and [st.get("fn") for st in sv[:n - 1]] == [st.get("fn") for st in sn[:n - 1]]:
+        j = n - 1
+    if j is None:
+        return modelo, "no encuentro en el código nuevo el apartado del paso {n}".format(n=n)
+    if j >= len(sn):
+        return modelo, "el código nuevo no trae nada desde el paso {n}".format(n=n)
+    mezcla = _mezcla(sv[:n - 1], sn[:j], sn[j:])
+    if mezcla:
+        return modelo, "mezclaría nombres viejos y nuevos («{v}» antes y «{w}» después)".format(**mezcla)
+    viejas, nuevas = modelo_viejo.splitlines(), modelo.splitlines()
+    pegado = nuevas[:ln[0]] + viejas[lv[0]:lv[n - 2] + 1] + nuevas[ln[j]:]
+    return "\n".join(pegado) + "\n", ""
+
+
+_PASOS_NOMBRES = tuple(dsl.SHELL) + ("ha_de_sortir", "espera_text", "espera_no_text")
+
+
+def _nombres(steps) -> set:
+    """Las palabras de las órdenes y comprobaciones de unos pasos (nombres de usuarios, rutas, grupos…)."""
+    return {w for st in steps if st.get("fn") in _PASOS_NOMBRES for a in st.get("a") or []
+            for w in re.findall(r"[\w.-]{3,}", str(a)) if re.search(r"[^\W\d_]", w)}
+
+
+def _mezcla(viejos, nuevos_antes, nuevos_despues) -> dict | None:
+    """¿Pegar los pasos `viejos` en lugar de `nuevos_antes` deja órdenes con nombres viejos delante de otras con los
+    nuevos? Pasa cuando el escritor corrige un nombre en todo el código (/srv/projete5 → /srv/projecte5): una palabra
+    se va de lo de antes y otra nueva aparece ahí y también después. Devuelve {"v", "w"} (una vieja, una nueva) o None."""
+    a, b = _nombres(viejos), _nombres(nuevos_antes)
+    idas, nuevas = a - b, (b - a) & _nombres(nuevos_despues)
+    if not idas or not nuevas:
+        return None
+    return {"v": sorted(idas)[0], "w": sorted(nuevas)[0]}
 
 
 CABECERA = ("practica", "titol", "modul", "ra", "professor", "curs", "fitxer")      # campos del doc fuera de los pasos
@@ -2784,9 +3028,18 @@ def apartados_de_relleno(codigo: str, pedido: str = "") -> list[str]:
     if not _hay_maquina(codigo):
         return []
     teoria_pedida = bool(_RE_TITOL_TEORIA.search(str(pedido or "")))
+    # (E1: el apartado que contesta una pregunta del enunciado es solo texto, y es lo que se pide)
+    preguntas = [u for u in apartados_enunciado(str(pedido or "")) if u["pregunta"]]
+    bloques = _bloques_texto(codigo) if preguntas else []
+    contestan = {id(b) for b in (_bloque_de(u, bloques) for u in preguntas) if b is not None}
     out = []
-    for k, num, cuerpo in _bloques_apartado(codigo):
+    tits = _bloques_apartado(codigo)
+    for i, (k, num, cuerpo) in enumerate(tits):
         if any(ws[0] != "text" for _, ws in cuerpo):
+            continue
+        if not cuerpo and i + 1 < len(tits) and tits[i + 1][1].startswith(f"{num}."):
+            continue      # (el `titol` padre de sus subapartados, «1» antes de «1.a», no es relleno)
+        if preguntas and id(bloques[i]) in contestan:
             continue
         titulo = next((ws[2] for kk, ws in _pasos_de(codigo) if kk == k and len(ws) > 2), "")
         if teoria_pedida and _RE_TITOL_TEORIA.search(titulo):
@@ -3116,6 +3369,378 @@ def idioma_mal(codigo: str, idioma: str) -> dict | None:
     return {"pedido": IDIOMAS[idioma], "visto": IDIOMAS[visto], "donde": [d for _, d, _ in malas][:6]}
 
 
+# ---- los apartados numerados del enunciado (E1): cada uno, su `titol`; una pregunta, contestada con `text`
+
+INICIO_ENUNCIADO = "Enunciado: "      # (así empiezan los dos: para sacarlos de los errores al final, como HR-7)
+TEXTO_APARTADO_ENUNCIADO = (INICIO_ENUNCIADO + "falta el apartado {id} («{texto}»). Ponle su propio `titol \"{id}\"`, "
+                            "en el orden del enunciado, con lo que pide.")
+TEXTO_PREGUNTA_ENUNCIADO = (INICIO_ENUNCIADO + "el apartado {id} es una pregunta («{texto}»). Contéstala en el documento "
+                            "con `text` (de 2 a 5 frases, en el idioma del documento) dentro de su `titol \"{id}\"`: un "
+                            "`context` no sale en el Word.")
+TEXTO_APARTADOS_ENUNCIADO = ("Apartados del enunciado (mandan sobre los pasos del plan): un `titol` por cada uno, con su "
+                             "mismo número y en este orden; los que son una pregunta se contestan con `text`: ")
+# un ejercicio con «OPCIÓ 1 / OPCIÓ 2»: el alumno hace UNA; la que se pueda hacer entera con órdenes
+TEXTO_OPCIONES_ENUNCIADO = (" De cada ejercicio que tiene varias opciones (las marcadas con [opción N]) haz SOLO UNA, la "
+                            "misma en todos sus apartados: la que se pueda hacer entera con órdenes de terminal. De la "
+                            "otra no escribas nada.")
+MAX_TEXTO_APARTADO = 90      # letras del apartado que se citan en un mensaje
+# los errores de la vuelta que no impiden ejecutar: al final pasan a avisos (y el final los dice)
+_INICIOS_PROPIOS = (TEXTO_FALTAN_APARTADOS[:17], INICIO_SIN_APLICAR, INICIO_ENUNCIADO)
+# «Exercici 2 – …», «Ejercicio 3», «Apartat 4:», «Part 1» (también «Activitat 5 · …», que solo agrupa)
+_RE_ENC_EJERCICIO = re.compile(r"(?i)^(?:exercicis?|ejercicios?|exercises?|activitat|actividad|activity|apartat|apartado|"
+                               r"part|parte|tasca|tarea|task|q[üu]esti[oó]|cuesti[oó]n|question)\s+(\d{1,2})(?!\d|[.,]\d)"
+                               r"\s*(?:[.:)·–—-]\s*)?(.*)$")
+_RE_OPCION = re.compile(r"(?i)\bopci[oó]n?\s*(\d+)|\boption\s*(\d+)")
+# «OPCIÓ 1: …», «Opción 2 – …», «Option B) …» en un renglón suyo dentro de un ejercicio: otra alternativa del mismo
+_RE_OPCION_SUELTA = re.compile(r"(?i)^(?:opci[oó]n?|option)\s*(?:(\d{1,2})(?!\d)|([a-z])(?=\s*[.:)–—-]))\s*[.:)·–—-]?\s*(.*)$")
+_RE_PUNTO_NUM = re.compile(r"^(\d{1,2})\s*[.)]\s+(\S.*)$")      # «1. …», «2) …» (no «1.1 …»)
+_RE_PUNTO_LETRA = re.compile(r"^([a-zA-Z])\s*[.)]\s+(\S.*)$")   # «a. …», «b) …»
+_RE_ROMANO = re.compile(r"^(?:ii|iii|iv|vi{1,3}|ix|xi{0,3})\s*[.)]\s+", re.I)      # el tercer nivel: va con su punto
+_RE_PISTA = re.compile(r"^(?:→|->|=>|⇒)")      # una pista del profesor, no una tarea
+# una frase de pregunta de verdad: «Explica…», «Respon…», «per què», «per a què», «para qué» (CON acento: «para que
+# escuche» o «per a que pugui» mandan hacer algo; REV-4), «què vol dir», «what does … mean»
+_RE_PREGUNTA = re.compile(r"""(?ix)\b(?:respon|respondre|responeu|responde|contesta|contestar|explica|expliqueu|
+    explicar|justifica|justifiqueu|raona|raoneu|razona|descriu|describe|explain|why|answer)\b|
+    \bqu[eèé]\s+(?:vol|volen)\s+dir\b|\bper\s+(?:a\s+)?qu[èé](?!\w)|\bpor\s+qué(?!\w)|\bpara\s+qué(?!\w)|
+    \bqu[eé]\s+significa|\bwhat\s+does\b.{1,60}\bmean\b""")
+# un «?» que acaba una frase: al final o seguido de otra frase (mayúscula o «¿»)
+_RE_FIN_PREGUNTA = re.compile(r"\?(?=\s*$|\s+[A-ZÀ-ÚÇ¿¡])")
+# un punto que empieza mandando hacer algo en la máquina: solo es pregunta si además lleva una frase de pregunta
+_RE_MANDA_HACER = re.compile(r"""(?ix)^(?:instal[·.]?la|instala|install|crea|create|modifica|modify|configura|configure|
+    fes|haz|fer|hacer|do|añade|afegeix|add|inicia|start|para|atura|stop|reinicia|restart|copia|copy|esborra|borra|
+    elimina|delete|remove|canvia|cambia|change|edita|edit|assigna|asigna|assign|posa|pon|set|activa|desactiva|enable|
+    disable|comprova|comprueba|check|verify|connecta|conecta|connect|obre|abre|open|mostra|muestra|show|assegura|
+    asegura|make|run|executa|ejecuta|actualitza|actualiza|update|descarrega|descarga|download|munta|monta|mount)
+    (?:[-'’]\w+)*\b""")
+# las palabras que no dicen de qué va un apartado (para casarlo con el suyo del código)
+_VACIAS_APARTADO = frozenset("""el la els les los las lo un una uns unes unos unas de del dels d l en amb con y i o u e que
+qu se su sus seu seva seus seves hi ho li ne no si al als a per para por com como fes fer haz hacer crea crear creo creu
+mostra mostrar muestra mostrar comprova comprovar comprueba comprobar captura capturar ordre orden fa feu pots puedes
+breument brevemente the of to and or in on with is are be it this that do make create show check screenshot command
+quina quin quins quines cual cuales qual cosa aquest aquesta este esta esto aixo also tambe tambien ja ya pas paso step
+apartat apartado exercici ejercicio aquell es son sou era està esta estan hay ha han has""".split())
+
+
+def peso_errores(errores) -> tuple[int, int]:
+    """Para elegir la mejor versión del escritor: primero cuántos errores impiden ejecutar (los que no empiezan por
+    _INICIOS_PROPIOS) y solo después el total. Un «Enunciado: falta…» nunca hace perder una versión que se podía
+    ejecutar frente a otra con un error de verdad (REV-7)."""
+    errores = list(errores or [])
+    return sum(1 for e in errores if not str(e).startswith(_INICIOS_PROPIOS)), len(errores)
+
+
+def es_pregunta(texto: str) -> bool:
+    """¿El apartado es una pregunta que se contesta con `text`? Sí con una frase de pregunta (_RE_PREGUNTA) o un «?»
+    fuera de paréntesis («Crea el directori (existeix ja? …)» no). Un punto que empieza mandando hacer algo («Instal·la…»,
+    «Modifica… para que…») solo con la frase de pregunta o con un «?» que acaba una frase (_RE_FIN_PREGUNTA; REV-4): si
+    no, el final acusaba en falso de no contestar una tarea hecha con órdenes."""
+    t = " ".join(str(texto or "").split())
+    sin_par = re.sub(r"\([^)]*\)", " ", t)
+    if _RE_PREGUNTA.search(sin_par):
+        return True
+    if _RE_MANDA_HACER.match(t):
+        return bool(_RE_FIN_PREGUNTA.search(sin_par))
+    return "?" in sin_par
+
+
+def _texto_corto(texto: str) -> str:
+    t = " ".join(str(texto or "").split())
+    return t if len(t) <= MAX_TEXTO_APARTADO else t[:MAX_TEXTO_APARTADO - 1].rstrip() + "…"
+
+
+def _arbol_enunciado(texto: str) -> list[dict]:
+    """Los encabezados del enunciado (el primero, sin número: lo de antes de cualquier encabezado) con sus puntos:
+    [{"num", "texto", "opcion", "hijos": [{"num"|"letra", "texto", "hijos": [...]}]}]. Un punto con número o letra
+    solo cuenta si sigue al anterior (1, 2, 3…; a, b, c… que vuelven a empezar en cada ejercicio); los renglones que
+    siguen (el PDF parte los puntos), el tercer nivel («i.», «ii.») y las viñetas van con su punto; las pistas («→»),
+    con nada; un renglón en blanco cierra el punto. Un renglón «OPCIÓ 1: …» dentro de un ejercicio abre otro encabezado
+    con el MISMO número y su "opcion" (sus letras vuelven a empezar, o siguen a las del ejercicio); el ejercicio que
+    las lleva queda marcado con "opciones": él solo no es un apartado. Cada grupo guarda en "rotulo" el renglón suelto
+    que tenía justo delante («Requisits:», «Dades:», «Segueix aquests passos:»), para descartarlo luego (REV-5)."""
+    raiz = {"num": None, "texto": "", "opcion": "", "hijos": []}
+    encs, actual, rotulo = [raiz], None, ""
+    for linea in str(texto or "").splitlines():
+        s = linea.strip()
+        if not s:
+            actual = None
+            continue
+        if _RE_PISTA.match(s):
+            continue
+        enc = encs[-1]
+        m = _RE_ENC_EJERCICIO.match(s)
+        if m:
+            o = _RE_OPCION.search(m.group(2))
+            encs.append({"num": m.group(1), "texto": m.group(2).strip(), "hijos": [],
+                         "opcion": (o.group(1) or o.group(2)) if o else ""})
+            actual, rotulo = encs[-1], ""
+            continue
+        m = _RE_OPCION_SUELTA.match(s)
+        if m and enc["num"] is not None:      # (otra alternativa del mismo ejercicio: «5.a» de la opción 1 y de la 2)
+            padre = enc if not enc["opcion"] else next((e for e in reversed(encs) if e["num"] == enc["num"]
+                                                        and not e["opcion"]), None)
+            sigue = ""
+            if padre is not None:
+                padre["opciones"] = True
+                letras_padre = [h["letra"] for h in padre["hijos"] if "letra" in h]
+                sigue = chr(ord(letras_padre[-1]) + 1) if letras_padre else ""
+            else:      # (las opciones venían ya en los encabezados: sus letras siguen como en la primera)
+                sigue = enc.get("sigue", "")
+            encs.append({"num": enc["num"], "texto": s, "hijos": [], "sigue": sigue,
+                         "opcion": (m.group(1) or m.group(2)).lower()})
+            actual, rotulo = encs[-1], ""
+            continue
+        nums = [h for h in enc["hijos"] if "num" in h]
+        m = _RE_PUNTO_NUM.match(s)
+        if m and m.group(1) == "1" and nums:      # (otra lista que vuelve a empezar: otro grupo sin encabezado)
+            encs.append({"num": None, "texto": "", "opcion": "", "hijos": []})
+            enc, nums = encs[-1], []
+        if m and int(m.group(1)) == (int(nums[-1]["num"]) + 1 if nums else 1):
+            actual = {"num": m.group(1), "texto": m.group(2), "hijos": []}
+            if not enc["hijos"]:
+                enc["rotulo"] = rotulo
+            enc["hijos"].append(actual)
+            continue
+        m = _RE_PUNTO_LETRA.match(s)
+        dueno = nums[-1] if nums else enc      # (las letras van dentro del último punto con número, si lo hay)
+        letras = [h["letra"] for h in dueno["hijos"] if "letra" in h]
+        if m and not _RE_ROMANO.match(s):
+            esperada = chr(ord(letras[-1]) + 1) if letras else "a"
+            if not letras and dueno is enc and m.group(1).lower() == enc.get("sigue"):
+                esperada = enc["sigue"]      # (las letras de una opción pueden seguir a las del ejercicio: c, d…)
+            if m.group(1).lower() == esperada:
+                actual = {"letra": esperada, "texto": m.group(2), "hijos": []}
+                if dueno is enc and not enc["hijos"]:
+                    enc["rotulo"] = rotulo
+                dueno["hijos"].append(actual)
+                continue
+        if actual is not None:      # (sigue el punto: renglón partido, tercer nivel, viñeta u orden suelta)
+            actual["texto"] = (actual["texto"] + " " + s).strip()
+        else:
+            rotulo = s
+    return encs
+
+
+# lo que va detrás de estos rótulos no son apartados: datos, requisitos, material, los pasos de UNA tarea (REV-5)
+_RE_ROTULO_NO = re.compile(r"""(?ix)^(?:requisits?|requisitos?|requirements?|prerequisits?|prerrequisitos?|
+    prerequisites?|dades|datos|data|material|materials|materiales|recursos|resources|notes|notas|criteris|criterios|
+    criteria|avaluaci[oó]|evaluaci[oó]n|assessment)\b|\b(?:passos|pasos|steps|instruccions|instrucciones|
+    instructions)\b[^.]*:\s*$""")
+# un punto «Nombre: valor» («IP: 10.0.0.1», «Màscara: 255.255.255.0»): un dato, no algo que hacer
+_RE_DATO = re.compile(r"^([^:?]{1,30}):\s*(\S[^?]*)$")
+
+
+# «Captura: la sortida de ls -l», «Adjunta: el fitxer de configuració»: piden algo, no son un dato (REV2b)
+_RE_PIDE_CAPTURA = re.compile(r"(?i)^(?:captur\w*|screenshot|pantallazo|adjunt\w*|attach\w*)\b")
+
+
+def _es_dato(texto: str) -> bool:
+    """¿El punto es un dato «Nombre: valor» (nombre de 1 a 4 palabras, valor de 1 a 5, sin «?»)? Nunca si es una
+    pregunta («Respon breument: per a què serveix chmod») ni si el nombre manda hacer algo («Crea el grup: projecte»,
+    «Explica: …», «Captura: …»): eso es un apartado y se tiene que exigir (REV2-M3, REV2b)."""
+    t = " ".join(str(texto or "").split())
+    m = _RE_DATO.match(t)
+    if not (m and len(m.group(1).split()) <= 4 and len(m.group(2).split()) <= 5):
+        return False
+    nombre = m.group(1).strip()
+    return not (es_pregunta(t) or _RE_MANDA_HACER.match(nombre) or _RE_PREGUNTA.match(nombre)
+                or _RE_PIDE_CAPTURA.match(nombre))
+
+
+def _unidades_arbol(encs: list[dict]) -> list[dict]:
+    """Las unidades de un árbol (_arbol_enunciado), sin lo que no es un apartado (REV-5, ante la duda nada): los grupos
+    tras un rótulo de datos/requisitos/pasos, los grupos sobre todo de datos «Nombre: valor» (y los datos sueltos) y las
+    listas sin encabezado cuando hay otra lista o ejercicios (ids repetidos: no se sabe cuál es la de verdad)."""
+    con_hijos = sum(1 for e in encs if e["hijos"] and e["num"] is not None)
+    grupos = []
+    for e in encs:
+        ej = e["num"] if (con_hijos >= 2 and e["num"] is not None) else None
+        out = []
+        for k, h in enumerate(e["hijos"], 1):
+            hojas = [(h, x, j) for j, x in enumerate(h["hijos"], 1)] or [(None, h, k)]
+            for padre, x, orden in hojas:
+                partes = [p for p in (ej, padre and padre.get("num"), x.get("num") or x.get("letra")) if p]
+                out.append({"id": ".".join(partes), "ejercicio": e["num"] or (padre or {}).get("num") or "",
+                            "punto": x.get("num") or x.get("letra"), "texto": x["texto"], "opcion": e["opcion"],
+                            "ordinal": str(orden)})
+        if e["num"] is not None and not e["hijos"] and e["texto"] and not e.get("opciones") and not e["opcion"]:
+            out.append({"id": e["num"], "ejercicio": e["num"], "punto": "", "texto": e["texto"],
+                        "opcion": e["opcion"], "ordinal": e["num"]})
+        if not out or _RE_ROTULO_NO.search(str(e.get("rotulo") or "")):
+            continue
+        datos = [u for u in out if _es_dato(u["texto"])]
+        if len(datos) * 2 >= len(out):
+            continue
+        grupos.append((e["num"] is None, [u for u in out if u not in datos]))
+    if len(grupos) > 1:      # (una lista sin encabezado junto a otra o a ejercicios: fuera)
+        grupos = [g for g in grupos if not g[0]]
+    return [u for _, us in grupos for u in us]
+
+
+_PALABRA_APARTADO = (r"(?:exercicis?|ejercicios?|exercises?|apartats?|apartados?|parts?|partes?|punts?|puntos?|"
+                     r"preguntes?|preguntas?|questions?|tasques?|tareas?|tasks?)")
+_ID_LIMITE = r"\d{1,2}(?:\.?[a-z](?![a-z]))?"
+_SEP_LIMITE = r"(?:\s*(?:,|/|&|\bi\b|\by\b|\band\b|-|–|\bal\b|\ba\b|\bto\b)\s*(?:l['’]\s*|el\s+|la\s+|the\s+)?)"
+# «només els exercicis 1 i 2», «solo el apartado 3», «only exercise 2», «exercicis del 1 al 3», «del 1 al 3»
+_RE_LIMITE = re.compile(rf"""(?ix)(?:\b(?:nom[eé]s|solo|s[oó]lo|[uú]nicamente|only|just)\b\W+(?:[^\W\d]+\W+){{0,3}}?
+    (?:{_PALABRA_APARTADO}|(?<=\bel\s)|(?<=\bels\s)|(?<=\bla\s)|(?<=\bthe\s)|(?<=l['’]))|\b{_PALABRA_APARTADO}\s+(?=(?:del?\s+|de\s+l['’]\s*|from\s+)\d)|
+    \b(?:exercicis|ejercicios|exercises|apartats|apartados|parts|partes|punts|puntos|preguntes|preguntas|questions|
+    tasques|tareas|tasks)\s+(?={_ID_LIMITE}{_SEP_LIMITE}{_ID_LIMITE})|
+    (?<!\w)(?=(?:del|de\s+l['’]|from)\s*\d{{1,2}}\s+(?:al|a\s+l['’]|to)\s*\d))
+    \s*(?:del?\s+|de\s+l['’]\s*|from\s+)?(?:l['’]\s*|el\s+|la\s+|the\s+)?
+    ({_ID_LIMITE}(?:{_SEP_LIMITE}{_ID_LIMITE})*)
+    (?!\w|[.,]\d|\s+(?!(?:from|with|then|after|dins|desde|amb|con)\b)[^\W\d_]{{4,}})""")
+
+# «Fes l'exercici 1 de l'adjunt», «Haz el ejercicio 2», «Do exercise 3»: en singular y con el número, también es un
+# límite aunque no lleve «només/solo» (REV2-M5); también «Fes l'exercici 1 i el 2» (los dos) y «Hazme…», «Fes-me…»
+_RE_LIMITE_UNO = re.compile(rf"""(?ix)\b(?:fes|feu|fer|haz|hacer|haced|do)(?:-?(?:me|nos|m|ns))?\s+
+    (?:l['’]\s*|el\s+|els\s+|los\s+|the\s+)?(?:exercicis?|ejercicios?|exercises?)\s+
+    ({_ID_LIMITE}(?:{_SEP_LIMITE}{_ID_LIMITE})*)
+    (?!\w|[.,]\d|\s+(?!(?:from|with|then|after|dins|desde|amb|con|sencers?|enters?|enteros?|complets?|completos?|whole|please|porfa|sisplau|gracias|gr[aà]cies)\b)[^\W\d_]{{4,}})""")
+
+
+def limite_peticion(peticion: str) -> set[str] | None:
+    """Los apartados o ejercicios a los que la petición limita el trabajo («fes només els exercicis 1 i 2» → {"1", "2"},
+    «solo el apartado 3.b» → {"3.b"}, «del 1 al 3» → {"1", "2", "3"}, «fes l'exercici 1» → {"1"}), o None si no limita. Solo mira los renglones que
+    no son del propio enunciado (encabezados y puntos): un «Exercici 2 –» no es un límite (REV-6)."""
+    ids = set()
+    for linea in str(peticion or "").splitlines():
+        s = linea.strip()
+        if not s or _RE_ENC_EJERCICIO.match(s) or _RE_PUNTO_NUM.match(s) or _RE_PUNTO_LETRA.match(s):
+            continue
+        for m in [*_RE_LIMITE.finditer(s), *_RE_LIMITE_UNO.finditer(s)]:
+            trozos = re.split(r"(\s*(?:-|–|\bal\b|\ba\b|\bto\b)\s*(?:l['’]\s*|el\s+|the\s+)?)", m.group(1))
+            vistos = [x for x in re.findall(_ID_LIMITE, m.group(1), re.I)]
+            ids |= {_id_apartado(x) for x in vistos}
+            for k in range(1, len(trozos) - 1, 2):      # (un rango: «1 al 3», «1-3»)
+                a = re.findall(r"\d{1,2}", trozos[k - 1])
+                b = re.findall(r"\d{1,2}", trozos[k + 1])
+                if a and b and re.search(r"-|–|al|a|to", trozos[k]) and int(a[-1]) < int(b[0]) <= int(a[-1]) + 20:
+                    ids |= {str(x) for x in range(int(a[-1]), int(b[0]) + 1)}
+    return ids or None
+
+
+def apartados_enunciado(*textos) -> list[dict]:
+    """Los apartados numerados del enunciado (E1): [{"id" ("5", "3.g"), "ejercicio", "punto", "texto", "pregunta",
+    "opcion", "claves"}]. De la petición pegada (el primer texto) si trae 2 o más: un adjunto (una plantilla, una entrega
+    vieja) no le impone los suyos; si no, del adjunto que más tiene (REV-6). La unidad es el punto más hondo: «3.g»
+    dentro de «Exercici 3»; un encabezado sin puntos es un apartado él solo. El número del ejercicio solo va en el id si
+    hay dos o más con puntos (si no, «5», como en «Activitat 5» con 1…5). Solo cuando hay 2 o más: un «1.» suelto, unos
+    sub-puntos «1.1», unas viñetas, datos o requisitos no son apartados (_unidades_arbol). Si la petición limita lo que
+    quiere («fes només els exercicis 1 i 2», «solo el apartado 3»), solo esos (limite_peticion). Sin ninguno, []."""
+    mejor = []
+    for k, texto in enumerate(textos):
+        out = _unidades_arbol(_arbol_enunciado(texto))
+        if k == 0 and len(out) >= 2:
+            mejor = out
+            break
+        if len(out) > len(mejor):
+            mejor = out
+    limite = limite_peticion(textos[0]) if textos else None
+    if limite is not None:
+        mejor = [u for u in mejor if _id_apartado(u["id"]) in limite or u["ejercicio"] in limite]
+    if len(mejor) < 2 and not (limite and mejor):
+        return []
+    for u in mejor:
+        u["pregunta"] = es_pregunta(u["texto"])
+        u["claves"] = {_id_apartado(u["id"])} | ({_id_apartado(u["ordinal"])} if "." not in u["id"] else set())
+    return mejor
+
+
+def _id_apartado(t: str) -> str:
+    """El número de un apartado escrito de cualquier forma, igual: «1.b», «1b», «1-b», «1 b)», «1.B» → «1.b»."""
+    t = re.sub(r"[\s_)\-–]+", ".", str(t or "").strip().lower()).strip(".")
+    return re.sub(r"\.+", ".", re.sub(r"(\d)([a-z])", r"\1.\2", t))
+
+
+def _palabras_apartado(texto: str) -> list[str]:
+    return [w for w in re.findall(r"[a-z0-9]+", _sin_tildes(str(texto or "")).lower())
+            if len(w) >= 2 and w not in _VACIAS_APARTADO]
+
+
+def _casan(a: str, b: str) -> bool:
+    """¿Dos palabras son la misma? Iguales, o con las mismas 4-5 primeras letras («crear» y «creat», «respon» y
+    «respondre», «grup» y «grupo»)."""
+    k = min(5, len(a), len(b))
+    return a == b or (k >= 4 and a[:k] == b[:k])
+
+
+def _cubre(palabras: list[str], otras: list[str]) -> int:
+    """Cuántas de `palabras` salen en `otras`."""
+    return sum(1 for w in set(palabras) if any(_casan(w, o) for o in otras))
+
+
+def parecido_apartado(texto: str, otro: str) -> float:
+    """Qué parte (0 a 1) de las palabras que dicen de qué va `texto` sale en `otro`. Sirve para casar un apartado del
+    enunciado o un paso del plan con un apartado del código cuando los números no casan."""
+    ws = _palabras_apartado(texto)
+    return _cubre(ws, _palabras_apartado(otro)) / len(set(ws)) if ws else 0.0
+
+
+def _bloques_texto(codigo: str) -> list[dict]:
+    """Los apartados del código: [{"id", "titulo", "todo" (el título y lo de sus pasos), "con_text"}]."""
+    out = []
+    for k, num, cuerpo in _bloques_apartado(codigo):
+        titulo = next((ws[2] for kk, ws in _pasos_de(codigo) if kk == k and len(ws) > 2), "")
+        todo = " ".join([titulo] + [" ".join(ws[1:]) for _, ws in cuerpo if ws[0] != "context"])
+        con_text = any(ws[0] == "text" and len(ws) > 1 and len(str(ws[1]).split()) >= 3 for _, ws in cuerpo)
+        out.append({"id": _id_apartado(num), "titulo": titulo, "todo": todo, "con_text": con_text})
+    return out
+
+
+def _bloque_de(u: dict, bloques: list[dict]) -> dict | None:
+    """El apartado del código que hace el del enunciado `u`: el que lleva su número (y alguna palabra suya, para que
+    un «5» que es otra cosa no cuente) o, si no, el que lleva al menos la mitad de sus palabras (y dos)."""
+    ws = _palabras_apartado(u["texto"])
+    for b in bloques:
+        if b["id"] in u["claves"] and (not ws or _cubre(ws, _palabras_apartado(b["todo"])) >= 1):
+            return b
+    if not ws:
+        return None
+    puntos = [(_cubre(ws, _palabras_apartado(b["todo"])), -i, b) for i, b in enumerate(bloques)]
+    n, _, b = max(puntos, key=lambda x: x[:2], default=(0, 0, None))
+    return b if n >= min(2, len(set(ws))) and n * 2 >= len(set(ws)) else None
+
+
+def apartados_sin_hacer(codigo: str, unidades: list[dict]) -> list[dict]:
+    """Los apartados del enunciado (apartados_enunciado) que el código no hace: sin apartado propio ("falta": "titol")
+    o, si son una pregunta, sin `text` que la conteste ("falta": "text"). De un ejercicio con OPCIÓ 1 / OPCIÓ 2, el
+    alumno hace una: cuenta solo la opción que más se ha hecho. Sin código o sin apartados, ninguno."""
+    if not unidades or not str(codigo or "").strip():
+        return []
+    bloques = _bloques_texto(codigo)
+    faltas = {}
+    for u in unidades:
+        b = _bloque_de(u, bloques)
+        if b is None:
+            faltas[id(u)] = "titol"
+        elif u["pregunta"] and not b["con_text"]:
+            faltas[id(u)] = "text"
+    fuera = set()      # (las opciones que no se eligen)
+    grupos = {}
+    for u in unidades:
+        if u["opcion"]:
+            grupos.setdefault(u["ejercicio"], {}).setdefault(u["opcion"], []).append(u)
+    for opciones in grupos.values():
+        if len(opciones) > 1:
+            elegida = min(opciones, key=lambda o: (sum(1 for u in opciones[o] if id(u) in faltas), o))
+            fuera |= {id(u) for o, us in opciones.items() if o != elegida for u in us}
+    return [{"id": u["id"], "texto": _texto_corto(u["texto"]), "pregunta": u["pregunta"], "falta": faltas[id(u)],
+             "ejercicio": u["ejercicio"], "punto": u["punto"]}
+            for u in unidades if id(u) in faltas and id(u) not in fuera]
+
+
+def errores_enunciado(codigo: str, unidades: list[dict]) -> list[str]:
+    """Los mensajes al escritor de los apartados del enunciado que su código no hace (apartados_sin_hacer)."""
+    return [(TEXTO_APARTADO_ENUNCIADO if f["falta"] == "titol" else TEXTO_PREGUNTA_ENUNCIADO).format(
+        id=f["id"], texto=f["texto"]) for f in apartados_sin_hacer(codigo, unidades)]
+
+
+def unidades_de(ctx) -> list[dict]:
+    """Los apartados del enunciado de la tarea: de lo que pegó el alumno o del texto de sus adjuntos."""
+    return apartados_enunciado(str(getattr(ctx, "peticion", "") or ""),
+                               *[str(t or "") for _, t in getattr(ctx, "adjuntos", None) or ()])
+
+
 # ---- lo pedido se aplica (HR-7): los datos concretos de la petición tienen que salir en una ORDEN
 
 _CLAVE_PERMISO = r"(?:permis\w*|perm[ií]s|chmod|modo|mode|drets|derechos|permissions?)"
@@ -3128,16 +3753,24 @@ _RE_PUERTO = re.compile(r"(?i)\b(?:puertos?|ports?)\W+(?:[^\W\d]+\W+){0,2}?(\d{2
 _CLAVES_NOMBRE = (("usuario", r"usuari[oa]s?|usuaris?|users?"), ("grupo", r"grupos?|grups?|groups?"),
                   ("paquete", r"paquetes?|paquets?|packages?"), ("servicio", r"servicios?|serveis?|servei|services?"),
                   ("archivo", r"archivos?|ficheros?|fitxers?|files?"))
+# una palabra que CALIFICA al usuario, grupo… («grup propietari», «grupo propietario», «usuari nou», «owner group»)
+# no es su nombre: se salta, y también el «sea / sigui / is» de «que su grupo propietario sea projecte» (E2)
+_CALIFICA_NOMBRE = (r"propietari[oa]?|owner|primari[oa]?|principal|secundari[oa]?|personal|nuev[oa]|nou|nova|new|"
+                    r"existente|existent|existing")
 _RE_NOMBRE = re.compile(r"(?i:\b(" + "|".join(f"(?P<{k}>{v})" for k, v in _CLAVES_NOMBRE) + r"))\s+"
-                        r"(?i:(?:llamad[oa]|anomenad[oa]|anomenat|named|called|nuev[oa]|nou|nova|new)\s+)?"
-                        r"[«\"'“]?([a-z0-9][a-z0-9_.-]*)")
+                        r"(?i:(?:" + _CALIFICA_NOMBRE + r")\s+)*"
+                        r"(?i:(?:llamad[oa]|anomenad[oa]|anomenat|named|called|sea|sigui|siga|is|es|és|be)\s+)?"
+                        r"(?P<comilla>[«\"'“])?(?P<nombre>[a-z0-9][a-z0-9_.-]*)")
+# un nombre entre comillas («projecte», "prova7"): cuando la frase los trae, esos son los nombres (E2)
+_RE_NOMBRE_COMILLAS = re.compile(r"[«\"“]([a-z0-9][a-z0-9_.-]*)[»\"”]|(?<!\w)'([a-z0-9][a-z0-9_.-]*)'")
 _RE_TEXTO_PEDIDO = re.compile(r"(?i:\b(?:con\s+el\s+texto|con\s+texto|amb\s+el\s+text|amb\s+text|with\s+the\s+text|"
                               r"with\s+text|que\s+diga|que\s+digui|que\s+ponga|que\s+posi))\s*:?\s*"
                               r"(?:«([^»]+)»|\"([^\"]+)\"|“([^”]+)”|'([^']+)'|([^\s,;:.]+))")
 _NO_ES_NOMBRE = set("""a al el la lo los las els les un una uno unos unas uns unes de del dels en con amb y i e o u que se
 su sus seu seva seus seves per para por sin sense this that the an and or with for to of in on nuevo nueva nou nova new
 actual principal mismo misma mateix mateixa same existente existent existing nombre nom name llamado llamada anomenat
-creado creada creat creats sistema system normal corriente""".split())
+creado creada creat creats sistema system normal corriente propietari propietario propietaria owner primari primario
+primaria secundari secundario secundaria personal sea sigui siga is es és be existent existente existing""".split())
 _RE_CLAUSULAS = re.compile(r"[.;:!?¿¡\n]+(?=\s|$)|,\s+|\s+(?:y|i|e|and|después|luego|després|then|pero|però|but|"
                            r"también|també)\s+", re.I)
 _RE_HACER = re.compile(r"""(?ix)\b(?:
@@ -3175,9 +3808,16 @@ def _datos_de_clausula(c: str) -> list[tuple[str, str]]:
     out += [("ruta", m.group(1).rstrip(".\\") or m.group(1)) for m in _RE_RUTA_WIN.finditer(c)]
     out += [("ip", m.group(1)) for m in _RE_IP.finditer(c) if all(int(x) <= 255 for x in m.group(1).split("."))]
     out += [("puerto", m.group(1)) for m in _RE_PUERTO.finditer(c) if 0 < int(m.group(1)) < 65536]
-    for m in _RE_NOMBRE.finditer(c):
-        nombre = m.group(m.lastindex).rstrip(".-")
+    claves = list(_RE_NOMBRE.finditer(c))
+    for i, m in enumerate(claves):
+        nombre = m.group("nombre").rstrip(".-")
         tipo = next(k for k, _ in _CLAVES_NOMBRE if m.group(k))
+        if not m.group("comilla") and (nombre in _NO_ES_NOMBRE or len(nombre) < 2):
+            # (E2: lo de detrás no es un nombre, «the owner group to «projecte»»: vale el primero entre comillas que
+            # venga antes de la clave siguiente)
+            hasta = claves[i + 1].start() if i + 1 < len(claves) else len(c)
+            q = _RE_NOMBRE_COMILLAS.search(c, m.start(), hasta)
+            nombre = (q.group(1) or q.group(2)).rstrip(".-") if q else nombre
         if len(nombre) >= 2 and nombre not in _NO_ES_NOMBRE and not nombre.isdigit():
             out.append((tipo, nombre))
     for m in _RE_TEXTO_PEDIDO.finditer(c):
@@ -3357,6 +3997,23 @@ def _rwx(octal: str) -> str:
     return out
 
 
+def _mismos_permisos(antes: str, ahora: str) -> bool:
+    """¿La comprobación nueva espera los MISMOS permisos que la vieja, solo que escritos de la otra forma («2770» ↔
+    «drwxrws---»)? `ls -l` no los enseña en número: cambiar una forma por la otra no es dar por bueno un fallo (práctica
+    real del 25-12: sin esto, HR-6 acababa la tarea como «no se ha podido» con todo hecho y bien)."""
+    def formas(texto):
+        out = set()
+        for x in (y.strip() for y in str(texto or "").split("|")):
+            if re.fullmatch(r"[0-7]{3,5}", x) and len(x.lstrip("0").zfill(3)) <= 4:
+                out.add(_rwx(x.lstrip("0").zfill(3)))
+            else:
+                m = _RE_RWX.search(x)
+                out.add(m.group(0)[-9:] if m else x)
+        return out
+    a, b = formas(antes), formas(ahora)
+    return bool(a) and a == b and bool(str(ahora or "").strip()) and all(_RE_RWX.fullmatch(x) for x in a)
+
+
 def comprueba_dato(viejo: dict, n: int, dato: dict) -> bool:
     """¿El paso `n` del código que falló comprueba justo ese dato pedido? Sí si lo esperado lo lleva (o, en permisos,
     su forma rwx: 750 ↔ drwxr-x---) o la orden que se comprueba lo nombra."""
@@ -3412,7 +4069,7 @@ def _redes_escritor(ctx, modelo: str, errores: list, avisos: list, mapa: dict, r
             e2, a2 = revisar(nuevo)
             extra.append((e2, a2, nuevo, otro, bool(getattr(r, "rapido", False))))
             if len(e2) <= len(errores):      # (los avisos propios, «faltan apartados» y lo pedido, se quedan)
-                propios = [a for a in avisos if a.startswith((TEXTO_FALTAN_APARTADOS[:17], INICIO_SIN_APLICAR))]
+                propios = [a for a in avisos if a.startswith(_INICIOS_PROPIOS)]
                 modelo, codigo, errores, avisos, hecho = otro, nuevo, e2, list(a2) + propios, True
         finally:
             ctx.ev("herramienta", id=h.get("id"), texto=h.get("texto"), estado="ok" if hecho else "fallo")
@@ -3462,6 +4119,8 @@ def _ronda_honrada(ctx, viejo: dict, n: int, modelo: str, codigo: str, errores: 
     def examinar(c):
         return comprobacion_cambiada(viejo, dsl.import_script(c)[0] if c.strip() else {"steps": []}, n)
     cambio = examinar(codigo)
+    if cambio is not None and _mismos_permisos(cambio["antes"], cambio["ahora"]):
+        cambio = None      # «2770» → «drwxrws---»: lo mismo, escrito como lo enseña `ls -l` (no es rebajar nada)
     if cambio is None:
         return modelo, codigo, errores, avisos, None, ""
     tarea = ctx.tarea or {}
@@ -3566,16 +4225,22 @@ def _plural(n: int, uno: str, varios: str) -> str:
 
 
 def escribir_codigo(ctx, encargo: str, temas: list[str], maquinas=(), *, corregir: str = "",
-                    no_tocar_antes_de: int | None = None) -> dict:
+                    no_tocar_antes_de: int | None = None, fallo: int | None = None) -> dict:
     """Escribe (o corrige) el código de práctica de la tarea (INTERNO-B §4.3): consulta al escritor con la skill, hasta
     VUELTAS vueltas solo por errores, mejor versión, guardado con el mismo doc_id, evento codigo. Escribe en la tarea
     encargo, doc_id, version, codigo_escritor, modelo_rapido y huella. Devuelve {"ok", "doc_id", "titulo", "pasos",
     "capturas", "apartados", "avisos", "errores", "vueltas", "modelo_rapido", "version", "correccion", "desde",
-    "mismo_inicio", "igual", "texto"}. Parado, Tope y SinMotor salen tal cual."""
+    "mismo_inicio", "igual", "texto"}. Parado, Tope y SinMotor salen tal cual.
+    Con `fallo` (la ronda de reparación: el paso que falló), se puede cambiar desde el principio de su bloque
+    (inicio_bloque), lo anterior se pega de lo ejecutado (pegar_inicio) y devuelve además "ejecutar_desde"
+    (desde_donde_ejecutar), "pegado" y, si no se puede ejecutar, "motivo" y "motivo_texto". Siempre, además,
+    "apartados_falta" (E1: los apartados numerados del enunciado que el código no hace o no contesta; también en la
+    tarea, para el final honrado)."""
     tarea = ctx.tarea
     temas, maquinas = list(temas or []), [str(m) for m in maquinas or ()]
     tarea["encargo"] = {"encargo": encargo, "temas": temas, "maquinas": maquinas}
     viejo, n, mapa, codigo_viejo = None, 1, {}, ""
+    fallados = set()      # (los pasos de la última ejecución que no hicieron lo suyo: esos sí se pueden repetir)
     correccion = bool(tarea.get("doc_id")) and bool(corregir or no_tocar_antes_de)
     escritor_viejo = tarea.get("codigo_escritor") or ""
     if correccion:
@@ -3597,9 +4262,15 @@ def escribir_codigo(ctx, encargo: str, temas: list[str], maquinas=(), *, corregi
             n = int(no_tocar_antes_de)
         elif ult and ult.get("doc_id") == tarea["doc_id"] and ult.get("primer_fallo"):
             n = int(ult["primer_fallo"])
+        if fallo:      # (ronda: el arreglo de una comprobación suele estar antes, en su apartado; nunca antes de un
+            fallados = pasos_fallados(ult, tarea["doc_id"])      # paso ya hecho que no se puede repetir, REV-3)
+            n = min(n, inicio_bloque(viejo, int(fallo), fallados) or n)
         codigo_viejo, mapa = tachar_codigo(dsl.build_doc(viejo)[2], escritor_viejo)
+    fallo = int(fallo) if (fallo and correccion) else None
+    extra_corregir = _extra_corregir(ctx, viejo, n, fallo, fallados) if correccion else []
     idioma = idioma_documento(ctx.peticion, ctx.adjuntos)      # (HR-3: lo manda el alumno)
     pedidos = datos_pedidos(ctx.peticion, tarea.get("objetivo"))      # (HR-7: lo que tiene que salir en una orden)
+    unidades = unidades_de(ctx)      # (E1: los apartados numerados del enunciado, cada uno con su `titol`)
     # el mensaje de la primera vuelta (con la IA integrada, los adjuntos más cortos: MAX_ADJUNTOS_LOCAL)
     def mensaje_con(cabe_adj):
         plan = pasos_apartado(p.get("texto", "") for p in tarea.get("plan") or [] if p.get("texto"))      # (HR-13)
@@ -3611,13 +4282,20 @@ def escribir_codigo(ctx, encargo: str, temas: list[str], maquinas=(), *, corregi
         if plan:      # (R3: los titol son apartados del trabajo, en el idioma del documento; R17: traducidos)
             partes.append(TEXTO_PASOS_PLAN + "; ".join(f"{k}. {t}" for k, t in enumerate(plan, 1)) + ". "
                           + TEXTO_PASOS_IDIOMA)
+        if unidades:      # (E1: el enunciado manda: cada apartado suyo, un `titol` con su número)
+            partes.append(TEXTO_APARTADOS_ENUNCIADO + "; ".join(
+                f"{u['id']}{' [opción ' + u['opcion'] + ']' if u['opcion'] else ''}. {_texto_corto(u['texto'])}"
+                + (" (pregunta)" if u["pregunta"] else "") for u in unidades)
+                + "." + (TEXTO_OPCIONES_ENUNCIADO if len({u["opcion"] for u in unidades if u["opcion"]}) > 1 else ""))
         partes += ["", "MÁQUINAS", texto_maquinas()]
         if maquinas:
             partes.append("Para esta práctica: " + _lista(maquinas))
             vms = [linea_vm(m) for m in maquinas] if cabe_adj == MAX_ADJUNTOS_LOCAL else []
             if any(vms):      # (solo con la IA integrada: la línea vm ya hecha)
                 partes.append("Línea `vm` (cópiala tal cual): " + "; ".join(v for v in vms if v))
-        if plan and cabe_adj == MAX_ADJUNTOS_LOCAL:      # (la IA integrada a menudo se queda en el primer paso)
+        if unidades and cabe_adj == MAX_ADJUNTOS_LOCAL:      # (E1: los del enunciado, no los del plan)
+            partes.append(f"El código tiene {len(unidades)} `titol`, uno por apartado del enunciado, todos.")
+        elif plan and cabe_adj == MAX_ADJUNTOS_LOCAL:      # (la IA integrada a menudo se queda en el primer paso)
             partes.append(f"El código tiene {len(plan)} `titol`, uno por paso, todos.")
         hacer = [d for d in pedidos if d["aplicar"]]
         if hacer and cabe_adj == MAX_ADJUNTOS_LOCAL:      # (HR-7: el escritor pequeño escribe una orden por título)
@@ -3635,6 +4313,8 @@ def escribir_codigo(ctx, encargo: str, temas: list[str], maquinas=(), *, corregi
                 partes += ["", "PANTALLA", ajeno(ult["pantalla"])]
             if corregir:
                 partes += ["", "QUÉ CAMBIAR", str(corregir)]
+            for linea in extra_corregir:      # (qué paso falló, desde dónde cambiar y la pista de sudo)
+                partes += ["", linea]
             if n > 1:
                 partes += ["", TEXTO_CORREGIR.format(n=n, n1=n - 1)]
         if idioma:      # (HR-3: una línea clara al final; la red compara con este idioma)
@@ -3696,13 +4376,16 @@ def escribir_codigo(ctx, encargo: str, temas: list[str], maquinas=(), *, corregi
         errores_, avisos_ = revisar(codigo_)
         if getattr(r, "servicio", "") == LOCAL and not correccion and modelo_.strip():
             m = sum(1 for _, ws in _pasos_de(modelo_) if ws[0] == "titol")
-            if pasos_plan and m < len(pasos_plan):      # (que la vuelta del validador pida los que faltan)
+            if pasos_plan and m < len(pasos_plan) and not unidades:      # (que la vuelta del validador pida los que
+                # faltan; con apartados en el enunciado, los pide errores_enunciado, que manda sobre el plan)
                 errores_ = list(errores_) + [TEXTO_FALTAN_APARTADOS.format(
                     n=len(pasos_plan), m=m, pasos="; ".join(f"{k}. {t}" for k, t in enumerate(pasos_plan, 1)))]
         # (HR-7, todos los motores: un dato del alumno que ninguna orden aplica; la vuelta del validador lo pide)
         errores_ = list(errores_) + [texto_sin_aplicar(d, pedidos) for d in sin_aplicar(codigo_, pedidos)]
         if not correccion and modelo_.strip():      # (HR-13, HR-22: apartados de relleno y capturas repetidas)
             errores_ = list(errores_) + errores_relleno(modelo_, pedido_teoria, str(ctx.peticion or ""))
+        if not correccion and modelo_.strip() and unidades:      # (E1: un apartado del enunciado sin el suyo, o una
+            errores_ = list(errores_) + errores_enunciado(codigo_, unidades)      # pregunta sin contestar: se pide)
         return modelo_, codigo_, (errores_, avisos_)
     versiones = []      # [(errores, avisos, codigo restaurado, codigo del modelo, rapido)]
     h = ctx.ev("herramienta", texto=TEXTO_ESCRIBIENDO, estado="en_marcha")
@@ -3727,16 +4410,23 @@ def escribir_codigo(ctx, encargo: str, temas: list[str], maquinas=(), *, corregi
                 partes_v += ["", "AVISOS (no bloquean; corrígelos si tienen razón)"] + [f"- {a}" for a in avisos]
             partes_v += ["", "Devuelve el código entero corregido en un solo bloque ```text, de PRACTICA= a final."]
             texto_v = "\n".join(partes_v)
-            r = consultar(texto_v, texto_v, sistema_v)
+            try:
+                r = consultar(texto_v, texto_v, sistema_v)
+            except (Tope, motores.SinMotor):
+                # (E1: si la vuelta solo era por los apartados del enunciado, sin ella el código se ejecutaba igual:
+                # sin consultas o sin motor, sigue el que hay y el final lo dice; si no, como siempre)
+                if any(not e.startswith(INICIO_ENUNCIADO) for e in errores):
+                    raise
+                break
             nuevo_modelo, nuevo, (e2, a2) = leer(r)
-            mejor = min(versiones, key=lambda x: len(x[0]))
+            mejor = min(versiones, key=lambda x: peso_errores(x[0]))
             versiones.append((e2, a2, nuevo, nuevo_modelo, bool(r.rapido)))
             ctx.ev("herramienta", id=h.get("id"), texto=h.get("texto"), estado="ok" if not e2 else "fallo")
-            if e2 and (len(e2) >= len(mejor[0]) or set(e2) == set(errores)):
+            if e2 and (peso_errores(e2) >= peso_errores(mejor[0]) or set(e2) == set(errores)):
                 break      # no mejora: se queda la mejor que haya
             errores, avisos, modelo = e2, a2, nuevo_modelo
-        errores, avisos, codigo, modelo, rapido = min(versiones, key=lambda x: len(x[0]))
-        faltan = [e for e in errores if e.startswith((TEXTO_FALTAN_APARTADOS[:17], INICIO_SIN_APLICAR))]
+        errores, avisos, codigo, modelo, rapido = min(versiones, key=lambda x: peso_errores(x[0]))
+        faltan = [e for e in errores if e.startswith(_INICIOS_PROPIOS)]
         if faltan:      # (no impide ejecutar: se dice como aviso, y el alumno lo ve en la tarjeta)
             errores, avisos = [e for e in errores if e not in faltan], list(avisos) + faltan
         if any(e.startswith(_INICIOS_RELLENO) for e in errores):      # (HR-13, HR-22: insiste → se quita lo seguro)
@@ -3747,15 +4437,39 @@ def escribir_codigo(ctx, encargo: str, temas: list[str], maquinas=(), *, corregi
                                                                 lambda t: consultar(t, t, sistema_v), idioma=idioma,
                                                                 correccion=correccion)
         versiones += extra
+        pegue = {"pegado": False, "motivo": ""}
+
+        def pegar(modelo, codigo, errores):
+            """En una ronda (con `fallo`): lo anterior al paso n, tal cual se ejecutó (pegar_inicio). Solo con un código
+            sin errores, y solo si lo juntado sigue sin errores y con el inicio de lo ejecutado."""
+            if not (fallo and viejo is not None and modelo.strip()) or errores:
+                return modelo, codigo
+            pegado, por_que = pegar_inicio(codigo_viejo, modelo, n)
+            if not por_que and pegado != modelo:
+                codigo_p = restaurar_codigo(pegado, mapa)
+                doc_p = dsl.import_script(codigo_p)[0]
+                if revisar(codigo_p)[0] or _firmas(doc_p)[:n - 1] != _firmas(viejo)[:n - 1]:
+                    por_que = "lo juntado no vale"
+                else:
+                    pegue.update(pegado=True, motivo="")
+                    return pegado, codigo_p
+            if por_que:
+                pegue["motivo"] = MOTIVO_NO_ALINEA.format(n=n, por_que=por_que)
+            return modelo, codigo
+        modelo, codigo = pegar(modelo, codigo, errores)
         cambio, no_vale = None, ""
         if correccion and viejo is not None and modelo.strip():      # (HR-6: arreglar la ORDEN, no la comprobación)
             modelo, codigo, errores, avisos, cambio, no_vale = _ronda_honrada(
-                ctx, viejo, n, modelo, codigo, errores, avisos, leer, lambda t: consultar(t, t, sistema_v),
+                ctx, viejo, fallo or n, modelo, codigo, errores, avisos, leer, lambda t: consultar(t, t, sistema_v),
                 codigo_viejo, pedidos, versiones)
+            modelo, codigo = pegar(modelo, codigo, errores)      # (si ha vuelto a consultar, otra vez)
         quedan = sin_aplicar(codigo, pedidos)      # (HR-7: se recalcula en cada escritura)
         avisos = [a for a in avisos if not a.startswith(INICIO_SIN_APLICAR)] + [texto_sin_aplicar(d, pedidos)
                                                                               for d in quedan]
         errores = [e for e in errores if not e.startswith(INICIO_SIN_APLICAR)]
+        sin_hacer = apartados_sin_hacer(codigo, unidades)      # (E1: también se recalcula; nunca impide ejecutar)
+        avisos = [a for a in avisos if not a.startswith(INICIO_ENUNCIADO)] + errores_enunciado(codigo, unidades)
+        errores = [e for e in errores if not e.startswith(INICIO_ENUNCIADO)]
         mal = idioma_mal(modelo, idioma)      # (HR-3/HR-21: tras su vuelta, sigue en otro idioma → aviso y dudoso)
         avisos = [a for a in avisos if not a.startswith(TEXTO_IDIOMA_MAL[:20])]
         if mal:
@@ -3801,6 +4515,7 @@ def escribir_codigo(ctx, encargo: str, temas: list[str], maquinas=(), *, corregi
         tarea["sin_aplicar"] = [d["dato"] for d in quedan]
         if guardado:
             tarea["idioma_mal"] = dict(mal) if mal else None
+            tarea["apartados_falta"] = [dict(f) for f in sin_hacer]      # (E1: el final lo dice)
         if cambio and ok:      # (aceptada: la comprobación cambiada queda apuntada para el final, que la da por dudosa)
             tarea.setdefault("comprobaciones_cambiadas", []).append(dict(cambio))
         ok_final = ok
@@ -3827,12 +4542,98 @@ def escribir_codigo(ctx, encargo: str, temas: list[str], maquinas=(), *, corregi
             texto += "\n" + TEXTO_CABECERA
         if not ini:
             texto += f"\nOjo: has cambiado algún paso anterior al {n}; no se puede seguir desde el paso {n}."
+        motivo, motivo_texto = "", ""      # (por qué una corrección no se puede ejecutar: la ronda lo deja en la tarea)
+        if correccion and igual:
+            motivo, motivo_texto = "igual", TEXTO_IGUAL.format(n=n)
+        elif correccion and not ok:
+            motivo, motivo_texto = "errores", str((errores or [""])[0])
+        elif correccion and not ini:
+            k = _primer_distinto(tarea, viejo, doc, consta)
+            motivo, motivo_texto = "inicio_cambiado", pegue["motivo"] or MOTIVO_INICIO.format(k=k, n=n)
+        ejecutar_desde = n if correccion else 1
+        if correccion and fallo and viejo is not None and ok and ini:
+            ejecutar_desde = desde_donde_ejecutar(viejo, doc, n, fallo)
+            k = repite_hecho(viejo, doc, ejecutar_desde, fallo, fallados)
+            if k:      # (REV-3: nunca se vuelve a hacer un paso hecho que no se puede repetir; la ronda se tira)
+                lineas = textos_pasos(viejo)
+                motivo = "no_repetible"
+                motivo_texto = MOTIVO_NO_REPETIBLE.format(k=k, linea=lineas[k - 1] if k <= len(lineas) else f"paso {k}")
         return {"ok": ok, "doc_id": tarea.get("doc_id"), "titulo": titulo, "pasos": len(steps), "capturas": capturas,
                 "apartados": aps, "avisos": avisos, "errores": errores, "vueltas": len(versiones), "modelo_rapido": rapido,
                 "version": int(tarea.get("version") or 0), "correccion": correccion, "desde": n if correccion else 1,
                 "mismo_inicio": ini, "igual": igual, "texto": texto, "ia_integrada": bool(por_local),
                 "comprobacion_cambiada": dict(cambio) if cambio and ok else None,
                 "sin_aplicar": list(tarea["sin_aplicar"]), "no_vale": no_vale,
-                "idioma_mal": dict(mal) if mal else None}
+                "idioma_mal": dict(mal) if mal else None, "fallo": fallo, "ejecutar_desde": ejecutar_desde,
+                "pegado": pegue["pegado"], "motivo": motivo, "motivo_texto": motivo_texto,
+                "apartados_falta": [dict(f) for f in sin_hacer]}
     finally:
         ctx.ev("herramienta", id=h.get("id"), texto=h.get("texto"), estado="ok" if ok_final else "fallo")
+
+
+def _primer_distinto(tarea: dict, viejo: dict, doc: dict, consta: bool) -> int:
+    """El primer paso (de 1) en el que `doc` ya no es lo ejecutado (las huellas de tarea["ejecutado"] si constan; si no,
+    `viejo`). Para decir en el motivo de una ronda tirada qué paso se ha tocado."""
+    a = list(tarea["ejecutado"].get("pasos") or []) if consta else huellas_pasos(viejo)
+    b = huellas_pasos(doc)
+    return next((k for k, (x, y) in enumerate(zip(a, b)) if x != y), min(len(a), len(b))) + 1
+
+
+_RE_PERMISO_DENEGADO = re.compile(r"permission denied|permiso denegado|perm[ií]s denegat", re.I)
+
+
+# un texto del apartado que dice que la orden TIENE que dar «no hay permiso»: entonces no se pide sudo (REV-8)
+_RE_DENEGACION_ESPERADA = re.compile(r"(?i)denied|denegat|denegad|no\s+pot|no\s+puede|cannot|can't|not\s+permitted|"
+                                     r"no\s+t[eé]\s+perm|no\s+tiene\s+perm|sense\s+perm|sin\s+perm|"
+                                     r"ha\s+de\s+fallar|debe\s+fallar|must\s+fail")
+
+
+def _extra_corregir(ctx, viejo: dict | None, n: int, fallo: int | None, fallados=()) -> list[str]:
+    """Lo que se añade al encargo de una corrección además de lo que pasó y la pantalla (que ya van): con `fallo`, qué
+    paso falló, su línea y desde qué paso se puede cambiar (TEXTO_FALLO_DESDE, o TEXTO_FALLO_FIJO si lo limita un paso
+    hecho que no se puede repetir); y la pista de sudo (TEXTO_PISTA_SUDO) cuando toca (_pista_sudo)."""
+    if viejo is None:
+        return []
+    out = []
+    if fallo:
+        lineas = textos_pasos(viejo)      # (con lo de `escriu` tachado)
+        linea = lineas[fallo - 1] if 0 < fallo <= len(lineas) else f"paso {fallo}"
+        base = _inicio_bloque_base(viejo, fallo) or fallo
+        k = ultimo_fijo(viejo, base, fallo, fallados)
+        if k and n == k + 1:
+            out.append(TEXTO_FALLO_FIJO.format(f=fallo, linea=linea, n=n, k=k,
+                                               linea_k=lineas[k - 1] if k <= len(lineas) else f"paso {k}"))
+        elif n < fallo:
+            out.append(TEXTO_FALLO_DESDE.format(f=fallo, linea=linea, n=n, titulo=_titulo_de(apartados(viejo), fallo)))
+        else:
+            out.append(TEXTO_FALLO_EN.format(f=fallo, linea=linea))
+    pista = _pista_sudo(ctx.ultima() or {}, viejo, fallo)
+    if pista:
+        out.append(pista)
+    return out
+
+
+def _pista_sudo(ult: dict, viejo: dict, fallo: int | None) -> str:
+    """La pista «a la orden le falta sudo», o "". Solo si «Permission denied» sale en la salida de ESA orden (o en el
+    mensaje del paso que falló, que habla de ella), no en cualquier sitio de la pantalla; nunca si la orden es un
+    `executa_error` o si algo de su apartado espera justo esa denegación (la práctica la quiere enseñar; REV-8)."""
+    fallo = fallo or ult.get("primer_fallo")
+    k = paso_orden_del_fallo(viejo, fallo)
+    if not k:
+        return ""
+    steps = list((viejo or {}).get("steps") or [])
+    st = steps[k - 1]
+    orden = str((st.get("a") or [""])[0])
+    if st.get("fn") == "executa_error" or re.match(r"\s*sudo\b", orden):
+        return ""
+    ini = next((j + 1 for j in range(k - 1, -1, -1) if steps[j].get("fn") == "titol"), 0)
+    fin = next((j for j in range(k, len(steps)) if steps[j].get("fn") == "titol"), len(steps))
+    for x in steps[ini:fin]:
+        if x.get("fn") in ("ha_de_sortir", "espera_text", "captura_vm", "text", "context", "executa_error") and \
+                _RE_DENEGACION_ESPERADA.search(" ".join(str(a) for a in x.get("a") or [])):
+            return ""
+    visto = [str(s.get("texto") or "") + " " + " ".join(map(str, s.get("errores") or []))
+             for s in ult.get("salidas") or [] if isinstance(s, dict) and s.get("paso") == k]
+    visto += [str(x.get("msg") or "") for x in ult.get("fallidos") or [] if isinstance(x, dict)
+              and x.get("paso") in (k, fallo)]
+    return TEXTO_PISTA_SUDO.format(orden=orden) if _RE_PERMISO_DENEGADO.search(" ".join(visto)) else ""

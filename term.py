@@ -12,6 +12,7 @@ letras, también; si no, con el lector (`ocr.read_line`, renglón a renglón).
 import difflib
 import functools
 import re
+import shlex
 import unicodedata
 
 import cv2
@@ -989,8 +990,29 @@ _COREUTILS = (
     ("unrecognized option", "opcion no reconocida", "opcio no reconeguda"),
     ("missing operand", "falta un operando", "falta un operand"),
 )
+# (M1) Lo que dice Ubuntu cuando a una orden le faltan permisos de administrador, en inglés, castellano y catalán (sin
+# acentos ni apóstrofos, como los deja `ocr.norm`): los de la biblioteca de C («Permission denied», «Operation not
+# permitted»; en catalán «S'ha denegat el permís» y «L'operació no és permesa») y los de los programas que avisan con
+# sus palabras (apt: «are you root?» / «¿es usted superusuario?»; mount, ufw, dmidecode… «must be root», «only root»)
+ROOT_ERRORS = (
+    "permission denied", "permiso denegado", "denegat el permis", "permis denegat",
+    "operation not permitted", "operacion no permitida", "operacio no es permesa", "operacio no permesa",
+    "are you root", "es usted superusuario", "eres superusuario", "sou root", "sou superusuari",
+    "must be root", "must be run as root", "must be superuser", "need to be root", "only root can",
+    "requires root privileges", "superuser privileges", "privilegios de superusuario", "privilegis de superusuari",
+    "debe ser root", "tiene que ser root", "ha de ser root", "cal ser root")
+# (REV-10) `ROOT_ERRORS` NO se suma a `ERRORS`: sirve solo a `needs_root` (el Asistente). La pestaña «Código» ve los
+# mismos errores que antes de M1 (notas, revisor, `NoRetry`): cambiar eso es decisión del dueño
 ERRORS = tuple(dict.fromkeys(ERRORS + tuple(e for fila in _COREUTILS for e in fila)))
-_ERR_RX = [(e, re.compile(".{0,40}?".join(re.escape(p.replace(" ", "")) for p in e.split("…")))) for e in ERRORS]
+
+
+def _err_rx(e):
+    """La expresión con la que se busca un error en el texto aplanado (sin espacios; «…» = cualquier trozo corto)."""
+    return re.compile(".{0,40}?".join(re.escape(p.replace(" ", "")) for p in e.split("…")))
+
+
+_ERR_RX = [(e, _err_rx(e)) for e in ERRORS]
+_ROOT_RX = [_err_rx(e) for e in ROOT_ERRORS]
 
 
 def errors_in(text):
@@ -1113,14 +1135,15 @@ def output(before, after, box, cmd, prompt="", reader=None):
     rows = _painted(_all_rows(before, after, box, reader), box)
     body = _body(rows)
     wait = waiting(rows, cmd)
-    out = body[_cmd_end(body, cmd):]
+    start = _cmd_end(body, cmd)      # 0: no se ha encontrado el renglón de la orden (`found` False: son todos)
+    out = body[start:]
     if out and wait in ("prompt", "leftover") and _split_at(out, len(out) - 1, _bare(out[-1]["text"])):
         out = out[:-1]
     if out and wait in ("prompt", "leftover") and _KALI_HEAD.match(_bare(out[-1]["text"])):
         out = out[:-1]                                   # el indicador de Kali es de dos renglones: la cabecera tampoco
     text = "\n".join(r["text"] for r in out)
     return {"rows": out, "text": text, "errors": errors_in(text), "back": wait == "prompt",
-            "last": body[-1]["text"] if body else "", "waiting": wait}
+            "last": body[-1]["text"] if body else "", "waiting": wait, "found": bool(start)}
 
 
 def expected(out, wanted):
@@ -1131,7 +1154,42 @@ def expected(out, wanted):
     for alt in (a.strip() for a in wanted.split("|")):
         if alt and any(_has(line, alt) for line in lines):
             return True
-    return False
+    return any(_perm_seen(out, alt.strip()) for alt in wanted.split("|"))
+
+
+_PERM_FIELD = re.compile(r"^\s*([-dlbcps1|][-rwxsStT5—–]{9})[.+@]?(?=\s|$)")
+
+
+def perm_string(octal):
+    """«2770» → «rwxrws---», «644» → «rw-r--r--»: unos permisos en número, como los escribe `ls -l`. "" si no son tres
+    o cuatro cifras del 0 al 7."""
+    o = str(octal or "").strip()
+    if not re.fullmatch(r"[0-7]{3,4}", o):
+        return ""
+    special, out = (int(o[0]) if len(o) == 4 else 0), ""
+    for k, c in enumerate(o[-3:]):
+        v = int(c)
+        if special & (4 >> k):
+            x = ("s" if k < 2 else "t") if v & 1 else ("S" if k < 2 else "T")
+        else:
+            x = "x" if v & 1 else "-"
+        out += ("r" if v & 4 else "-") + ("w" if v & 2 else "-") + x
+    return out
+
+
+def _perm_seen(out, alt):
+    """(Práctica real del 25-12: `ls -ld carpeta` y `ha_de_sortir "2770"`.) `ls -l` no escribe los permisos en número:
+    «2770» es «drwxrws---». Se da por visto si la salida es UN solo renglón de listado y sus permisos son justo esos; con
+    varios renglones no se sabe de cuál se habla (decide quien mira la pantalla)."""
+    want = perm_string(alt)
+    if not want:
+        return False
+    if isinstance(out, dict):
+        rows = [r["text"] for r in out["rows"]] if out.get("rows") else str(out.get("text") or "").splitlines()
+    else:
+        rows = str(out or "").splitlines()
+    seen = [m.group(1) for m in (_PERM_FIELD.match(row) for row in rows) if m]
+    return len(seen) == 1 and seen[0][1:].translate({ord("5"): "s", ord("—"): "-", ord("–"): "-"}) == want
 
 
 def _out_lines(out):
@@ -1250,6 +1308,189 @@ def is_pager(cmd):
 def asks_sudo(cmd):
     """¿La orden empieza por sudo (o lleva «| sudo», «&& sudo», «; sudo»)?"""
     return bool(re.search(r"(^|[|;&]\s*)sudo\b", cmd.strip()))
+
+
+# (M1) delante de estas no se pone sudo: las internas de la shell («sudo cd» no existe: sudo solo lanza programas, y
+# «sudo export…» no cambiaría esta shell), los alias de Ubuntu (sudo no los conoce), lo que ya cambia de usuario y lo que
+# conecta con otro equipo (su «Permission denied (publickey)» es de la otra máquina: con sudo sigue igual)
+_NO_SUDO = frozenset((
+    "cd", "source", ".", "export", "alias", "unalias", "set", "unset", "exit", "logout", "history", "pushd", "popd",
+    "dirs", "umask", "ulimit", "read", "eval", "exec", "type", "hash", "jobs", "fg", "bg", "wait", "trap", "shopt",
+    "declare", "typeset", "local", "readonly", "builtin", "command", "let", "disown", "suspend", "enable", "complete",
+    "shift", "return", "ll", "la", "l", "sudo", "su", "doas", "pkexec", "runuser",
+    "ssh", "scp", "sftp", "rsync", "git", "ftp", "telnet", "smbclient", "mysql", "psql",
+    # (REV-11) intérpretes (si el guion falla a medias, repetirlo entero como root rehace lo ya hecho), editores,
+    # paginadores y órdenes que preguntan (con sudo abren un editor o esperan una respuesta que nadie escribe)
+    "sh", "bash", "dash", "zsh", "fish", "ksh", "csh", "tcsh", "python", "python2", "python3", "perl", "ruby", "node",
+    "nodejs", "php", "lua", "irb", "ipython", "ipython3", "visudo", "vipw", "vigr", "crontab", "passwd", "chpasswd",
+    "adduser", "nano", "pico", "vi", "vim", "nvim", "view", "vimdiff", "emacs", "ed", "joe", "mcedit", "sudoedit",
+    "less", "more", "most", "man", "info", "fdisk", "gdisk", "cfdisk", "parted", "dpkg-reconfigure"))
+_ASKS_APT = frozenset(("install", "reinstall", "remove", "purge", "upgrade", "full-upgrade", "dist-upgrade",
+                       "autoremove", "autopurge", "build-dep"))
+
+
+def _apt_asks(words):
+    """(REV-11) ¿Es apt/apt-get/aptitude/dpkg y va a preguntar [Y/n]? (instala, quita o actualiza sin -y/--yes/
+    --assume-yes). dpkg no tiene -y: cuando instala o quita siempre se da por que puede preguntar."""
+    prog = words[0].lower()
+    if prog == "dpkg":
+        return any(w.lstrip("-") in _ASKS_APT or w in ("-i", "-r", "-P", "--configure", "-a") for w in words[1:])
+    if prog not in ("apt", "apt-get", "aptitude"):
+        return False
+    yes = any(w in ("--yes", "--assume-yes") or re.fullmatch(r"-[a-z]*y[a-z]*", w) for w in words[1:])
+    return not yes and any(w in _ASKS_APT for w in words[1:])
+
+
+def needs_root(text):
+    """(M1) ¿La salida de una orden dice que le faltaban permisos de administrador (`ROOT_ERRORS`)?"""
+    flat = ocr.norm(text or "").replace(" ", "")
+    return any(rx.search(flat) for rx in _ROOT_RX)
+
+
+def with_sudo(cmd):
+    """(M1) La misma orden con «sudo » delante, o "" si ponérselo no es correcto o no está claro: si ya lleva sudo (o es
+    otra manera de cambiar de usuario), si es una orden interna de la shell o un alias (`_NO_SUDO`), si el programa es
+    una ruta («./guion.sh», «/srv/x/notas.txt»: el permiso que falta es el de ejecutarlo, y sudo no lo da), si empieza
+    por una variable («LANG=C ls»), y si lleva redirecciones (`>`, `>>`, `<`: el archivo lo abre la shell del alumno, no
+    la orden; sudo delante no lo arregla), tuberías, `&&`, `;`, `&` o `$( )` (sudo solo valdría para el primer trozo y no
+    se sabe cuál ha fallado). Lo que no está claro sigue el camino de siempre."""
+    cmd = str(cmd or "").strip()
+    if not cmd or "\n" in cmd or "`" in cmd or "$(" in cmd:
+        return ""
+    try:
+        lex = shlex.shlex(cmd, posix=True, punctuation_chars=True)
+        lex.whitespace_split = True
+        words = list(lex)
+    except ValueError:      # comillas sin cerrar
+        return ""
+    if not words or any(w and all(c in "();<>|&" for c in w) for w in words):
+        return ""
+    prog = words[0]
+    if "=" in prog or not re.fullmatch(r"[A-Za-z0-9_.+-]+", prog) or prog.lower() in _NO_SUDO:
+        return ""
+    if re.fullmatch(r"(python|perl|ruby|php|node)[0-9.]*", prog.lower()) or _apt_asks(words):
+        return ""
+    return "sudo " + cmd
+
+
+_HOPS = frozenset(("telnet", "login", "newgrp", "machinectl", "rlogin", "mosh"))
+_ROOTS = ("sudo", "doas", "pkexec")
+_INNER_SHELLS = frozenset(("bash", "sh", "zsh", "dash", "fish", "ksh"))
+_BOXES = ("docker", "podman", "lxc", "kubectl", "incus", "vagrant")
+_SSH_VALUE = frozenset("bcDEeFIiJLlmOopQRSWw")      # opciones de ssh que llevan un valor detrás
+
+
+def changes_session(cmd):
+    """(REV-1b) ¿Después de esta orden la terminal ya no es la de la sesión del alumno? `su`, `sudo -i`/`-s`,
+    `sudo su`, `sudo bash`, `ssh equipo`, `docker exec -it`… (otro usuario, otro equipo u otro sistema dentro). NO lo
+    que hace su trabajo y vuelve (práctica real del 25-12: tras `sudo sh -c "echo … > archivo"` ya no se repetía nada
+    con sudo en toda la terminal): `sudo sh -c "…"`, `sudo bash guion.sh`, `su -c "…" usuario`, `ssh equipo orden`,
+    `sudo -i orden`. De una orden encadenada (`;`, `&&`, tuberías) se mira cada trozo. Si no se entiende la orden, se
+    da por que sí: lo que viene detrás no se repite solo con sudo."""
+    try:
+        lex = shlex.shlex(str(cmd or ""), posix=True, punctuation_chars=True)
+        lex.whitespace_split = True
+        toks = list(lex)
+    except ValueError:
+        return True
+    parts, cur = [], []
+    for tok in toks:
+        if tok and set(tok) <= set(";&|()"):
+            parts.append(cur)
+            cur = []
+        else:
+            cur.append(tok)
+    return any(_hops(p) for p in parts + [cur] if p)
+
+
+def _prog(word):
+    return word.rsplit("/", 1)[-1].lower()
+
+
+def _hops(words, other=False):
+    """¿Este trozo (una orden sola) deja la terminal en otra sesión? `other`: ya se ejecuta como otro usuario o en otro
+    equipo (detrás de sudo, ssh, chroot…): ahí un intérprete que se queda abierto también cuenta."""
+    words = _unwrap(words)
+    while words and _prog(words[0]) in _ROOTS:
+        words, other = words[1:], True
+        while words and words[0].startswith("-"):
+            words = words[1:] if not re.fullmatch(r"-[ugCDhpRrTt]|--(user|group)", words[0]) else words[2:]
+        if not words:
+            return True      # «sudo», «sudo -i», «sudo -s», «sudo -u usuario -i»: una sesión de otro
+        words = _unwrap(words)
+    if not words:
+        return False
+    prog, rest = _prog(words[0]), words[1:]
+    if prog in _INNER_SHELLS:
+        return other and _shell_stays(rest)
+    if prog in ("screen", "tmux", "byobu"):
+        return other      # (como otro usuario, lo de dentro ya no es la sesión del alumno)
+    if prog == "su":
+        return not any(w in ("-c", "--command", "--session-command")
+                       or w.startswith(("--command=", "--session-command=")) for w in rest)
+    if prog == "runuser":
+        if "--" in rest:
+            return _hops(rest[rest.index("--") + 1:], True)
+        return not any(w in ("-c", "--command", "--session-command") or w.startswith("--command=") for w in rest)
+    if prog == "ssh":
+        remote = _ssh_command(rest)
+        return _hops(remote, True) if remote else True
+    if prog == "chroot":
+        args = [w for w in rest if not w.startswith("-")]
+        return _hops(args[1:], True) if len(args) > 1 else True
+    if prog in _HOPS:
+        return True
+    if prog in _BOXES:
+        low = [w.lower() for w in rest]
+        if any(w in ("attach", "shell", "ssh") for w in low):
+            return True
+        if any(w in ("exec", "run") for w in low):
+            if "--" in rest:
+                return _hops(rest[rest.index("--") + 1:], True)
+            return any(w in ("--interactive", "--tty", "--stdin") or re.fullmatch(r"-[a-z]*[it][a-z]*", w) for w in low)
+    return False
+
+
+_WRAPS = frozenset(("env", "exec", "command", "builtin", "nohup", "time", "setsid", "nice", "ionice", "stdbuf", "timeout"))
+
+
+def _unwrap(words):
+    """Sin lo que solo envuelve a la orden de verdad: `VAR=valor`, `env`, `nohup`, `time`, `nice -n 5`, `timeout 10`…"""
+    words = list(words)
+    while words:
+        p = _prog(words[0])
+        if re.fullmatch(r"[A-Za-z_]\w*=.*", words[0]):
+            words = words[1:]
+        elif p in _WRAPS:
+            words = words[1:]
+            while words and (words[0].startswith("-") or re.fullmatch(r"[A-Za-z_]\w*=.*", words[0])
+                             or (p in ("timeout", "nice") and re.fullmatch(r"[\d.]+[smhd]?", words[0]))):
+                words = words[1:]
+        else:
+            break
+    return words
+
+
+def _shell_stays(rest):
+    """¿`bash`/`sh` con esos argumentos se queda abierto? No si lleva `-c "orden"` o un guion: hace su trabajo y vuelve."""
+    return not any(not w.startswith("-") or re.fullmatch(r"-[A-Za-z]*c[A-Za-z]*", w) for w in rest if w != "--")
+
+
+def _ssh_command(rest):
+    """Lo que `ssh` ejecuta en el otro equipo, o [] si abre una sesión. Las opciones pueden ir delante o detrás del
+    destino (`ssh equipo -t` abre una sesión; `ssh equipo -p 22 hostname` ejecuta `hostname` y vuelve)."""
+    k, host = 0, False
+    while k < len(rest):
+        w = rest[k]
+        if w == "--" and not host:
+            k += 1
+        elif w.startswith("-") and len(w) > 1:
+            k += 2 if len(w) == 2 and w[1] in _SSH_VALUE else 1
+        elif host:
+            return rest[k:]
+        else:
+            host, k = True, k + 1
+    return []
 
 
 def restarts(cmd):

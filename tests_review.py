@@ -458,6 +458,18 @@ class Inmediata(Base):
         run.review_action("clic_text", ["Aceptar", "", ""])
         self.assertEqual((run.notes, helped), ([], []))
 
+    def test_abrir_una_terminal_no_lo_juzga_la_ia_por_lo_que_ya_habia_en_pantalla(self):
+        """(REV-T) En la consola de texto seguían a la vista errores de una orden de ANTES de la práctica y la IA dio por
+        fallado «Abrir una terminal». Ese paso ya lo comprueba el programa (indicador libre): ni revisor ni pregunta."""
+        self.answer = ("no", 0.95, "Gemini")
+        run, v, helped = self.run_('terminal', "ia")
+        added = []
+        v.add = lambda *a, **k: added.append(a)
+        run.review_action("terminal", [""])
+        self.assertEqual((self.checks, added, helped, run.notes), ([], [], [], []))
+        run.review_action("clic_text", ["Aceptar", "", ""])      # las demás acciones, como siempre
+        self.assertEqual((len(self.checks), len(added)), (1, 1))
+
     def test_no_se_pregunta_si_ya_hay_algo_que_lo_comprueba_o_lo_hizo_la_ia(self):
         for code in ('obre "notepad"\nha_de_sortir "Bloc"', 'clic_text "Aceptar"\nespera_text "Guardar" 5', 'obre "notepad" "Bloc de notas"'):
             run, v, helped = self.run_(code, "ia")

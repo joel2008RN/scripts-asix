@@ -135,9 +135,10 @@ class Manos:
              "prueba": {"tipo": "pantalla", "texto": f"Pantalla de {maquina}:\n{self.pantalla}"}, "parado": False}
         return r
 
-    def escribir_codigo(self, ctx, encargo, temas, maquinas=(), *, corregir="", no_tocar_antes_de=None):
+    def escribir_codigo(self, ctx, encargo, temas, maquinas=(), *, corregir="", no_tocar_antes_de=None, fallo=None):
         self.llamadas["escribir_codigo"].append({"encargo": encargo, "temas": list(temas), "maquinas": list(maquinas),
                                                  "corregir": corregir, "no_tocar_antes_de": no_tocar_antes_de})
+        self.fallos = getattr(self, "fallos", []) + [fallo]
         self.contexto = {"peticion": ctx.peticion, "adjuntos": list(ctx.adjuntos), "tope": ctx.tope}
         ctx.consultar("escritor", [{"role": "user", "content": "ENCARGO\n" + encargo}], "escritor")
         extra = self._sacar(self.escrituras)
@@ -1149,8 +1150,11 @@ class DePuntaAPunta(Base):
             evs = self.enviar("Haz la práctica de prova1")
         self.assertLessEqual(len(ll), 12)
         n = indice + 1
-        self.assertIn(f"No cambies PRACTICA= ni los pasos 1 a {n - 1}", ll[2]["mensajes"][0]["content"])
-        self.assertEqual(creados[1].start, indice)             # la ronda empieza en el paso que falló
+        # (falla una comprobación: el escritor puede cambiar desde el principio de su apartado, el paso n - 1, y como lo
+        # que hay ahí antes, «id prova1», solo mira, la ronda empieza en ese paso: la captura sale entera)
+        self.assertIn(f"No cambies PRACTICA= ni los pasos 1 a {n - 2}", ll[2]["mensajes"][0]["content"])
+        self.assertIn(f"Ha fallado el paso {n}", ll[2]["mensajes"][0]["content"])
+        self.assertEqual(creados[1].start, indice - 1)
         self.assertEqual(len(self.de(evs, "cuenta")), 1)        # sin otra cuenta atrás
         f = self.final(evs)
         # (CODIGO_ARREGLO tiene dos pasos más: 11)
@@ -4074,7 +4078,8 @@ class RDPuntaAPunta(Base):
         with tka.conversar_por_guion(guion) as ll:
             evs = self.enviar("Haz la práctica de prova1")
         self.assertIn("crea tú el usuario a mano", ll[2]["mensajes"][0]["content"])      # (el escritor lo ve)
-        self.assertEqual(creados[1].start, i)      # (la ronda entra y sigue desde el paso que falló)
+        # (la ronda entra; como lo de antes en su apartado solo mira, «id prova1», sigue desde el principio del apartado)
+        self.assertEqual(creados[1].start, i - 1)
         self.assertFalse(self.de(evs, "espera"))      # (nada se le devuelve al alumno)
         self.assertEqual(self.final(evs)["estado"], "hecho")
 
@@ -4176,6 +4181,284 @@ class ResumenNoInventaCambios(unittest.TestCase):
                 with self.assertRaises(RuntimeError):
                     herramientas.cuenta_atras(ctx, solo_lectura=solo)
             self.assertIs(ctx.tarea["solo_lectura"], esperado, pasadas)
+
+
+# ==================================================================== A1: que las rondas de reparación sirvan
+
+# (prueba real: el paso «cat» sin sudo da «Permission denied» y falla el ha_de_sortir de después; el arreglo sensato cambia
+# la orden de ANTES de la comprobación, y la ronda se tiraba por mismo_inicio sin ejecutarse nunca)
+PETICION_CA = """Activitat 5 · Usuaris, grups i permisos a l'Ubuntu Server
+
+Fes aquesta activitat a la màquina Ubuntu Server i lliura un document en català amb les captures i les respostes.
+
+1. Crea el grup «projecte».
+2. Crea l'usuari «alumne5» amb el seu directori personal i fes que també sigui membre del grup «projecte». Comprova-ho amb l'ordre id i fes-ne una captura.
+3. Crea el directori /srv/projecte5, canvia'n el grup a «projecte» i posa-li els permisos 770. Mostra-ho amb ls -ld i fes-ne una captura.
+4. Crea el fitxer /srv/projecte5/notes.txt amb el text «Reunió dilluns a les 10». Mostra'n el contingut amb cat i fes-ne una captura.
+5. Respon breument: què volen dir els permisos 770 d'aquest directori? Qui hi pot entrar i qui no?
+"""
+CODIGO_CA = """PRACTICA="ISO-USUARIS-5"
+TITOL="Activitat 5 · Usuaris, grups i permisos"
+context "Objectiu: crear el grup projecte, l'usuari alumne5, el directori /srv/projecte5 i el fitxer notes.txt."
+vm srv "Ubuntu Server" ubuntu-server
+terminal
+neteja "sudo rm -f /srv/projecte5/notes.txt" 10
+neteja "sudo rmdir /srv/projecte5"
+titol "1" "Crear el grup projecte"
+executa "clear"
+executa "sudo groupadd projecte"
+executa "getent group projecte"
+ha_de_sortir "projecte:x:"
+captura_vm "la línia projecte:x:" "Creo el grup projecte i comprovo amb getent que existeix."
+titol "2" "Crear l'usuari alumne5 i afegir-lo al grup projecte"
+executa "clear"
+executa "sudo useradd -m -s /bin/bash alumne5"
+executa "sudo usermod -aG projecte alumne5"
+executa "id alumne5"
+ha_de_sortir "projecte"
+captura_vm "la sortida de id alumne5" "Creo l'usuari alumne5 amb el seu directori i el poso al grup projecte."
+titol "3" "Crear el directori /srv/projecte5 amb el grup projecte i permisos 770"
+executa "clear"
+executa "sudo mkdir -p /srv/projecte5"
+executa "sudo chgrp projecte /srv/projecte5"
+executa "sudo chmod 770 /srv/projecte5"
+executa "ls -ld /srv/projecte5"
+ha_de_sortir "drwxrwx---"
+captura_vm "ls -ld amb drwxrwx---" "Creo el directori, li canvio el grup i li poso els permisos 770."
+titol "4" "Crear el fitxer notes.txt i mostrar-ne el contingut"
+executa "clear"
+executa "sudo sh -c 'echo \\"Reunió dilluns a les 10\\" > /srv/projecte5/notes.txt'"
+executa "cat /srv/projecte5/notes.txt"
+ha_de_sortir "Reunió dilluns a les 10"
+captura_vm "la sortida de cat amb el text" "Creo el fitxer notes.txt i en mostro el contingut amb cat."
+final
+"""
+APARTADO_5_CA = """titol "5" "Què volen dir els permisos 770"
+text "Els permisos 770 volen dir que el propietari i el grup projecte hi poden llegir, escriure i entrar; la resta d'usuaris no hi pot entrar."
+"""
+# lo que devolvió de verdad el escritor: el mismo código con «sudo cat» en la orden de antes y el apartado 5 al final
+CODIGO_CA_ARREGLO = (CODIGO_CA.replace('executa "cat /srv/projecte5/notes.txt"', 'executa "sudo cat /srv/projecte5/notes.txt"')
+                     .replace("final\n", APARTADO_5_CA + "final\n"))
+ENCARGO_CA = {"encargo": "A la màquina Ubuntu Server: grup projecte, usuari alumne5, directori /srv/projecte5 amb 770, "
+                         "fitxer notes.txt i la pregunta dels permisos 770.", "temas": ["linux"], "maquinas": ["Ubuntu Server"]}
+PLAN_CA = {"objetivo": "Fer l'activitat 5", "hecho_si": "Es veu el contingut de notes.txt",
+           "pasos": ["Crear el grup projecte", "Crear l'usuari alumne5", "Crear el directori /srv/projecte5",
+                     "Crear notes.txt i mostrar-lo"]}
+# (E1) el validador pide el apartado 5 del enunciado a la primera; aquí el escritor insiste con lo mismo y se ejecuta igual
+INSISTE_SIN_5 = bloque(CODIGO_CA)
+# (REV-3) el mismo código, pero el fichero se escribe con `tee -a`: repetirlo añadiría la línea otra vez
+CODIGO_TEE = "\n".join("executa \"echo 'Reunió dilluns a les 10' | sudo tee -a /srv/projecte5/notes.txt\""
+                       if "sudo sh -c" in linea else linea for linea in CODIGO_CA.split("\n"))
+NO_SALE_CAT = ("No ha salido «Reunió dilluns a les 10» en la salida de «cat /srv/projecte5/notes.txt»; ha salido: "
+               "«cat: /srv/projecte5/notes.txt: Permission denied».")
+
+
+class A1RondasQueSirven(Base):
+    """Las rondas de reparación con las herramientas de verdad (escritor, puesto, práctica en un RunFalso)."""
+
+    def setUp(self):
+        super().setUp()
+        self.alumno("empezar")
+
+    @staticmethod
+    def paso(codigo, fn, texto):
+        """El número (de 1) del primer paso `fn` cuyo primer argumento lleva `texto`."""
+        return next(k for k, st in enumerate(doc_de(codigo)["steps"], 1) if st["fn"] == fn and texto in st["a"][0])
+
+    def test_caso_real_sudo_cat_y_apartado_5(self):
+        fallo = self.paso(CODIGO_CA, "ha_de_sortir", "Reunió")
+        bloque_ = self.paso(CODIGO_CA, "titol", "4") + 1
+        creados = self.runs(planes=[{fallo - 1: NO_SALE_CAT}, {}])
+        guion = [J("escribir_codigo", ENCARGO_CA, plan=PLAN_CA, paso=1), bloque(CODIGO_CA), INSISTE_SIN_5, bloque(CODIGO_CA_ARREGLO),
+                 "Fet: el fitxer es mostra amb sudo cat."]
+        with tka.conversar_por_guion(guion) as ll:
+            evs = self.enviar(PETICION_CA)
+        m = ll[3]["mensajes"][0]["content"]
+        # el escritor sabe qué paso falló, desde dónde puede cambiar, lo que salió y la pista de sudo
+        self.assertIn(f"Ha fallado el paso {fallo}: ha_de_sortir", m)
+        self.assertIn(f"puedes cambiar desde el paso {bloque_}", m)
+        self.assertIn(f"No cambies PRACTICA= ni los pasos 1 a {bloque_ - 1}", m)
+        self.assertIn("Permission denied", m)
+        self.assertIn("PISTA: ha salido «Permission denied»", m)
+        self.assertIn("«sudo cat /srv/projecte5/notes.txt»", m)
+        # la ronda SE EJECUTA, desde el principio del apartado 4 (su clear: el echo > se puede repetir)
+        self.assertEqual(len(creados), 2)
+        self.assertEqual(creados[1].start, bloque_ - 1)
+        f = self.final(evs)
+        self.assertEqual((f["estado"], f["reparados"], f["fallos"]), ("hecho", [fallo], []))
+        t = self.tarea()
+        self.assertEqual((t["contadores"]["ejecuciones"], t["contadores"]["rondas"], t["mismo_inicio"]), (2, 1, True))
+        self.assertNotIn("rondas_motivos", t)
+        guardado = agente._PUESTO.cargar_doc(t["doc_id"])
+        self.assertEqual(guardado["steps"][fallo - 2]["a"][0], "sudo cat /srv/projecte5/notes.txt")
+        self.assertIn(["5", "Què volen dir els permisos 770"], [st["a"][:2] for st in guardado["steps"]])
+
+    def test_una_palabra_cambiada_antes_se_pega_de_lo_ejecutado(self):
+        """El escritor reescribe el código entero y cambia una palabra de un texto del apartado 2: se pega lo viejo."""
+        fallo = self.paso(CODIGO_CA, "ha_de_sortir", "Reunió")
+        bloque_ = self.paso(CODIGO_CA, "titol", "4") + 1
+        tocado = CODIGO_CA_ARREGLO.replace("amb el seu directori i el poso", "amb la seva carpeta i el poso")
+        creados = self.runs(planes=[{fallo - 1: NO_SALE_CAT}, {}])
+        guion = [J("escribir_codigo", ENCARGO_CA, plan=PLAN_CA, paso=1), bloque(CODIGO_CA), INSISTE_SIN_5, bloque(tocado), "Fet."]
+        with tka.conversar_por_guion(guion):
+            evs = self.enviar(PETICION_CA)
+        self.assertEqual(creados[1].start, bloque_ - 1)
+        self.assertEqual(self.final(evs)["estado"], "hecho")
+        guardado = agente._PUESTO.cargar_doc(self.tarea()["doc_id"])
+        textos = " ".join(" ".join(st["a"]) for st in guardado["steps"])
+        self.assertIn("amb el seu directori i el poso", textos)      # (lo ejecutado, tal cual)
+        self.assertNotIn("la seva carpeta", textos)
+        self.assertIn("sudo cat /srv/projecte5/notes.txt", textos)      # (y el arreglo sí)
+
+    def test_codigo_que_no_se_puede_alinear_deja_el_motivo(self):
+        """Cambia lo anterior (un paso más en el apartado 2) y renumera los títulos: no se ejecuta y se dice por qué."""
+        fallo = self.paso(CODIGO_CA, "ha_de_sortir", "Reunió")
+        malo = (CODIGO_CA_ARREGLO.replace('executa "id alumne5"', 'executa "groups alumne5"\nexecuta "id alumne5"')
+                .replace('titol "4"', 'titol "4.1"'))
+        creados = self.runs(planes=[{fallo - 1: NO_SALE_CAT}])
+        guion = [J("escribir_codigo", ENCARGO_CA, plan=PLAN_CA, paso=1), bloque(CODIGO_CA), INSISTE_SIN_5, bloque(malo), bloque(malo),
+                 "No he pogut mostrar el fitxer."]
+        with tka.conversar_por_guion(guion):
+            evs = self.enviar(PETICION_CA)
+        self.assertEqual(len(creados), 1)
+        t = self.tarea()
+        self.assertEqual([(x["ronda"], x["paso"], x["motivo"]) for x in t["rondas_motivos"]],
+                         [(1, fallo, "inicio_cambiado"), (2, fallo, "inicio_cambiado")])
+        self.assertIn("no he sabido juntarlo", t["rondas_motivos"][0]["texto"])
+        rondas = [e for e in self.de(evs, "herramienta") if "otro camino" in e["texto"]]
+        self.assertEqual([(h["estado"], h.get("motivo")) for h in rondas],
+                         [("fallo", "inicio_cambiado"), ("fallo", "inicio_cambiado")])
+        self.assertIn("no he sabido juntarlo", rondas[0]["detalle"])
+        self.assertEqual(self.final(evs)["estado"], "a_medias")
+
+    def test_arreglo_en_el_propio_paso_sigue_igual(self):
+        """Falla una orden (no una comprobación) y el arreglo está en ella: se cambia y se ejecuta desde ese paso."""
+        fallo = self.paso(CODIGO_CA, "executa", "sudo groupadd projecte")
+        arreglo = CODIGO_CA.replace('executa "sudo groupadd projecte"', 'executa "sudo groupadd -f projecte"')
+        creados = self.runs(planes=[{fallo - 1: "groupadd: group 'projecte' already exists"}, {}])
+        guion = [J("escribir_codigo", ENCARGO_CA, plan=PLAN_CA, paso=1), bloque(CODIGO_CA), INSISTE_SIN_5, bloque(arreglo), "Fet."]
+        with tka.conversar_por_guion(guion) as ll:
+            evs = self.enviar(PETICION_CA)
+        self.assertIn(f"No cambies PRACTICA= ni los pasos 1 a {fallo - 1}", ll[3]["mensajes"][0]["content"])
+        self.assertIn(f"Ha fallado el paso {fallo}: executa", ll[3]["mensajes"][0]["content"])
+        self.assertIn("Puedes cambiar desde ese paso, no antes.", ll[3]["mensajes"][0]["content"])
+        self.assertEqual(creados[1].start, fallo - 1)
+        f = self.final(evs)
+        # (E1: el arreglo no añade el apartado 5 del enunciado: no acaba «hecho» a secas y se dice cuál falta)
+        self.assertEqual((f["estado"], f["reparados"]), ("con_dudas", [fallo]))
+        self.assertIn("El apartado 5 del enunciado", " ".join(d["texto"] for d in f["dudosos"]))
+
+
+    # ------------------------------------------------ REV-3: nunca se repite un paso hecho que no se puede repetir
+    def test_rev3_no_repite_un_tee_a_ya_hecho(self):
+        """El apartado 4 añade al fichero con `tee -a` (no se puede repetir) y falla la comprobación del `cat`. El escritor
+        mete un chmod DELANTE del tee: se tiraría la ronda (volvería a añadir la línea), con su motivo; arreglar detrás
+        sí se ejecuta, y desde el paso siguiente al tee, no desde el principio del apartado."""
+        fallo = self.paso(CODIGO_TEE, "ha_de_sortir", "Reunió")
+        tee = self.paso(CODIGO_TEE, "executa", "tee -a")
+        malo = (CODIGO_TEE.replace("executa \"echo 'Reunió", "executa \"sudo chmod o+r /srv/projecte5\"\nexecuta \"echo 'Reunió")
+                .replace('executa "cat /srv', 'executa "sudo cat /srv').replace("final\n", APARTADO_5_CA + "final\n"))
+        creados = self.runs(planes=[{fallo - 1: NO_SALE_CAT}])
+        guion = [J("escribir_codigo", ENCARGO_CA, plan=PLAN_CA, paso=1), bloque(CODIGO_TEE), INSISTE_SIN_5, bloque(malo),
+                 bloque(malo), "No he pogut mostrar el fitxer."]
+        with tka.conversar_por_guion(guion) as ll:
+            evs = self.enviar(PETICION_CA)
+        m = ll[3]["mensajes"][0]["content"]
+        self.assertIn(f"El paso {tee} (executa", m)
+        self.assertIn("ya se hizo y no se puede repetir", m)
+        self.assertIn(f"No cambies PRACTICA= ni los pasos 1 a {tee}", m)
+        self.assertEqual(len(creados), 1)      # (ninguna ronda se ejecuta)
+        t = self.tarea()
+        self.assertEqual([(x["paso"], x["motivo"]) for x in t["rondas_motivos"]],
+                         [(fallo, "no_repetible"), (fallo, "no_repetible")])
+        self.assertIn(f"volvería a hacer el paso {tee}", t["rondas_motivos"][0]["texto"])
+
+    def test_rev3_arreglo_detras_del_tee_a_se_ejecuta_desde_despues(self):
+        fallo = self.paso(CODIGO_TEE, "ha_de_sortir", "Reunió")
+        tee = self.paso(CODIGO_TEE, "executa", "tee -a")
+        bueno = (CODIGO_TEE.replace('executa "cat /srv', 'executa "sudo cat /srv')
+                 .replace("final\n", APARTADO_5_CA + "final\n"))
+        creados = self.runs(planes=[{fallo - 1: NO_SALE_CAT}, {}])
+        guion = [J("escribir_codigo", ENCARGO_CA, plan=PLAN_CA, paso=1), bloque(CODIGO_TEE), INSISTE_SIN_5, bloque(bueno),
+                 "Fet."]
+        with tka.conversar_por_guion(guion):
+            evs = self.enviar(PETICION_CA)
+        self.assertEqual(len(creados), 2)
+        self.assertEqual(creados[1].start, tee)      # (desde el paso que sigue al tee: índice de 0 = tee)
+        self.assertEqual(self.final(evs)["estado"], "hecho")
+
+
+
+# ==================================================================== A2: el final honrado con los apartados del enunciado
+
+# el plan de la prueba real: más pasos que apartados, y el último (la pregunta) sin apartado en el código
+PLAN_CA_5 = {"objetivo": "Fer l'activitat 5", "hecho_si": "Es veu el contingut de notes.txt",
+             "pasos": ["Crear el grup projecte", "Crear l'usuari alumne5 i afegir-lo al grup projecte",
+                       "Crear el directori /srv/projecte5 amb permisos 770", "Crear notes.txt i mostrar-lo amb cat",
+                       "Respondre què volen dir els permisos 770 i qui hi pot entrar"]}
+
+
+class A2FinalHonrado(Base):
+    """E1-c y E1-d: un apartado numerado del enunciado que el código no hace no deja la tarea «hecho» a secas; la tarjeta,
+    el resumen (también el de reserva, en el idioma del alumno) y el plan lo dicen."""
+
+    def setUp(self):
+        super().setUp()
+        self.alumno("empezar")
+
+    def test_falta_el_apartado_5_se_dice_y_no_acaba_hecho(self):
+        self.runs(planes=[{}])
+        guion = [J("escribir_codigo", ENCARGO_CA, plan=PLAN_CA_5, paso=1), bloque(CODIGO_CA), INSISTE_SIN_5,
+                 RuntimeError("sin resumen IA")]
+        with tka.conversar_por_guion(guion):
+            evs = self.enviar(PETICION_CA)
+        f = self.final(evs)
+        self.assertEqual(f["estado"], "con_dudas")
+        texto = " ".join(d["texto"] for d in f["dudosos"])
+        self.assertIn("El apartado 5 del enunciado («Respon breument: què volen dir els permisos 770", texto)
+        self.assertIn("no está en el documento", texto)
+        # el resumen de reserva, en catalán como escribió el alumno
+        r = self.de(evs, "respuesta")[-1]["texto"]
+        self.assertIn("L'apartat 5 de l'enunciat («Respon breument", r)
+        self.assertIn("no és al document", r)
+        self.assertEqual(agente.resumen_programa_en(f, "en").count("Part 5 of the assignment"), 1)
+        # el plan: lo hecho ✓ y la pregunta, que no hace ningún apartado, ✕ (no ○ en silencio)
+        self.assertEqual([p["estado"] for p in self.tarea()["plan"]], ["hecho", "hecho", "hecho", "hecho", "fallo"])
+
+    def test_con_el_apartado_5_acaba_hecho(self):
+        self.runs(planes=[{}])
+        guion = [J("escribir_codigo", ENCARGO_CA, plan=PLAN_CA_5, paso=1), bloque(CODIGO_CA),
+                 bloque(CODIGO_CA.replace("final\n", APARTADO_5_CA + "final\n")), "Fet: tot ha sortit bé."]
+        with tka.conversar_por_guion(guion):
+            evs = self.enviar(PETICION_CA)
+        f = self.final(evs)
+        self.assertEqual((f["estado"], f["dudosos"]), ("hecho", []))
+        self.assertEqual(self.tarea()["apartados_falta"], [])
+
+    def test_frases_de_ejercicio_y_apartado_en_los_tres_idiomas(self):
+        es = agente.TEXTO_APARTADO_SIN_RESPUESTA_EJ.format(punto="g", ejercicio="3", texto="Per a què serveix…")
+        self.assertEqual(es, "El apartado g del ejercicio 3 del enunciado («Per a què serveix…») no está contestado en el "
+                             "documento.")
+        self.assertEqual(agente._decir_en(es, "ca"), "L'apartat g de l'exercici 3 de l'enunciat («Per a què serveix…») "
+                                                     "no està contestat al document.")
+        self.assertTrue(agente._decir_en(es, "en").startswith("Part g of exercise 3 of the assignment"))
+        self.assertEqual(agente._decir_en(agente.TEXTO_APARTADO_FALTA.format(id="5", texto="x"), "ca"),
+                         "L'apartat 5 de l'enunciat («x») no és al document.")
+
+    def test_la_pregunta_sin_text_va_a_su_titol(self):
+        """Con el `titol "5"` pero sin `text`, el dudoso va al paso de ese `titol` y dice «no está contestado»."""
+        self.runs(planes=[{}])
+        sin_text = CODIGO_CA.replace("final\n", APARTADO_5_CA.replace('text "', 'context "') + 'executa "ls -ld /srv/projecte5"\nfinal\n')
+        guion = [J("escribir_codigo", ENCARGO_CA, plan=PLAN_CA, paso=1), bloque(sin_text), bloque(sin_text),
+                 RuntimeError("sin resumen IA")]
+        with tka.conversar_por_guion(guion):
+            evs = self.enviar(PETICION_CA)
+        f = self.final(evs)
+        paso5 = next(k for k, st in enumerate(doc_de(sin_text)["steps"], 1) if st["fn"] == "titol" and st["a"][0] == "5")
+        d = [x for x in f["dudosos"] if "enunciado" in x["texto"]]
+        self.assertEqual([x["paso"] for x in d], [paso5])
+        self.assertIn("no está contestado en el documento", d[0]["texto"])
+
 
 if __name__ == "__main__":
     unittest.main()

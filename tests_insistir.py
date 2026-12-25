@@ -884,5 +884,246 @@ class PideAlumnoHR15(unittest.TestCase):
         self.assertIn("La IA dice: Instalar e iniciar", run.failed[0]["msg"])
 
 
+
+# ---------------------------------------------------------------- M2: la orden corregida en vez de «que lo haga el alumno»
+
+M2 = 'executa "cat /srv/projecte5/notes.txt"\nha_de_sortir "Reunió dilluns a les 10"'
+CAT_OUT = {"cmd": "cat /srv/projecte5/notes.txt", "text": "cat: /srv/projecte5/notes.txt: Permission denied", "back": True,
+           "rows": [{"text": "cat: /srv/projecte5/notes.txt: Permission denied", "x": 0.0, "y": 16.0, "h": 16.0, "w": 400.0}],
+           "errors": ["permission denied"], "last": "alumne@srv:~$", "i": 0}
+CAT_SAID = "Ejecutar sudo cat /srv/projecte5/notes.txt para que se muestre el contenido del archivo."
+SUDO_CAT = "sudo cat /srv/projecte5/notes.txt"
+
+
+def ask_retype(code, i, plan, flow=False, out=CAT_OUT):
+    """`ask_ai` con la orden de la terminal de mentira: lo que teclearía el programa queda en `run.typed_m2`."""
+    typed = []
+    real = engine.Run._exec
+
+    def exec_(self, cmd, secs="", quiet=False):
+        typed.append(cmd)
+        self.last_out = dict(out, cmd=cmd, text="Reunió dilluns a les 10", errors=[], i=self.i)
+        return self.last_out
+    engine.Run._exec = exec_
+    try:
+        run, fake, got, calls, tried = ask_ai(code, i, plan, flow, out=out)
+    finally:
+        engine.Run._exec = real
+    run.typed_m2 = typed
+    return run, fake, got, calls, tried
+
+
+class OrdenCorregidaM2(unittest.TestCase):
+    """(M2) En el Asistente (`hazlo_tu` False) la IA de rescate puede contestar `orden` con la orden del paso corregida (el
+    caso real: «cat …» con «Permission denied» → «sudo cat …»): el programa la comprueba, la teclea y el paso vuelve a mirar.
+    Si pide al alumno algo que se arregla tecleando, se le devuelve con la pista. En la pestaña «Código», como siempre."""
+
+    def test_el_caso_real_la_orden_con_sudo_se_teclea_y_el_paso_vuelve_a_mirar(self):
+        run, fake, got, calls, tried = ask_retype(M2, 1, [("orden", SUDO_CAT, "Gemini")])
+        self.assertEqual((got, run.typed_m2, run.asked), (True, [SUDO_CAT], []))
+        self.assertTrue(calls[0].get("ordenes"))      # la IA sabe que puede contestar `orden`
+        self.assertIn("Salida de la orden «cat /srv/projecte5/notes.txt»: cat: /srv/projecte5/notes.txt: Permission denied",
+                      calls[0]["seen"])      # (M3) con la salida entera de la orden
+        self.assertEqual(run.swap.get(0), SUDO_CAT)
+        self.assertEqual(run.last_out["cmd"], SUDO_CAT)
+
+    def test_si_pide_al_alumno_se_le_devuelve_con_la_pista_y_luego_propone_la_orden(self):
+        plan = [("pide_alumno", CAT_SAID, "Gemini"), ("orden", SUDO_CAT, "Gemini")]
+        run, fake, got, calls, tried = ask_retype(M2, 1, plan)
+        self.assertEqual((got, len(calls), run.asked, run.typed_m2), (True, 2, [], [SUDO_CAT]))
+        self.assertTrue(any(recover.RETYPE_HINT in h for h in calls[1]["historia"]), calls[1]["historia"])
+
+    def test_si_insiste_en_el_alumno_el_paso_falla_sin_tarjeta(self):
+        run, fake, got, calls, tried = ask_retype(M2, 1, [("pide_alumno", CAT_SAID, "Gemini")])
+        self.assertEqual((got, len(calls), run.asked, run.typed_m2), (False, 2, [], []))
+
+    def test_el_paso_de_la_orden_se_repite_ya_con_la_corregida(self):
+        run, fake, got, calls, tried = ask_retype('executa "cat /srv/projecte5/notes.txt"', 0, [("orden", SUDO_CAT, "Mía")])
+        self.assertEqual((got, run.typed_m2, run.swap.get(0)), (True, [], SUDO_CAT))      # la teclea el paso al repetirse
+
+    def test_otra_orden_distinta_peligrosa_o_tachada_no_se_teclea(self):
+        for bad in ("chmod 777 /srv/projecte5", "sudo rm -rf /srv/projecte5", "cat /srv/projecte5/notes.txt",
+                    "sudo cat /srv/•••/notes.txt", "sudo -S cat /srv/projecte5/notes.txt"):
+            run, fake, got, calls, tried = ask_retype(M2, 1, [("orden", bad, "Mía"), ("no_se", "", "Mía")])
+            self.assertEqual((got, run.typed_m2, run.asked), (False, [], []), bad)
+            self.assertTrue(any(t.startswith("(ia rechazada: orden: ") for t in tried), (bad, tried))
+            self.assertEqual(len(calls), 2, bad)      # se le dice por qué y se le pregunta otra vez
+
+    def test_en_la_pestana_codigo_como_siempre(self):
+        run, fake, got, calls, tried = ask_retype(M2, 1, [("pide_alumno", CAT_SAID, "Gemini")], flow=True)
+        self.assertEqual((got, len(calls), run.asked), (False, 1, []))      # el paso que solo mira falla, como antes
+        self.assertNotIn("ordenes", calls[0])
+        run, fake, got, calls, tried = ask_retype(M2, 1, [("orden", SUDO_CAT, "Mía"), ("no_se", "", "Mía")], flow=True)
+        self.assertEqual((got, run.typed_m2), (False, []))      # ni existe la acción: no se teclea nada
+
+
+class CerrojoDeLaOrdenREV(unittest.TestCase):
+    """(REV-2, REV-13) El cerrojo de `orden` es la única barrera entre la IA de rescate (que lee la pantalla) y la máquina:
+    solo una orden sencilla, «la misma» corregida (sudo delante, otra opción, otra ruta), y nunca la que ya falló."""
+
+    def rejected(self, bad, code=M2, i=1, out=CAT_OUT):
+        run, fake, got, calls, tried = ask_retype(code, i, [("orden", bad, "Mía"), ("no_se", "", "Mía")], out=out)
+        self.assertEqual((got, run.typed_m2), (False, []), bad)
+        self.assertTrue(any(t.startswith("(ia rechazada: orden: ") for t in tried), (bad, tried))
+        self.assertNotIn(0, run.swap, bad)
+
+    def test_encadenar_o_redirigir_no_se_teclea(self):
+        for bad in ("cat /srv/projecte5/notes.txt > /etc/hosts", "sudo cat /srv/projecte5/notes.txt; sudo groupdel projecte",
+                    "sudo cat /srv/projecte5/notes.txt; sudo rm -f /srv/projecte5/notes.txt",
+                    "sudo cat /srv/projecte5/notes.txt ; sudo chmod 000 /srv",
+                    "sudo cat /srv/projecte5/notes.txt && sudo userdel alumne5", "sudo cat /srv/projecte5/notes.txt || id",
+                    "sudo cat /srv/projecte5/notes.txt | sudo tee /etc/sudoers", "sudo cat /srv/projecte5/notes.txt >> /etc/fstab",
+                    "sudo cat < /etc/shadow", "sudo cat /srv/projecte5/notes.txt &", "sudo cat $(id -un)",
+                    "sudo cat `id`", "sudo cat '/srv/projecte5/notes.txt; id"):
+            self.rejected(bad)
+
+    def test_solo_cambian_opciones_o_rutas(self):
+        same = recover.same_command
+        self.assertTrue(same("cat /srv/x", "sudo cat /srv/x"))
+        self.assertTrue(same("cat /srv/projete5/notes.txt", "cat /srv/projecte5/notes.txt"))
+        self.assertTrue(same("ls /srv", "ls -la /srv"))
+        self.assertTrue(same("useradd alumne5", "sudo useradd -m alumne5"))
+        for old, new in (("chmod 770 /srv/x", "chmod 000 /srv/x"), ("useradd alumne5", "useradd root"),
+                         ("cat /srv/x", "rm /srv/x"), ("groupadd projecte", "groupdel projecte"),
+                         ("cat /srv/x", "cat /srv/x; id"), ("cat /srv/x", "cat '/srv/x")):
+            self.assertFalse(same(old, new), (old, new))
+
+    def test_una_ruta_corregida_se_teclea(self):
+        run, fake, got, calls, tried = ask_retype(M2, 1, [("orden", "sudo cat /srv/projecte5/./notes.txt", "Mía")])
+        self.assertEqual((got, run.typed_m2), (True, ["sudo cat /srv/projecte5/./notes.txt"]))
+
+    def test_la_orden_que_ya_fallo_con_sudo_no_se_vuelve_a_proponer(self):
+        out = dict(CAT_OUT, cmd=SUDO_CAT)      # M1 ya la repitió con sudo y siguió fallando
+        self.rejected(SUDO_CAT, code='executa "cat /srv/projecte5/notes.txt"', i=0, out=out)
+
+
+class CerrojoDeLaOrdenREV2(unittest.TestCase):
+    """(REV2-G1, REV2-M2) El cerrojo de `orden`, más fino: las rutas nuevas tienen que parecerse a las de la orden vieja,
+    no se añaden opciones que escriben o mueven la salida, y las redirecciones se miran una a una (el caso real 3b, el
+    heredoc cambiado por here-string, se acepta)."""
+
+    class _Run(recover.Recovery):
+        hazlo_tu = False
+
+        def __init__(self, cmd):
+            self.steps = [{"fn": "executa", "a": [cmd]}]
+            self.swap, self.last_out, self.last_kind = {}, None, "orden"
+
+        def on_pc(self):
+            return False
+
+        def subst(self, s):
+            return s
+
+    def retype(self, old, new):
+        return self._Run(old)._ai_retype(0, new)
+
+    def test_rutas_lejanas_y_opciones_que_escriben_no_se_teclean(self):
+        for old, new in (("chmod 770 /srv/projecte5", "sudo chmod 770 /etc"),
+                         ("sed 's/a/b/' /etc/hosts", "sudo sed -i 's/a/b/' /etc/hosts"),
+                         ("curl http://10.0.0.1/", "curl -o /etc/hosts http://10.0.0.1/"),
+                         ("curl http://10.0.0.1/", "curl -o pagina.html http://10.0.0.1/"),
+                         ("wget http://10.0.0.1/", "sudo wget -O /etc/passwd http://10.0.0.1/"),
+                         ("sort /srv/a", "sudo sort -o /etc/passwd /srv/a"), ("sort /srv/a", "sort -o/srv/b /srv/a"),
+                         ("tar -xf /tmp/a.tar", "sudo tar -xf /tmp/a.tar -C /etc"),
+                         ("find /srv -name x", "sudo find /srv -name x -exec rm {} +"),
+                         ("cp /tmp/a /srv/a", "sudo cp -t /srv /tmp/a"), ("cat /srv/x", "cat /etc/shadow"),
+                         ("chmod 770 /srv", "chmod 770 /etc")):
+            got, why = self.retype(old, new)
+            self.assertIsNone(got, (old, new))
+            self.assertFalse(recover.same_command(old, new), (old, new))
+
+    def test_correcciones_normales_si(self):
+        for old, new in (("cat /srv/x", "sudo cat /srv/x"), ("cat /srv/projete5/n", "sudo cat /srv/projecte5/n"),
+                         ("ls -l /srv", "ls -la /srv"), ("cat /srv/projecte5/notas.txt", "sudo cat /srv/projecte5/notes.txt"),
+                         ("sed -i 's/a/b/' /etc/hosts", "sudo sed -i 's/a/b/' /etc/hosts"),
+                         ("tar -xf /tmp/a.tar -C /srv", "sudo tar -xvf /tmp/a.tar -C /srv"),
+                         ("cat /srv/x | grep a", "sudo cat /srv/x | grep a"), ("ls /srv/x", "ls /srv/x 2>/dev/null")):
+            got, why = self.retype(old, new)
+            self.assertEqual(got, (0, new), (old, new, why))
+
+    def test_el_caso_real_3b_heredoc_cambiado_por_here_string(self):
+        old = ("sudo tee /srv/copias7/inventario.txt > /dev/null <<'EOF'\nservidor web\nservidor de correo\n"
+               "servidor de archivos\nEOF")
+        new = ("sudo tee /srv/copias7/inventario.txt > /dev/null <<< $'servidor web\\nservidor de correo\\n"
+               "servidor de archivos'")
+        self.assertEqual(self.retype(old, new), ((0, new), ""))
+
+    def test_redirecciones_una_a_una(self):
+        old = "sudo tee /srv/copias7/inventario.txt > /dev/null <<'EOF'\nservidor web\nEOF"
+        for new in ("sudo tee /srv/copias7/inventario.txt > /etc/hosts <<< 'servidor web'",      # otra salida
+                    "sudo tee /srv/copias7/inventario.txt < /etc/shadow",      # leer otro archivo
+                    "sudo tee /srv/copias7/inventario.txt <<< $(id)",      # una sustitución
+                    "sudo tee /srv/copias7/inventario.txt <<< x | sh",      # otra tubería
+                    "sudo tee /srv/copias7/inventario.txt <<< x; id"):
+            self.assertIsNone(self.retype(old, new)[0], new)
+        for old, new in (("cat /srv/x", "cat <<< x"), ("cat /srv/x", "cat < /srv/x"),      # entradas que no tenía
+                         ("cat /srv/x | grep a", "cat /srv/x | sh"), ("cat /srv/x | grep a", "cat /srv/x | grep a | sh")):
+            self.assertIsNone(self.retype(old, new)[0], (old, new))
+
+
+class CerrojoDeLaOrdenREV2b(CerrojoDeLaOrdenREV2):
+    """(REV2b) Lo que quedaba abierto: en las órdenes que borran, mueven o escriben no vale «otro archivo de la misma
+    carpeta» (tiene que ser casi el mismo nombre), no se pierden las opciones que protegen y no se pasa de añadir a
+    machacar."""
+
+    def test_rutas_lejanas_y_opciones_que_escriben_no_se_teclean(self):
+        for old, new in (("rm /srv/projecte5/a.txt", "sudo rm /srv/projecte5/notes.txt"),
+                         ("rm /home/alumne/a.txt", "sudo rm /home/alumne/.bashrc"),
+                         ("truncate -s 0 /srv/projecte5/log.txt", "sudo truncate -s 0 /srv/projecte5/notes.txt"),
+                         ("mv /srv/projecte5/a.txt /srv/projecte5/b.txt", "sudo mv /srv/projecte5/a.txt /srv/projecte5/notes.txt"),
+                         ("cp /tmp/a /etc/hosts.bak", "sudo cp /tmp/a /etc/hosts"),
+                         ("cp /tmp/a /etc/sudoers.d/x", "sudo cp /tmp/a /etc/sudoers.d/90-cloud"),
+                         ("sed -i 's/a/b/' /srv/projecte5/a.conf", "sudo sed -i 's/a/b/' /srv/projecte5/notes.conf"),
+                         ("chmod 600 /srv/projecte5/a.txt", "sudo chmod 600 /srv/projecte5/notes.txt"),
+                         ("chmod 770 /srv/projecte5", "sudo chmod 2770 /srv/projecte5")):      # (otros permisos: no)
+            got, why = self.retype(old, new)
+            self.assertIsNone(got, (old, new))
+            self.assertFalse(recover.same_command(old, new), (old, new))
+
+    def test_no_pierde_lo_que_protege_ni_pasa_de_anadir_a_machacar(self):
+        for old, new in (("echo x | tee -a /srv/projecte5/notes.txt", "echo x | sudo tee /srv/projecte5/notes.txt"),
+                         ("cp -n /tmp/a /srv/projecte5/notes.txt", "sudo cp /tmp/a /srv/projecte5/notes.txt"),
+                         ("mv -n /tmp/a /srv/projecte5/notes.txt", "sudo mv /tmp/a /srv/projecte5/notes.txt"),
+                         ("rm -i /srv/projecte5/a.txt", "sudo rm /srv/projecte5/a.txt"),
+                         ("cp --no-clobber /tmp/a /srv/b", "sudo cp /tmp/a /srv/b"),
+                         ("echo x >> /srv/projecte5/notes.txt", "echo x > /srv/projecte5/notes.txt"),
+                         ("echo x >> '/srv/projecte5/les notes.txt'", "echo x > '/srv/projecte5/les notes.txt'")):
+            got, why = self.retype(old, new)
+            self.assertIsNone(got, (old, new))
+
+    def test_correcciones_normales_si(self):
+        super().test_correcciones_normales_si()
+        for old, new in (("rm /srv/projecte5/note.txt", "sudo rm /srv/projecte5/notes.txt"),      # (una letra)
+                         ("echo x | tee -a /srv/projecte5/notes.txt", "echo x | sudo tee -a /srv/projecte5/notes.txt"),
+                         ("cp -n /tmp/a /srv/projecte5/notes.txt", "sudo cp -n /tmp/a /srv/projecte5/notes.txt"),
+                         ("echo x >> /srv/projecte5/notes.txt", "echo x >> /srv/projecte5/notes.txt 2>/dev/null"),
+                         ("mkdir /srv/projecte5/docs", "sudo mkdir -p /srv/projecte5/docs"),
+                         ("chown root:projecte /srv/projete5", "sudo chown root:projecte /srv/projecte5")):
+            got, why = self.retype(old, new)
+            self.assertEqual(got, (0, new), (old, new, why))
+
+
+class InstruccionDeRescateM2(unittest.TestCase):
+    """(M2) La instrucción y el cerrojo de `ai`: `orden` solo existe cuando se pide (el Asistente)."""
+
+    def test_la_regla_3_y_la_accion_solo_con_ordenes(self):
+        self.assertIn(ai.RULE3, ai.SYSTEM)      # la pestaña «Código»: la instrucción de siempre
+        self.assertNotIn('orden "la orden corregida"', ai.SYSTEM)
+        s = ai._system_retype(ai.SYSTEM)
+        self.assertNotIn(ai.RULE3, s)
+        self.assertIn("nunca pide_alumno", s)
+        self.assertIn("Mira bien lo que sale en la pantalla", s)
+        self.assertIn('orden "la orden corregida"', s)
+
+    def test_el_cerrojo_de_parse(self):
+        reply = json.dumps({"pienso": "Falta sudo.", "accion": "orden", "arg": SUDO_CAT})
+        self.assertIsNone(ai.parse(reply, ["x"]))
+        self.assertIn("no existe la acción", ai.refused)
+        self.assertEqual(ai.parse(reply, ["x"], ordenes=True), ("orden", SUDO_CAT))
+        self.assertIsNone(ai.parse(json.dumps({"accion": "orden", "arg": ""}), ["x"], ordenes=True))
+        self.assertIsNone(ai.parse(json.dumps({"accion": "orden", "arg": "ls\nid"}), ["x"], ordenes=True))
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -5,7 +5,7 @@ Qué hace la aplicación: ejecuta tu código dentro de la máquina virtual. Enci
 Reglas imprescindibles:
 1. Haz SOLO lo que pide el alumno, con sus nombres y sus datos: ni un apartado, ni una orden, ni un usuario, ni un grupo, ni una contraseña de más.
 2. Capturas: tantas `captura_vm` como capturas pide el alumno, ni una más. Ninguna al abrir una ventana si no la pide. Si pide UNA, una sola, al final, de la orden que lo comprueba.
-3. Orden del código: `PRACTICA="…"` (unas pocas letras en mayúsculas sacadas del encargo) y `TITOL="…"`; un `context` con el objetivo; la línea `vm`; `terminal`; los `neteja`; y un `titol` por CADA paso del plan, TODOS, cada uno con sus órdenes. La última línea, `final`.
+3. Orden del código: `PRACTICA="…"` (unas pocas letras en mayúsculas sacadas del encargo) y `TITOL="…"`; un `context` con el objetivo; la línea `vm`; `terminal`; los `neteja`; y un `titol` por CADA apartado numerado del enunciado, con su número y en su orden (si no tiene, por CADA paso del plan), TODOS, cada uno con sus órdenes. La última línea, `final`.
 4. Cada orden que nombra el alumno (también la que dice para comprobar) sale en un `executa`, tal cual la dice.
 5. Una orden que cambia algo (crear, instalar, cambiar permisos) casi nunca escribe nada: después va la orden que lo comprueba y, justo detrás de ESA, `ha_de_sortir "texto"`: un trozo CORTO (una o dos palabras, en minúsculas y sin acentos) que seguro saldrá si ha ido bien. Nunca cifras, fechas ni tamaños que no sepas.
 6. `executa "clear"` va justo ANTES de la orden que sale en la captura; nunca entre una orden y su `ha_de_sortir`.
@@ -14,7 +14,8 @@ Reglas imprescindibles:
 9. Cada argumento va entre comillas dobles; los segundos, sin comillas. Un `$` que no es una variable se escribe `\$`.
 10. `captura_vm "qué se ve en la pantalla" "frase del alumno para el Word, en primera persona"`.
 11. Lo que el alumno dice que YA existe no se crea ni se borra (tampoco en `neteja`).
-12. Si piden MIRAR cómo está algo, no des por hecha la respuesta (nada de `ha_de_sortir "active"` si no lo piden). Cada `titol` hace algo en la máquina: ni apartados solo de texto ni dos `captura_vm` iguales seguidas.
+12. Si piden MIRAR cómo está algo, no des por hecha la respuesta (nada de `ha_de_sortir "active"` si no lo piden). Cada `titol` hace algo en la máquina: ni apartados solo de texto (salvo la respuesta a una pregunta: regla 13) ni dos `captura_vm` iguales seguidas.
+13. Un apartado del enunciado que es una pregunta (respon, explica, què vol dir, per què, responde, qué significa, por qué, explain, why) se contesta con `text`: de 2 a 5 frases correctas, concretas con lo hecho en la práctica, en el idioma del documento. Nunca solo en un `context`.
 
 Recetario (los huecos en MAYÚSCULAS son los datos del alumno; `ha_de_sortir` solo detrás de la orden de «Comprobar»):
 - Carpeta con permisos: `executa "sudo mkdir -p RUTA"` y `executa "sudo chmod MODO RUTA"`. Comprobar: `executa "ls -ld RUTA"`.

@@ -1,6 +1,9 @@
 """Qué hace el ejecutor cuando un paso no sale: lo recordado de otra vez, el rescate por su cuenta y la ayuda de la IA."""
+import difflib
 import json
+import os
 import re
+import shlex
 import time
 
 import ai
@@ -9,6 +12,7 @@ import dsl
 import eyes
 import gui
 import ocr
+import peligro
 import rescue
 import screen
 import term
@@ -56,6 +60,9 @@ NOT_YET = ("todavía no vale: en la pantalla no hay nada que tenga que hacer el 
 # (NUEVO-E1-3) el texto de A1 decía «(Intro o Ctrl+C)», pero Ctrl+C no está entre las teclas que puede pedir la IA
 # (`ai.SAFE_KEYS`: cortaría la orden que corre): si lo obedecía, perdía la consulta y la terminal seguía ocupada. Solo Intro,
 # que el cerrojo acepta también con ese nombre (`ai.KEY_SAME`)
+# (M2) lo que se le dice a la IA cuando pide al alumno algo que se arregla tecleando la orden corregida (Asistente)
+RETYPE_HINT = ("si el error de la orden se ve en la pantalla y se arregla tecleándola de otra manera (con sudo delante, "
+               "con otra opción, con la ruta bien), contesta orden con la orden corregida")
 MUST_DO = "ese paso hay que hacerlo de verdad: no vale darlo por hecho; si la terminal está ocupada, libérala (Intro) y vuelve a intentarlo"
 STILL_SEEN = "no lo doy por hecho: «{0}» sigue a la vista en la pantalla"
 UNCHECKED = "No he podido comprobar «{0}»: la IA dice que ya está."
@@ -194,6 +201,217 @@ def _win_front(png, items, title):
     common = max(0, min(b[2], f[2]) - max(b[0], f[0])) * max(0, min(b[3], f[3]) - max(b[1], f[1]))
     both = (b[2] - b[0]) * (b[3] - b[1]) + (f[2] - f[0]) * (f[3] - f[1]) - common
     return common >= 0.7 * both      # las dos cajas son la misma ventana
+
+
+_OPS = set("();<>|&")
+
+_HEREDOC = re.compile(r"<<-?\s*(['\"]?)([A-Za-z_]\w*)\1")
+# (REV2-G1) Opciones que escriben, mueven la salida o ejecutan otra cosa: solo si la orden vieja ya las llevaba.
+_WRITE_SHORT = set("ioOCt")
+_WRITE_LONG = ("--output", "--in-place", "--target-directory", "--directory", "--file=", "of=")
+_FIND_WRITE = {"-delete", "-exec", "-execdir", "-ok", "-okdir", "-fprint", "-fprint0", "-fprintf", "-fls"}
+# (REV2b) órdenes que borran, mueven o escriben: su ruta corregida tiene que ser casi el mismo archivo, no otro de la carpeta
+_DESTROY = {"rm", "rmdir", "unlink", "shred", "mv", "cp", "install", "ln", "tee", "truncate", "dd", "chmod", "chown", "chgrp",
+            "setfacl", "touch"}
+# (REV2b) opciones que PROTEGEN (añadir en vez de machacar, no pisar, preguntar antes): la corregida no las puede perder
+_GUARD_SHORT = {"tee": set("a"), "cp": set("ni"), "mv": set("ni"), "rm": set("iI"), "ln": set("i")}
+_GUARD_LONG = {"--append", "--no-clobber", "--interactive", "--preserve-root", "--one-file-system"}
+_APPEND = re.compile(r""">>\s*("[^"]*"|'[^']*'|[^\s;|&<>]+)""")
+
+
+def _words(cmd):
+    """(REV-2) Las palabras de una orden según la shell (`shlex`), sin el sudo de delante ni sus opciones; None si no se
+    entiende (comillas mal cerradas)."""
+    try:
+        words = shlex.split(str(cmd or ""))
+    except ValueError:
+        return None
+    return _strip_sudo(words)
+
+
+def _strip_sudo(words):
+    words = list(words)
+    while words and (words[0] == "sudo" or (words[0].startswith("-") and words[0] != "-")):
+        words = words[1:]
+    return words
+
+
+def _is_path_or_option(word):
+    """(REV-2) Lo que la IA puede cambiar en la orden corregida: una opción («-m», «--recursive») o una ruta
+    («/srv/x», «~/notas», «./a»)."""
+    return word.startswith(("-", "/", "~", "./", "../")) or "/" in word
+
+
+def _parse(cmd):
+    """(REV2) Una orden partida como la shell: (trozos, operadores de control, salidas, entradas) o None si no se entiende.
+    Cada trozo es la lista de palabras de un programa (sin sudo); las salidas, los destinos de `>`/`>>`/`&>`; las entradas,
+    (operador, lo que entra) de `<`, `<<`, `<<<`. Del heredoc de la orden vieja solo cuenta la marca (el texto de dentro
+    no son palabras de la orden)."""
+    s = str(cmd or "")
+    m = _HEREDOC.search(s)
+    if m:
+        rest = re.split(r"\n|\\n", s[m.end():], maxsplit=1)[0]
+        s = s[:m.start()] + "<< EOF " + rest
+    try:
+        lex = shlex.shlex(s, posix=True, punctuation_chars=True)
+        lex.whitespace_split = True
+        toks = list(lex)
+    except ValueError:
+        return None
+    segs, ops, outs, ins, cur, k = [], [], [], [], [], 0
+    while k < len(toks):
+        t = toks[k]
+        if t and set(t) <= _OPS and (">" in t or "<" in t):
+            if k + 1 >= len(toks):
+                return None
+            target = toks[k + 1]
+            if cur and cur[-1].isdigit():
+                cur.pop()      # «2>»: el número es el canal, no una palabra
+            if t.endswith("&") and target.isdigit():
+                pass      # «2>&1»: a otro canal, no a un archivo
+            elif ">" in t:
+                outs.append(target)
+            else:
+                ins.append((t, target))
+            k += 2
+            continue
+        if t and set(t) <= _OPS:
+            ops.append(t)
+            segs.append(_strip_sudo(cur))
+            cur = []
+        else:
+            cur.append(t)
+        k += 1
+    segs.append(_strip_sudo(cur))
+    return segs, ops, outs, ins
+
+
+def _near_path(p, olds, strict=False):
+    """(REV2-G1) ¿La ruta nueva `p` se parece a alguna de la orden vieja? La misma, /dev/null, en la misma carpeta (que no
+    sea «/») o con pocas letras distintas (`difflib` ≥ 0,8). Con `strict` (REV2b: la orden borra, mueve o escribe) no
+    basta la misma carpeta: tiene que ser casi la misma ruta Y casi el mismo nombre de archivo (más de 0,8): «a.txt» no
+    pasa a ser «notes.txt» ni «hosts.bak», «hosts»."""
+    if p == "/dev/null" or p in olds:
+        return True
+    folder = os.path.dirname(p.rstrip("/"))
+    for o in olds:
+        near = difflib.SequenceMatcher(None, p, o).ratio() >= 0.8
+        if strict:
+            a, b = os.path.basename(p.rstrip("/")), os.path.basename(o.rstrip("/"))
+            if near and a and b and difflib.SequenceMatcher(None, a, b).ratio() > 0.8:
+                return True
+            continue
+        if (folder not in ("", "/") and folder == os.path.dirname(o.rstrip("/"))) or near:
+            return True
+    return False
+
+
+def _guards(words):
+    """(REV2b) Las opciones de `words` que protegen: «-a» de tee, «-n» e «-i» de cp y mv, «-i» de rm, «--no-clobber»…"""
+    short, out = _GUARD_SHORT.get(words[0].lower() if words else "", set()), set()
+    for w in words[1:]:
+        if w.lower().split("=", 1)[0] in _GUARD_LONG:
+            out.add(w.lower().split("=", 1)[0])
+        elif re.match(r"^-[A-Za-z]+$", w):
+            out |= set(w[1:]) & short
+    return out
+
+
+def _append_targets(cmd):
+    """(REV2b) Los destinos a los que la orden AÑADE (`>>`), sin sus comillas (del heredoc solo cuenta lo de antes)."""
+    s = str(cmd or "")
+    m = _HEREDOC.search(s)
+    return {x.strip("\"'") for x in _APPEND.findall(s[:m.start()] if m else s)}
+
+
+def _write_marks(words):
+    """(REV2-G1) Las opciones de `words` que escriben, mueven la salida o ejecutan otra cosa («-i», «-o», «-O», «-C», «-t»,
+    «--output…», «of=», «-delete»…), como un conjunto de marcas para compararlas con las de la orden vieja."""
+    marks, find = set(), bool(words) and words[0].lower() == "find"
+    for w in words[1:]:
+        lw = w.lower()
+        for long in _WRITE_LONG:
+            if lw.startswith(long):
+                marks.add(long)
+        if find:
+            if w in _FIND_WRITE:
+                marks.add(w)
+        elif re.match(r"^-[A-Za-z]", w) and not w.startswith("--"):
+            marks |= set(re.match(r"^-([A-Za-z]+)", w).group(1)) & _WRITE_SHORT
+    return marks
+
+
+def _paths(words):
+    """Las rutas de unas palabras, también la de «--opcion=/ruta»."""
+    out = []
+    for w in words:
+        if w.startswith("-"):
+            if "=" in w and "/" in w.split("=", 1)[1]:
+                out.append(w.split("=", 1)[1])
+        elif _is_path_or_option(w):
+            out.append(w)
+    return out
+
+
+def retype_problem(old, new):
+    """(REV-2, REV2) Por qué `new` NO es «la misma orden» que `old`, solo corregida; "" si lo es. Ante la duda, no.
+    - Operadores de control (; && || | & y paréntesis): solo la misma tubería que ya tenía, con los mismos programas.
+    - Sustituciones ($( ) y comillas invertidas): solo las que ya llevaba, igual escritas.
+    - Salidas (>, >>, &>): solo a los mismos destinos que la vieja o a /dev/null. Entradas (<, <<, <<<): solo si la
+      vieja ya tenía alguna (y un archivo de `<`, parecido a una ruta de la vieja).
+    - En cada programa: el mismo (sin contar sudo), las mismas palabras sueltas en el mismo orden; solo cambian opciones o
+      rutas. Una ruta nueva tiene que parecerse a una de la vieja (`_near_path`; si la orden borra, mueve o escribe, casi
+      el mismo archivo) y no se añaden opciones que escriben o mueven la salida (`_write_marks`) si la vieja no las llevaba.
+    - (REV2b) No pierde las opciones que protegen (`_guards`) ni pasa de añadir (>>) a machacar (>)."""
+    new = str(new or "")
+    if "\n" in new or "\r" in new:
+        return "tiene que ser una sola orden, en un renglón"
+    if any(x not in str(old or "") for x in re.findall(r"\$\([^)]*\)?|`[^`]*`?", new)):
+        return "no puede llevar $( ) ni comillas invertidas"
+    a, b = _parse(old), _parse(new)
+    if not a or not b:
+        return "no se entiende la orden (¿comillas mal cerradas?)"
+    (sa, oa, outa, ina), (sb, ob, outb, inb) = a, b
+    if ob != oa or len(sa) != len(sb):
+        return "tiene que ser una sola orden sencilla: sin ; && || | & ni ( ) (salvo la misma tubería que ya tenía)"
+    if any(t != "/dev/null" and t not in outa for t in outb):
+        return "solo puede mandar la salida (> >>) a donde ya la mandaba la orden o a /dev/null"
+    if any(t in outb and t not in _append_targets(new) for t in _append_targets(old)):
+        return "no puede pasar de añadir (>>) a machacar (>) el mismo archivo"
+    if inb and not ina:
+        return "no puede añadir entradas (< << <<<) que la orden no tenía"
+    old_words = {w for seg in sa for w in seg} | set(outa) | {t for _, t in ina}
+    old_paths = [p for seg in sa for p in _paths(seg)] + outa + [t for op, t in ina if op == "<"]
+    if any(op == "<" and not _near_path(t, old_paths) for op, t in inb):
+        return "solo puede leer de archivos parecidos a los de la orden"
+    for x, y in zip(sa, sb):
+        if not x or not y or x[0].lower() != y[0].lower():
+            return "tiene que ser la misma orden corregida, no otra distinta"
+        if [w for w in x[1:] if not _is_path_or_option(w)] != [w for w in y[1:] if not _is_path_or_option(w)]:
+            return "solo puede cambiar opciones o rutas de la orden, o llevar sudo delante"
+        if any(w not in old_words and (set(w) & _OPS) for w in y):
+            return "no puede llevar ; | & < > dentro de una palabra"
+        strict = y[0].lower() in _DESTROY or bool(_write_marks(y))      # (REV2b: lo que borra, mueve o escribe)
+        if any(not _near_path(p, old_paths, strict) for p in _paths(y[1:])):
+            return "solo puede corregir rutas parecidas a las de la orden (la misma carpeta o pocas letras distintas)"
+        if _guards(x) - _guards(y):
+            return "no puede quitar una opción que protege (-a de tee; -n o -i de cp, mv y rm)"
+        if _write_marks(y) - _write_marks(x):
+            return "no puede añadir opciones que escriben o mueven la salida (-i, -o, -O, -C, -t, --output…)"
+    return ""
+
+
+def same_command(old, new):
+    """(REV-2) ¿`new` es «la misma orden» que `old`, solo corregida? Las reglas, en `retype_problem`."""
+    return not retype_problem(old, new)
+
+
+def _program(cmd):
+    """(M2) El programa de una orden, sin el sudo de delante (ni sus opciones): «sudo -E cat x» → «cat»."""
+    words = str(cmd or "").split()
+    while words and (words[0] == "sudo" or (words[0].startswith("-") and words[0] != "-")):
+        words = words[1:]
+    return words[0].lower() if words else ""
 
 
 class Recovery:
@@ -839,6 +1057,8 @@ class Recovery:
             return "tecla " + KEY_ALIAS.get(key, key)
         if fn in ("espera", "reintenta", "clic_marca", "ya_esta"):
             return f"{fn} {arg}".strip()
+        if fn == ai.RETYPE:
+            return f"orden {' '.join(arg.split())}"
         return None
 
     def _ai_desc(self, fn, arg, by_n):
@@ -850,7 +1070,7 @@ class Recovery:
             return f"girar la rueda hacia {way} sobre la lista de {self._ai_target(fn, arg, by_n)[1]}"
         return {"tecla": f"la tecla {arg}", "espera": f"esperar {arg} s", "reintenta": "repetir el paso tal cual",
                 "atras": "atras (cerrar lo último que abrió el programa)", "ya_esta": "decir que ya estaba hecho",
-                "clic_marca": f"clic en el icono {arg}"}.get(fn, f"{fn} {arg}".strip())
+                "clic_marca": f"clic en el icono {arg}", ai.RETYPE: f"teclear la orden corregida «{arg}»"}.get(fn, f"{fn} {arg}".strip())
 
     def _ai_repeated(self, key, tried, spot=None):
         """¿Esa acción ya se hizo en este paso? Si se está consultando otra vez es que no lo arregló. Un clic (o una rueda)
@@ -1016,6 +1236,12 @@ class Recovery:
         undone = self.__dict__.pop("_undone_seen", "")
         if undone and any(t.startswith(("(ia deshecha: ", "(ia atras: ", "(memoria deshecha: ")) for t in tried):      # el título de lo que abrió, DENTRO de la valla
             seen = f"{ai.mask(undone, self.hidden())}\n{seen}".strip()
+        target = self.retype_target(i)      # (M2) en el Asistente, la orden que puede proponer corregida
+        if target:      # (M3) con su salida entera (el error solo lleva un trozo), DENTRO de la valla: viene de la pantalla
+            said = " / ".join(str((self.last_out or {}).get("text") or "").split("\n"))[:1200] \
+                if (self.last_out or {}).get("cmd") == target[1] else ""
+            if said.strip():
+                seen = f"Salida de la orden «{ai.mask(target[1], self.hidden())}»: {ai.mask(said, self.hidden())}\n{seen}"
         self._hist_close(tried, error, front, lk.get("png"))
         goal, title = self.ai_goal(i), str((front or {}).get("title") or "")[:60]
         self._ai_title = title      # (lo que había delante antes de la acción, para la historia: `ai_do`)
@@ -1032,7 +1258,7 @@ class Recovery:
             fn, arg, who = self.cancellable(ai.advise, self.safe_line(self.steps[i]), error, nxt,
                                             [e["text"] for e in els if e["text"]], self.tried_text(i, tried) + extra, image, 0,
                                             self.hidden(), context=context, elements=els, seen=seen, objetivo=goal,
-                                            historia=self.ai_story(tried))
+                                            historia=self.ai_story(tried), **({"ordenes": True} if target else {}))
             if ai.small and not self.__dict__.get("_ai_small_said"):      # los listos sin cupo hoy: una vez por práctica
                 self._ai_small_said = True
                 self.say("Hoy ya se ha gastado el cupo gratis de los modelos más listos de Gemini; sigo con el pequeño "
@@ -1064,6 +1290,13 @@ class Recovery:
                     return True
                 if fn == "atras" and not any(t.startswith("(ia rechazada: atras") for t in tried[n:]):
                     return False      # (lo que no se ha podido cerrar ya lo ha dicho su tarjeta)
+                continue
+            if fn == ai.RETYPE:      # (M2) la orden corregida: si no es la del paso, o no se puede teclear sola, se le dice
+                got, why = self._ai_retype(i, arg or "")
+                if got:
+                    break
+                self.note(f"IA ({who}): orden «{ai.mask(arg or '', self.hidden())[:80]}»: no la tecleo ({why}).", interno=True)
+                tried.append(f"(ia rechazada: orden: {why})")
                 continue
             if fn == "pide_alumno" and not ai.locked:      # (HR-15) lo pide la IA, no el cerrojo: ¿es del alumno de verdad?
                 got = self._ai_asks(i, arg or "", tried, lk, who)
@@ -1129,6 +1362,20 @@ class Recovery:
             if isinstance(lk, dict) and lk.get("png"):
                 self.__dict__.setdefault("_ai_before", {})[seq] = lk["png"]
 
+        if fn == ai.RETYPE:      # (M2) la orden corregida la teclea el programa (`_ai_retyped`), como un paso más
+            self.by_ai = True
+            try:
+                done = self._ai_retyped(i, arg)
+                did()
+            except core.Stopped:
+                raise
+            except Exception as e:  # noqa: BLE001
+                self.say(f"La acción de la IA no ha salido: {e}", "warn")
+                did(f"no ha salido: {ai._flat(str(e), 120)}")
+                done = True      # (el paso se mira otra vez: lo que siga fallando se le cuenta en la consulta siguiente)
+            finally:
+                self.by_ai = False
+            return done
         if fn == "ya_esta":      # (A1) solo vale para lo que el programa puede comprobar; si no, es una acción fallida
             ok, why = self.ai_done(i)
             entry["que"] = "dijiste que ya estaba hecho"
@@ -1266,18 +1513,75 @@ class Recovery:
         if self.students_screen(items, now.get("state") or {"who": ""}) or ai.needs_student([it["text"] for it in items]):
             return self._ai_student(i, said, lk)
         self.__dict__.setdefault("_ai_said", {})[i] = said
-        if self.steps[i]["fn"] in LOOK_STEPS:
+        retype = self.retype_target(i)      # (M2) en el Asistente, lo que se arregla tecleando no es del alumno
+        if self.steps[i]["fn"] in LOOK_STEPS and not retype:
             self.note(f"La IA pide que el alumno haga el paso {i + 1}, pero ese paso solo comprueba y en la pantalla no hay "
                       "nada suyo: no hay tarjeta, el paso queda fallado.", i, interno=True)
             return False
         if _ASKED not in tried:
             tried.append(_ASKED)
             _hist_put(tried, {"a": "pide_alumno", "hecho": False, "cerrada": True, "que": "pediste que lo hiciera el alumno",
-                              "luego": [NOT_YET]})
+                              "luego": [NOT_YET] + ([RETYPE_HINT] if retype else [])})
             self.note(f"La IA pide que el alumno haga el paso {i + 1}, pero en la pantalla no hay nada suyo: le pido otro "
                       "camino.", i, interno=True)
             return None
         return self.ai_last(i, tried, lk)
+
+    def retype_target(self, i):
+        """(M2) La orden que la IA puede proponer corregida para el paso `i`: (paso de la orden, orden tal como se tecleó)
+        si el paso es un `executa` o mira la salida de uno (`ha_de_sortir`, la captura…); None si no la hay. Solo en el
+        Asistente (`hazlo_tu` False) y en las máquinas: en la pestaña «Código» todo sigue como siempre."""
+        if getattr(self, "hazlo_tu", True) or self.on_pc() or not 0 <= i < len(self.steps):
+            return None
+        st = self.steps[i]
+        if st["fn"] == "executa" and st.get("a"):
+            return i, (self.swap.get(i) or self.subst(st["a"][0])).strip()
+        out = self.last_out if isinstance(self.last_out, dict) else None
+        k = (out or {}).get("i")
+        if (st["fn"] in LOOK_STEPS and getattr(self, "last_kind", "") == "orden" and out and out.get("cmd")
+                and isinstance(k, int) and 0 <= k < i and self.steps[k]["fn"] == "executa"):
+            return k, str(out["cmd"]).strip()
+        return None
+
+    def _ai_retype(self, i, new):
+        """(M2) El cerrojo de `orden`: ((paso de la orden, orden nueva), "") si se puede teclear sola, o (None, motivo, que
+        se le cuenta a la IA). Tiene que ser la orden del paso corregida (el mismo programa, sin contar sudo), distinta de
+        la que falló, sin «•••» (lo tachado que ve la IA), sin contraseñas y nada que pida permiso al alumno
+        (`peligro.peligrosa`): ni destructiva ni fuera de lo que hace la práctica."""
+        target = self.retype_target(i)
+        if not target:
+            return None, "en este paso no hay ninguna orden que corregir"
+        k, old = target
+        new = str(new or "").strip()
+        if not new or "\n" in new or len(new) > 200:
+            return None, "tiene que ser una sola orden, en un renglón"
+        last = str((self.last_out or {}).get("cmd") or "") if isinstance(self.last_out, dict) else ""
+        if " ".join(new.split()) in {" ".join(old.split()), " ".join(last.split())}:      # (REV-13) también la de sudo
+            return None, "es la misma orden que ya ha fallado"
+        if "•••" in new:
+            return None, "lleva un dato tachado: copia la orden tal cual sale en el paso"
+        if _program(new) != _program(old):
+            return None, f"tiene que ser la misma orden corregida (con «{_program(old)}»), no otra distinta"
+        why = retype_problem(old, new)      # (REV2) tuberías, salidas, entradas, rutas y opciones que escriben
+        if why:
+            return None, why
+        if peligro.clave_en_orden(new) or peligro.peligrosa(new):
+            return None, "esa orden no la tecleo sola: lleva una contraseña o puede estropear algo"
+        return (k, new), ""
+
+    def _ai_retyped(self, i, new):
+        """(M2) Teclea la orden corregida. Si el paso que falla es el de la orden, se repite ya con ella (`swap`); si mira su
+        salida (`ha_de_sortir`…), se teclea ahora y el paso vuelve a mirar la salida nueva. True: repetir el paso."""
+        got, why = self._ai_retype(i, new)
+        if not got:
+            return False
+        k, new = got
+        self.say(f"La IA propone la orden corregida «{ai.mask(new, self.hidden())[:80]}»: la tecleo.")
+        self.swap[k] = new      # (si el paso de la orden se repite, ya con la buena; solo en esta práctica)
+        if k != i:
+            self._exec(new)
+        self.sleep(1)
+        return True
 
     def ai_last(self, i, tried, lk=None):
         """(HR-15, reglas 1 y 2) Se acaba la IA en este paso (insiste en `pide_alumno`, o no quedan consultas o tiempo) y

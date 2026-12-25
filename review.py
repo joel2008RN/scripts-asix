@@ -350,6 +350,11 @@ class Review:
                "desmarca_cella": "Desmarcar la casilla de la fila «{0}»",
                "tecleja": "Escribir dentro del programa abierto: «{0}»"}
 
+    # (REV-T) acciones que el propio paso ya comprueba sin dudas y que el revisor no puede juzgar por la pantalla: el paso
+    # `terminal` acaba solo si hay un indicador libre para escribir (`term_ready`), y lo demás que se ve (en la consola
+    # de texto, los errores de órdenes de ANTES de la práctica) no es suyo: con la foto, la IA lo daba por fallado
+    SELF_CHECKED = frozenset(("terminal",))
+
     # (HR-15, regla 3) cada paso del lenguaje dicho en llano para el alumno (la tarjeta de «esto hazlo tú», un motivo):
     # nunca el código del guion. {0}, {1}…: los datos del paso (sin los que pueden ser una contraseña: `escriu`, `tecleja`,
     # la de `sessio`). `tests_recover` comprueba que están TODOS los de `dsl.SPEC` y que ninguno suena a código
@@ -392,7 +397,7 @@ class Review:
     def review_action(self, fn, a):
         """Después de abrir un programa, hacer clic, rellenar o teclear: el revisor mira cómo ha quedado la pantalla. Si
         nada más comprueba esa acción, además se pregunta ya a la IA si ha salido (`check_action`)."""
-        if not self.verifier or self.verifier.off or fn not in self.ACTIONS:
+        if not self.verifier or self.verifier.off or fn not in self.ACTIONS or fn in self.SELF_CHECKED:
             return
         if self.__dict__.get("_undoing"):      # volviendo atrás (p. ej. el `obre` repetido): ni revisión ni IA que actúe
             return

@@ -1433,6 +1433,32 @@ Ejemplos: {"pienso": "Un aviso de actualizaciones tapa el terminal; tiene el bot
 {"pienso": "Salió el control de cuentas de usuario: el permiso es del alumno.", "accion": "pide_alumno", "arg": "Aceptar el aviso de permisos"}
 (También entiendo el formato antiguo: líneas «Pienso: …» y, al final, una línea como  clic_text "Aceptar".)"""
 
+# (M2) En el Asistente (`hazlo_tu` False) la IA de rescate puede proponer la MISMA orden del paso corregida: antes la regla 3
+# le decía que no podía escribir órdenes y contestaba `pide_alumno` («No puedo escribir órdenes para reintentarlo con
+# sudo»), y algo que se arregla tecleando acababa en «que lo haga el alumno». El programa comprueba la orden antes de
+# teclearla (recover: el mismo programa que la del paso, nada peligroso, ninguna contraseña). En la pestaña «Código», no
+# existe: allí todo sigue como siempre.
+RETYPE = "orden"
+RULE3 = "3. No puedes escribir texto, órdenes ni contraseñas: esa acción no existe. Si hace falta escribir algo, pide_alumno.\n"
+RULE3_RETYPE = ("3. No puedes escribir texto ni contraseñas. Lo único que puedes teclear es la orden del paso corregida (orden). "
+                "Mira bien lo que sale en la pantalla debajo de la orden: si el error se arregla tecleándola de otra manera, "
+                "contesta orden con la orden corregida, nunca pide_alumno; pide_alumno es solo para lo que la pantalla le pide "
+                "al alumno (una contraseña, iniciar sesión, un permiso en una ventana).\n")
+RETYPE_LINE = ('orden "la orden corregida": si el paso que ha fallado es una orden de terminal (o mira su salida) y en la '
+               'pantalla se ve por qué ha salido mal, la MISMA orden corregida según ese error: con sudo delante si dice '
+               '«Permission denied», «Permiso denegado» u «Operation not permitted», con otra opción, o con la ruta o el '
+               'nombre bien escritos. El mismo programa y una sola orden: ni otra distinta, ni varias juntas, ni '
+               'contraseñas. El programa la teclea, mira su salida y repite el paso. Ejemplo: {"pienso": "cat dice '
+               'Permission denied: el directorio tiene permisos 770 y falta sudo.", "accion": "orden", "arg": '
+               '"sudo cat /srv/projecte5/notes.txt"}\n')
+RETYPE_BEFORE = "no_se: no ves una salida segura.\n"
+
+
+def _system_retype(system):
+    """(M2) La instrucción de rescate del Asistente: con la acción `orden` y la regla 3 que la explica."""
+    return system.replace(RULE3, RULE3_RETYPE).replace(RETYPE_BEFORE, RETYPE_LINE + RETYPE_BEFORE)
+
+
 VISION_EXTRA = """
 Además recibes la captura de pantalla. Si hay lista numerada, sus números están dibujados en la imagen: usa clic_n. Los
 iconos y botones sin texto de una imagen sin lista están recuadrados en rosa con un número: usa clic_marca "número"."""
@@ -1470,13 +1496,20 @@ def _no(why):
     return None
 
 
-def _accept(fn, arg, texts, marks, elements):
+def _accept(fn, arg, texts, marks, elements, ordenes=False):
     """Da por buena (acción, argumento) o la rechaza (None, con el motivo en `ai.refused`). Es el cerrojo: solo pasa lo
-    permitido y nada de riesgo."""
+    permitido y nada de riesgo. `ordenes`: vale también `orden` (M2, solo en el Asistente)."""
     global refused, locked
-    if fn not in ACTIONS:
+    if fn not in ACTIONS and not (fn == RETYPE and ordenes):
         return _no(f"no existe la acción «{_flat(fn, 40)}»")
     refused = ""
+    if fn == RETYPE:      # (M2) una sola orden, sin contraseñas; si es la del paso corregida lo mira `recover`
+        arg = str(arg or "").strip()
+        if not arg or "\n" in arg or "\r" in arg:
+            return _no("orden necesita la orden corregida, en un solo renglón")
+        if secrets_in(arg):
+            return _no("la orden no puede llevar contraseñas: las escribe el alumno cuando la máquina las pide")
+        return fn, arg
     if fn == "reintenta":      # su argumento, el indicador que ve libre: solo se compara con la terminal (steps_term)
         return fn, _flat(arg, 80)
     if fn in ("salta", "no_se", "ya_esta", "atras"):
@@ -1538,7 +1571,7 @@ def _accept(fn, arg, texts, marks, elements):
     return fn, str(int(arg)) if fn.endswith("_n") else arg
 
 
-def parse(reply, screen_texts, marks=0, elements=None):
+def parse(reply, screen_texts, marks=0, elements=None, ordenes=False):
     """Convierte la respuesta en (acción, argumento) o None si no es una acción permitida (el motivo queda en
     `ai.refused`). Entiende el JSON pedido y, si el modelo no lo da, las líneas de siempre (la acción es la última)."""
     global refused, locked
@@ -1550,11 +1583,11 @@ def parse(reply, screen_texts, marks=0, elements=None):
     if obj is not None and any(k in obj for k in ("accion", "acción", "action")):
         fn = str(obj.get("accion") or obj.get("acción") or obj.get("action") or "").strip().lower()
         arg = obj.get("arg")
-        return _accept(fn, "" if arg is None else str(arg).strip()[:200], texts, marks, elements)
+        return _accept(fn, "" if arg is None else str(arg).strip()[:200], texts, marks, elements, ordenes)
     why = ""
     for line in reversed(reply.splitlines()):      # la acción es la última línea: antes va lo que ha pensado
         m = re.match(r'^([a-z_]+)(?:\s+"([^"\n]{0,200})")?\s*$', line.strip().strip("`").strip())
-        if m and (got := _accept(m.group(1), (m.group(2) or "").strip(), texts, marks, elements)):
+        if m and (got := _accept(m.group(1), (m.group(2) or "").strip(), texts, marks, elements, ordenes)):
             return got
         why = why or refused      # vale el motivo de la última línea (la acción), no el de una palabra suelta de antes
     refused = why
@@ -1589,7 +1622,7 @@ AGAIN = "Si un camino no ha funcionado, prueba OTRO distinto; no repitas una acc
 
 @_never(lambda e: (None, None, f"error al consultar la IA ({type(e).__name__})"))
 def advise(step_line, error, next_lines, screen_texts, tried, image=None, marks=0, hide=(), context="", elements=None,
-           seen="", objetivo="", historia=()):
+           seen="", objetivo="", historia=(), ordenes=False):
     """Pregunta a la IA qué hacer. Devuelve (acción, argumento, servicio) o (None, None, motivo).
 
     `context` = de qué va la práctica (la parte de confianza). `seen` = lo que sale de la pantalla o de la IA (los pasos
@@ -1600,7 +1633,8 @@ def advise(step_line, error, next_lines, screen_texts, tried, image=None, marks=
     `objetivo` = para qué sirve el paso, qué tiene que verse para darlo por bueno y lo que viene después (lo escribe el
     programa con el guion: va fuera de las marcas, como `context`). `historia` = lo intentado en ESTE paso y lo que pasó
     cada vez («clic en «X» → se abrió un diálogo → el programa lo cerró»): lleva textos de la pantalla y acciones de la
-    propia IA, así que va DENTRO de las marcas. Siempre se le pide que no repita lo que ya falló (`AGAIN`)."""
+    propia IA, así que va DENTRO de las marcas. Siempre se le pide que no repita lo que ya falló (`AGAIN`).
+    `ordenes` (M2, solo el Asistente): puede contestar también `orden` con la orden del paso corregida."""
     global thought, refused, _replied, locked
     thought = refused = ""
     locked = False
@@ -1632,6 +1666,7 @@ def advise(step_line, error, next_lines, screen_texts, tried, image=None, marks=
                 see = bool(image) and _sees(s, s.get("model") or _model(s, "smart"))
                 system = SYSTEM.replace(MARCA_LINE, "") + _cheat() + (VISION_LIST if see else "") if elements else \
                     SYSTEM + _cheat() + (VISION_EXTRA if see else "")
+                system = _system_retype(system) if ordenes else system
                 messages = [{"role": "system", "content": system}, {"role": "user", "content": user}]
                 reply = _chat(s, messages, 120 if _local(s) else 40, image if see else None, max_tokens=900,
                               role="smart", think="medium", prio="advise", json_mode=True)
@@ -1641,7 +1676,7 @@ def advise(step_line, error, next_lines, screen_texts, tried, image=None, marks=
             # (MPR-5) ha contestado (bien o mal): ya no está apartado, y es el último que ha contestado (el que gasta)
             _skip.pop((s["url"], None), None)
             _replied = (tuple(x["url"] for x in ready_now), s["url"], time.time())
-            got = parse(reply, texts, marks if see else 0, elements)
+            got = parse(reply, texts, marks if see else 0, elements, ordenes)
             if got and got[0] not in CALM and needs_student(texts):      # el cerrojo de las pantallas del alumno
                 got = "pide_alumno", "la pantalla pide una contraseña o un permiso: lo tiene que hacer el alumno"
                 locked = True

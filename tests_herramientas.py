@@ -1890,6 +1890,33 @@ class ReparacionRH(Base):
         self.assertEqual(self.tarea["version"], version)      # no pisa la versión buena
         self.assertNotIn("comprobaciones_cambiadas", self.tarea)
 
+    def test_hr6_los_mismos_permisos_en_numero_o_en_letras_no_es_cambiar_la_comprobacion(self):
+        """(Práctica real del 25-12.) `ha_de_sortir "750"` detrás de `ls -ld` no puede salir nunca (sale «drwxr-x---»):
+        la corrección que lo escribe con letras comprueba LO MISMO. Antes, como «750» estaba en lo pedido, HR-6 no lo
+        daba por bueno y la tarea acababa «no se ha podido» con todos los pasos hechos."""
+        con_numero = DADES.replace('ha_de_sortir "drwxr-x---"', 'ha_de_sortir "750"')
+        self.tarea["hecho_si"] = "la carpeta /srv/dades tiene permisos 750"
+        self.fallo_en_la_comprobacion(con_numero)
+        e, llamadas = self.corregir([DADES])
+        self.assertEqual(len(llamadas), 1)      # sin la vuelta de más de HR-6
+        self.assertTrue(e["ok"] and e["mismo_inicio"], e)
+        self.assertEqual(e["no_vale"], "")
+        self.assertIsNone(e["comprobacion_cambiada"])
+        self.assertNotIn("comprobaciones_cambiadas", self.tarea)
+        for antes, ahora in (("2770", "drwxrws---"), ("drwxr-x---", "750"), ("0750", "rwxr-x---"), ("644", "-rw-r--r--")):
+            self.assertTrue(H._mismos_permisos(antes, ahora), (antes, ahora))
+        for antes, ahora in (("2770", "drwxrwx---"), ("750", "drwxr-xr-x"), ("active", "inactive"), ("2770", ""),
+                             ("750", "755"), ("anna", "drwxr-x---")):
+            self.assertFalse(H._mismos_permisos(antes, ahora), (antes, ahora))
+
+    def test_hr6_otros_permisos_con_letras_siguen_sin_valer(self):
+        con_numero = DADES.replace('ha_de_sortir "drwxr-x---"', 'ha_de_sortir "750"')
+        self.tarea["hecho_si"] = "la carpeta /srv/dades tiene permisos 750"
+        self.fallo_en_la_comprobacion(con_numero)
+        e, _ = self.corregir([SOLO_CHECK, SOLO_CHECK])      # (drwxr-xr-x es 755: eso sí es cambiar lo pedido)
+        self.assertFalse(e["ok"])
+        self.assertTrue(e["no_vale"].startswith("No doy por bueno el paso"), e)
+
     def test_hr6_nunca_si_el_paso_comprueba_un_dato_sin_aplicar(self):
         self.ctx.peticion = PIDE_750
         self.fallo_en_la_comprobacion()
@@ -2482,6 +2509,553 @@ class ReparacionRD(Base):
             self.assertEqual(fleet.usuario_recordado("Ubuntu Server"), "alumne")
             self.assertEqual(H._usuario_conocido("Ubuntu Server"), "alumne")
             self.assertEqual(fleet.usuario_recordado("Kali"), "")
+
+
+# ---------------------------------------------------------------- A1: rondas de reparación que sirven
+# (REV-3) un apartado que añade a un fichero con `tee -a`: repetirlo dejaría la línea dos veces
+CODIGO_TEE = """PRACTICA="ISO-TEE"
+TITOL="Fitxer"
+vm srv "Ubuntu Server" ubuntu-server
+terminal
+titol "1" "Afegir hola al fitxer"
+executa "clear"
+executa "echo hola | sudo tee -a /srv/notes.txt"
+executa "cat /srv/notes.txt"
+ha_de_sortir "hola"
+captura_vm "hola" "Mostro el fitxer."
+final
+"""
+
+
+class A1Rondas(Base):
+    """Desde dónde cambia el escritor (inicio_bloque), cómo se pega lo ejecutado (pegar_inicio), desde dónde se ejecuta
+    (desde_donde_ejecutar, orden_repetible) y lo que ve el escritor al corregir (pista de sudo)."""
+
+    def escribir(self, guion, **kw):
+        with tka.conversar_por_guion(guion) as llamadas:
+            r = H.escribir_codigo(self.ctx, "En Ubuntu Server (consola): crear prova1, comprobarlo y capturar.", ["linux"],
+                                  ["Ubuntu Server"], **kw)
+        return r, llamadas
+
+    def test_inicio_bloque(self):
+        doc = nuevo_doc()      # (titol 2 es el paso 9; 10 id, 11 ha_de_sortir, 12 captura_vm)
+        self.assertEqual([H.inicio_bloque(doc, k) for k in (11, 12, 10, 5, None)], [10, 10, 10, 5, None])
+        sin_titol = nuevo_doc('PRACTICA="X"\nvm srv "Ubuntu Server" ubuntu-server\nterminal\nexecuta "id prova1"\n'
+                              'ha_de_sortir "uid="\nfinal\n')
+        self.assertEqual(H.inicio_bloque(sin_titol, 4), 3)      # (sin titol: la orden cuya salida se mira)
+
+    def test_orden_repetible(self):
+        for orden in ("clear", "sudo cat /srv/p/n.txt", "ls -ld /srv/p", "sudo chmod 770 /srv/p", "sudo chgrp g /srv/p",
+                      "sudo mkdir -p /srv/p", "sudo usermod -aG g alumne", """sudo sh -c 'echo "Hola" > /srv/p/n.txt'""",
+                      "sudo mkdir -p /srv/p && sudo chmod 770 /srv/p"):
+            self.assertTrue(H.orden_repetible(orden), orden)
+        for orden in ("sudo groupadd g", "sudo useradd -m alumne", "echo x >> /srv/p/n.txt", "sudo mkdir /srv/p",
+                      "sudo sh -c 'echo x >> /srv/p/n.txt'", "sudo rm -rf /", "sudo passwd alumne", ""):
+            self.assertFalse(H.orden_repetible(orden), orden)
+
+    def test_desde_donde_ejecutar(self):
+        viejo = nuevo_doc()
+        check = nuevo_doc(CODIGO.replace('ha_de_sortir "uid="', 'ha_de_sortir "prova1"'))
+        self.assertEqual(H.desde_donde_ejecutar(viejo, check, 10, 11), 10)      # (antes solo «id»: desde el apartado)
+        passwd = nuevo_doc(CODIGO.replace('executa "sudo passwd prova1"', 'executa "sudo passwd -q prova1"'))
+        self.assertEqual(H.desde_donde_ejecutar(viejo, passwd, 5, 7), 6)      # (useradd no se repite: desde el cambio)
+        al_final = nuevo_doc(CODIGO.replace("final\n", 'text "Fet."\nfinal\n'))
+        self.assertEqual(H.desde_donde_ejecutar(viejo, al_final, 11, 11), 11)      # (nunca más tarde que el fallo)
+
+    def test_pegar_inicio(self):
+        viejo = H.codigo_para_ver(CODIGO)      # (tachado, como lo ve el escritor)
+        tocado = CODIGO.replace("Se crea el usuario prova1.", "Se crea prova1.").replace('executa "id prova1"',
+                                                                                         'executa "id -a prova1"')
+        pegado, por_que = H.pegar_inicio(viejo, H.codigo_para_ver(tocado), 10)      # (por el titol "2")
+        self.assertEqual(por_que, "")
+        self.assertIn("Se crea el usuario prova1.", pegado)
+        self.assertIn('executa "id -a prova1"', pegado)
+        self.assertTrue(H.mismo_inicio(nuevo_doc(viejo), nuevo_doc(pegado), 10))
+        pegado, por_que = H.pegar_inicio(viejo, H.codigo_para_ver(tocado), 11)      # (por posición: mismos pasos)
+        self.assertEqual((por_que, "Se crea el usuario prova1." in pegado), ("", True))
+        self.assertEqual(H.pegar_inicio(viejo, viejo, 10), (viejo, ""))      # (nada que pegar)
+        malo = tocado.replace('titol "2"', 'titol "2b"').replace('executa "sudo useradd -m prova1"',
+                                                               'executa "sudo useradd -m prova1"\nexecuta "id prova1"')
+        pegado, por_que = H.pegar_inicio(viejo, H.codigo_para_ver(malo), 10)
+        self.assertTrue(por_que)
+        self.assertEqual(pegado, H.codigo_para_ver(malo))
+
+    def test_ronda_con_fallo_pega_y_dice_desde_donde(self):
+        """De punta a punta en herramientas: falla la comprobación (Permission denied), el escritor arregla la orden de
+        antes y además cambia una palabra del principio: se pega lo ejecutado y la ronda sigue desde su apartado."""
+        self.runs_falsos(pasos_mal={10: "no ha salido «uid=»; ha salido: «id: Permission denied»"})
+        self.guardar()
+        res = H.ejecutar_practica(self.ctx)
+        self.assertEqual(res["primer_fallo"], 11)
+        nuevo = CODIGO.replace("Se crea el usuario prova1.", "Se crea prova1.").replace('executa "id prova1"',
+                                                                                        'executa "sudo id prova1"')
+        e, llamadas = self.escribir([bloque(nuevo)], corregir="x", no_tocar_antes_de=11, fallo=11)
+        self.assertTrue(e["ok"] and e["mismo_inicio"] and e["pegado"] and not e["igual"], e)
+        self.assertEqual((e["desde"], e["ejecutar_desde"], e["fallo"], e["motivo"]), (10, 10, 11, ""))
+        m = llamadas[0]["mensajes"][0]["content"]
+        self.assertIn('Ha fallado el paso 11: ha_de_sortir "uid="', m)
+        self.assertIn("puedes cambiar desde el paso 10 (el principio del apartado «Comprobar que existe»)", m)
+        self.assertIn("No cambies PRACTICA= ni los pasos 1 a 9", m)
+        self.assertIn("PISTA: ha salido «Permission denied»", m)
+        guardado = self.puesto.cargar_doc(self.tarea["doc_id"])
+        self.assertEqual(guardado["steps"][0]["a"][0], "Ubuntu Server en consola. Se crea el usuario prova1.")
+        self.assertEqual(guardado["steps"][9]["a"][0], "sudo id prova1")
+        self.puesto.run = None
+        r = H.ejecutar_practica(self.ctx, desde=e["ejecutar_desde"], ronda=1)
+        self.assertTrue(r["ejecutada"])
+        self.assertEqual(self.puesto.creados[-1].start, 9)
+
+    def test_ronda_que_no_alinea_dice_por_que(self):
+        self.runs_falsos(pasos_mal={10: "no ha salido «uid=»"})
+        self.guardar()
+        H.ejecutar_practica(self.ctx)
+        malo = (CODIGO.replace('titol "2"', 'titol "2b"').replace('executa "id prova1"', 'executa "id -a prova1"')
+                .replace('executa "sudo useradd -m prova1"', 'executa "sudo useradd -m prova1"\nexecuta "id prova1"'))
+        e, _ = self.escribir([bloque(malo)], corregir="x", no_tocar_antes_de=11, fallo=11)
+        self.assertFalse(e["mismo_inicio"] or e["pegado"])
+        self.assertEqual(e["motivo"], "inicio_cambiado")
+        self.assertIn("no he sabido juntarlo", e["motivo_texto"])
+        # sin `fallo` (la corrección que pide el agente), nada cambia: ni se pega ni se dice el paso que falló
+        e2, llamadas = self.escribir([bloque(malo)], corregir="x", no_tocar_antes_de=11)
+        self.assertFalse(e2["mismo_inicio"] or e2["pegado"])
+        self.assertEqual((e2["desde"], e2["ejecutar_desde"]), (11, 11))
+        self.assertNotIn("Ha fallado el paso", llamadas[0]["mensajes"][0]["content"])
+
+
+    # ------------------------------------------------ REV-3: un paso hecho que no se puede repetir no se toca ni se repite
+    def test_rev3_no_cambia_antes_de_un_paso_no_repetible_hecho(self):
+        viejo, fallo = nuevo_doc(CODIGO_TEE), 7      # (3 titol, 4 clear, 5 tee -a, 6 cat, 7 ha_de_sortir)
+        self.assertEqual(H.inicio_bloque(viejo, fallo), 6)      # (antes: 4, el clear, y se repetía el tee -a)
+        self.assertEqual(H.inicio_bloque(viejo, fallo, {5}), 4)      # (el tee había fallado: se puede repetir)
+        self.assertEqual(H.ultimo_fijo(viejo, 4, fallo), 5)
+        # el escritor mete un chmod delante del tee: lo juntado repetiría el tee → la ronda no se ejecuta
+        nuevo = nuevo_doc(CODIGO_TEE.replace('executa "echo hola', 'executa "sudo chmod o+r /srv/notes.txt"\n'
+                                             'executa "echo hola').replace('"cat /srv', '"sudo cat /srv'))
+        self.assertEqual(H.repite_hecho(viejo, nuevo, 4, fallo), 5)
+        self.assertIsNone(H.repite_hecho(viejo, nuevo, 4, fallo, {5}))
+        # arreglar detrás (sudo cat) no repite nada
+        detras = nuevo_doc(CODIGO_TEE.replace('"cat /srv', '"sudo cat /srv'))
+        self.assertEqual(H.desde_donde_ejecutar(viejo, detras, 6, fallo), 6)
+        self.assertIsNone(H.repite_hecho(viejo, detras, 6, fallo))
+        # qué pasos no hicieron lo suyo: los fallados por el motor y los que sacan un error conocido
+        ult = {"doc_id": "d", "fallidos": [{"paso": 7}], "salidas": [{"paso": 5, "texto": "tee: /srv/notes.txt: "
+                                                                        "Permission denied", "errores": []},
+                                                                       {"paso": 6, "texto": "hola", "errores": []}]}
+        self.assertEqual(H.pasos_fallados(ult, "d"), {5, 7})
+        self.assertEqual(H.pasos_fallados(ult, "otro"), set())
+
+    def test_rev3_ronda_que_repetiria_el_tee_se_tira_con_su_motivo(self):
+        self.runs_falsos(pasos_mal={6: "no ha salido «hola»"})
+        self.guardar(CODIGO_TEE)
+        self.assertEqual(H.ejecutar_practica(self.ctx)["primer_fallo"], 7)
+        malo = CODIGO_TEE.replace('executa "echo hola', 'executa "sudo chmod o+r /srv/notes.txt"\nexecuta "echo hola')
+        e, llamadas = self.escribir([bloque(malo.replace('"cat /srv', '"sudo cat /srv'))], corregir="x",
+                                    no_tocar_antes_de=7, fallo=7)
+        self.assertEqual((e["desde"], e["motivo"]), (6, "no_repetible"), e)
+        self.assertIn("volvería a hacer el paso 5", e["motivo_texto"])
+        m = llamadas[0]["mensajes"][0]["content"]
+        self.assertIn("El paso 5 (executa", m)
+        self.assertIn("ya se hizo y no se puede repetir: puedes cambiar o añadir desde el paso 6", m)
+
+    # ------------------------------------------------ REV-8: la pista de sudo, solo cuando toca
+    def test_rev8_pista_de_sudo_solo_con_la_denegacion_de_esa_orden(self):
+        doc = nuevo_doc(CODIGO_TEE)
+        ult = {"salidas": [{"paso": 6, "texto": "cat: /srv/notes.txt: Permission denied", "errores": []}]}
+        self.assertIn("«sudo cat /srv/notes.txt»", H._pista_sudo(ult, doc, 7))
+        # la denegación solo en la pantalla (de otro apartado) o en la salida de otra orden: sin pista
+        self.assertEqual(H._pista_sudo({"pantalla": "Permission denied", "texto": "Permission denied",
+                                        "salidas": [{"paso": 5, "texto": "Permission denied"}]}, doc, 7), "")
+        # el mensaje del paso que falló habla de la salida de esa orden: con pista (como antes)
+        self.assertTrue(H._pista_sudo({"fallidos": [{"paso": 7, "msg": "ha salido: «Permission denied»"}]}, doc, 7))
+        # una orden que TIENE que fallar (executa_error), o un apartado que espera la denegación: sin pista
+        err = nuevo_doc(CODIGO_TEE.replace('executa "cat /srv/notes.txt"\nha_de_sortir "hola"',
+                                           'executa_error "cat /srv/notes.txt" "Permission denied"'))
+        ult_err = {"salidas": [{"paso": 6, "texto": "cat: /srv/notes.txt: Permission denied"}],
+                   "fallidos": [{"paso": 7, "msg": "no s'ha pogut llegir: Permission denied"}]}
+        self.assertEqual(H._pista_sudo(ult_err, err, 7), "")
+        espera = nuevo_doc(CODIGO_TEE.replace('ha_de_sortir "hola"', 'ha_de_sortir "Permission denied"'))
+        self.assertEqual(H._pista_sudo(ult, espera, 7), "")
+
+    # ------------------------------------------------ REV-9 y REV-15: lo que no se pega
+    def test_rev9_15_no_pega_nombres_mezclados_ni_otro_apartado(self):
+        viejo = H.codigo_para_ver(CODIGO)
+        renombrado = CODIGO.replace("prova1", "prova2")      # (el escritor cambia el nombre en todo el código)
+        pegado, por_que = H.pegar_inicio(viejo, H.codigo_para_ver(renombrado), 10)
+        self.assertIn("mezclaría nombres viejos y nuevos", por_que)
+        self.assertEqual(pegado, H.codigo_para_ver(renombrado))
+        otro = CODIGO.replace('titol "2" "Comprobar que existe"', 'titol "2" "Borrar la carpeta temporal"').replace(
+            "Se crea el usuario prova1.", "Se crea prova1.")
+        pegado, por_que = H.pegar_inicio(viejo, H.codigo_para_ver(otro), 10)
+        self.assertIn("ya no es el mismo", por_que)
+
+
+# ==================================================================== A2: los apartados del enunciado (E1) y los nombres (E2)
+
+# (prueba real: el enunciado pegado tal cual, con 5 apartados numerados; el primer código solo llevaba 4 `titol` y la
+# pregunta del 5 se quedó en un `context`, que no sale en el Word)
+ENUNCIADO_5 = """Activitat 5 · Usuaris, grups i permisos a l'Ubuntu Server
+
+Fes aquesta activitat a la màquina Ubuntu Server i lliura un document en català amb les captures i les respostes.
+
+1. Crea el grup «projecte».
+2. Crea l'usuari «alumne5» amb el seu directori personal i fes que també sigui membre del grup «projecte». Comprova-ho amb l'ordre id i fes-ne una captura.
+3. Crea el directori /srv/projecte5, fes que el seu grup propietari sigui «projecte» i posa-li els permisos 770. Mostra-ho amb ls -ld i fes-ne una captura.
+4. Crea el fitxer /srv/projecte5/notes.txt amb el text «Reunió dilluns a les 10». Mostra'n el contingut amb cat i fes-ne una captura.
+5. Respon breument: què volen dir els permisos 770 d'aquest directori? Qui hi pot entrar i qui no?
+"""
+CODIGO_4 = """PRACTICA="ISO-USUARIS-5"
+TITOL="Activitat 5 · Usuaris, grups i permisos"
+context "Objectiu: crear el grup projecte, l'usuari alumne5, el directori /srv/projecte5 i el fitxer notes.txt, i respondre què volen dir els permisos 770."
+vm srv "Ubuntu Server" ubuntu-server
+terminal
+neteja "sudo rm -f /srv/projecte5/notes.txt" 10
+neteja "sudo rmdir /srv/projecte5"
+titol "1" "Crear el grup projecte"
+executa "clear"
+executa "sudo groupadd projecte"
+executa "getent group projecte"
+ha_de_sortir "projecte:x:"
+titol "2" "Crear l'usuari alumne5 i afegir-lo al grup projecte"
+executa "clear"
+executa "sudo useradd -m -s /bin/bash alumne5"
+executa "sudo usermod -aG projecte alumne5"
+executa "id alumne5"
+ha_de_sortir "projecte"
+captura_vm "la sortida de id alumne5" "Creo l'usuari alumne5 i l'afegeixo al grup projecte."
+titol "3" "Crear el directori /srv/projecte5 amb el grup projecte i permisos 770"
+executa "clear"
+executa "sudo mkdir -p /srv/projecte5"
+executa "sudo chgrp projecte /srv/projecte5"
+executa "sudo chmod 770 /srv/projecte5"
+executa "ls -ld /srv/projecte5"
+ha_de_sortir "drwxrwx---"
+captura_vm "ls -ld amb drwxrwx---" "Creo el directori, li canvio el grup i li poso els permisos 770."
+titol "4" "Crear el fitxer notes.txt i mostrar-ne el contingut"
+executa "clear"
+executa "echo 'Reunió dilluns a les 10' | sudo tee /srv/projecte5/notes.txt"
+executa "clear"
+executa "sudo cat /srv/projecte5/notes.txt"
+ha_de_sortir "Reunió dilluns a les 10"
+captura_vm "la sortida de cat amb el text" "Creo el fitxer notes.txt i en mostro el contingut amb cat."
+final
+"""
+RESPUESTA_5 = """titol "5" "Què volen dir els permisos 770"
+text "Els permisos 770 volen dir que el propietari i el grup projecte hi poden llegir, escriure i entrar. La resta d'usuaris no hi pot entrar ni veure què hi ha."
+"""
+CODIGO_5 = CODIGO_4.replace("final\n", RESPUESTA_5 + "final\n")
+# un enunciado INVENTADO con la forma de los de clase: ejercicios con puntos de letra, renglones partidos, pistas «→»,
+# un tercer nivel, viñetas y dos opciones del mismo ejercicio
+ENUNCIADO_EXERCICIS = """ASIX1: Mòdul de prova
+A1.1: Activitat de prova
+Exercici 1 – Servei de fitxers
+a. Explica què és el protocol FTP i per a què serveix
+b. Instal·la el servei vsftpd en un Ubuntu Server.
+c. Quin és el fitxer de configuració del servei?
+d. Inicia el servei i comprova amb ss que el port 21 està
+obert.
+Exercici 2 – Client
+a. Des d'una màquina client, connecta't al servidor.
+→ Si tens problemes, prova amb una altra eina
+b. Comprova que pots baixar un fitxer.
+Exercici 3 – OPCIÓ 1: Eina A
+a. Instal·la l'eina A.
+b. Des d'un client, administra el servidor:
+i. Comprova que pots crear usuaris
+ii. Comprova que pots copiar fitxers
+Exercici 3 – OPCIÓ 2: Eina B
+a. Instal·la l'eina B.
+b. Des d'un client, fes aquestes operacions:
+- Crea 2 usuaris
+- Crea una carpeta
+"""
+
+# (parche de las opciones) «OPCIÓ A) / Opció B)» en un renglón suyo DENTRO del ejercicio; las letras siguen a las suyas
+ENUNCIADO_OPCIONES = """Exercici 1 – Usuaris
+a. Crea l'usuari anna.
+b. Crea el grup dev.
+Quina opció a triar per al grup primari? La que vulguis.
+Exercici 2 – Administració web
+a. Instal·la el servidor web.
+b. Comprova que respon al port 80.
+Opció A) Amb l'eina Webmin
+c. Instal·la Webmin.
+d. Crea un usuari des de Webmin.
+Opció B) Amb l'eina Cockpit
+c. Instal·la Cockpit.
+"""
+
+
+class A2Enunciado(Base):
+    """E1 (cada apartado numerado del enunciado, su `titol`; una pregunta, contestada con `text`) y E2 (una palabra que
+    califica no es un nombre). Cada prueba falla con el código de antes."""
+
+    def escribir(self, guion, peticion=ENUNCIADO_5):
+        self.ctx.peticion = peticion
+        with tka.conversar_por_guion(guion) as llamadas:
+            e = H.escribir_codigo(self.ctx, "Fer l'activitat 5 a l'Ubuntu Server", ["linux"], ["Ubuntu Server"])
+        return e, llamadas
+
+    # ------------------------------------------------ E1: el detector de apartados
+    def test_e1_apartados_del_enunciado_real(self):
+        us = H.apartados_enunciado(ENUNCIADO_5)
+        self.assertEqual([u["id"] for u in us], ["1", "2", "3", "4", "5"])
+        self.assertEqual([u["pregunta"] for u in us], [False, False, False, False, True])
+        self.assertTrue(us[4]["texto"].startswith("Respon breument"))
+
+    def test_e1_dos_niveles_pistas_y_opciones(self):
+        us = H.apartados_enunciado(ENUNCIADO_EXERCICIS)
+        self.assertEqual([u["id"] for u in us], ["1.a", "1.b", "1.c", "1.d", "2.a", "2.b", "3.a", "3.b", "3.a", "3.b"])
+        self.assertEqual([u["id"] for u in us if u["pregunta"]], ["1.a", "1.c"])
+        self.assertIn("està obert.", us[3]["texto"])      # (el renglón partido va con su punto)
+        self.assertNotIn("altra eina", us[4]["texto"])      # (la pista «→» no es parte de nada)
+        self.assertIn("copiar fitxers", us[7]["texto"])      # (el tercer nivel va con su punto)
+        self.assertEqual([u["opcion"] for u in us[6:]], ["1", "1", "2", "2"])
+
+    def test_e1_lo_que_no_son_apartados(self):
+        for texto in ("Crea l'usuari prova7 i fes-ne una captura.", "1. Crea l'usuari prova7 amb el seu directori.",
+                      "1.1 Crea el grup dev\n1.2 Crea l'usuari anna", "- Crea el grup dev\n- Crea l'usuari anna",
+                      "Passos:\n1. Crea el grup dev\n3. Crea l'usuari anna", ""):
+            self.assertEqual(H.apartados_enunciado(texto), [], texto)
+
+    def test_e1_falta_el_5_y_la_pregunta_sin_text(self):
+        us = H.apartados_enunciado(ENUNCIADO_5)
+        e = H.errores_enunciado(CODIGO_4, us)
+        self.assertEqual(len(e), 1)
+        self.assertTrue(e[0].startswith(H.INICIO_ENUNCIADO + "falta el apartado 5 («Respon breument"), e)
+        self.assertEqual(H.errores_enunciado(CODIGO_5, us), [])
+        solo_context = CODIGO_5.replace('text "Els permisos', 'context "Els permisos')
+        e = H.errores_enunciado(solo_context, us)
+        self.assertEqual(len(e), 1)
+        self.assertIn("el apartado 5 es una pregunta", e[0])
+        self.assertIn("`text`", e[0])
+        # el número sin ninguna palabra suya no cuenta; el apartado con sus palabras y otro número, sí
+        otro = CODIGO_5.replace('titol "5" "Què volen dir els permisos 770"', 'titol "6" "Què volen dir els permisos 770"')
+        self.assertEqual(H.errores_enunciado(otro, us), [])
+
+    def test_e1_opciones_cuenta_la_elegida(self):
+        us = H.apartados_enunciado(ENUNCIADO_EXERCICIS)
+        cab = 'PRACTICA="FTP-1"\nTITOL="FTP"\nvm srv "Ubuntu Server" ubuntu-server\nterminal\n'
+        partes = ['titol "1.a" "Què és FTP"\ntext "FTP és un protocol per passar fitxers entre màquines per la xarxa."\n',
+                  'titol "1.b" "Instal·lar vsftpd"\nexecuta "sudo apt-get install -y vsftpd" 300\n',
+                  'titol "1.c" "Fitxer de configuració"\ntext "El fitxer de configuració del servei és /etc/vsftpd.conf."\n',
+                  'titol "1.d" "Iniciar el servei i el port 21"\nexecuta "ss -tln"\n',
+                  'titol "2.a" "Connectar des del client"\nexecuta "ftp -n 10.0.2.15"\n',
+                  'titol "2.b" "Baixar un fitxer"\nexecuta "ls"\n',
+                  'titol "3.a" "Instal·lar l\'eina B"\nexecuta "sudo apt-get install -y eina-b" 300\n',
+                  'titol "3.b" "Crear usuaris i una carpeta des del client"\nexecuta "ls"\n']
+        self.assertEqual(H.apartados_sin_hacer(cab + "".join(partes) + "final\n", us), [])      # (la OPCIÓ 2, sola)
+        sin_c = cab + "".join(p for p in partes if '"1.c"' not in p) + "final\n"
+        self.assertEqual([(f["id"], f["falta"]) for f in H.apartados_sin_hacer(sin_c, us)], [("1.c", "titol")])
+
+    def test_e1_la_respuesta_a_una_pregunta_no_es_relleno(self):
+        self.assertEqual(H.apartados_de_relleno(CODIGO_5, ENUNCIADO_5), [])
+        self.assertEqual(H.apartados_de_relleno(CODIGO_5, "Crea el grup projecte i l'usuari alumne5."), ["5"])
+        padre = CODIGO_5.replace('titol "1" "Crear el grup projecte"',
+                                 'titol "1" "Grup"\ntitol "1.a" "Crear el grup projecte"')
+        self.assertEqual(H.apartados_de_relleno(padre, ENUNCIADO_5), [])      # (el `titol` padre tampoco)
+
+    # ------------------------------------------------ E1: en el escritor
+    def test_e1_el_validador_pide_el_5_y_con_el_queda_limpio(self):
+        e, llamadas = self.escribir([bloque(CODIGO_4), bloque(CODIGO_5)])
+        self.assertEqual(len(llamadas), 2)
+        m = llamadas[1]["mensajes"][0]["content"]
+        self.assertIn("falta el apartado 5 («Respon breument: què volen dir els permisos 770", m)
+        self.assertTrue(e["ok"], e)
+        self.assertEqual((e["apartados_falta"], self.tarea["apartados_falta"]), ([], []))
+        self.assertFalse(any(a.startswith(H.INICIO_ENUNCIADO) for a in e["avisos"]))
+        # el primer mensaje ya lista los apartados del enunciado, con la pregunta marcada
+        self.assertIn("5. Respon breument", llamadas[0]["mensajes"][0]["content"])
+        self.assertIn("(pregunta)", llamadas[0]["mensajes"][0]["content"])
+
+    def test_e1_si_insiste_se_ejecuta_igual_y_queda_en_la_tarea(self):
+        e, _ = self.escribir([bloque(CODIGO_4), bloque(CODIGO_4)])
+        self.assertTrue(e["ok"], e)      # nunca impide ejecutar
+        self.assertEqual([(f["id"], f["falta"]) for f in self.tarea["apartados_falta"]], [("5", "titol")])
+        self.assertTrue(any(a.startswith(H.INICIO_ENUNCIADO + "falta el apartado 5") for a in e["avisos"]))
+        self.assertFalse(any(x.startswith(H.INICIO_ENUNCIADO) for x in e["errores"]))
+
+    def test_e1_sin_motor_en_la_vuelta_se_ejecuta_igual(self):
+        import motores
+        e, llamadas = self.escribir([bloque(CODIGO_4), motores.SinMotor("sin motor")])
+        self.assertEqual(len(llamadas), 2)
+        self.assertTrue(e["ok"], e)
+        self.assertEqual([f["id"] for f in self.tarea["apartados_falta"]], ["5"])
+
+    def test_e1_sin_apartados_no_cambia_nada(self):
+        e, llamadas = self.escribir([bloque(CODIGO_4)], peticion="Crea el grup projecte, l'usuari alumne5, el directori "
+                                    "/srv/projecte5 amb permisos 770 i el fitxer notes.txt amb el text «Reunió dilluns "
+                                    "a les 10».")
+        self.assertEqual(len(llamadas), 1)
+        self.assertTrue(e["ok"], e)
+        self.assertEqual(self.tarea["apartados_falta"], [])
+
+    # ------------------------------------------------ E2: una palabra que califica no es un nombre
+    def test_e2_grup_propietari_no_es_un_nombre(self):
+        datos = lambda t: [(d["tipo"], d["dato"]) for d in H.datos_pedidos(t)]      # noqa: E731
+        self.assertNotIn(("grupo", "propietari"), datos(ENUNCIADO_5))
+        self.assertEqual([d for d in datos(ENUNCIADO_5) if d[0] in ("grupo", "usuario")],
+                         [("grupo", "projecte"), ("usuario", "alumne5")])
+        for frase in ("fes que el seu grup propietari sigui «projecte»", "haz que su grupo propietario sea «projecte»",
+                      "haz que su grupo propietario sea projecte", "el grupo propietario de la carpeta sea «projecte»",
+                      "set the owner group to «projecte»", "make the owner group projecte"):
+            self.assertEqual(datos(frase), [("grupo", "projecte")], frase)
+        for frase in ("crea un usuari nou", "amb el seu directori personal", "a la carpeta principal",
+                      "el grupo principal del usuario"):
+            self.assertEqual(datos(frase), [], frase)
+        # lo que ya se detectaba bien, igual
+        self.assertEqual(datos("crea el grupo dev y el usuario anna"), [("grupo", "dev"), ("usuario", "anna")])
+        self.assertEqual(datos("crea el usuario nuevo llamado prova7"), [("usuario", "prova7")])
+        self.assertEqual(datos("crea l'usuari prova7 amb el text «hola»"), [("usuario", "prova7"), ("texto", "hola")])
+        self.assertEqual(datos("comprueba el usuario prova6"), [("usuario", "prova6")])
+
+    def test_e2_sin_aviso_falso_con_el_codigo_real(self):
+        self.assertEqual(H.sin_aplicar(CODIGO_5, H.datos_pedidos(ENUNCIADO_5)), [])
+
+
+    # ------------------------------------------------ Opciones en un renglón suelto dentro del ejercicio (parche)
+    def test_opcion_suelta_dentro_del_ejercicio(self):
+        us = H.apartados_enunciado(ENUNCIADO_OPCIONES)
+        self.assertEqual([(u["id"], u["opcion"]) for u in us],
+                         [("1.a", ""), ("1.b", ""), ("2.a", ""), ("2.b", ""), ("2.c", "a"), ("2.d", "a"), ("2.c", "b")])
+        self.assertNotIn("2", [u["id"] for u in us])      # (el ejercicio que lleva las opciones no es un apartado él solo)
+        self.assertIn("Quina opció a triar", us[1]["texto"])      # («…opció…?» dentro de un punto no abre nada)
+        self.assertNotIn("Webmin", us[3]["texto"])      # (la segunda opción ya no se queda dentro del último punto)
+        # letras que vuelven a empezar en cada opción: mismo id, distinta opción
+        reinicia = ("Exercici 1 – Base\na. Crea l'usuari anna.\nb. Crea el grup dev.\nExercici 5 – Web\n"
+                    "OPCIÓ 1: Eina A\na. Instal·la l'eina A.\nb. Configura l'eina A.\nOpción 2 – Eina B\n"
+                    "a. Instal·la l'eina B.\nb. Configura l'eina B.")
+        us2 = H.apartados_enunciado(reinicia)
+        self.assertEqual([(u["id"], u["opcion"]) for u in us2 if u["ejercicio"] == "5"],
+                         [("5.a", "1"), ("5.b", "1"), ("5.a", "2"), ("5.b", "2")])
+        # solo se exige la opción más hecha
+        cab = 'PRACTICA="W-1"\nTITOL="Web"\nvm srv "Ubuntu Server" ubuntu-server\nterminal\n'
+        codigo = cab + ('titol "1.a" "Crear anna"\nexecuta "sudo useradd -m anna"\n'
+                        'titol "1.b" "Crear el grup dev"\nexecuta "sudo groupadd dev"\n'
+                        'titol "5.a" "Instal·lar l\'eina B"\nexecuta "sudo apt-get install -y eina-b" 300\n'
+                        'titol "5.b" "Configurar l\'eina B"\nexecuta "sudo eina-b --configura"\nfinal\n')
+        self.assertEqual(H.apartados_sin_hacer(codigo, us2), [])
+        # al escritor: cada apartado con su [opción N] y que haga solo una
+        e, llamadas = self.escribir([bloque(codigo)], peticion=reinicia)
+        m = llamadas[0]["mensajes"][0]["content"]
+        self.assertIn("5.a [opción 1]. Instal·la l'eina A.", m)
+        self.assertIn("5.a [opción 2]. Instal·la l'eina B.", m)
+        self.assertIn(H.TEXTO_OPCIONES_ENUNCIADO.strip(), m)
+
+    # ------------------------------------------------ REV-4: lo que es (y no es) una pregunta
+    def test_rev4_preguntas_de_verdad(self):
+        for t_ in ("Modifica el fichero de configuración para que escuche en el puerto 8080.",
+                   "Configura sudo per a que prova7 pugui reiniciar serveis.",
+                   "Crea el directori /srv/web (existeix ja? si és així, esborra'l).",
+                   "Crea el directori /srv/web, existeix ja? si és així, esborra'l.",
+                   "Inicia el servei i comprova amb un curl, que el port 80 està obert."):
+            self.assertFalse(H.es_pregunta(t_), t_)
+        for t_ in ("Explica què és el protocol HTTP i com funciona", "Per a què serveix la comanda següent? sudo usermod -aG x y",
+                   "Respon breument: què volen dir els permisos 770?", "Quin és el fitxer de configuració del servidor?",
+                   "Com pots iniciar el servei? Com el pots parar?", "¿Para qué sirve el grupo sudo?",
+                   "Instal·la apache2. Quin port fa servir?"):
+            self.assertTrue(H.es_pregunta(t_), t_)
+        us = H.apartados_enunciado("Ejercicio 1\na. Instala apache2 en el servidor.\nb. Modifica el fichero de "
+                                   "configuración para que escuche en el puerto 8080.\nc. Reinicia el servicio.")
+        self.assertEqual([u["pregunta"] for u in us], [False, False, False])
+
+    # ------------------------------------------------ REV-5: listas numeradas que no son apartados
+    def test_rev5_datos_requisitos_y_pasos_no_son_apartados(self):
+        self.assertEqual(H.apartados_enunciado("Dades:\n1. IP: 10.0.0.1\n2. Màscara: 255.255.255.0\n3. Porta "
+                                               "d'enllaç: 10.0.0.254\nConfigura la xarxa amb aquestes dades."), [])
+        self.assertEqual(H.apartados_enunciado("Configura la xarxa:\n1. IP: 10.0.0.1\n2. Màscara: 255.255.255.0\n"
+                                               "3. Porta d'enllaç: 10.0.0.254"), [])
+        req = ("Requisits:\n1. Tenir una màquina Ubuntu Server\n2. Tenir connexió a Internet\n\nTasques:\n"
+               "1. Crea el grup projecte\n2. Crea l'usuari anna dins del grup")
+        self.assertEqual([(u["id"], u["texto"][:8]) for u in H.apartados_enunciado(req)],
+                         [("1", "Crea el "), ("2", "Crea l'u")])
+        self.assertEqual(H.apartados_enunciado(
+            "Configura la IP fixa del servidor seguint aquests passos:\n1. Obre el fitxer /etc/netplan/50.yaml\n"
+            "2. Canvia la configuració a estàtica\n3. Aplica els canvis amb netplan apply\nFes una captura."), [])
+        # dos listas sin encabezado (ids repetidos): no se sabe cuál es la de verdad → nada
+        self.assertEqual(H.apartados_enunciado("1. Crea el grup dev\n2. Crea l'usuari anna\n\n"
+                                               "1. Obre el navegador\n2. Entra a la web"), [])
+        # el enunciado real, igual
+        self.assertEqual([u["id"] for u in H.apartados_enunciado(ENUNCIADO_5)], ["1", "2", "3", "4", "5"])
+
+    def test_rev2_m3_una_pregunta_o_una_tarea_con_dos_puntos_no_es_un_dato(self):
+        v5 = ENUNCIADO_5.replace("5. Respon breument: què volen dir els permisos 770 d'aquest directori? Qui hi pot "
+                                 "entrar i qui no?", "5. Respon breument: per a què serveix chmod")
+        self.assertNotEqual(v5, ENUNCIADO_5)
+        us = H.apartados_enunciado(v5)
+        self.assertEqual([u["id"] for u in us], ["1", "2", "3", "4", "5"])
+        self.assertTrue(us[-1]["pregunta"])
+        self.assertEqual([u["id"] for u in H.apartados_enunciado(
+            "1. Crea el grup: projecte\n2. Crea l'usuari: anna\n3. Configura la IP: 10.0.0.1/24")], ["1", "2", "3"])
+        self.assertFalse(H._es_dato("Explica: per a què serveix"))
+        self.assertTrue(H._es_dato("IP: 10.0.0.1"))
+        self.assertTrue(H._es_dato("Porta d'enllaç: 10.0.0.254"))
+
+    # ------------------------------------------------ REV-6: la petición manda sobre el adjunto
+    def test_rev6_la_peticion_limita_y_el_adjunto_no_impone(self):
+        pdf = ("Exercici 1 – A\na. Crea x.\nb. Crea y.\nExercici 2 – B\na. Crea z.\nb. Crea w.\n"
+               "Exercici 3 – C\na. Crea v.\nb. Crea u.")
+        ids = lambda *ts: [u["id"] for u in H.apartados_enunciado(*ts)]      # noqa: E731
+        self.assertEqual(ids("Fes només els exercicis 1 i 2 de l'adjunt.", pdf), ["1.a", "1.b", "2.a", "2.b"])
+        self.assertEqual(ids("Haz los ejercicios del 2 al 3", pdf), ["2.a", "2.b", "3.a", "3.b"])
+        self.assertEqual(ids("only exercise 3", pdf), ["3.a", "3.b"])
+        self.assertEqual(ids("solo el apartado 3", ENUNCIADO_5), ["3"])
+        self.assertEqual(ids("Fes l'activitat sencera.", pdf), ["1.a", "1.b", "2.a", "2.b", "3.a", "3.b"])
+        self.assertEqual(ids("Crea només 2 usuaris i fes-ne una captura.", pdf), ids(pdf))      # (no es un límite)
+        # la petición pegada trae sus apartados: un adjunto con más (una plantilla) no los cambia
+        self.assertEqual(ids(ENUNCIADO_5, pdf), ["1", "2", "3", "4", "5"])
+
+    def test_rev2_m5_fes_l_exercici_n_limita_sin_nomes(self):
+        pdf = ("Exercici 1 – A\na. Crea x.\nb. Crea y.\nExercici 2 – B\na. Crea z.\nb. Crea w.\n"
+               "Exercici 3 – C\na. Crea v.\nb. Crea u.")
+        ids = lambda *ts: [u["id"] for u in H.apartados_enunciado(*ts)]      # noqa: E731
+        self.assertEqual(H.limite_peticion("Fes l'exercici 1 de l'adjunt"), {"1"})
+        self.assertEqual(ids("Fes l'exercici 1 de l'adjunt", pdf), ["1.a", "1.b"])
+        self.assertEqual(H.limite_peticion("Haz el ejercicio 2, por favor"), {"2"})
+        self.assertEqual(H.limite_peticion("Do exercise 3"), {"3"})
+        self.assertEqual(H.limite_peticion("Fes l'exercici 2 del PDF"), {"2"})
+        # (no son un límite: sin número, o un número que no es del ejercicio)
+        self.assertIsNone(H.limite_peticion("Fes l'exercici de l'adjunt"))
+        self.assertIsNone(H.limite_peticion("Fes la pràctica de l'adjunt"))
+        self.assertIsNone(H.limite_peticion("Fes l'exercici amb 2 usuaris"))
+
+    def test_rev2b_dos_ejercicios_el_pronombre_pegado_y_captura(self):
+        pdf = ("Exercici 1 – A\na. Crea x.\nb. Crea y.\nExercici 2 – B\na. Crea z.\nb. Crea w.\n"
+               "Exercici 3 – C\na. Crea v.\nb. Crea u.")
+        ids = lambda *ts: [u["id"] for u in H.apartados_enunciado(*ts)]      # noqa: E731
+        # («Fes l'exercici 1 i el 2» pide los dos: antes limitaba al 1 y el final no avisaba si faltaba el 2)
+        self.assertEqual(H.limite_peticion("Fes l'exercici 1 i el 2"), {"1", "2"})
+        self.assertEqual(ids("Fes l'exercici 1 i el 2 de l'adjunt", pdf), ["1.a", "1.b", "2.a", "2.b"])
+        self.assertEqual(H.limite_peticion("Haz el ejercicio 1 y el 3, por favor"), {"1", "3"})
+        self.assertEqual(H.limite_peticion("Do exercise 1 and 2"), {"1", "2"})
+        self.assertEqual(H.limite_peticion("Fes els exercicis 1 al 3"), {"1", "2", "3"})
+        # (el pronombre pegado)
+        self.assertEqual(H.limite_peticion("Hazme el ejercicio 2"), {"2"})
+        self.assertEqual(H.limite_peticion("Fes-me l'exercici 2"), {"2"})
+        self.assertEqual(ids("Fes-me l'exercici 2 del PDF", pdf), ["2.a", "2.b"])
+        self.assertEqual(H.limite_peticion("Fes l'exercici 2 sencer"), {"2"})
+        self.assertEqual(H.limite_peticion("Haz el ejercicio 3 completo, gracias"), {"3"})
+        self.assertIsNone(H.limite_peticion("Fes l'exercici 2 vegades"))
+        # (siguen sin ser un límite)
+        self.assertIsNone(H.limite_peticion("Fes l'exercici amb 2 usuaris"))
+        self.assertIsNone(H.limite_peticion("Hazme la práctica del adjunto"))
+        self.assertEqual(H.limite_peticion("Fes l'exercici 3 a UbuntuServer"), {"3"})
+        # («Captura: …» pide algo: no es un dato y el apartado se exige)
+        texto = ("1. Crea el grup projecte.\n2. Crea l'usuari prova.\n3. Crea la carpeta /srv/projecte.\n"
+                 "4. Posa-li permisos 770.\n5. Captura: la sortida de ls -l")
+        self.assertEqual(ids(texto), ["1", "2", "3", "4", "5"])
+        self.assertFalse(H._es_dato("Captura de pantalla: la sortida de ls -l"))
+        self.assertTrue(H._es_dato("Màscara: 255.255.255.0"))
+
+    # ------------------------------------------------ REV-7: la versión elegida
+    def test_rev7_un_falta_del_enunciado_no_pierde_la_version_que_se_ejecuta(self):
+        self.assertLess(H.peso_errores([H.INICIO_ENUNCIADO + "falta 4", H.INICIO_ENUNCIADO + "falta 5"]),
+                        H.peso_errores(["Línia 12: espera_text porta 1 a 2 arguments"]))
+        sin_4_ni_5 = CODIGO_4.split('titol "4"')[0] + "final\n"
+        con_error = CODIGO_5.replace('executa "getent group projecte"', 'executa "getent group projecte"\nespera_text')
+        e, llamadas = self.escribir([bloque(sin_4_ni_5), bloque(con_error)])
+        self.assertEqual(len(llamadas), 2)
+        self.assertTrue(e["ok"], e)      # (la primera, que se podía ejecutar)
+        self.assertEqual([f["id"] for f in e["apartados_falta"]], ["4", "5"])
 
 
 if __name__ == "__main__":
