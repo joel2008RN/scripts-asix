@@ -586,6 +586,20 @@ class Afinado(Base):
         self.assertEqual(buscar.teoria("Quin és el fitxer de configuració del servidor ssh?", "ca"), [])
         self.assertEqual(f.llamadas, [])
 
+    def test_como_busca_por_palabras_clave_y_tiene_segunda_oportunidad(self):
+        """De verdad (25-12): la IA mandó «lock a user account without deleting it» y el foro, que exige todas las palabras,
+        no devolvió nada. Salen solo las que pesan; y si aun así no hay nada, otra vez con las tres primeras."""
+        busq = {"items": [{"title": "How do I lock a user account?", "accepted_answer_id": 7, "score": 40},
+                          {"title": "Lock screen shortcut", "accepted_answer_id": 8, "score": 90}]}
+        cuerpo = {"items": [{"answer_id": 7, "owner": {"display_name": "Ana"}, "body": "<p>Use passwd -l.</p>"}]}
+        f = self.usar([("q=lock+user+account+deleting", {"items": []}), ("/search/advanced", busq), ("/answers/7", cuerpo)])
+        r = buscar.como("lock a user account without deleting it")
+        self.assertEqual([x["url"] for x in r], ["https://askubuntu.com/a/7"])
+        buscadas = [u for u in f.llamadas if "/search/advanced" in u]
+        self.assertEqual(len(buscadas), 2)
+        self.assertIn("q=lock+user+account+deleting", buscadas[0])      # (sin «a», «without» ni «it»)
+        self.assertRegex(buscadas[1], r"q=lock\+user\+account(&|$)")
+
     def test_error_ssh_connection_refused(self):
         busq = {"items": [{"title": "How to run ssh inside a docker container", "accepted_answer_id": 1},
                           {"title": "Connection refused by my internet provider", "accepted_answer_id": 2},

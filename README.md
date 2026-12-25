@@ -17,6 +17,7 @@ Scripts ASIX es una aplicación para tu ordenador, pensada para 1.º de ASIX. Ti
   - **Cada vez que un paso falla**, antes de corregirlo vuelve a buscar en los foros el error que ha salido y cómo se hace bien. Lo verás en el chat («Buscando en los foros cómo arreglar el paso 12…» y de dónde ha sacado la pista).
   - **Mientras ejecuta**, si un paso se atasca con un error conocido, busca ese error en los foros antes de decidir cómo seguir (una búsqueda por paso y cuatro por ejecución como mucho).
   - **En el chat**, antes de contestar una duda piensa si le hace falta consultar algo y lo busca en Wikipedia y en los foros. La respuesta acaba con «He consultado: …» y los enlaces (tres como mucho), para que puedas ir a leerlo.
+  - **En el modo trabajo**, el Asistente puede buscar en cualquier paso lo que no sabe (la orden exacta, un error) antes de actuar, y si una orden falla con un error, busca ese error en los foros él solo. Lo que encuentra son pistas: la orden la comprueba en la máquina.
   - Al acabar una tarea, el resumen dice qué ha consultado (por ejemplo «He consultado: Viquipèdia («Secure Shell»)…»). Si no ha consultado nada, no dice nada.
   - Las pistas de los foros a veces no vienen al caso: por eso son solo pistas, nunca se citan en el documento y lo que manda es lo que se ve en la pantalla de la máquina.
   - **Qué sale de tu PC**: solo frases cortas y limpias. Nunca tus datos, los nombres de tus máquinas, direcciones IP ni contraseñas.

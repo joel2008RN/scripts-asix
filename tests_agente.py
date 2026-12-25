@@ -430,7 +430,7 @@ class LeerTurno(unittest.TestCase):
 
     def test_malas(self):
         no_json = "Tu respuesta no vale: no es un objeto JSON. Responde SOLO con un objeto como en los ejemplos."
-        acciones = "preguntar, plan, mirar_pantalla, orden, escribir_codigo, ejecutar_practica, responder, terminar"
+        acciones = "preguntar, plan, mirar_pantalla, orden, buscar, escribir_codigo, ejecutar_practica, responder, terminar"
         self.malo('{"accion":"orden","args":{"maquina":"S","orden":"ls"', no_json)          # cortado
         self.malo("No tengo ni idea de qué hacer.", no_json)                                 # sin llaves
         self.malo("", no_json)
@@ -4979,3 +4979,212 @@ class Rev4Privacidad(Base):
         todo = "\n".join(m["content"] for m in msgs)
         self.assertIn("SSH es un protocolo.", todo)
         self.assertNotIn("SYSTEM", todo)
+
+
+# ==================================================================== ACCION-BUSCAR: buscar en el modo trabajo
+
+class AccionBuscar(Base):
+    """«buscar» en cualquier paso del modo trabajo (con la red fingida), y las pistas de los foros cuando una orden que
+    cambia algo falla. Nada de eso toca una máquina ni cuenta como mirado."""
+    APUNTE = {"sitio": "Ask Ubuntu (Stack Exchange)", "titulo": "How to lock a user account", "url": "https://askubuntu.com/q/101",
+              "extracto": "Use sudo usermod -L. " + "x" * 600, "pista": True, "idioma": "en"}
+    PLAN_B = {"objetivo": "Bloquear prova1", "hecho_si": "passwd -S prova1 dice L", "pasos": ["Bloquear el usuario prova1"]}
+    ALUMNO = {"ALUMNE": "Anna Prova Segon", "COGNOM": "prova", "INICIALS": "aps", "USUARI": "alumne"}
+
+    def setUp(self):
+        super().setUp()
+        import buscar
+        self.llamadas = []
+        for p in (mock.patch("buscar.apagado", lambda: False),
+                  mock.patch.object(buscar, "como", self.falso("como")),
+                  mock.patch.object(buscar, "error", self.falso("error")),
+                  mock.patch.object(buscar, "teoria", self.falso_teoria)):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def falso(self, nombre):
+        def fn(texto, sistema="ubuntu", tarea=None):
+            self.llamadas.append((nombre, texto))
+            return [dict(self.APUNTE)]
+        return fn
+
+    def falso_teoria(self, pregunta, idioma, tarea=None, titulo=None, cuantas=2):
+        self.llamadas.append(("teoria", titulo))
+        return [{"sitio": "Wikipedia (es)", "titulo": "Apache HTTP Server", "url": "https://es.wikipedia.org/wiki/Apache",
+                 "extracto": "Servidor web.", "idioma": "es"}]
+
+    def test_buscar_como_vuelve_en_la_valla_sin_tocar_nada(self):
+        m = self.manos()
+        guion = [J("buscar", {"como": "lock a user account without deleting it", "teoria": "", "error": ""}, paso=1,
+                   plan=self.PLAN_B),
+                 J("terminar", {"estado": "a_medias", "respuesta": "Aún no lo he hecho."}, paso=1)]
+        with tka.conversar_por_guion(guion) as ll:
+            evs = self.enviar("Bloquea el usuario prova1 en el servidor sin borrarlo")
+        self.assertEqual(self.llamadas, [("como", "lock a user account without deleting it")])
+        ultimo = ll[1]["mensajes"][-1]["content"]
+        self.assertTrue(ultimo.startswith("RESULTADO de buscar (ok): "), ultimo)
+        self.assertRegex(ultimo, r"(?s)⟦[a-z0-9]{4,}⟧[^⟦]*How to lock a user account[^⟦]*⟦[a-z0-9]{4,}⟧\n"
+                         + re.escape(agente.TEXTO_BUSCAR_FIN))
+        self.assertNotIn("x" * 400, ultimo)
+        self.assertEqual((m.llamadas["orden"], m.llamadas["mirar_pantalla"]), ([], []))
+        t = self.tarea()
+        self.assertEqual((t["pruebas"], t["cambios"]), ([], []))
+        self.assertNotEqual(t["plan"][0]["estado"], "hecho")
+        self.assertFalse(t["plan"][0].get("tocado") or t["plan"][0].get("actuado"))
+        self.assertTrue(any(e["texto"].startswith("▸ Buscando en los foros… Ask Ubuntu: «How to lock")
+                            for e in self.de(evs, "herramienta")))
+
+    def test_he_consultado_una_vez_con_enlace(self):
+        self.manos()
+        guion = [J("buscar", {"como": "lock a user account"}, paso=1, plan=self.PLAN_B),
+                 J("orden", {"maquina": "Ubuntu Server", "orden": "sudo usermod -L prova1"}, paso=1),
+                 J("terminar", {"estado": "hecho", "respuesta": "He bloqueado prova1."}, paso=1)]
+        with tka.conversar_por_guion(guion):
+            evs = self.enviar("Bloquea el usuario prova1 en el servidor sin borrarlo")
+        f = self.final(evs)
+        # (de un foro se dice QUÉ se ha buscado y dónde, con el enlace a esa búsqueda: no un hilo concreto, que en las
+        # pruebas reales del 25-12 no venía al caso y quedaba citado como si la respuesta saliera de él)
+        self.assertEqual(f["consultadas"], [{"sitio": "Ask Ubuntu", "titulo": "lock a user account",
+                                             "url": "https://askubuntu.com/search?q=lock+a+user+account"}])
+        r = self.de(evs, "respuesta")[-1]["texto"]
+        self.assertEqual(r.count("He consultado:"), 1, r)
+        self.assertIn("Ask Ubuntu («lock a user account»)", r)
+        self.assertNotIn("How to lock a user account", r)
+
+    def test_un_paso_del_plan_que_es_buscar_queda_hecho_al_buscar(self):
+        """De verdad (25-12): el plan llevaba «Buscar cómo bloquear una cuenta…», se buscó, y el final decía «Esto no lo he
+        mirado». Un paso que es buscar en internet se hace con «buscar»; uno de la máquina, no."""
+        for texto, vale in (("Buscar cómo se bloquea una cuenta sin borrarla", True), ("Mirar en los foros el error", True),
+                            ("Cercar com es bloqueja un compte", True), ("Buscar el archivo passwd en el servidor", False),
+                            ("Consultar la IP del servidor", False), ("Comprobar que prova1 existe", False)):
+            self.assertEqual(agente._paso_de_buscar(texto), vale, texto)
+        self.assertTrue(agente._hecho_de_verdad({"texto": "Buscar cómo se bloquea una cuenta", "tocado": True, "buscado": True}))
+        self.assertFalse(agente._hecho_de_verdad({"texto": "Bloquear la cuenta de prova1", "tocado": True, "buscado": True}))
+        self.manos()
+        plan = {"objetivo": "Bloquear prova1", "hecho_si": "La cuenta queda bloqueada",
+                "pasos": ["Buscar cómo se bloquea una cuenta sin borrarla", "Bloquear la cuenta de prova1"]}
+        guion = [J("buscar", {"como": "lock user account"}, paso=1, plan=plan),
+                 J("orden", {"maquina": "Ubuntu Server", "orden": "sudo usermod -L prova1"}, paso=2),
+                 J("terminar", {"estado": "hecho", "respuesta": "He bloqueado prova1."}, paso=2)]
+        with tka.conversar_por_guion(guion):
+            evs = self.enviar("Busca cómo se bloquea una cuenta y bloquea prova1 en el servidor")
+        r = self.de(evs, "respuesta")[-1]["texto"]
+        self.assertNotIn("Buscar cómo se bloquea", r.split("He bloqueado prova1.", 1)[-1], r)
+
+    def test_tope_y_repetida_no_salen_a_la_red(self):
+        b = lambda frase: J("buscar", {"como": frase})  # noqa: E731
+        guion = [b("lock user account"), b("unlock user account"), b("list locked users"), b("lock user account"),
+                 b("expire user account"), J("terminar", {"estado": "a_medias", "respuesta": "Nada más."})]
+        with tka.conversar_por_guion(guion) as ll:
+            self.enviar("¿Cómo se bloquea un usuario?")
+        self.assertEqual([x[1] for x in self.llamadas], ["lock user account", "unlock user account", "list locked users"])
+        self.assertTrue(ll[4]["mensajes"][-1]["content"].startswith("RESULTADO de buscar (ok): Eso ya lo has buscado"))
+        self.assertTrue(ll[5]["mensajes"][-1]["content"].startswith(
+            "RESULTADO de buscar (fallo): " + agente.TEXTO_BUSCAR_TOPE.format(n=agente.BUSQUEDAS_TRABAJO)))
+
+    def test_privacidad_nada_del_alumno_sale_en_las_direcciones(self):
+        import buscar
+        urls = []
+        self.manos().ordenes = [{"ok": False, "salida": "useradd: user 'prova1' already exists on srv9",
+                                 "texto": "La orden ha fallado."}]
+        for p in (mock.patch.object(buscar, "como", self.REALES["como"]),
+                  mock.patch.object(buscar, "error", self.REALES["error"]),
+                  mock.patch.object(buscar, "_abrir", lambda url, timeout=None: urls.append(url) or {}),
+                  mock.patch("core.load_student", return_value=self.ALUMNO)):
+            p.start()
+            self.addCleanup(p.stop)
+        args = {"como": "lock prova1 on srv9 192.168.56.10 for Anna Segon -pClave123",
+                "error": "useradd: user prova1 already exists srv9 10.0.2.15 -pClave123"}
+        guion = [J("buscar", args, plan=self.PLAN_B),
+                 J("orden", {"maquina": "Ubuntu Server", "orden": "sudo useradd -pClave123 prova1"}, paso=1),
+                 J("terminar", {"estado": "a_medias", "respuesta": "No ha salido."})]
+        with tka.conversar_por_guion(guion):
+            self.enviar("Crea el usuario prova1 en el equipo srv9")
+        self.assertTrue(urls)
+        todo = "\n".join(urls).lower()
+        for dato in ("prova1", "srv9", "anna", "segon", "192.168", "10.0.2", "clave123"):
+            self.assertNotIn(dato, todo)
+
+    def test_pistas_cuando_falla_una_orden_que_cambia(self):
+        m = self.manos()
+        m.ordenes = [{"ok": False, "salida": "useradd: user 'prova1' already exists", "texto": "Ha fallado."},
+                     {"ok": False, "salida": "id: 'prova1': no such user", "texto": "Ha fallado."},
+                     {"ok": False, "salida": "bash: ip: command not found", "texto": "Ha fallado."},
+                     {"ok": False, "salida": "userdel: user 'prova1' does not exist", "texto": "Ha fallado."}]
+        o = lambda orden: J("orden", {"maquina": "Ubuntu Server", "orden": orden}, paso=1)  # noqa: E731
+        guion = [J("orden", {"maquina": "Ubuntu Server", "orden": "sudo useradd prova1"}, paso=1, plan=self.PLAN_B),
+                 o("id prova1"), o("ip -4 a"), o("sudo userdel prova1"),
+                 J("terminar", {"estado": "a_medias", "respuesta": "No ha salido."})]
+        with tka.conversar_por_guion(guion) as ll:
+            evs = self.enviar("Bloquea el usuario prova1 en el servidor")
+        con = [agente.CABECERA_PISTAS_ORDEN in ll[k]["mensajes"][-1]["content"] for k in (1, 2, 3, 4)]
+        self.assertEqual(con, [True, False, True, False])
+        self.assertEqual([x[0] for x in self.llamadas], ["error", "error"])
+        self.assertIn("How to lock a user account", ll[1]["mensajes"][-1]["content"].split(agente.CABECERA_PISTAS_ORDEN)[1])
+        self.assertEqual(sum(e["texto"].startswith("▸ Buscando ese error en los foros…") for e in self.de(evs, "herramienta")),
+                         2)
+        self.assertNotIn("consultadas", self.final(evs))      # (las pistas automáticas no van a «He consultado»)
+
+    def test_pistas_cuando_la_orden_termina_pero_su_salida_lleva_un_error(self):
+        """De verdad (25-12): la máquina da la orden por terminada (ok) aunque escriba «usermod: el grupo … no existe». Se
+        busca igual; una orden que sale bien de verdad no busca nada; y los nombres de la petición no salen."""
+        m = self.manos()
+        m.ordenes = [{"ok": True, "salida": "usermod: el grupo «magatzem9» no existe", "texto": "Ha terminado."},
+                     {"ok": True, "salida": "uid=1001(prova1) gid=1001(prova1) groups=1001(prova1)", "texto": "Ha terminado."}]
+        guion = [J("orden", {"maquina": "Ubuntu Server", "orden": "sudo usermod -aG magatzem9 prova1"}, paso=1, plan=self.PLAN_B),
+                 J("orden", {"maquina": "Ubuntu Server", "orden": "sudo useradd -m prova1"}, paso=1),
+                 J("terminar", {"estado": "a_medias", "respuesta": "No ha salido."})]
+        with tka.conversar_por_guion(guion) as ll:
+            self.enviar("Añade prova1 al grupo magatzem9 en el servidor")
+        con = [agente.CABECERA_PISTAS_ORDEN in ll[k]["mensajes"][-1]["content"] for k in (1, 2)]
+        self.assertEqual(con, [True, False])
+        self.assertEqual([x[0] for x in self.llamadas], ["error"])
+        self.assertNotIn("magatzem9", str(self.llamadas))
+        self.assertNotIn("prova1", str(self.llamadas))
+
+    def test_apagada_ni_buscar_ni_pistas(self):
+        m = self.manos()
+        m.ordenes = [{"ok": False, "salida": "useradd: user 'prova1' already exists", "texto": "Ha fallado."}]
+        guion = [J("buscar", {"como": "lock a user account"}, plan=self.PLAN_B),
+                 J("orden", {"maquina": "Ubuntu Server", "orden": "sudo useradd prova1"}, paso=1),
+                 J("terminar", {"estado": "a_medias", "respuesta": "No ha salido."})]
+        with mock.patch("buscar.apagado", lambda: True), mock.patch("buscar._abrir") as abrir, \
+                tka.conversar_por_guion(guion) as ll:
+            self.enviar("Bloquea el usuario prova1 en el servidor")
+        self.assertEqual((self.llamadas, abrir.call_count), ([], 0))
+        self.assertTrue(ll[1]["mensajes"][-1]["content"].startswith(
+            "RESULTADO de buscar (fallo): " + agente.TEXTO_BUSCAR_APAGADO))
+        self.assertNotIn(agente.CABECERA_PISTAS_ORDEN, ll[2]["mensajes"][-1]["content"])
+
+    def test_solo_buscar_no_es_haber_mirado(self):
+        self.manos()
+        plan = {"objetivo": "Ver si Apache va", "hecho_si": "systemctl is-active dice active",
+                "pasos": ["Mirar si apache2 está activo"]}
+        guion = [J("buscar", {"teoria": "Apache HTTP Server"}, paso=1, plan=plan),
+                 J("terminar", {"estado": "hecho", "respuesta": "Apache está en marcha en el servidor."}, paso=1)]
+        with tka.conversar_por_guion(guion + [guion[-1]] * 2):
+            evs = self.enviar("Mira si Apache está en marcha en el servidor")
+        self.assertEqual(self.llamadas, [("teoria", "Apache HTTP Server")])
+        self.assertEqual(self.final(evs)["estado"], "a_medias")
+        self.assertEqual(self.tarea()["pruebas"], [])
+        self.assertNotEqual(self.tarea()["plan"][0]["estado"], "hecho")
+
+
+import buscar as _buscar_real      # noqa: E402  (las de verdad, para la prueba de privacidad con _abrir de mentira)
+AccionBuscar.REALES = {"como": _buscar_real.como, "error": _buscar_real.error}
+
+
+class LeerTurnoBuscar(unittest.TestCase):
+    def test_sin_nada_que_buscar_se_rechaza_con_lo_que_poner(self):
+        with self.assertRaises(agente.TurnoMalo) as e:
+            agente.leer_turno('{"accion":"buscar","args":{"como":"","teoria":"","error":""}}')
+        self.assertEqual(str(e.exception), agente.M_BUSCAR)
+        self.assertIn("«como»", agente.M_BUSCAR)
+
+    def test_con_uno_vale_y_los_alias(self):
+        t, _ = agente.leer_turno('{"accion":"buscar","args":{"error":"E: Unable to locate package apache"}}')
+        self.assertEqual((t["accion"], t["args"]["error"], t["args"]["como"]), ("buscar", "E: Unable to locate package apache", ""))
+        t, _ = agente.leer_turno('{"action":"web_search","arguments":{"theory":"Secure Shell"}}')
+        self.assertEqual((t["accion"], t["args"]["teoria"]), ("buscar", "Secure Shell"))
+        t, _ = agente.leer_turno('{"accion":"cercar","args":{"how":"' + "a" * 200 + '"}}')
+        self.assertEqual(len(t["args"]["como"]), 120)

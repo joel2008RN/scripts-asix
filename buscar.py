@@ -991,7 +991,9 @@ def error(mensaje, sistema="ubuntu", tarea=None):
 _VACIAS_COMO = frozenset((
     "how", "to", "the", "a", "an", "in", "on", "of", "for", "and", "or", "with", "using", "use", "do", "does", "i", "can", "is",
     "are", "what", "my", "from", "into", "by", "at", "it", "be", "new", "way", "best", "ubuntu", "linux", "debian", "server",
-    "windows", "command", "line", "terminal", "como", "com", "de", "del", "la", "el", "en", "un", "una", "per", "para", "amb", "con"))
+    "windows", "command", "line", "terminal", "como", "com", "de", "del", "la", "el", "en", "un", "una", "per", "para", "amb", "con",
+    "without", "that", "this", "when", "which", "its", "their", "them", "then", "so", "as", "if", "only", "just", "should",
+    "would", "could", "will", "there", "me", "you", "we", "one", "not", "no", "also", "but", "while", "have", "has"))
 MIN_PALABRAS_COMO = 2      # una frase de «cómo se hace» con menos palabras con peso no se busca (traería cualquier cosa)
 
 
@@ -1028,6 +1030,18 @@ def _puntos_como(frase, titulo, pregunta):
     return (_en_titulo(frase, titulo), votos)
 
 
+def _consulta_como(consulta, cuantas=None):
+    """La frase reducida a sus palabras con peso, en su orden y sin repetir («lock a user account without deleting it» →
+    «lock user account deleting»). El foro exige TODAS las palabras que se le mandan: con las vacías, o con una frase
+    larga, no encontraba nada (visto de verdad el 25-12)."""
+    pesan = list(dict.fromkeys(w for w in re.findall(r"[a-z][a-z0-9+_-]{1,}", str(consulta or "").lower())
+                               if w not in _VACIAS_COMO))
+    return " ".join(pesan[:cuantas] if cuantas else pesan)
+
+
+MAX_PALABRAS_COMO = 3      # si con todas no sale nada, segunda oportunidad con las primeras que pesan
+
+
 def como(frase, sistema="ubuntu", tarea=None):
     """Busca CÓMO SE HACE algo en Stack Exchange (frase corta, mejor en inglés: «add user to group»): preguntas con respuesta
     aceptada cuyo título encaja con la frase. Son PISTAS (`"pista": True`), como las de `error`: pueden ser de otro caso.
@@ -1039,9 +1053,17 @@ def como(frase, sistema="ubuntu", tarea=None):
         return []
     sitio = _sitio_se(sistema)
     nombre = f"{SITIOS_SE[sitio][0]} (Stack Exchange)"
-    url = "https://api.stackexchange.com/2.3/search/advanced?" + urllib.parse.urlencode({"site": sitio, "q": consulta})
-    return _buscar_con_cache("stackexchange", nombre, sitio, consulta, tarea, True, url,
-                             lambda: _se(sitio, consulta, _encaja_como, _puntos_como), extra="como")[:2]
+    entera = _consulta_como(consulta) or consulta
+    corta = _consulta_como(consulta, MAX_PALABRAS_COMO)
+    url = "https://api.stackexchange.com/2.3/search/advanced?" + urllib.parse.urlencode({"site": sitio, "q": entera})
+
+    def busca():
+        fuentes, bien = _se(sitio, entera, _encaja_como, _puntos_como)
+        if bien and not fuentes and corta != entera and len(corta.split()) >= MIN_PALABRAS_COMO:
+            # (menos palabras: que al menos el título lleve dos de ellas, para que no entre cualquier cosa)
+            fuentes, bien = _se(sitio, corta, lambda c, t: _en_titulo(c, t) >= 2, _puntos_como)
+        return fuentes, bien
+    return _buscar_con_cache("stackexchange", nombre, sitio, consulta, tarea, True, url, busca, extra="como")[:2]
 
 
 # ---------------------------------------------------------------- lo que se le da al modelo y al documento
