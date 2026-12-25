@@ -31,9 +31,11 @@ class Falso:
     def __init__(self, respuestas):
         self.respuestas = respuestas
         self.llamadas = []
+        self.cuerpos = []
 
-    def __call__(self, url, timeout=buscar.PLAZO):
+    def __call__(self, url, timeout=buscar.PLAZO, cuerpo=None):
         self.llamadas.append(url)
+        self.cuerpos.append(cuerpo)
         for trozo, resp in self.respuestas:
             if trozo in url:
                 return resp() if callable(resp) else resp
@@ -941,6 +943,195 @@ class Rev4PlazoTotal(Puerta):
             self.assertEqual(buscar._abrir("https://es.wikipedia.org/w/rest.php?q=a"), wiki_busqueda("Secure_Shell"))
         self.assertEqual(buscar._leer_con_plazo(Resp(), time.monotonic() + 5),
                          json.dumps(wiki_busqueda("Secure_Shell")).encode("utf-8"))
+
+
+
+EXA = {"result": {"content": [{"type": "text", "text": (
+    "Title: usermod(8) - Linux manual page\nURL: https://man7.org/linux/man-pages/man8/usermod.8.html\nPublished: N/A\n"
+    "Author: N/A\nHighlights:\n## NAME\n\nusermod - modify a user account\n\n...\n\n-e, --expiredate EXPIRE_DATE\n"
+    "    The date on which the account will be disabled.\n\n-L, --lock\n    Lock a user's password: it puts a '!' in front "
+    "of the encrypted password of the user account.\n\n---\n\nTitle: Una trampa\nURL: javascript:alert(1)\nHighlights:\nx\n\n"
+    "---\n\nTitle: How to Disable User Logins on Linux\nURL: https://www.baeldung.com/linux/disable-user-logins\n"
+    "Published: 2022-01-10T00:00:00.000Z\nAuthor: N/A\nHighlights:\nWe can use passwd -l to lock a user account.\n")}]}}
+RSS = ('<?xml version="1.0"?><rss version="2.0"><channel><title>x</title>'
+       '<item><title>Sale Ubuntu 26.10 - El Diario</title><link>https://news.google.com/rss/articles/A1?oc=5</link>'
+       '<pubDate>Wed, 23 Dec 2026 09:00:00 GMT</pubDate><description>&lt;a href="https://x"&gt;Sale&lt;/a&gt;</description>'
+       '<source url="https://eldiario.invalid">El Diario</source></item>'
+       '<item><title><![CDATA[Fallo grave en anacron - La Gaceta]]></title><link>https://news.google.com/rss/articles/B2</link>'
+       '<pubDate>Thu, 24 Dec 2026 18:30:00 GMT</pubDate><source url="https://gaceta.invalid">La Gaceta</source></item>'
+       '<item><title>Sin enlace</title><link>ftp://malo</link></item></channel></rss>')
+GEO = {"results": [{"name": "Sevilla", "latitude": 37.38283, "longitude": -5.97317, "admin1": "Andalucía", "country": "España"}]}
+PREVISION = {"current": {"time": "2026-12-25T12:15", "temperature_2m": 14.2, "apparent_temperature": 13.4,
+                         "relative_humidity_2m": 60, "weather_code": 0, "wind_speed_10m": 7.4},
+             "daily": {"time": ["2026-12-25", "2026-12-26"], "weather_code": [1, 63], "temperature_2m_max": [17.4, 15.0],
+                       "temperature_2m_min": [6.2, 8.0], "precipitation_probability_max": [10, 85]}}
+
+
+class WebNoticiasTiempo(Base):
+    """La web entera (Exa), las noticias (Google News) y el tiempo (Open-Meteo): sin clave y siempre con la red fingida."""
+
+    def test_web_paginas_con_lo_que_toca_y_sin_datos_del_alumno(self):
+        falso = self.usar([("mcp.exa.ai", EXA)])
+        r = buscar.web("lock user account linux", "en")
+        self.assertEqual([(x["sitio"], x["url"]) for x in r],
+                         [("man7.org", "https://man7.org/linux/man-pages/man8/usermod.8.html"),
+                          ("baeldung.com", "https://www.baeldung.com/linux/disable-user-logins")])      # (la trampa no pasa)
+        self.assertTrue(all(x["pista"] and x["clase"] == "web" for x in r))
+        self.assertIn("Lock a user's password", r[0]["extracto"])      # el párrafo que habla de bloquear, no solo el primero
+        tabla = buscar._lo_que_toca("| Version | Release |\n| --- | --- |\n| Ubuntu 26.04 LTS | Apr 23, 2026 |\n```\n", "ubuntu version", 300)
+        self.assertEqual(tabla, "| Version | Release |\n| Ubuntu 26.04 LTS | Apr 23, 2026 |")      # cada fila en su renglón
+        self.assertTrue(r[1]["extracto"].startswith("(Published 10-01-2022) We can use passwd -l"))
+        pedido = falso.cuerpos[0]
+        self.assertEqual((falso.llamadas, pedido["method"], pedido["params"]["name"]),
+                         ([buscar.URL_WEB], "tools/call", "web_search_exa"))
+        self.assertEqual(pedido["params"]["arguments"]["query"], "lock user account linux")
+        self.assertEqual(buscar.web("lock user account linux", "en"), r)      # la segunda vez, de la caché
+        self.assertEqual(len(falso.llamadas), 1)
+        buscar.web("how to ssh to anna@portatil-anna at 192.168.1.20 with password=Secreta123", "en")
+        sale = falso.cuerpos[-1]["params"]["arguments"]["query"]
+        for dato in ("anna", "192.168", "Secreta"):
+            self.assertNotIn(dato, sale)
+
+    def test_web_apagada_corta_o_con_error_no_trae_nada_ni_lo_guarda(self):
+        with mock.patch("buscar.apagado", lambda: True):
+            self.assertEqual(buscar.web("lock user account", "en"), [])
+        self.assertEqual(buscar.web("a", "en"), [])
+        falso = self.usar([("mcp.exa.ai", {"result": {"isError": True, "content": [{"type": "text", "text": "internal error"}]}})])
+        self.assertEqual(buscar.web("lock user account", "en"), [])
+        self.assertEqual(len(falso.llamadas), 1)
+        self.assertFalse(buscar._en_espera("exa"))      # (un error cualquiera no lo aparca; el del límite sí: abajo)
+        buscar._recientes.clear()
+        falso.respuestas = [("mcp.exa.ai", EXA)]
+        self.assertEqual(len(buscar.web("lock user account", "en")), 2)      # (el error no se quedó guardado)
+        # una puerta de mentira antigua, que no sabe de cuerpos: como si no hubiera red
+        with mock.patch.object(buscar, "_abrir", lambda url, timeout=None: {"result": {}}):
+            self.assertEqual(buscar.web("otra cosa distinta", "en"), [])
+
+    CORTE = {"result": {"isError": True, "content": [{"type": "text", "text": "You've hit Exa's free MCP rate limit. Sign in…"}]}}
+
+    def test_si_el_buscador_corta_descansa_y_hay_plan_b_con_los_titulares(self):
+        """De verdad (25-12): sin clave, el buscador cortó a la tercera búsqueda seguida («rate limit»)."""
+        falso = self.usar([("mcp.exa.ai", self.CORTE), ("news.google.com", {"_texto": RSS})])
+        self.assertEqual(buscar.web("última versión LTS de Ubuntu", "es"), [])      # sin plan B, nada
+        self.assertTrue(buscar._en_espera("exa"))
+        r = buscar.web("Gordo de la Lotería de Navidad 2026", "es", plan_b=True)
+        # los titulares de Google News, en SU orden (lo que más viene al caso delante), no por fecha
+        self.assertEqual([x["sitio"] for x in r], ["El Diario", "La Gaceta"])
+        self.assertEqual(r[0]["consultado"]["sitio"], "Google News")
+        # mientras descansa no se le vuelve a llamar: una sola petición al buscador en toda la prueba
+        self.assertEqual([u for u in falso.llamadas if "exa" in u], [buscar.URL_WEB])
+        self.assertIn("/rss/search?q=Gordo+de+la+Loter%C3%ADa+de+Navidad+2026&", falso.llamadas[-1])
+        ahora = buscar._ahora()
+        falso.respuestas = [("mcp.exa.ai", EXA)]
+        with mock.patch.object(buscar, "_ahora", lambda: ahora + buscar.ESPERA_CORTE_WEB + 5):
+            self.assertEqual(len(buscar.web("lock user account linux", "en", plan_b=True)), 2)      # pasado el descanso, vuelve
+        self.assertEqual(len([u for u in falso.llamadas if "exa" in u]), 2)
+
+    def test_plan_b_solo_si_el_buscador_falla(self):
+        falso = self.usar([("mcp.exa.ai", EXA), ("news.google.com", {"_texto": RSS})])
+        self.assertEqual(len(buscar.web("lock user account linux", "en", plan_b=True)), 2)
+        self.assertEqual(falso.llamadas, [buscar.URL_WEB])                    # salió bien: no se miran las noticias
+        falso.respuestas = [("mcp.exa.ai", {"result": {"content": [{"type": "text", "text": ""}]}}),
+                            ("news.google.com", {"_texto": RSS})]
+        self.assertEqual(buscar.web("algo que no existe en ninguna parte", "es", plan_b=True), [])      # buscó bien y no hay nada
+        self.assertEqual(len(falso.llamadas), 2)
+
+    def test_un_medio_que_viene_con_su_direccion_por_nombre(self):
+        rss = RSS.replace(">El Diario</source>", ">https://www.eldiario.invalid/</source>")
+        self.usar([("news.google.com", {"_texto": rss})])
+        self.assertEqual([x["sitio"] for x in buscar.noticias("Ubuntu", "es")], ["La Gaceta", "eldiario.invalid"])
+
+    def test_noticias_de_un_tema_y_de_portada(self):
+        falso = self.usar([("news.google.com", {"_texto": RSS})])
+        r = buscar.noticias("Ubuntu", "es")
+        self.assertEqual([(x["sitio"], x["titulo"], x["extracto"]) for x in r],
+                         [("La Gaceta", "Fallo grave en anacron", "Noticia del 24-12-2026."),
+                          ("El Diario", "Sale Ubuntu 26.10", "Noticia del 23-12-2026.")])      # lo último primero
+        # la dirección de cada noticia es larguísima: se enseña la página de esa búsqueda, y se nombra una sola vez
+        pagina = "https://news.google.com/search?q=Ubuntu&hl=es&gl=ES&ceid=ES%3Aes"
+        self.assertEqual((r[1]["enlace"], r[1]["url"]), ("https://news.google.com/rss/articles/A1?oc=5", pagina))
+        self.assertEqual(r[0]["consultado"], {"sitio": "Google News", "titulo": "Ubuntu", "url": pagina})
+        self.assertTrue(buscar.es_portada("Notícies d'avui") and buscar.es_portada("") and not buscar.es_portada("Linux"))
+        self.assertIn("/rss/search?q=Ubuntu&hl=es&gl=ES&ceid=ES%3Aes", falso.llamadas[0])
+        portada = buscar.noticias("hoy", "ca")
+        self.assertEqual([x["sitio"] for x in portada], ["El Diario", "La Gaceta"])      # la portada, en su orden
+        self.assertEqual(portada[0]["extracto"], "Notícia del 23-12-2026.")
+        self.assertEqual(portada[0]["consultado"]["titulo"], "portada d'avui")
+        self.assertTrue(portada[0]["url"].startswith("https://news.google.com/home?hl=ca"))
+        self.assertTrue(falso.llamadas[1].startswith("https://news.google.com/rss?hl=ca&gl=ES"))
+        self.usar([("news.google.com", {"_texto": "<html>no es un rss</html>"})])
+        self.assertEqual(buscar.noticias("otra cosa", "es"), [])
+
+    def test_tiempo_de_un_lugar_y_caduca_pronto(self):
+        falso = self.usar([("geocoding-api.open-meteo.com", GEO), ("api.open-meteo.com/v1/forecast", PREVISION)])
+        r = buscar.tiempo("Sevilla?", "es")
+        self.assertEqual(len(r), 1)
+        f = r[0]
+        self.assertEqual((f["sitio"], f["titulo"], f["url"], f["pista"], f["licencia"]),
+                         ("Open-Meteo", "El tiempo en Sevilla, Andalucía, España", "https://open-meteo.com/", False, "CC BY 4.0"))
+        self.assertEqual(f["extracto"].split("\n"), [
+            "Ahora (2026-12-25 12:15, hora de allí): 14,2 °C (sensación de 13 °C), despejado, viento de 7 km/h, humedad del 60 %.",
+            "Hoy (2026-12-25): de 6 a 17 °C, poco nuboso, probabilidad de lluvia del 10 %.",
+            "Mañana (2026-12-26): de 8 a 15 °C, lluvia, probabilidad de lluvia del 85 %.", "Datos de Open-Meteo."])
+        self.assertIn("name=Sevilla&", falso.llamadas[0])
+        self.assertIn("latitude=37.38&longitude=-5.97", falso.llamadas[1])
+        self.assertEqual(len(buscar.tiempo("Sevilla", "es")), 1)
+        self.assertEqual(len(falso.llamadas), 2)                      # de la caché
+        ahora = buscar._ahora()
+        with mock.patch.object(buscar, "_ahora", lambda: ahora + buscar.CADUCA_TIEMPO + 60):
+            buscar.tiempo("Sevilla", "es")
+        self.assertEqual(len(falso.llamadas), 4)                      # media hora después se pregunta otra vez
+        self.assertIn("Now (2026-12-25 12:15, local time): 14.2 °C (feels like 13 °C), clear sky", buscar.tiempo("Sevilla", "en")[0]["extracto"])
+
+    def test_lugar_que_no_existe(self):
+        falso = self.usar([("geocoding-api.open-meteo.com", {"generationtime_ms": 0.2})])
+        self.assertEqual(buscar.tiempo("Xqzwv", "es"), [])
+        self.assertEqual(buscar.tiempo("Xqzwv", "es"), [])
+        self.assertEqual(len(falso.llamadas), 1)                      # (se guarda: no se pregunta otra vez)
+        self.assertEqual(buscar.tiempo("?", "es"), [])
+
+    def test_apuntes_y_cita_de_una_pagina_de_la_web(self):
+        self.usar([("mcp.exa.ai", EXA), ("geocoding-api.open-meteo.com", GEO), ("api.open-meteo.com/v1/forecast", PREVISION)])
+        pagina, tiempo = buscar.web("lock user account linux", "en")[0], buscar.tiempo("Sevilla", "es")[0]
+        self.assertEqual(buscar.cita(pagina, "es"),
+                         "Fuente: man7.org, «usermod(8) - Linux manual page», https://man7.org/linux/man-pages/man8/usermod.8.html")
+        self.assertEqual(buscar.cita(tiempo, "ca"), "Font: Open-Meteo, «El tiempo en Sevilla, Andalucía, España» (CC BY 4.0), https://open-meteo.com/")
+        texto = buscar.apuntes([pagina, tiempo], tope=5000)
+        self.assertRegex(texto, r"(?s)^FUENTES COMPROBADAS:\n\[1\] Open-Meteo.*RESULTADOS DE BUSCAR EN LA WEB \(hoy es \d\d-\d\d-\d{4};"
+                                r".*\[2\] man7\.org: «usermod")
+        self.assertNotIn("PISTAS DE FOROS", texto)
+
+    def test_direcciones_permitidas(self):
+        for u in ("https://mcp.exa.ai/mcp", "https://news.google.com/rss?hl=es", "https://api.open-meteo.com/v1/forecast?a=1",
+                  "https://geocoding-api.open-meteo.com/v1/search?name=a"):
+            self.assertTrue(buscar._url_permitida(u), u)
+        for u in ("https://www.bing.com/search?q=a", "https://exa.ai/", "http://mcp.exa.ai/mcp", "https://www.google.com/search?q=a",
+                  "https://mcp.exa.ai.invalid/mcp", "https://open-meteo.com/"):
+            self.assertFalse(buscar._url_permitida(u), u)
+
+
+class PuertaNueva(Puerta):
+    """La puerta de verdad con lo nuevo: un cuerpo (solo al buscador), respuestas en eventos y RSS como texto."""
+
+    def test_cuerpo_solo_al_buscador_y_respuesta_en_eventos(self):
+        op = self.abridor(b'event: message\ndata: {"result": {"x": 1}}\n\n', url_final="https://mcp.exa.ai/mcp")
+        self.assertEqual(buscar._abrir("https://mcp.exa.ai/mcp", cuerpo={"a": 1}), {"result": {"x": 1}})
+        req = op.vistas[0][0]
+        self.assertEqual((req.data, req.get_method(), req.get_header("Content-type")), (b'{"a": 1}', "POST", "application/json"))
+        self.assertIn("text/event-stream", req.get_header("Accept"))
+        self.assertEqual(buscar._abrir("https://es.wikipedia.org/x", cuerpo={"a": 1}), {})      # a nadie más
+        self.assertEqual(len(op.vistas), 1)
+
+    def test_respuesta_json_corriente_y_rota(self):
+        self.abridor(b'{"result": {"y": 2}}', url_final="https://mcp.exa.ai/mcp")
+        self.assertEqual(buscar._abrir("https://mcp.exa.ai/mcp", cuerpo={"a": 1}), {"result": {"y": 2}})
+        self.abridor(b"no es nada", url_final="https://mcp.exa.ai/mcp")
+        self.assertEqual(buscar._abrir("https://mcp.exa.ai/mcp", cuerpo={"a": 1}), {})
+
+    def test_rss_vuelve_como_texto(self):
+        op = self.abridor(b"<rss><channel></channel></rss>", url_final="https://news.google.com/rss")
+        self.assertEqual(buscar._abrir("https://news.google.com/rss?hl=es"), {"_texto": "<rss><channel></channel></rss>"})
+        self.assertIn("rss+xml", op.vistas[0][0].get_header("Accept"))
 
 
 if __name__ == "__main__":

@@ -206,7 +206,9 @@ class Base(unittest.TestCase):
                   mock.patch.object(motores, "estado", lambda: json.loads(json.dumps(ESTADO_MOTORES))),
                   mock.patch("ai.hay_clave", lambda: True),
                   # (PENSAR-B: sin red en las pruebas; las que buscan lo encienden con un `buscar` de mentira)
-                  mock.patch("buscar.apagado", lambda: True)):
+                  mock.patch("buscar.apagado", lambda: True),
+                  # (y la puerta, cerrada del todo: aunque una búsqueda nueva se quede sin su doble, nada sale a internet)
+                  mock.patch("buscar._abrir", lambda *a, **k: {})):
             p.start()
             self.addCleanup(p.stop)
         H.olvidar_inventario()
@@ -4773,6 +4775,123 @@ class PensarCCharla(Base):
             p.start()
             self.addCleanup(p.stop)
 
+    TIEMPO = {"sitio": "Open-Meteo", "titulo": "El tiempo en Sevilla, Andalucía, España", "url": "https://open-meteo.com/",
+              "licencia": "CC BY 4.0", "extracto": "Ahora: 14,2 °C, despejado.", "idioma": "es", "pista": False, "clase": "web"}
+    PAGINA = {"sitio": "ubuntu.com", "titulo": "List of releases", "url": "https://ubuntu.com/releases", "clase": "web",
+              "extracto": "Ubuntu 26.04.1 LTS, Resolute Raccoon.", "pista": True, "idioma": "es"}
+    TITULAR = {"sitio": "La Gaceta", "titulo": "Fallo grave en anacron", "url": "https://news.google.com/rss/articles/B2",
+               "extracto": "Noticia del 24-12-2026.", "pista": True, "clase": "web", "idioma": "es"}
+
+    def preparar_web(self, hay=True):
+        """Dobles de la web, las noticias y el tiempo: apuntan lo que se les pide y devuelven una fuente cada uno."""
+        self.preparar(wiki=(), como=False)
+        self.hay_en_la_web = hay
+        for nombre, fuente_ in (("tiempo", self.TIEMPO), ("noticias", self.TITULAR), ("web", self.PAGINA)):
+            def fn(texto, idioma="es", tarea=None, _n=nombre, _f=fuente_, **k):
+                self.llamadas_buscar.append((_n, texto, idioma))
+                return [dict(_f)] if self.hay_en_la_web else []
+            p = mock.patch.object(buscar, nombre, fn)
+            p.start()
+            self.addCleanup(p.stop)
+
+    def test_el_tiempo_de_un_lugar_lo_pide_la_ia_y_se_cita(self):
+        self.preparar_web()
+        guion = ['{"tiempo": ["Sevilla"]}', "En Sevilla hace 14 grados y está despejado."]
+        with tka.conversar_por_guion(guion) as ll:
+            evs = self.enviar("¿Qué tiempo hace en Sevilla?", "preguntar")
+        self.assertEqual(self.llamadas_buscar, [("tiempo", "Sevilla", "es")])
+        contenido = ll[1]["mensajes"][-1]["content"]
+        self.assertRegex(contenido, r"(?s)APUNTES DE INTERNET[^\n]*\n⟦[a-z0-9]{4,}⟧ FUENTES COMPROBADAS:\n\[1\] Open-Meteo: «El tiempo en "
+                                    r"Sevilla.*14,2 °C.*⟦[a-z0-9]{4,}⟧$")
+        h = self.de(evs, "herramienta")
+        self.assertTrue(h[0]["texto"].startswith("▸ Buscando en internet… Open-Meteo: «El tiempo en Sevilla"))
+        self.assertTrue(self.de(evs, "respuesta")[0]["texto"].endswith(
+            "\n\nHe consultado: Open-Meteo, «El tiempo en Sevilla, Andalucía, España» (https://open-meteo.com/)."))
+
+    def test_si_la_ia_no_pide_nada_el_tiempo_y_las_noticias_se_buscan_igual(self):
+        self.preparar_web()
+        with tka.conversar_por_guion(["{}", "Hace sol."]):
+            self.enviar("que tiempo hara mañana en sevilla", "preguntar")
+        self.assertEqual(self.llamadas_buscar, [("tiempo", "sevilla", "es")])
+        self.llamadas_buscar.clear()
+        with tka.conversar_por_guion(["esto no es un JSON", "Hoy hay estas noticias."]):
+            self.enviar("dime las noticias de hoy", "preguntar")
+        self.assertEqual(self.llamadas_buscar, [("noticias", "hoy", "es")])
+
+    def test_la_web_entera_y_las_noticias_las_pide_la_ia(self):
+        self.preparar_web()
+        guion = ['{"web": ["última versión LTS de Ubuntu"], "noticias": ["Ubuntu"]}', "La última LTS es la 26.04."]
+        with tka.conversar_por_guion(guion) as ll:
+            evs = self.enviar("¿Cuál es la última LTS de Ubuntu y qué se dice de ella?", "preguntar")
+        self.assertEqual(self.llamadas_buscar, [("noticias", "Ubuntu", "es"), ("web", "última versión LTS de Ubuntu", "es")])
+        contenido = ll[1]["mensajes"][-1]["content"]
+        self.assertRegex(contenido, r"(?s)RESULTADOS DE BUSCAR EN LA WEB \(hoy es \d\d-\d\d-\d{4};.*La Gaceta: «Fallo grave.*ubuntu\.com: «List of")
+        self.assertTrue(self.de(evs, "respuesta")[0]["texto"].endswith(
+            "\n\nHe consultado: La Gaceta, «Fallo grave en anacron» (https://news.google.com/rss/articles/B2) · ubuntu.com, "
+            "«List of releases» (https://ubuntu.com/releases)."))
+
+    def test_noticias_de_un_tema_aunque_la_ia_pida_las_de_hoy_y_se_nombran_una_vez(self):
+        """De verdad (25-12): a «noticias de hoy sobre Linux» el modelo pidió «hoy» y salió la portada."""
+        self.preparar_web()
+        with tka.conversar_por_guion(['{"noticias": ["hoy"]}', "Hay estas noticias."]):
+            self.enviar("Dime las noticias de hoy sobre Linux", "preguntar")
+        self.assertEqual(self.llamadas_buscar, [("noticias", "Linux", "es")])
+        visto = {"sitio": "Google News", "titulo": "Linux", "url": "https://news.google.com/search?q=Linux"}
+        dos = [dict(self.TITULAR, consultado=visto), dict(self.TITULAR, titulo="Otra", sitio="El Diario", consultado=visto)]
+        self.assertEqual(agente.linea_consultado_charla(dos, "es"),
+                         "He consultado: Google News, «Linux» (https://news.google.com/search?q=Linux).")
+
+    def test_la_ia_sabe_que_dia_es_y_un_anyo_que_se_inventa_se_pone_al_dia(self):
+        """De verdad (25-12): a «¿qué número fue el Gordo de este año?» el modelo buscó «… 2024 …» y salió lo de 2024."""
+        self.preparar_web()
+        hoy = time.localtime().tm_year
+        with tka.conversar_por_guion(['{"web": ["último sorteo lotería de navidad 2024 número ganador"]}', "Fue el 11076."]) as ll:
+            self.enviar("¿Qué número fue el Gordo de la Lotería de Navidad de este año?", "preguntar")
+        self.assertRegex(ll[0]["mensajes"][0]["content"], r"\nHoy es \d\d-\d\d-%d \(día-mes-año\)\.$" % hoy)
+        self.assertEqual(self.llamadas_buscar, [("web", f"último sorteo lotería de navidad {hoy} número ganador", "es")])
+        for frase, pregunta, espera in (
+                ("ubuntu lts latest version 2024", "What is the latest Ubuntu LTS?", f"ubuntu lts latest version {hoy}"),
+                ("Gordo Lotería de Navidad", "¿Qué número fue el Gordo de este año?", f"Gordo Lotería de Navidad {hoy}"),
+                ("guanyador lliga", "Qui ha guanyat la lliga enguany?", f"guanyador lliga {hoy}"),
+                ("Windows Server 2022 fecha de lanzamiento", "¿Cuándo salió Windows Server 2022?", None),      # lo escribió él
+                ("ganador mundial fútbol Qatar 2022", "¿Quién ganó el mundial de Qatar?", None),              # no habla de ahora
+                ("última versión LTS de Ubuntu", "¿Cuál es la última LTS de Ubuntu?", None),                  # sin año: tal cual
+                ("requisitos Windows Server 2022", "¿Qué pide la última versión de Windows Server?", None),   # es su nombre
+                ("novedades Office 2024 frente a 2021", "¿Qué trae el último Office?", "novedades Office 2024 frente a %d" % hoy),
+                (f"novedades {hoy + 1}", "¿Qué se espera para el año que viene, según lo último?", None)):
+            self.assertEqual(agente._al_dia(frase, pregunta), espera or frase, pregunta)
+
+    def test_si_se_busca_en_la_web_y_no_sale_nada_la_ia_lo_sabe(self):
+        self.preparar_web(hay=False)
+        with tka.conversar_por_guion(['{"web": ["última versión LTS de Ubuntu"]}', "{}", "No he podido consultarlo."]) as ll:
+            evs = self.enviar("¿Cuál es la última LTS de Ubuntu?", "preguntar")
+        contenido = ll[2]["mensajes"][-1]["content"]
+        self.assertRegex(contenido, r"(?s)^¿Cuál es la última LTS de Ubuntu\?\n\n\(Nota del programa: hoy es \d\d-\d\d-\d{4}\. Se ha "
+                                    r"buscado esto en internet ahora mismo y no ha salido nada\..*no lo des de memoria")
+        self.assertNotIn(agente.CABECERA_APUNTES, contenido)
+        self.assertNotIn("He consultado", self.de(evs, "respuesta")[0]["texto"])
+        # … y si lo que no sale es teoría de Wikipedia, todo como siempre (sin nota)
+        self.preparar(wiki=(), como=False)
+        with tka.conversar_por_guion(['{"wiki": ["Secure Shell"]}', "{}", "SSH es un protocolo."]) as ll:
+            self.enviar("¿Qué es SSH?", "preguntar")
+        self.assertEqual(ll[2]["mensajes"][-1]["content"], "¿Qué es SSH?")
+
+    def test_que_es_el_tiempo_y_que_no(self):
+        for texto, espera in (("que tiempo hace en sabadell hoy", {"tiempo": ["sabadell"]}),
+                              ("¿Qué tiempo hará mañana en Santiago de Compostela?", {"tiempo": ["Santiago de Compostela"]}),
+                              ("quin temps farà demà a Girona?", {"tiempo": ["Girona"]}),
+                              ("va a llover mañana en terrassa?", {"tiempo": ["terrassa"]}),
+                              ("what's the weather in London today?", {"tiempo": ["London"]}),
+                              ("noticias de hoy sobre el Barça", {"noticias": ["el Barça"]}),
+                              ("dime las noticias de hoy", {"noticias": ["hoy"]}),
+                              ("cuánto tiempo tarda en instalarse Ubuntu?", None), ("no tengo tiempo de hacer la práctica", None),
+                              ("que tiempo hace hoy", None), ("¿Qué es SSH?", None), ("Crea el usuario prova1", None)):
+            p = agente._pedido_directo(texto)
+            self.assertEqual({k: v for k, v in p.items() if v} if p else None, espera, texto)
+        self.assertEqual(agente._consultas_de('{"tiempo": "Sevilla", "web": ["a", "b", "c"], "noticias": [], "wiki": ["RAID"]}'),
+                         {"wiki": ["RAID"], "como": [], "web": ["a"], "tiempo": ["Sevilla"]})      # (una de la web)
+        self.assertEqual(agente._consultas_de('{"wiki": ["RAID"]}'), {"wiki": ["RAID"], "como": []})
+
     def nueva(self):
         self.cid = conversaciones.nueva()["id"]
 
@@ -4994,8 +5113,13 @@ class AccionBuscar(Base):
     def setUp(self):
         super().setUp()
         import buscar
-        self.llamadas = []
+        self.llamadas, self.llamadas_web, self.paginas = [], [], []
+
+        def web(consulta, idioma="es", tarea=None, cuantas=3, plan_b=False):
+            self.llamadas_web.append((consulta, idioma) + (("plan_b",) if plan_b else ()))
+            return [dict(p) for p in self.paginas][:cuantas]
         for p in (mock.patch("buscar.apagado", lambda: False),
+                  mock.patch.object(buscar, "web", web),
                   mock.patch.object(buscar, "como", self.falso("como")),
                   mock.patch.object(buscar, "error", self.falso("error")),
                   mock.patch.object(buscar, "teoria", self.falso_teoria)):
@@ -5031,8 +5155,40 @@ class AccionBuscar(Base):
         self.assertEqual((t["pruebas"], t["cambios"]), ([], []))
         self.assertNotEqual(t["plan"][0]["estado"], "hecho")
         self.assertFalse(t["plan"][0].get("tocado") or t["plan"][0].get("actuado"))
-        self.assertTrue(any(e["texto"].startswith("▸ Buscando en los foros… Ask Ubuntu: «How to lock")
+        self.assertTrue(any(e["texto"].startswith("▸ Buscando en internet… Ask Ubuntu: «How to lock")
                             for e in self.de(evs, "herramienta")))
+        # (antes que al foro se le pregunta a la web entera, con el sistema detrás, como a un buscador)
+        self.assertEqual(self.llamadas_web, [("lock a user account without deleting it linux", "en")])
+
+    PAGINA = {"sitio": "ubuntu.com", "titulo": "List of releases", "url": "https://ubuntu.com/releases", "clase": "web",
+              "extracto": "Ubuntu 26.04.1 LTS, Resolute Raccoon.", "pista": True, "idioma": "es"}
+
+    def test_buscar_web_trae_paginas_y_las_cita(self):
+        """«web»: lo que no es una orden, un concepto ni un error. Va a la web entera y la respuesta cita la página."""
+        self.manos()
+        self.paginas = [self.PAGINA]
+        guion = [J("buscar", {"web": "última versión LTS de Ubuntu"}, paso=1, plan=self.PLAN_B),
+                 J("terminar", {"estado": "a_medias", "respuesta": "La última LTS es la 26.04."}, paso=1)]
+        with tka.conversar_por_guion(guion) as ll:
+            evs = self.enviar("Mira cuál es la última LTS de Ubuntu antes de actualizar el servidor")
+        # (la que pide la IA a la web lleva plan B: si el buscador corta, los titulares de lo mismo)
+        self.assertEqual((self.llamadas, self.llamadas_web), ([], [("última versión LTS de Ubuntu", "es", "plan_b")]))
+        ultimo = ll[1]["mensajes"][-1]["content"]
+        self.assertRegex(ultimo, r"(?s)^RESULTADO de buscar \(ok\): ⟦[a-z0-9]{4,}⟧[^⟦]*ubuntu\.com: «List of releases»[^⟦]*26\.04\.1 LTS")
+        self.assertTrue(any(e["texto"].startswith("▸ Buscando en internet… ubuntu.com: «List of releases»")
+                            for e in self.de(evs, "herramienta")))
+        self.assertEqual(self.final(evs)["consultadas"],
+                         [{"sitio": "ubuntu.com", "titulo": "List of releases", "url": "https://ubuntu.com/releases"}])
+        self.assertEqual(self.tarea()["busquedas"][0]["clave"], ["", "", "", "última versión LTS de Ubuntu"])
+
+    def test_un_error_se_busca_en_el_foro_y_en_la_web(self):
+        self.manos()
+        guion = [J("buscar", {"error": "E: Unable to locate package apache"}, paso=1, plan=self.PLAN_B),
+                 J("terminar", {"estado": "a_medias", "respuesta": "Sigo."}, paso=1)]
+        with tka.conversar_por_guion(guion):
+            self.enviar("Instala apache en el servidor")
+        self.assertEqual(self.llamadas, [("error", "E: Unable to locate package apache")])
+        self.assertEqual(self.llamadas_web, [("E: Unable to locate package apache linux", "en")])
 
     def test_he_consultado_una_vez_con_enlace(self):
         self.manos()

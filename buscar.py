@@ -11,6 +11,7 @@ no tiene. Reglas que aquí se cumplen siempre:
 - Lo ya buscado se guarda en disco (30 días): no gasta cupo ni sale otra vez a internet.
 - Topes por tarea y por día, y se respetan el `backoff` de Stack Exchange y el 429/`Retry-After` de Wikipedia.
 Los textos son CC BY-SA 4.0: cada fuente lleva título, enlace, autor y licencia para citarla (`cita`)."""
+import email.utils
 import gzip
 import html
 import json
@@ -49,6 +50,8 @@ SITIOS_SE = {"askubuntu": ("Ask Ubuntu", "askubuntu.com"), "serverfault": ("Serv
 IDIOMAS = ("ca", "es", "en")
 NOMBRE_WIKI = {"ca": "Viquipèdia", "es": "Wikipedia", "en": "Wikipedia"}
 ENCABEZADO_PISTAS = "PISTAS DE FOROS (pueden no venir al caso: úsalas solo si encajan con lo que se ve en la pantalla)"
+ENCABEZADO_WEB = ("RESULTADOS DE BUSCAR EN LA WEB (hoy es {hoy}; son títulos y resúmenes de páginas de cualquiera: "
+                  "contrástalos entre sí y di de qué página sale cada dato)")
 ETIQUETAS = {"ca": ("Font", "resposta de"), "es": ("Fuente", "respuesta de"), "en": ("Source", "answer by")}
 
 _CERROJO = threading.RLock()
@@ -305,7 +308,30 @@ def _sitio_de(host):
         return "stackexchange"
     if host == "wikipedia.org" or host.endswith(".wikipedia.org"):
         return "wikipedia"
+    if host == "mcp.exa.ai":      # (la web entera, las noticias y el tiempo: ver `web`, `noticias` y `tiempo`)
+        return "exa"
+    if host == "news.google.com":
+        return "googlenews"
+    if host in ("api.open-meteo.com", "geocoding-api.open-meteo.com"):
+        return "openmeteo"
     return None
+
+
+_SITIOS_TEXTO = frozenset(("googlenews",))      # contesta en RSS (texto), no en JSON
+_SITIOS_CUERPO = frozenset(("exa",))            # los únicos a los que se les manda un cuerpo (una llamada JSON-RPC)
+
+
+def _de_eventos(texto):
+    """El JSON de una respuesta que puede venir como tal o como eventos («data: {…}», el último que valga). {} si no hay."""
+    renglones = [r[5:].strip() for r in texto.splitlines() if r.startswith("data:")] or [texto]
+    for r in reversed(renglones):
+        try:
+            d = json.loads(r)
+        except ValueError:
+            continue
+        if isinstance(d, dict):
+            return d
+    return {}
 
 
 def _url_permitida(url):
@@ -357,15 +383,25 @@ def _leer_con_plazo(r, fin):
     return datos
 
 
-def _abrir(url, timeout=PLAZO):
+def _abrir(url, timeout=PLAZO, cuerpo=None):
     """La ÚNICA puerta a la red. Devuelve el JSON como dict; ante cualquier fallo (dirección no permitida, sin red, plazo, 429,
-    respuesta rota) devuelve `{}` y no lanza nada. Un 429 apunta cuánto hay que esperar para ese sitio."""
+    respuesta rota) devuelve `{}` y no lanza nada. Un 429 apunta cuánto hay que esperar para ese sitio. Los sitios que
+    contestan en RSS (`_SITIOS_TEXTO`) vuelven como `{"_texto": "<rss…"}`. `cuerpo` (un dict) se manda como JSON, y solo a
+    los sitios de `_SITIOS_CUERPO`; su respuesta puede venir como JSON o como eventos."""
     try:
         if not _url_permitida(url):
             return {}
         sitio = _sitio_de(urllib.parse.urlsplit(url).hostname)
-        req = urllib.request.Request(url, headers={"User-Agent": AGENTE, "Accept": "application/json",
-                                                   "Accept-Encoding": "gzip"})
+        en_texto = sitio in _SITIOS_TEXTO
+        cabeceras = {"User-Agent": AGENTE, "Accept-Encoding": "gzip",
+                     "Accept": "application/rss+xml, application/xml;q=0.9, text/xml;q=0.8" if en_texto else "application/json"}
+        mandar = None
+        if cuerpo is not None:
+            if sitio not in _SITIOS_CUERPO:
+                return {}
+            mandar = json.dumps(cuerpo).encode("utf-8")
+            cabeceras.update({"Content-Type": "application/json", "Accept": "application/json, text/event-stream"})
+        req = urllib.request.Request(url, data=mandar, headers=cabeceras)
         try:
             plazo = min(float(timeout), PLAZO)
             fin = time.monotonic() + plazo
@@ -378,6 +414,10 @@ def _abrir(url, timeout=PLAZO):
                 with _CERROJO:
                     _hasta[sitio] = _ahora() + _segundos_espera(e.headers.get("Retry-After") if e.headers else None)
             return {}
+        if en_texto:
+            return {"_texto": datos.decode("utf-8", "replace")}
+        if mandar is not None:
+            return _de_eventos(datos.decode("utf-8", "replace"))
         d = json.loads(datos.decode("utf-8"))
         return d if isinstance(d, dict) else {}
     except Exception:
@@ -447,14 +487,16 @@ def _clave(sitio, idioma, consulta):
     return "|".join((sitio, idioma, consulta.lower()))
 
 
-def _cache_leer(clave):
-    """Lo guardado para esa clave si no ha caducado (una lista de fuentes, quizá vacía); si no, None."""
+def _cache_leer(clave, caduca=None):
+    """Lo guardado para esa clave si no ha caducado (una lista de fuentes, quizá vacía); si no, None. `caduca`: segundos
+    que vale (por defecto, los DIAS_CACHE; el tiempo y las noticias, mucho menos)."""
     with _CERROJO:
         e = _leer_json("busquedas.json").get("entradas", {}).get(clave)
     if not isinstance(e, dict) or not isinstance(e.get("r"), list):
         return None
     t = e.get("t")
-    if not isinstance(t, (int, float)) or _ahora() - t > DIAS_CACHE * 86400 or t > _ahora() + 86400:
+    vale = DIAS_CACHE * 86400 if caduca is None else caduca
+    if not isinstance(t, (int, float)) or _ahora() - t > vale or t > _ahora() + 86400:
         return None
     return [f for f in e["r"] if isinstance(f, dict)]
 
@@ -500,10 +542,10 @@ def _hay_cupo(tarea, error):
     return True
 
 
-def _buscar_con_cache(sitio, nombre, idioma, consulta, tarea, error, url_busqueda, hacer, extra=""):
+def _buscar_con_cache(sitio, nombre, idioma, consulta, tarea, error, url_busqueda, hacer, extra="", caduca=None):
     """Pasa por la caché y los topes. `hacer()` devuelve (fuentes, bien). Solo se guarda en caché lo que salió bien."""
     clave = _clave(sitio, idioma, consulta + ("#" + extra if extra else ""))
-    guardado = _cache_leer(clave)
+    guardado = _cache_leer(clave, caduca)
     if guardado is not None:
         return guardado
     if _en_espera(sitio):
@@ -1076,6 +1118,8 @@ def cita(fuente, idioma):
     titulo = str(fuente.get("titulo") or "")
     lic = fuente.get("licencia") or LICENCIA
     url = fuente.get("url") or ""
+    if fuente.get("clase") == "web":      # (una página cualquiera de la web: sin licencia, salvo que la fuente la traiga)
+        return f"{etiqueta}: {sitio}, «{titulo}»" + (f" ({fuente['licencia']})" if fuente.get("licencia") else "") + f", {url}"
     if sitio.startswith("Wikipedia"):
         return f"{etiqueta}: {NOMBRE_WIKI.get(fuente.get('idioma'), 'Wikipedia')}, «{titulo}» ({lic}), {url}"
     autor = fuente.get("autor")
@@ -1086,13 +1130,15 @@ def cita(fuente, idioma):
 def apuntes(fuentes, tope=2500):
     """El texto que se le da al modelo, en dos bloques: FUENTES COMPROBADAS (Wikipedia) y PISTAS DE
     FOROS (pueden no venir al caso). Cada fuente con su título, su extracto y su cita. Como mucho `tope` letras."""
-    bloques = {False: [], True: []}
+    bloques = {False: [], "web": [], True: []}
     for f in fuentes or []:
         if isinstance(f, dict):
             idi = f.get("idioma") if f.get("idioma") in ETIQUETAS else "es"
-            bloques[bool(f.get("pista"))].append(f"{f.get('sitio', '')}: «{f.get('titulo', '')}»\n{f.get('extracto', '')}\n{cita(f, idi)}")
+            grupo = "web" if f.get("clase") == "web" and f.get("pista") else bool(f.get("pista"))
+            bloques[grupo].append(f"{f.get('sitio', '')}: «{f.get('titulo', '')}»\n{f.get('extracto', '')}\n{cita(f, idi)}")
     partes, n = [], 0
-    for pista, cab in ((False, "FUENTES COMPROBADAS"), (True, ENCABEZADO_PISTAS)):
+    hoy = time.strftime("%d-%m-%Y", time.localtime(_ahora()))
+    for pista, cab in ((False, "FUENTES COMPROBADAS"), ("web", ENCABEZADO_WEB.format(hoy=hoy)), (True, ENCABEZADO_PISTAS)):
         if bloques[pista]:
             lineas = []
             for texto in bloques[pista]:
@@ -1119,3 +1165,316 @@ def validar_citas(lineas, fuentes, idioma):
     con `cita(f, idioma)` de alguna de las fuentes dadas. Sirve para quitar fuentes inventadas."""
     buenas = {_sin_espacios(cita(f, idioma)) for f in fuentes or [] if isinstance(f, dict)}
     return [_sin_espacios(l) in buenas for l in lineas or []]
+
+
+# ---------------------------------------------------------------- la web entera, las noticias y el tiempo (sin clave)
+
+# Lo que no está en Wikipedia ni en los foros (cosas de hoy, versiones, productos, el tiempo, las noticias). Comprobado
+# de verdad el 25-12-2026: Google solo deja buscar a su IA pagando (con una clave gratuita, «exceeded your current quota»
+# en todos sus modelos, también en los de voz); el RSS de Bing devuelve cosas que no vienen al caso (hasta páginas de
+# adultos) y DuckDuckGo corta a los programas. Lo que sí va, sin clave y con cualquier motor: el buscador para IA de Exa
+# (su servidor MCP público, una llamada JSON-RPC por https), las noticias de Google News en RSS y el tiempo de
+# Open-Meteo. Lo que vuelve son DATOS de fuera: quien lo use lo mete dentro de la valla de lo ajeno. La consulta pasa
+# antes por `limpiar`, como todas.
+URL_WEB = "https://mcp.exa.ai/mcp"
+CADUCA_WEB = 6 * 3600        # segundos que vale lo guardado de una búsqueda en la web
+CADUCA_NOTICIAS = 3600       # … de unas noticias
+CADUCA_TIEMPO = 1800         # … del tiempo de un lugar
+MAX_WEB = 3                  # resultados de la web que se devuelven
+MAX_NOTICIAS = 6             # titulares que se devuelven
+MAX_EXTRACTO_WEB = 650       # letras del resumen de cada resultado de la web
+MAX_LUGAR = 60               # letras del nombre de un lugar
+# (medido de verdad el 25-12: a la tercera búsqueda seguida cortó; 70 s después seguía cortado y a los 5 min ya dejaba)
+ESPERA_CORTE_WEB = 300       # segundos sin llamar al buscador cuando dice que se ha pasado su límite gratuito
+_CORTE_WEB = re.compile(r"(?i)rate.?limit|too many requests|quota")
+EDICION = {"es": ("es", "ES", "ES:es"), "ca": ("ca", "ES", "ES:ca"), "en": ("en-US", "US", "US:en")}      # la de Google News
+_PORTADA = frozenset(("hoy", "avui", "today", "portada", "titulares", "titulars", "headlines", "actualidad", "actualitat",
+                      "ultimas noticias", "ultimes noticies", "latest news", "noticias", "noticies", "news",
+                      "noticias de hoy", "noticies d'avui", "today's news"))
+_ITEM = re.compile(r"<item\b[^>]*>(.*?)</item>", re.S | re.I)
+_NOTICIA_DEL = {"es": "Noticia del {d}.", "ca": "Notícia del {d}.", "en": "News from {d}."}
+_PUBLICADO = {"es": "(Publicado el {d}) ", "ca": "(Publicat el {d}) ", "en": "(Published {d}) "}
+_BLOQUE_WEB = re.compile(r"Title: (?P<titulo>.*)\nURL: (?P<url>\S+)\n(?:Published: (?P<fecha>.*)\n)?(?:Author: .*\n)?(?:Highlights:[ \t]*\n)?")
+
+
+def _campo(item, nombre):
+    """El texto llano de una etiqueta de un <item> de RSS (con o sin CDATA, con o sin HTML dentro)."""
+    m = re.search(rf"<{nombre}\b[^>]*>(.*?)</{nombre}\s*>", item, re.S | re.I)
+    if not m:
+        return ""
+    t = m.group(1).strip()
+    c = re.fullmatch(r"<!\[CDATA\[(.*?)\]\]>", t, re.S)
+    t = c.group(1) if c else html.unescape(t)
+    return " ".join((a_texto(t) if "<" in t else t).split())
+
+
+def _host_corto(url):
+    try:
+        host = (urllib.parse.urlsplit(str(url)).hostname or "").lower()
+    except ValueError:
+        return ""
+    return host[4:] if host.startswith("www.") else host
+
+
+def _enlace_bueno(url):
+    """¿Un enlace http(s) corriente (sin usuario ni espacios), de los que se pueden enseñar al alumno?"""
+    url = str(url or "")
+    try:
+        p = urllib.parse.urlsplit(url)
+    except ValueError:
+        return False
+    return p.scheme in ("http", "https") and bool(p.hostname) and "@" not in p.netloc and not re.search(r"[\s<>\"']", url)
+
+
+def _fecha_corta(texto):
+    """«Fri, 25 Dec 2026 09:12:00 GMT» o «2026-12-22T10:24:57.000Z» → (momento, «25-12-2026»); si no se entiende, (0, "")."""
+    texto = str(texto or "").strip()
+    try:
+        m = re.match(r"(\d{4})-(\d{2})-(\d{2})", texto)
+        if m:
+            return time.mktime((int(m.group(1)), int(m.group(2)), int(m.group(3)), 12, 0, 0, 0, 0, -1)), f"{m.group(3)}-{m.group(2)}-{m.group(1)}"
+        d = email.utils.parsedate_to_datetime(texto)
+        return d.timestamp(), d.strftime("%d-%m-%Y")
+    except (TypeError, ValueError, IndexError, OverflowError):
+        return 0, ""
+
+
+def _rss(url):
+    """Los <item> del RSS de esa dirección, o None si no ha llegado un RSS."""
+    texto = _abrir(url).get("_texto")
+    if not isinstance(texto, str) or "<rss" not in texto[:800].lower():
+        return None
+    return _ITEM.findall(texto)
+
+
+def _lo_que_toca(resumen, consulta, tope):
+    """De los trozos que el buscador saca de una página, los que más palabras de la consulta llevan (en su orden), hasta
+    `tope` letras: de la página del manual de `usermod`, el párrafo de bloquear y no el de la fecha de caducidad."""
+    trozos = []
+    for p in re.split(r"\n\s*\n|\n\.\.\.\n", resumen):
+        # (de verdad, 25-12: con una tabla puesta en un solo renglón el modelo leyó mal las versiones) cada renglón, en el
+        # suyo; fuera las vallas de código y los renglones de rayas de las tablas
+        renglones = [r for r in (" ".join(x.split()) for x in p.splitlines()) if r.strip(" `-|:")]
+        if renglones:
+            trozos.append("\n".join(renglones))
+    claves = {w for w in re.findall(r"[^\W\d_]{4,}", _sin_acentos(consulta).lower())}
+    if not trozos:
+        return ""
+
+    def puntos(i):
+        llano = _sin_acentos(trozos[i]).lower()
+        return sum(1 for w in claves if w in llano), -i
+    elegidos, largo = set(), 0
+    for i in sorted(range(len(trozos)), key=puntos, reverse=True):
+        if largo and largo + len(trozos[i]) + 3 > tope:
+            continue
+        elegidos.add(i)
+        largo += len(trozos[i]) + 3
+        if largo >= tope:
+            break
+    texto = "\n".join(trozos[i] for i in sorted(elegidos))
+    return texto if len(texto) <= tope else texto[:tope - 1].rstrip() + "…"
+
+
+def _web_exa(q, idioma):
+    """Una búsqueda en el servidor público de Exa: (fuentes, bien)."""
+    try:
+        d = _abrir(URL_WEB, cuerpo={"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
+            "name": "web_search_exa", "arguments": {"query": q, "numResults": MAX_WEB + 1}}})
+    except TypeError:      # (una puerta de mentira de las pruebas que no sabe de cuerpos: como si no hubiera red)
+        return [], False
+    res = d.get("result") if isinstance(d, dict) else None
+    texto = ""
+    if isinstance(res, dict):
+        texto = "\n".join(c["text"] for c in res.get("content") or [] if isinstance(c, dict) and isinstance(c.get("text"), str))
+    if not isinstance(res, dict) or res.get("isError"):
+        # (de verdad, 25-12: sin clave el buscador corta al pasarse de su límite y lo dice en el texto) que descanse un
+        # rato en vez de insistir; mientras, quien quiera tiene el plan B de `web`
+        if _CORTE_WEB.search(texto):
+            with _CERROJO:
+                _hasta["exa"] = max(_hasta.get("exa", 0), _ahora() + ESPERA_CORTE_WEB)
+        return [], False
+    fuentes, vistos = [], set()
+    for bloque in re.split(r"(?m)^(?=Title: )", texto):
+        m = _BLOQUE_WEB.match(bloque)
+        if not m:
+            continue
+        titulo, enlace = " ".join(m.group("titulo").split()), m.group("url")
+        if not titulo or not _enlace_bueno(enlace) or enlace in vistos:
+            continue
+        vistos.add(enlace)
+        resumen = re.sub(r"\n-{3,}\s*$", "", bloque[m.end():].rstrip())
+        dia = _fecha_corta(m.group("fecha"))[1]
+        fuentes.append({"sitio": _host_corto(enlace), "titulo": _recortar(titulo, 140), "url": enlace,
+                        "extracto": (_PUBLICADO[idioma].format(d=dia) if dia else "") + _lo_que_toca(resumen, q, MAX_EXTRACTO_WEB),
+                        "idioma": idioma, "consulta": q, "pista": True, "clase": "web"})
+    return fuentes[:MAX_WEB], True
+
+
+def web(consulta, idioma="es", tarea=None, cuantas=MAX_WEB, plan_b=False):
+    """Busca en la WEB ENTERA (el buscador para IA de Exa, sin clave): título, dirección y lo que cada página dice de eso.
+    Para lo que no está en Wikipedia ni en los foros: cosas de hoy, versiones, productos, cualquier duda. Son PISTAS
+    (`"pista": True`, `"clase": "web"`): páginas de cualquiera. Una petición. Hasta `cuantas`.
+    Con `plan_b`, si el buscador no contesta (sin clave tiene un límite, y lo comparten los que salen por la misma
+    conexión) se miran los titulares de Google News sobre lo mismo: menos que una página, pero con su fecha."""
+    if apagado():
+        return []
+    idioma = idioma if idioma in IDIOMAS else "es"
+    q = limpiar(consulta)
+    if len(q) < 3:
+        return []
+    salio = []
+
+    def hacer():
+        fuentes, bien = _web_exa(q, idioma)
+        salio.append(bien)
+        return fuentes, bien
+    r = _buscar_con_cache("exa", "Exa", idioma, q, tarea, False, URL_WEB, hacer, caduca=CADUCA_WEB)[:cuantas]
+    if r or not plan_b or (salio and salio[0]):
+        return r
+    return noticias(q, idioma, tarea, cuantas, por_fecha=False)
+
+
+def es_portada(tema):
+    """¿Ese «tema» de noticias es en realidad pedir las del día sin tema («hoy», «titulares», nada)?"""
+    return _sin_acentos(str(tema or "")).lower().strip(" .?¿!¡") in _PORTADA or not str(tema or "").strip()
+
+
+_PORTADA_DE_HOY = {"es": "portada de hoy", "ca": "portada d'avui", "en": "today's headlines"}
+
+
+def noticias(tema, idioma="es", tarea=None, cuantas=MAX_NOTICIAS, por_fecha=True):
+    """Titulares de ahora (Google News en RSS, sin clave) sobre un tema, los más recientes primero; sin tema («hoy»,
+    «portada»…), los de portada. Cada uno con su medio y su fecha. Una petición. Hasta `cuantas`."""
+    if apagado():
+        return []
+    idioma = idioma if idioma in IDIOMAS else "es"
+    q = limpiar(tema)
+    if es_portada(q):
+        q = ""
+    hl, gl, ceid = EDICION[idioma]
+    # (las direcciones de cada noticia en el RSS pasan de 200 letras y no dicen nada: al alumno y al modelo se les da la
+    # página de Google News de esa búsqueda, donde están todas; la de cada una queda en «enlace»)
+    pagina = "https://news.google.com/" + ("search?" if q else "home?") + urllib.parse.urlencode(
+        {**({"q": q} if q else {}), "hl": hl, "gl": gl, "ceid": ceid})
+    visto = {"sitio": "Google News", "titulo": q or _PORTADA_DE_HOY[idioma], "url": pagina}
+    url = ("https://news.google.com/rss" + ("/search?" if q else "?")
+           + urllib.parse.urlencode({**({"q": q} if q else {}), "hl": hl, "gl": gl, "ceid": ceid}))
+
+    def busca():
+        items = _rss(url)
+        if items is None:
+            return [], False
+        fuentes = []
+        for item in items[:12]:
+            titulo, enlace, medio = _campo(item, "title"), _campo(item, "link"), _campo(item, "source")
+            if not titulo or not _enlace_bueno(enlace):
+                continue
+            if re.match(r"(?i)https?://", medio):      # (de verdad: un medio venía con su dirección por nombre)
+                medio = _host_corto(medio)
+            elif medio and titulo.endswith(" - " + medio):
+                titulo = titulo[:-len(" - " + medio)].rstrip()
+            momento, dia = _fecha_corta(_campo(item, "pubDate"))
+            fuentes.append((momento, {"sitio": medio or _host_corto(enlace), "titulo": _recortar(titulo, 160), "url": pagina,
+                                      "enlace": enlace, "extracto": _NOTICIA_DEL[idioma].format(d=dia) if dia else "",
+                                      "idioma": idioma, "consulta": q, "pista": True, "clase": "web", "consultado": dict(visto)}))
+        # (de un tema, lo último primero; la portada ya viene ordenada por importancia. Sin `por_fecha`, tal como lo da
+        # Google News, que pone delante lo que más viene al caso: es lo que quiere quien busca un dato y no «las noticias»)
+        if q and por_fecha:
+            fuentes.sort(key=lambda par: par[0], reverse=True)
+        return [f for _, f in fuentes][:MAX_NOTICIAS], True
+    return _buscar_con_cache("googlenews", "Google News", idioma, q or "portada", tarea, False, url, busca,
+                             extra="" if por_fecha else "tal-cual", caduca=CADUCA_NOTICIAS)[:cuantas]
+
+
+# Los códigos del cielo de la OMM que da Open-Meteo, en castellano, catalán e inglés
+_CIELO = (((0,), "despejado", "cel serè", "clear sky"), ((1,), "poco nuboso", "poc ennuvolat", "mainly clear"),
+          ((2,), "intervalos de nubes", "intervals de núvols", "partly cloudy"), ((3,), "cubierto", "cobert", "overcast"),
+          ((45, 48), "niebla", "boira", "fog"), ((51, 53, 55), "llovizna", "plugim", "drizzle"),
+          ((56, 57), "llovizna helada", "plugim gelat", "freezing drizzle"), ((61,), "lluvia débil", "pluja feble", "light rain"),
+          ((63,), "lluvia", "pluja", "rain"), ((65,), "lluvia fuerte", "pluja forta", "heavy rain"),
+          ((66, 67), "lluvia helada", "pluja gelada", "freezing rain"), ((71,), "nevada débil", "nevada feble", "light snow"),
+          ((73,), "nieve", "neu", "snow"), ((75,), "nevada fuerte", "nevada forta", "heavy snow"),
+          ((77,), "granos de nieve", "neu granulada", "snow grains"), ((80,), "chubascos débiles", "ruixats febles", "light showers"),
+          ((81,), "chubascos", "ruixats", "showers"), ((82,), "chubascos fuertes", "ruixats forts", "heavy showers"),
+          ((85, 86), "chubascos de nieve", "ruixats de neu", "snow showers"), ((95,), "tormenta", "tempesta", "thunderstorm"),
+          ((96, 99), "tormenta con granizo", "tempesta amb calamarsa", "thunderstorm with hail"))
+_TXT_TIEMPO = {
+    "es": {"titulo": "El tiempo en {l}", "ahora": "Ahora ({h}, hora de allí)", "sens": "sensación de", "viento": "viento de",
+           "hum": "humedad del", "dias": ("Hoy", "Mañana", "Pasado mañana"), "de_a": "de {a} a {b} °C",
+           "lluvia": "probabilidad de lluvia del", "fuente": "Datos de Open-Meteo."},
+    "ca": {"titulo": "El temps a {l}", "ahora": "Ara ({h}, hora d'allà)", "sens": "sensació de", "viento": "vent de",
+           "hum": "humitat del", "dias": ("Avui", "Demà", "Demà passat"), "de_a": "de {a} a {b} °C",
+           "lluvia": "probabilitat de pluja del", "fuente": "Dades d'Open-Meteo."},
+    "en": {"titulo": "Weather in {l}", "ahora": "Now ({h}, local time)", "sens": "feels like", "viento": "wind",
+           "hum": "humidity", "dias": ("Today", "Tomorrow", "The day after"), "de_a": "{a} to {b} °C",
+           "lluvia": "chance of rain", "fuente": "Data from Open-Meteo."}}
+
+
+def _cielo(codigo, idioma):
+    i = {"es": 1, "ca": 2, "en": 3}[idioma]
+    return next((fila[i] for fila in _CIELO if codigo in fila[0]), "")
+
+
+def _cifra(x, idioma, decimales=0):
+    """Un número de la previsión dicho como aquí («6,1»; en inglés «6.1»); si no es un número, «?»."""
+    if isinstance(x, bool) or not isinstance(x, (int, float)):
+        return "?"
+    if not decimales:
+        return str(int(round(x)))
+    return f"{x:.{decimales}f}".replace(".", "." if idioma == "en" else ",")
+
+
+def tiempo(lugar, idioma="es", tarea=None):
+    """El tiempo de AHORA y la previsión de hoy y de los dos días siguientes en un lugar (Open-Meteo, sin clave): busca el
+    lugar por su nombre y pide su previsión (2 peticiones, que cuentan como una búsqueda). Una fuente comprobada, o [] si
+    ese lugar no existe."""
+    if apagado():
+        return []
+    idioma = idioma if idioma in IDIOMAS else "es"
+    nombre = " ".join(limpiar(lugar).split())[:MAX_LUGAR].strip(" ?¿!¡.,;:")
+    if len(nombre) < 2:
+        return []
+    url = "https://geocoding-api.open-meteo.com/v1/search?" + urllib.parse.urlencode(
+        {"name": nombre, "count": 1, "language": idioma, "format": "json"})
+
+    def busca():
+        d = _abrir(url)
+        if not d:
+            return [], False
+        sitio = next((r for r in d.get("results") or [] if isinstance(r, dict)), None)
+        if not sitio or any(isinstance(sitio.get(k), bool) or not isinstance(sitio.get(k), (int, float))
+                            for k in ("latitude", "longitude")):
+            return [], True      # (no hay ningún lugar con ese nombre: se guarda, para no preguntarlo otra vez)
+        p = _abrir("https://api.open-meteo.com/v1/forecast?" + urllib.parse.urlencode({
+            "latitude": round(sitio["latitude"], 2), "longitude": round(sitio["longitude"], 2),
+            "current": "temperature_2m,apparent_temperature,relative_humidity_2m,weather_code,wind_speed_10m",
+            "daily": "weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max",
+            "timezone": "auto", "forecast_days": 3}))
+        ahora, dias = p.get("current"), p.get("daily")
+        if not isinstance(ahora, dict) or not isinstance(dias, dict):
+            return [], False
+        t = _TXT_TIEMPO[idioma]
+
+        def n(x, decimales=0):
+            return _cifra(x, idioma, decimales)
+
+        def de(clave, i):
+            lista = dias.get(clave)
+            return lista[i] if isinstance(lista, list) and i < len(lista) else None
+        donde = ", ".join(dict.fromkeys(str(sitio[k]) for k in ("name", "admin1", "country") if sitio.get(k)))
+        partes = [f"{n(ahora.get('temperature_2m'), 1)} °C ({t['sens']} {n(ahora.get('apparent_temperature'))} °C)",
+                  _cielo(ahora.get("weather_code"), idioma), f"{t['viento']} {n(ahora.get('wind_speed_10m'))} km/h",
+                  f"{t['hum']} {n(ahora.get('relative_humidity_2m'))} %"]
+        lineas = [t["ahora"].format(h=str(ahora.get("time") or "").replace("T", " ")) + ": " + ", ".join(x for x in partes if x) + "."]
+        for i, dia in enumerate(t["dias"]):
+            if de("time", i) is None:
+                break
+            partes = [t["de_a"].format(a=n(de("temperature_2m_min", i)), b=n(de("temperature_2m_max", i))),
+                      _cielo(de("weather_code", i), idioma), f"{t['lluvia']} {n(de('precipitation_probability_max', i))} %"]
+            lineas.append(f"{dia} ({de('time', i)}): " + ", ".join(x for x in partes if x) + ".")
+        lineas.append(t["fuente"])
+        return [{"sitio": "Open-Meteo", "titulo": _recortar(t["titulo"].format(l=donde or nombre), 140),
+                 "url": "https://open-meteo.com/", "licencia": "CC BY 4.0", "extracto": "\n".join(lineas), "idioma": idioma,
+                 "consulta": nombre, "pista": False, "clase": "web"}], True
+    return _buscar_con_cache("openmeteo", "Open-Meteo", idioma, nombre, tarea, False, url, busca, caduca=CADUCA_TIEMPO)

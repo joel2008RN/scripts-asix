@@ -38,8 +38,8 @@ mirar_pantalla (el nombre de la máquina; "" = la única encendida):
 {"pienso":"Quiero ver qué hay abierto.","paso":1,"accion":"mirar_pantalla","args":{"maquina":"Windows 10"}}
 orden (una sola línea, para la máquina; segundos de 5 a 120):
 {"pienso":"Un dato rápido.","paso":1,"accion":"orden","args":{"maquina":"Ubuntu Server","orden":"systemctl is-active apache2","segundos":15}}
-buscar (al menos uno: «como», de 2 a 4 palabras clave en inglés; «teoria», un concepto; «error», el mensaje de error tal cual):
-{"pienso":"No sé la orden exacta.","paso":1,"accion":"buscar","args":{"como":"lock user account","teoria":"","error":""}}
+buscar (al menos uno: «como», de 2 a 4 palabras clave en inglés; «teoria», un concepto; «error», el mensaje de error tal cual; «web», lo que escribirías en un buscador para cualquier otra duda):
+{"pienso":"No sé la orden exacta.","paso":1,"accion":"buscar","args":{"como":"lock user account","teoria":"","error":"","web":""}}
 escribir_codigo (encargo claro, de 1 a 3 temas, las máquinas que usa):
 {"pienso":"Es una práctica con captura.","paso":1,"accion":"escribir_codigo","args":{"encargo":"En Ubuntu Server (consola): crear prova1 con home, comprobar con id prova1 y capturar la salida.","temas":["linux"],"maquinas":["Ubuntu Server"]}}
 ejecutar_practica (desde qué paso de la práctica):
