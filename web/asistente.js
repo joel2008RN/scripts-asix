@@ -2202,6 +2202,12 @@
       $(`aj-${serv}-probar`).disabled = !s.puesta;
       $(`aj-${serv}-quitar`).hidden = !s.puesta;
     }
+    const b = e && e.buscador ? e.buscador : {};      // la clave opcional del buscador de la web
+    const eb = $("aj-buscador-estado");
+    eb.className = "aj-estado " + (b.puesta ? (b.no_vale ? "mal" : "bien") : "");
+    eb.textContent = !e ? "" : b.puesta ? `Clave puesta (${b.final || "…"})` + (b.no_vale ? " · " + (b.por_que || "no vale") : "")
+      : "Sin clave (es opcional)";
+    $("aj-buscador-quitar").hidden = !b.puesta;
     if (e && (todo || document.activeElement !== $("aj-preferido"))) $("aj-preferido").value = preferidoReal(e);
     const aj = e && e.ajustes ? e.ajustes : { arranque: "cuenta", segundos: 5 };
     if (todo) {
@@ -2213,7 +2219,7 @@
     $("aj-segundos").disabled = $("aj-arranque").value === "clic";
   }
 
-  const resultado = (serv) => document.querySelector(`#ajustes .aj-servicio[data-servicio="${serv}"] .aj-res`);
+  const resultado = (serv) => document.querySelector(`#ajustes [data-servicio="${serv}"] .aj-res`);
   function ponerRes(serv, t, tono) { const r = resultado(serv); r.textContent = t; r.className = "aj-res " + (tono || ""); }
   function nuevoEstado(r) { if (r && r.estado) { S.estado = { ...(S.estado || {}),
     ...r.estado }; pintarEstado(); rellenarAjustes(false); } }
@@ -2266,6 +2272,37 @@
       catch (e) { ponerRes(serv, "⚠ " + e.message, "mal"); }
     });
   }
+  // la clave opcional del buscador: se pone o se quita (no es un motor: no se enciende ni se prueba)
+  const clavBus = $("aj-buscador-clave");
+  $("aj-buscador-guardar").addEventListener("click", async () => {
+    const clave = clavBus.value.trim();
+    if (!clave) { clavBus.focus(); return; }
+    try {
+      const r = await pedir("/api/asistente/claves", { servicio: "buscador", clave });
+      clavBus.value = "";
+      const fin = r.estado && r.estado.buscador ? r.estado.buscador.final : "";
+      ponerRes("buscador", `✓ Clave guardada${fin ? " (" + fin + ")" : ""}` + (r.aviso ? ". " + r.aviso : ""), "bien");
+      nuevoEstado(r);
+    } catch (e) { ponerRes("buscador", "⚠ " + e.message, "mal"); }
+  });
+  clavBus.addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); $("aj-buscador-guardar").click(); } });
+  let armadoBus = null;
+  $("aj-buscador-quitar").addEventListener("click", async () => {
+    const b = $("aj-buscador-quitar");
+    if (!armadoBus) {       // como las otras claves: dos clics, porque luego hay que volver a sacarla de su página
+      b.textContent = "¿Seguro? Pulsa otra vez";
+      b.classList.add("armado");
+      armadoBus = setTimeout(() => { armadoBus = null; b.textContent = "Quitar la clave"; b.classList.remove("armado"); }, 4000);
+      return;
+    }
+    clearTimeout(armadoBus);
+    armadoBus = null;
+    b.textContent = "Quitar la clave";
+    b.classList.remove("armado");
+    try { nuevoEstado(await pedir("/api/asistente/claves", { servicio: "buscador", quitar: true })); ponerRes("buscador",
+      "Clave quitada de este PC."); }
+    catch (e) { ponerRes("buscador", "⚠ " + e.message, "mal"); }
+  });
   document.querySelectorAll("#ajustes .aj-sitio").forEach((b) => b.addEventListener("click", () => pedir("/api/asistente/abrir",
     { sitio: b.dataset.sitio }).catch(() => {})));
   $("aj-preferido").addEventListener("change", async () => {

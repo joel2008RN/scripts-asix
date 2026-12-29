@@ -227,6 +227,8 @@ Esto ya se hace dentro de la aplicación, en «Ajustes». Elige una de las dos s
 
 Con la IA integrada funciona el Asistente entero. El revisor de la pestaña «Código» sigue necesitando una clave gratuita.
 
+**Opcional, una clave gratuita del buscador** (se saca en dashboard.exa.ai/mcp-key, sin tarjeta). No es un motor de IA: solo evita que el buscador de la web te corte cuando buscáis muchos desde la misma conexión, por ejemplo en clase. La pegas en «Ajustes», en «Buscar en internet». Si no la pones, todo funciona igual.
+
 Después, en la pestaña «Código» → «Tus datos y teclado», pon tu nombre y el usuario de la máquina virtual.
 
 ## Packet Tracer (opcional)

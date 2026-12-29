@@ -523,7 +523,7 @@
 #ajustes h3 { margin: 22px 0 8px; font-size: 12px; font-weight: 700; letter-spacing: .07em; text-transform: uppercase;
               color: var(--soft); }
 #ajustes .aj-nota { margin: 6px 0; font-size: 13.5px; line-height: 1.5; color: var(--soft); }
-#ajustes .aj-servicio { margin-top: 10px; padding: 13px 15px; border-radius: 13px; border: 1px solid var(--line);
+#ajustes .aj-servicio, #ajustes .aj-buscador { margin-top: 10px; padding: 13px 15px; border-radius: 13px; border: 1px solid var(--line);
                         background: var(--bg); }
 #ajustes .aj-serv-cab { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 4px 12px; }
 #ajustes .aj-estado { font-size: 13px; color: var(--soft); }

@@ -14,6 +14,7 @@ from unittest import mock
 import buscar
 import conversaciones
 import core
+import motores
 
 
 def wiki_busqueda(*claves):
@@ -49,6 +50,8 @@ class Base(unittest.TestCase):
             (d / f).unlink(missing_ok=True)
         buscar._hasta.clear()
         buscar._recientes.clear()
+        buscar._clave_mala.update(huella="", hasta=0)
+        motores.quitar_clave_buscador()      # (ninguna prueba arranca con la clave de otra)
         Path(core.CONF).parent.mkdir(parents=True, exist_ok=True)
         Path(core.CONF).write_text("", encoding="utf-8")
 
@@ -1108,6 +1111,201 @@ class WebNoticiasTiempo(Base):
         for u in ("https://www.bing.com/search?q=a", "https://exa.ai/", "http://mcp.exa.ai/mcp", "https://www.google.com/search?q=a",
                   "https://mcp.exa.ai.invalid/mcp", "https://open-meteo.com/"):
             self.assertFalse(buscar._url_permitida(u), u)
+
+
+CLAVE = "clave-de-prueba-buscador-" + "0003"      # (la del buscador: una de mentira)
+CLAVE2 = "clave-de-prueba-buscador-" + "0004"
+
+
+class ClaveDelBuscador(Base):
+    """La clave gratuita y opcional del buscador: va en la cabecera x-api-key SOLO a mcp.exa.ai y solo si hay; nunca en una
+    dirección; si el servidor la rechaza, se repite una vez sin ella y se recuerda 10 minutos. Todo con la red fingida."""
+
+    def poner(self, clave=CLAVE):
+        self.assertTrue(motores.guardar_clave_buscador(clave)["ok"])
+        self.addCleanup(motores.quitar_clave_buscador)
+
+    def opener(self, hacer):
+        """Un abridor de urllib de mentira: `hacer(req)` devuelve los bytes de la respuesta o lanza el error; apunta cada petición."""
+        class Resp:
+            def __init__(s, datos):
+                s.headers, s.datos = {}, datos
+
+            def __enter__(s):
+                return s
+
+            def __exit__(s, *a):
+                return False
+
+            def read(s, n=-1):
+                d, s.datos = s.datos, b""
+                return d
+
+            def geturl(s):
+                return "https://mcp.exa.ai/mcp"
+        op = mock.Mock()
+        op.vistas = []
+
+        def abrir(req, timeout=None):
+            op.vistas.append(req)
+            return Resp(hacer(req))
+        op.open = abrir
+        p = mock.patch.object(buscar, "_opener", op)
+        p.start()
+        self.addCleanup(p.stop)
+        return op
+
+    @staticmethod
+    def error(codigo):
+        return urllib.error.HTTPError("https://mcp.exa.ai/mcp", codigo, "x", {}, io.BytesIO(b"{}"))
+
+    @staticmethod
+    def texto_error(texto):
+        return {"result": {"isError": True, "content": [{"type": "text", "text": texto}]}}
+
+    def test_sin_clave_no_hay_cabecera(self):
+        op = self.opener(lambda req: json.dumps(EXA).encode("utf-8"))
+        self.assertEqual(buscar.clave_no_vale(), False)
+        self.assertEqual(buscar._abrir(buscar.URL_WEB, cuerpo={"a": 1}), EXA)
+        self.assertFalse(op.vistas[0].has_header("X-api-key"))
+        self.assertEqual([h for h in op.vistas[0].headers if "key" in h.lower()], [])
+
+    def test_la_cabecera_va_solo_al_host_del_buscador_y_nunca_en_la_direccion(self):
+        self.poner()
+        op = self.opener(lambda req: json.dumps(EXA).encode("utf-8"))
+        buscar._abrir(buscar.URL_WEB, cuerpo={"jsonrpc": "2.0"})
+        exa = op.vistas[0]
+        self.assertEqual(exa.get_header("X-api-key"), CLAVE)
+        self.assertNotIn(CLAVE, exa.full_url)
+        self.assertNotIn(CLAVE, exa.data.decode("utf-8"))
+        for u in ("https://es.wikipedia.org/w/rest.php?q=a", "https://api.stackexchange.com/2.3/search",
+                  "https://news.google.com/rss/search?q=a", "https://api.open-meteo.com/v1/forecast?a=1",
+                  "https://geocoding-api.open-meteo.com/v1/search?name=a", "https://mcp.exa.ai.invalid/mcp", "http://mcp.exa.ai/mcp"):
+            buscar._abrir(u)
+        for req in op.vistas[1:]:
+            self.assertFalse(req.has_header("X-api-key"), req.full_url)
+            self.assertNotIn(CLAVE, req.full_url)
+
+    def test_la_clave_no_sigue_una_redireccion_a_otro_sitio(self):
+        import urllib.request
+        self.poner()
+        h = buscar._SoloMismoDominio()
+        req = urllib.request.Request(buscar.URL_WEB, data=b"{}", headers={"x-api-key": CLAVE})
+        otro = h.redirect_request(req, None, 302, "", {}, "https://news.google.com/rss/x")
+        self.assertIsNotNone(otro)
+        self.assertFalse(otro.has_header("X-api-key"))
+        self.assertEqual([h2 for h2 in otro.headers if "key" in h2.lower()], [])
+        self.assertIsNone(h.redirect_request(req, None, 302, "", {}, "https://evil.example/x"))
+        # al mismo servidor sí la lleva (es su sitio)
+        suyo = h.redirect_request(req, None, 302, "", {}, "https://mcp.exa.ai/otra")
+        self.assertEqual(suyo.get_header("X-api-key"), CLAVE)
+
+    def test_clave_rechazada_por_http_se_repite_sin_ella_y_se_recuerda(self):
+        self.poner()
+
+        def hacer(req):
+            if req.has_header("X-api-key"):
+                raise self.error(401)
+            return json.dumps(EXA).encode("utf-8")
+        op = self.opener(hacer)
+        r = buscar.web("lock user account linux", "en")
+        self.assertEqual(len(r), 2)                                          # salió bien, sin la clave
+        self.assertEqual([q.has_header("X-api-key") for q in op.vistas], [True, False])
+        self.assertTrue(buscar.clave_no_vale())
+        est = motores.estado()["buscador"]
+        self.assertEqual((est["puesta"], est["no_vale"], est["final"]), (True, True, "…0003"))
+        self.assertIn("no vale", est["por_que"])
+        self.assertNotIn(CLAVE, json.dumps(motores.estado()))
+        # durante 10 minutos ya no se manda (una petición, sin cabecera)
+        buscar.web("otra cosa distinta de linux", "en")
+        self.assertEqual([q.has_header("X-api-key") for q in op.vistas], [True, False, False])
+        # pasado el plazo, se vuelve a probar con ella
+        ahora = buscar._ahora()
+        with mock.patch.object(buscar, "_ahora", lambda: ahora + buscar.ESPERA_CLAVE_MALA + 5):
+            self.assertFalse(buscar.clave_no_vale())
+            buscar.web("una tercera cosa distinta", "en")
+        self.assertTrue(op.vistas[3].has_header("X-api-key"))
+
+    def test_un_403_tambien_y_una_clave_nueva_se_prueba_sola(self):
+        self.poner()
+        op = self.opener(lambda req: (_ for _ in ()).throw(self.error(403)) if req.has_header("X-api-key")
+                         else json.dumps(EXA).encode("utf-8"))
+        self.assertEqual(len(buscar.web("lock user account linux", "en")), 2)
+        self.assertTrue(buscar.clave_no_vale())
+        self.poner(CLAVE2)                                                   # el alumno la cambia: ya no cuenta como rechazada
+        self.assertFalse(buscar.clave_no_vale())
+        self.assertFalse(motores.estado()["buscador"]["no_vale"])
+        buscar.web("otra cosa que no es lo anterior", "en")
+        self.assertEqual(op.vistas[-2].get_header("X-api-key"), CLAVE2)
+
+    def test_un_429_con_clave_no_la_da_por_mala_y_aparca_el_sitio(self):
+        self.poner()
+        op = self.opener(lambda req: (_ for _ in ()).throw(self.error(429)))
+        self.assertEqual(buscar.web("lock user account linux", "en"), [])
+        self.assertEqual(len(op.vistas), 1)
+        self.assertFalse(buscar.clave_no_vale())
+        self.assertTrue(buscar._en_espera("exa"))
+
+    def test_clave_rechazada_por_el_texto_se_repite_una_vez_sin_ella(self):
+        self.poner()
+        for texto in ("Invalid API key", "Unauthorized", "the api_key you sent is invalid"):
+            buscar._clave_mala.update(huella="", hasta=0)
+            buscar._recientes.clear()
+            (conversaciones.carpeta() / "busquedas.json").unlink(missing_ok=True)
+            vez = []
+
+            def contesta():
+                vez.append(1)
+                return self.texto_error(texto) if len(vez) == 1 else EXA
+            with mock.patch.object(buscar, "_abrir", Falso([("mcp.exa.ai", contesta)])) as _:
+                self.assertEqual(len(buscar.web("lock user account linux", "en")), 2, texto)
+            self.assertEqual(len(vez), 2, texto)
+            self.assertTrue(buscar.clave_no_vale(), texto)
+
+    def test_el_reintento_es_uno_solo_y_el_corte_despues_sigue_aparcando(self):
+        self.poner()
+        falso = self.usar([("mcp.exa.ai", self.texto_error("Invalid API key"))])
+        self.assertEqual(buscar.web("lock user account linux", "en"), [])
+        self.assertEqual(len(falso.llamadas), 2)                             # la primera y UNA repetición
+        self.assertFalse(buscar._en_espera("exa"))
+        buscar._clave_mala.update(huella="", hasta=0)
+        buscar._recientes.clear()
+        vez = []
+        falso.respuestas = [("mcp.exa.ai", lambda: (vez.append(1), self.texto_error("Invalid API key") if len(vez) == 1 else self.CORTE)[1])]
+        self.assertEqual(buscar.web("otra cosa cualquiera aqui", "en"), [])
+        self.assertTrue(buscar._en_espera("exa"))                            # el límite aparca igual que antes
+
+    CORTE = WebNoticiasTiempo.CORTE
+
+    def test_el_corte_por_limite_o_un_error_cualquiera_no_dan_la_clave_por_mala(self):
+        self.poner()
+        corte_con_clave = self.texto_error("You've hit the rate limit. Get a free API key at dashboard.exa.ai/mcp-key")
+        falso = self.usar([("mcp.exa.ai", corte_con_clave)])
+        self.assertEqual(buscar.web("lock user account linux", "en"), [])
+        self.assertEqual(len(falso.llamadas), 1)                             # sin repetir
+        self.assertTrue(buscar._en_espera("exa"))
+        self.assertFalse(buscar.clave_no_vale())
+        buscar._hasta.clear()
+        buscar._recientes.clear()
+        falso.respuestas = [("mcp.exa.ai", self.texto_error("internal error"))]
+        self.assertEqual(buscar.web("otra cosa cualquiera aqui", "en"), [])
+        self.assertEqual(len(falso.llamadas), 2)
+        self.assertFalse(buscar.clave_no_vale())
+
+    def test_sin_clave_un_error_que_habla_de_claves_no_se_repite(self):
+        falso = self.usar([("mcp.exa.ai", self.texto_error("Invalid API key"))])
+        self.assertEqual(buscar.web("lock user account linux", "en"), [])
+        self.assertEqual(len(falso.llamadas), 1)
+        self.assertFalse(buscar.clave_no_vale())
+
+    def test_la_clave_no_queda_en_la_cache_ni_en_los_archivos_de_datos(self):
+        self.poner()
+        self.opener(lambda req: json.dumps(EXA).encode("utf-8"))
+        self.assertEqual(len(buscar.web("lock user account linux", "en")), 2)
+        vistos = [f for f in conversaciones.carpeta().rglob("*") if f.is_file()]
+        self.assertTrue(any(f.name == "busquedas.json" for f in vistos))
+        for f in vistos:
+            self.assertNotIn(CLAVE, f.read_text(encoding="utf-8", errors="replace"), f.name)
 
 
 class PuertaNueva(Puerta):

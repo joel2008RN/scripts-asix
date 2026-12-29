@@ -30,6 +30,7 @@ IDS_NUEVOS = ("top t-asistente t-codigo motorchip usochip btn-ajustes tab-asiste
               "a-enviar a-parar a-irfinal a-trabajo a-plan a-apartados a-ahora a-pantalla a-tarjeta a-maquinas ajustes "
               "aj-gemini-estado aj-gemini-clave aj-gemini-guardar aj-gemini-probar aj-gemini-usar aj-gemini-quitar "
               "aj-nvidia-estado aj-nvidia-clave aj-nvidia-guardar aj-nvidia-probar aj-nvidia-usar aj-nvidia-quitar "
+              "aj-buscador-estado aj-buscador-clave aj-buscador-guardar aj-buscador-quitar "
               "aj-preferido aj-arranque aj-segundos aj-tema aj-uso aj-privacidad aj-medidos aj-cerrar").split()
 IDS_DE_HOY = ("side new import importfile list settings s_ALUMNE s_COGNOM s_INICIALS s_USUARI s_layout s_onfail s_verify s_uac "
               "s_latido s_plantilla s_pick s_tplnote s_ia s_save envbox editor meta practica titol modul ra professor curs vars "
@@ -210,6 +211,26 @@ class Html(unittest.TestCase):
         self.assertTrue(m.group(1).startswith("Aún sin medir en este PC"), m.group(1))
         self.assertNotRegex(m.group(1), r"\d|bench|\.py")
 
+
+    def test_clave_opcional_del_buscador_en_ajustes(self):
+        tags = etiquetas()
+        por_id = {a.get("id"): (t, a) for t, a, _ in tags if "id" in a}
+        self.assertEqual(por_id["aj-buscador-clave"][1].get("type"), "password")        # nunca a la vista
+        self.assertEqual(por_id["aj-buscador-clave"][1].get("autocomplete"), "off")
+        self.assertTrue(por_id["aj-buscador-clave"][1].get("aria-label"))
+        sitio = [a for t, a, _ in tags if "aj-sitio" in a.get("class", "") and a.get("data-sitio") == "buscador"]
+        self.assertEqual(len(sitio), 1)
+        html = leer("index.html")
+        self.assertIn("<b>Clave del buscador (opcional)</b>", html)
+        for frase in ("Es gratis y sin tarjeta.", "el buscador no te corte cuando buscáis muchos desde la misma conexión, por ejemplo en clase",
+                      "dashboard.exa.ai/mcp-key"):
+            self.assertIn(frase, html)
+        # está dentro de «Buscar en internet», y no es una tarjeta de motor (esas siguen siendo tres)
+        self.assertLess(html.index('id="aj-buscar"'), html.index('id="aj-buscador-clave"'))
+        self.assertLess(html.index('id="aj-buscador-clave"'), html.index("<h3>Aspecto</h3>"))
+        js = leer("asistente.js")
+        self.assertIn('servicio: "buscador"', js)
+        self.assertNotIn("buscador.clave", js)
 
     def test_ia_integrada_primera_tarjeta_con_sus_ids_y_textos(self):
         tags = etiquetas()
@@ -1066,6 +1087,8 @@ class ServidorGuion(BaseHTTPRequestHandler):
                          "practica": False}, "pdf": True}
         if roto and roto != "sin_marca":
             e["roto"] = True
+        if g.get("buscador") is not None:      # la clave opcional del buscador (si el guion no la nombra, el estado no la trae)
+            e["buscador"] = g["buscador"]
         il = g.get("ia_local")
         if il is not None:
             inst = bool(il.get("instalada"))
@@ -1121,6 +1144,12 @@ class ServidorGuion(BaseHTTPRequestHandler):
             return self.manda(200, {"ok": True, "estado": g.get("ia_local")})
         if ruta == "/api/asistente/probar" and (cuerpo or {}).get("servicio") == "local":
             return self.manda(200, {"ok": True, "segundos": 3.2, "modelo": "Nemotron 3.5 Bolt", "por_que": ""})
+        if ruta == "/api/asistente/claves" and (cuerpo or {}).get("servicio") == "buscador":
+            if "clave" in cuerpo:
+                g["buscador"] = {"puesta": True, "final": "…" + cuerpo["clave"][-4:], "no_vale": False, "por_que": ""}
+            elif cuerpo.get("quitar"):
+                g["buscador"] = {"puesta": False, "final": "", "no_vale": False, "por_que": ""}
+            return self.manda(200, {"ok": True, "estado": self.estado_falso(g), "aviso": ""})
         if ruta == "/api/asistente/claves" and (cuerpo or {}).get("servicio") == "local" and "usar" in (cuerpo or {}):
             g["local_usar"] = bool(cuerpo["usar"])
             return self.manda(200, {"ok": True, "estado": self.estado_falso(g)})
@@ -1321,6 +1350,41 @@ class PaginaConGuion(unittest.TestCase):
     LEE_CAJA = """(() => { const b = document.getElementById('a-sinclaves');
       return {ver: !b.hidden, tipo: b.dataset.tipo || '', texto: b.textContent, claves: b.querySelectorAll('input').length,
               vacio: !document.getElementById('a-vacio').hidden}; })()"""
+
+    def test_clave_del_buscador_en_ajustes(self):
+        """Opcional: sale «Sin clave (es opcional)»; se guarda (la caja se vacía y solo se enseña el final), se avisa si no vale
+        y se quita con dos clics."""
+        leer_aj = ("(() => ({estado: document.getElementById('aj-buscador-estado').textContent,"
+                   " clase: document.getElementById('aj-buscador-estado').className,"
+                   " quitar: !document.getElementById('aj-buscador-quitar').hidden,"
+                   " caja: document.getElementById('aj-buscador-clave').value,"
+                   " res: document.querySelector('#ajustes [data-servicio=buscador] .aj-res').textContent}))()")
+        self.abrir({"buscador": {"puesta": False, "final": "", "no_vale": False, "por_que": ""}})
+        self.ch.js("document.getElementById('btn-ajustes').click(); 1")
+        c = self.ch.esperar("document.getElementById('ajustes').open && (" + leer_aj + ")")
+        self.assertEqual((c["estado"], c["quitar"]), ("Sin clave (es opcional)", False))
+        clave = "clave-de-prueba-buscador-" + "0003"
+        self.ch.js("(() => { const i = document.getElementById('aj-buscador-clave'); i.value = " + json.dumps(clave) + "; return 1; })()")
+        self.ch.js("document.getElementById('aj-buscador-guardar').click(); 1")
+        pedido = self.esperar_post("/api/asistente/claves")
+        self.assertEqual(pedido, [{"servicio": "buscador", "clave": clave}])
+        c = self.ch.esperar("(() => { const c = " + leer_aj + "; return c.quitar && c; })()")
+        self.assertEqual((c["estado"], c["clase"], c["caja"]), ("Clave puesta (…0003)", "aj-estado bien", ""))
+        self.assertIn("Clave guardada (…0003)", c["res"])
+        self.assertNotIn(clave, json.dumps(c))
+        # el servidor dice que no vale: se ve en rojo y con su frase
+        ServidorGuion.guion["buscador"] = {"puesta": True, "final": "…0003", "no_vale": True,
+                                           "por_que": "La clave del buscador no vale: el servidor la ha rechazado. Revísala o quítala."}
+        self.ch.js("document.getElementById('ajustes').close(); document.getElementById('btn-ajustes').click(); 1")
+        c = self.ch.esperar("(() => { const c = " + leer_aj + "; return c.clase === 'aj-estado mal' && c; })()")
+        self.assertIn("La clave del buscador no vale", c["estado"])
+        # quitar pide dos clics
+        self.ch.js("document.getElementById('aj-buscador-quitar').click(); 1")
+        self.assertEqual(self.posts("/api/asistente/claves")[-1], {"servicio": "buscador", "clave": clave})      # (aún no se ha quitado)
+        self.ch.js("document.getElementById('aj-buscador-quitar').click(); 1")
+        c = self.ch.esperar("(() => { const c = " + leer_aj + "; return !c.quitar && c; })()")
+        self.assertEqual(self.posts("/api/asistente/claves")[-1], {"servicio": "buscador", "quitar": True})
+        self.assertEqual(c["estado"], "Sin clave (es opcional)")
 
     def test_r1_mot11_archivo_de_claves_estropeado(self):
         for marca in ("con_marca", "sin_marca"):       # con `roto: true` (acuerdo A↔D1) y sin él (solo los motivos)

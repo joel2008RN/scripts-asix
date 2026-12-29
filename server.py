@@ -55,7 +55,8 @@ STATIC = {"/app.js": "text/javascript; charset=utf-8", "/app.css": "text/css; ch
           "/asistente.js": "text/javascript; charset=utf-8", "/md.js": "text/javascript; charset=utf-8",
           "/asistente.css": "text/css; charset=utf-8", "/icono.svg": "image/svg+xml"}
 # las únicas webs de fuera que la app abre: donde se saca la clave gratuita de cada motor
-SITIOS = {"gemini": "https://aistudio.google.com/apikey", "nvidia": "https://build.nvidia.com"}
+SITIOS = {"gemini": "https://aistudio.google.com/apikey", "nvidia": "https://build.nvidia.com",
+          "buscador": "https://dashboard.exa.ai/mcp-key"}
 MAX_CUERPO = 1024 * 1024               # lo que puede traer una petición del Asistente…
 MAX_CUERPO_ADJUNTO = 21 * 1024 * 1024  # …salvo un adjunto (15 MB en base64 ocupan unos 20)
 MAX_MENSAJE = 20_000
@@ -920,6 +921,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def claves(self, d):
         """Guardar, usar o quitar una clave de motor. La clave entra y no vuelve: ni en la respuesta ni en un error."""
+        if d.get("servicio") == "buscador":
+            return self.clave_buscador(d)
         s = _servicio(d)
         clave, aviso, hecho = d.get("clave"), "", True
         if s == "local":      # la IA integrada no lleva clave: solo se enciende o se apaga
@@ -939,10 +942,28 @@ class Handler(BaseHTTPRequestHandler):
             motores.quitar_clave(s)
         else:
             raise ValueError(NO_VALE)
+        return 200, self._cuerpo_claves(hecho, aviso, clave)
+
+    def clave_buscador(self, d):
+        """La clave opcional del buscador de la web: solo se pone o se quita (no es un motor: no se enciende ni se prueba)."""
+        clave, aviso, hecho = d.get("clave"), "", True
+        if "clave" in d:
+            if not isinstance(clave, str):
+                raise ValueError(NO_VALE)
+            r = motores.guardar_clave_buscador(clave)
+            hecho, aviso = bool(r.get("ok")), str(r.get("aviso") or "")
+        elif d.get("quitar"):
+            motores.quitar_clave_buscador()
+        else:
+            raise ValueError(NO_VALE)
+        return 200, self._cuerpo_claves(hecho, aviso, clave)
+
+    @staticmethod
+    def _cuerpo_claves(hecho, aviso, clave):
         body = json.dumps({"ok": hecho, "estado": motores.estado(), "aviso": aviso}, ensure_ascii=False)
         if isinstance(clave, str) and len(clave.strip()) >= 8 and clave.strip() in body:      # por si un doble la soltara
             body = body.replace(clave.strip(), "…")
-        return 200, body
+        return body
 
     def eventos(self, q):
         """Los eventos del agente como NDJSON: una línea JSON por evento, enviada en cuanto llega (sin Content-Length, y se

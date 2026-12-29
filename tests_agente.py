@@ -1637,6 +1637,25 @@ class Comprobar(unittest.TestCase):
                          "Usa /etc/hosts y 10.9.9.9 (no comprobado).")
 
 
+    def test_cita_abreviada_con_puntos_suspensivos(self):
+        """Una cita con «...» o «…» (al final, al principio o en medio) vale si cada trozo sale, en ese orden, en UNA misma
+        salida real; sin puntos suspensivos, como siempre."""
+        pr = [{"tipo": "orden", "texto": "passwd -S mosso8 en Ubuntu Server:\nmosso8 L 2026-12-25 0 99999 7 -1"},
+              {"tipo": "orden", "texto": "id prova1 en Ubuntu Server:\nuid=1001(prova1) gid=1001(prova1)"}]
+        for bien in ("«mosso8 L ...»", "«mosso8 L …»", "«… 99999 7 -1»", "«...99999 7 -1»", "«mosso8 … -1»",
+                     "«mosso8 L ... 99999 ... -1»", "`mosso8 L ...`", "«mosso8 L 2026-12-2…»", "«mosso8 L 2026-12-25 0 99999 7 -1»",
+                     "«uid=1001(prova1) … gid=1001(prova1)»", "«…»"):
+            self.assertEqual(agente.comprobar_respuesta(f"Sale {bien}.", pr), f"Sale {bien}.", bien)
+        for mal in ("«mosso8 L 2025 ...»",          # un trozo que no sale
+                    "«-1 … mosso8»",                  # fuera de orden
+                    "«mosso8 … uid=1001(prova1)»",    # cada trozo en una salida distinta
+                    "«mosso9 L ...»",                 # palabra entera: mosso9 no es mosso8
+                    "«mosso8 L 2026-12-25 0 99999 7 -2»"):      # sin puntos suspensivos: como siempre
+            self.assertEqual(agente.comprobar_respuesta(f"Sale {mal}.", pr), f"Sale {mal} (no comprobado).", mal)
+        # (con `solo_ip`, que no mira citas, igual que antes)
+        self.assertEqual(agente.comprobar_respuesta("Sale «zzz ...».", [], solo_ip=True), "Sale «zzz ...».")
+
+
 class ReparadoDeVerdad(Base):
     def setUp(self):
         super().setUp()
@@ -5001,6 +5020,67 @@ class PensarCCharla(Base):
             self.assertEqual((len(ll), self.llamadas_buscar), (1, []))
             self.assertEqual(self.de(evs, "respuesta")[0]["texto"], "Con apt.")
 
+    def test_ia_integrada_busca_en_la_web_la_pregunta_de_un_dato_de_ahora(self):
+        """Con la IA integrada nadie decide qué buscar: una pregunta de un dato que habla de ahora se busca tal cual en la web
+        (con plan_b); un saludo, una orden, una pregunta de teoría o por una máquina, no."""
+        self.preparar_web()
+        planes = []
+
+        def web(texto, idioma="es", tarea=None, cuantas=3, plan_b=False):
+            self.llamadas_buscar.append(("web", texto, idioma))
+            planes.append(plan_b)
+            return [dict(self.PAGINA)]
+        p = mock.patch.object(buscar, "web", web)
+        p.start()
+        self.addCleanup(p.stop)
+        with mock.patch.object(agente, "_va_local", lambda papel, solo=None: True):
+            with tka.conversar_por_guion(["La última LTS es la 26.04."]) as ll:
+                evs = self.enviar("¿Cuál es la última versión LTS de Ubuntu?", "preguntar")
+            self.assertEqual(len(ll), 1)      # (sin consulta al modelo para pensar qué buscar)
+            self.assertEqual(self.llamadas_buscar, [("web", "Cuál es la última versión LTS de Ubuntu", "es")])
+            self.assertEqual(planes, [True])
+            self.assertIn(agente.CABECERA_APUNTES, ll[0]["mensajes"][-1]["content"])
+            self.assertIn("He consultado: ubuntu.com", self.de(evs, "respuesta")[0]["texto"])
+            for texto, lengua in (("Quina és la darrera versió LTS d'Ubuntu?", "ca"), ("What is the latest Ubuntu LTS release?", "en")):
+                self.nueva()
+                self.llamadas_buscar.clear()
+                with tka.conversar_por_guion(["Respuesta."]):
+                    self.enviar(texto, "preguntar")
+                self.assertEqual([x[0] for x in self.llamadas_buscar], ["web"], texto)
+            for texto in ("hola, ¿qué tal hoy?", "crea ahora el usuario prova1", "¿Qué IP tiene ahora el servidor?",
+                          "¿Cuál es mi IP ahora?", "¿Cuándo sale hoy?", "Dime la última versión de Ubuntu"):
+                self.nueva()
+                self.llamadas_buscar.clear()
+                with tka.conversar_por_guion(["Respuesta."]) as ll:
+                    self.enviar(texto, "preguntar")
+                self.assertEqual((len(ll), self.llamadas_buscar), (1, []), texto)
+            self.nueva()
+            self.llamadas_buscar.clear()
+            with tka.conversar_por_guion(["SSH es un protocolo."]):
+                self.enviar("¿Qué es SSH?", "preguntar")
+            self.assertEqual(self.llamadas_buscar, [("teoria", "¿Qué es SSH?", "es", None)])
+
+    def test_pedido_de_dato_actual(self):
+        f = agente._pedido_de_dato_actual
+        self.assertEqual(f("¿Cuál es la última versión LTS de Ubuntu?", "¿Cuál es la última versión LTS de Ubuntu?"),
+                         {"wiki": [], "como": [], "web": ["Cuál es la última versión LTS de Ubuntu"]})
+        for texto in ("¿Qué es SSH?", "hola, ¿qué tal hoy?", "crea ahora el usuario prova1", "¿Cuándo sale hoy?",
+                      "¿Cuál es la última versión de la máquina?", "What is the latest version in my server?"):
+            self.assertIsNone(f(texto, texto), texto)
+        # (una máquina del inventario por su nombre; la pregunta sin ella, sí)
+        inv = [{"name": "Kali"}]
+        self.assertIsNone(f("¿Cuál es la última versión de Kali en uso?", "x " * 5, inv))
+        self.assertTrue(f("¿Cuál es la última versión de Debian estable?", "Cuál es la última versión de Debian estable", inv))
+        # (100 letras como mucho, cortada en palabra entera, con el año de hoy si habla de este año)
+        larga = "¿Cuál es la última versión estable del kernel de Linux disponible para descargar " + "desde la página oficial " * 3
+        web = f(larga, larga)["web"][0]
+        self.assertLessEqual(len(web), 100)
+        self.assertTrue(larga.replace("¿", "").replace("?", "").startswith(web))
+        self.assertIn(larga.replace("¿", "")[len(web):][:1], (" ", ""))
+        hoy = agente._fecha_de_hoy()[-4:]
+        q = "¿Qué número fue el Gordo de este año?"
+        self.assertEqual(f(q, q)["web"], [f"Qué número fue el Gordo de este año {hoy}"])
+
     def test_topes_de_busquedas_y_de_tiempo(self):
         self.assertEqual((agente.BUSQUEDAS_CHARLA, agente.PLAZO_BUSCAR_CHARLA), (4, 12))
         self.preparar()
@@ -5325,9 +5405,147 @@ class AccionBuscar(Base):
         self.assertEqual(self.tarea()["pruebas"], [])
         self.assertNotEqual(self.tarea()["plan"][0]["estado"], "hecho")
 
+    # ---------------------------------------------------------------- orden con un error en la salida; orden con varios pasos
+
+    PLAN_2 = {"objetivo": "Bloquear prova1 y comprobarlo", "hecho_si": "passwd -S prova1 dice L",
+              "pasos": ["Bloquear el usuario prova1", "Comprobar que está bloqueado"]}
+
+    def hacer_orden(self, salida, orden, plan=None, paso=1, **extra):
+        """Una sola orden (que el motor da por terminada, ok) con esa salida y un «terminar»; devuelve (eventos, llamadas)."""
+        m = self.manos()
+        m.ordenes = [dict({"salida": salida}, **extra)]
+        guion = [J("orden", {"maquina": "Ubuntu Server", "orden": orden}, paso=paso, plan=plan or self.PLAN_2),
+                 J("terminar", {"estado": "hecho", "respuesta": "Hecho."}, paso=1)]
+        with tka.conversar_por_guion(guion + [guion[-1]] * 2) as ll:
+            evs = self.enviar("Bloquea el usuario prova1 en el servidor")
+        return evs, ll
+
+    def test_orden_con_un_error_en_la_salida_no_dice_que_ha_terminado_bien(self):
+        """De verdad (25-12): «ha terminado bien» con «Permission denied» en la salida engañó a un modelo flojo, que dio el
+        bloqueo por comprobado. Ahora el texto dice la verdad y esa orden no cuenta ni como cambio ni como paso mirado."""
+        evs, ll = self.hacer_orden("passwd: Permission denied", "sudo passwd -l prova1")
+        ultimo = ll[1]["mensajes"][-1]["content"]
+        self.assertRegex(ultimo, r"^RESULTADO de orden \(ok\): La orden «sudo passwd -l prova1» se ha ejecutado en Ubuntu Server, "
+                                 r"pero su salida trae un error: ⟦[a-z0-9]{4,}⟧passwd: Permission denied⟦[a-z0-9]{4,}⟧\n"
+                                 r"Salida:\n⟦")
+        self.assertNotIn("ha terminado bien", ultimo)
+        t = self.tarea()
+        self.assertEqual(t["cambios"], [])
+        self.assertFalse(any(p.get("actuado") or p.get("tocado") for p in t["plan"]), t["plan"])
+        self.assertNotEqual(self.final(evs)["estado"], "hecho")
+        r = self.de(evs, "respuesta")[-1]["texto"]
+        self.assertIn("«Bloquear el usuario prova1»", r)       # el final lo dice: ese paso no se ha mirado
+
+    def test_la_misma_orden_sin_error_si_cuenta(self):
+        evs, ll = self.hacer_orden("(sin salida)", "sudo passwd -l prova1")
+        self.assertTrue(ll[1]["mensajes"][-1]["content"].startswith(
+            "RESULTADO de orden (ok): La orden «sudo passwd -l prova1» ha terminado bien en Ubuntu Server."))
+        t = self.tarea()
+        self.assertEqual(t["cambios"], [{"maquina": "Ubuntu Server", "orden": "sudo passwd -l prova1"}])
+        self.assertTrue(t["plan"][0].get("actuado") and t["plan"][0].get("tocado"))
+
+    def test_mirar_que_algo_no_existe_sigue_siendo_una_comprobacion(self):
+        """«id prova1» dice «no existe ese usuario» (con el motor dando la orden por terminada): para el paso «Comprobar que
+        ya no existe» eso es justo lo que se quería ver. Solo el texto cambia; el paso sí queda mirado."""
+        plan = {"objetivo": "Comprobar que prova1 no existe", "hecho_si": "id prova1 dice que no existe",
+                "pasos": ["Comprobar que prova1 ya no existe"]}
+        evs, ll = self.hacer_orden("id: «prova1»: no existe ese usuario", "id prova1", plan=plan)
+        self.assertIn("se ha ejecutado en Ubuntu Server, pero su salida trae un error", ll[1]["mensajes"][-1]["content"])
+        t = self.tarea()
+        self.assertTrue(t["plan"][0].get("tocado"))
+        self.assertEqual(t["cambios"], [])
+        self.assertEqual(self.final(evs)["estado"], "hecho")
+
+    def test_mirar_con_un_error_de_permisos_no_comprueba(self):
+        plan = {"objetivo": "Ver el bloqueo", "hecho_si": "passwd -S prova1 dice L", "pasos": ["Mirar el estado de prova1"]}
+        evs, ll = self.hacer_orden("cat: /etc/shadow: Permission denied", "cat /etc/shadow", plan=plan)
+        self.assertIn("pero su salida trae un error", ll[1]["mensajes"][-1]["content"])
+        self.assertFalse(self.tarea()["plan"][0].get("tocado"))
+        self.assertNotEqual(self.final(evs)["estado"], "hecho")
+
+    def test_orden_encadenada_que_declara_dos_pasos_los_cubre(self):
+        """Una orden con && que cumple dos pasos del plan, con «paso»: [1, 2], los deja mirados y hechos; con «paso»: 1 el
+        segundo no se da por mirado (como siempre)."""
+        orden = "sudo passwd -l prova1 && sudo passwd -S prova1"
+        m = self.manos()
+        m.ordenes = [{"salida": "prova1 L 2026-12-25 0 99999 7 -1"}]
+        guion = [J("orden", {"maquina": "Ubuntu Server", "orden": orden}, paso=[1, 2], plan=self.PLAN_2),
+                 J("terminar", {"estado": "hecho", "respuesta": "He bloqueado prova1: prova1 L ..."}, paso=2)]
+        with tka.conversar_por_guion(guion + [guion[-1]] * 2) as ll:
+            evs = self.enviar("Bloquea el usuario prova1 en el servidor y comprueba que está bloqueado")
+        t = self.tarea()
+        self.assertEqual([p["estado"] for p in t["plan"]], ["hecho", "hecho"])
+        self.assertTrue(all(p.get("tocado") and p.get("actuado") for p in t["plan"]), t["plan"])
+        self.assertEqual(self.final(evs)["estado"], "hecho")
+        r = self.de(evs, "respuesta")[-1]["texto"]
+        self.assertNotIn("Esto no lo he mirado", r)
+        self.assertNotIn("(no comprobado)", r)      # (y la cita abreviada vale)
+        self.assertEqual(t["turnos"][0]["json"]["paso"], [1, 2])      # (se guarda como lo escribió el modelo)
+        self.assertEqual(ll[1]["mensajes"][1]["role"], "assistant")
+        self.assertIn('"paso": [1, 2]', ll[1]["mensajes"][1]["content"])
+
+    def test_orden_encadenada_con_un_solo_paso_deja_el_otro_sin_mirar(self):
+        m = self.manos()
+        m.ordenes = [{"salida": "prova1 L 2026-12-25 0 99999 7 -1"}]
+        guion = [J("orden", {"maquina": "Ubuntu Server", "orden": "sudo passwd -l prova1 && sudo passwd -S prova1"}, paso=1,
+                   plan=self.PLAN_2),
+                 J("terminar", {"estado": "hecho", "respuesta": "He bloqueado prova1."}, paso=2)]
+        with tka.conversar_por_guion(guion + [guion[-1]] * 2):
+            evs = self.enviar("Bloquea el usuario prova1 en el servidor y comprueba que está bloqueado")
+        self.assertIn("«Comprobar que está bloqueado»", self.de(evs, "respuesta")[-1]["texto"])
+        self.assertFalse(self.tarea()["plan"][1].get("tocado"))
+
+    def test_pistas_de_una_orden_que_falla_tambien_de_la_web(self):
+        """Además de los foros, UNA página de la web entera (como `buscar_ahora` con «error»), con el mismo tope de
+        pistas por tarea y sin cambiar nada más."""
+        self.paginas = [{"sitio": "docs.example.org", "titulo": "Locking accounts", "url": "https://docs.example.org/lock",
+                         "extracto": "Use passwd -l.", "pista": True, "idioma": "en", "clase": "web"},
+                        {"sitio": "otro.example.org", "titulo": "Segunda", "url": "https://otro.example.org/2",
+                         "extracto": "No debe salir.", "pista": True, "idioma": "en", "clase": "web"}]
+        m = self.manos()
+        m.ordenes = [{"ok": False, "salida": "useradd: user 'prova1' already exists", "texto": "Ha fallado."}] * 3
+        o = lambda orden: J("orden", {"maquina": "Ubuntu Server", "orden": orden}, paso=1)  # noqa: E731
+        guion = [J("orden", {"maquina": "Ubuntu Server", "orden": "sudo useradd prova1"}, paso=1, plan=self.PLAN_B),
+                 o("sudo useradd -m prova1"), o("sudo adduser prova1"),
+                 J("terminar", {"estado": "a_medias", "respuesta": "No ha salido."})]
+        with tka.conversar_por_guion(guion) as ll:
+            evs = self.enviar("Bloquea el usuario prova1 en el servidor")
+        pistas = ll[1]["mensajes"][-1]["content"].split(agente.CABECERA_PISTAS_ORDEN)[1]
+        self.assertIn("How to lock a user account", pistas)       # (los foros, como antes)
+        self.assertIn("Locking accounts", pistas)                  # (y la web)
+        self.assertNotIn("Segunda", pistas)                        # (una sola página)
+        self.assertEqual(len(self.llamadas_web), 2)               # (PISTAS_ORDEN_TAREA = 2 veces como mucho)
+        self.assertEqual(self.llamadas_web[0][1:], ("en",))
+        self.assertNotIn("prova1", self.llamadas_web[0][0])
+        self.assertIn("already exists", self.llamadas_web[0][0])
+        self.assertNotIn(agente.CABECERA_PISTAS_ORDEN, ll[3]["mensajes"][-1]["content"])
+        self.assertNotIn("consultadas", self.final(evs))
+
 
 import buscar as _buscar_real      # noqa: E402  (las de verdad, para la prueba de privacidad con _abrir de mentira)
 AccionBuscar.REALES = {"como": _buscar_real.como, "error": _buscar_real.error}
+
+
+class LeerTurnoPasos(unittest.TestCase):
+    """Una orden que cumple varios pasos del plan los declara todos: «paso» puede ser una lista."""
+
+    def pasos(self, paso):
+        t, _ = agente.leer_turno(json.dumps({"accion": "orden", "paso": paso,
+                                             "args": {"maquina": "Ubuntu Server", "orden": "hostname && id prova1"}}))
+        return t["paso"], t["tambien"]
+
+    def test_lista_numero_y_texto(self):
+        self.assertEqual(self.pasos([1, 2]), (1, [2]))
+        self.assertEqual(self.pasos([2, "3", 2, 0, None]), (2, [3]))
+        self.assertEqual(self.pasos(3), (3, []))
+        self.assertEqual(self.pasos("paso 3"), (3, []))
+        self.assertEqual(self.pasos("1 y 2"), (1, [2]))
+        self.assertEqual(self.pasos("1, 2, 4"), (1, [2, 4]))
+        self.assertEqual(self.pasos("1-3"), (1, [2, 3]))
+        self.assertEqual(self.pasos(None), (None, []))
+        self.assertEqual(self.pasos([]), (None, []))
+        self.assertEqual(self.pasos(0), (None, []))
+        self.assertEqual(self.pasos(list(range(1, 20))), (1, list(range(2, 9))))      # (8 como mucho)
 
 
 class LeerTurnoBuscar(unittest.TestCase):

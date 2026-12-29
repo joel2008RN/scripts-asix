@@ -209,6 +209,16 @@
     <h3>Buscar en internet</h3>
     <label class="aj-check"><input type="checkbox" id="aj-buscar"> Buscar en internet (la web, noticias, el tiempo, Wikipedia y foros)</label>
     <p class="aj-nota">Solo salen frases cortas, sin tus datos ni los de tus máquinas. Sirve para la teoría y para entender un error.</p>
+    <section class="aj-buscador" data-servicio="buscador">
+      <div class="aj-serv-cab"><b>Clave del buscador (opcional)</b><span id="aj-buscador-estado" class="aj-estado"></span></div>
+      <p class="aj-nota">Es gratis y sin tarjeta. Sirve para que el buscador no te corte cuando buscáis muchos desde la misma conexión, por ejemplo en clase. Si no la pones, todo funciona igual que ahora. Se saca en dashboard.exa.ai/mcp-key y solo se manda al buscador.</p>
+      <div class="aj-fila"><input id="aj-buscador-clave" type="password" autocomplete="off" spellcheck="false" placeholder="Pega aquí tu clave del buscador" aria-label="Clave del buscador"><button type="button" id="aj-buscador-guardar">Guardar</button></div>
+      <div class="aj-fila">
+        <button type="button" id="aj-buscador-quitar" class="aj-quitar">Quitar la clave</button>
+        <button type="button" class="aj-sitio" data-sitio="buscador">Sacar una clave gratis</button>
+      </div>
+      <div class="aj-res" role="status"></div>
+    </section>
 
     <h3>Aspecto</h3>
     <label class="aj-campo">Tema

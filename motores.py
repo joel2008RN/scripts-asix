@@ -9,6 +9,8 @@
 - El contador diario de `ai.py` (1500) es el mismo para el Asistente y el motor de prácticas: aquí cada papel solo llega
   a un 70 % o un 90 % de él, y el 10 % final se guarda para que el motor de prácticas pueda desatascarse.
 - La clave nunca sale entera: ni en errores, ni en registros, ni en lo que se devuelve. Fuera de este PC solo https.
+- Aparte de los motores, el alumno puede poner una clave gratuita OPCIONAL del buscador de la web (`buscar.py`): se guarda
+  en el mismo archivo («clave_buscador»), con los mismos permisos y la misma máscara («…» y 4 letras).
 
 NVIDIA no se ha probado con una clave de verdad: la lectura es tolerante (líneas data:, [DONE], trozos sin choices,
 razonamiento aparte, respuesta sin SSE, campo opcional que da 400 → otra vez sin él) y está probada con un servicio de
@@ -1625,7 +1627,8 @@ def estado() -> dict:
     primero = next((_servicio(serv, data) for serv in orden if servicios[serv]["puesta"] and serv != "local"), {})
     # «roto»: el archivo de claves está mal escrito (MOT-11, acuerdo A↔D1): la página no enseña la guía de «sin clave»
     return {"roto": bool(data.get("_roto")), "hay_motor": bool(en_uso), "preferido": _preferido(data), "en_uso": en_uso,
-            "servicios": servicios, "uso": {"hoy": ai._used(), "tope": ai._limit(primero)}, "ia_local": _estado_ia_local()}
+            "servicios": servicios, "uso": {"hoy": ai._used(), "tope": ai._limit(primero)}, "ia_local": _estado_ia_local(),
+            "buscador": estado_buscador(data)}
 
 
 def _estado_local(s, data, cupos):
@@ -1686,10 +1689,11 @@ def probar(servicio: str) -> dict:
         return {"ok": False, "segundos": round(time.time() - t0, 1), "modelo": "", "por_que": _corto(servicio, "servicio")}
 
 
-def _escribir(servicio=None, preferido=None, **campos):
+def _escribir(servicio=None, preferido=None, buscador=None, **campos):
     """Cambia solo esos campos del archivo de claves, conservando todo lo demás (temporal 0600 + os.replace). Si falta
     la entrada del servicio, se añade la de fábrica (la de la IA integrada la hace `_fabrica_local`). El «on» de la IA
-    integrada se guarda como «asistente» (ver `_fabrica_local`)."""
+    integrada se guarda como «asistente» (ver `_fabrica_local`). `buscador`: la clave opcional del buscador, aparte de los
+    servicios, en «clave_buscador» (la de `ai.py` la ignora, como «preferido»); "" la quita."""
     if servicio == "local" and "on" in campos:
         campos = {**{k: v for k, v in campos.items() if k != "on"}, "asistente": bool(campos["on"])}
     with _lock:
@@ -1702,6 +1706,11 @@ def _escribir(servicio=None, preferido=None, **campos):
             raise ValueError(TEXTO_ROTO)
         if preferido is not None:
             data["preferido"] = preferido
+        if buscador is not None:
+            if buscador:
+                data["clave_buscador"] = buscador
+            else:
+                data.pop("clave_buscador", None)
         if servicio is not None:
             lista = data.setdefault("servicios", [])
             if not isinstance(lista, list):
@@ -1726,14 +1735,23 @@ def _comprobar_con_clave(servicio):
         raise ValueError(TEXTO_LOCAL_SIN_CLAVE)
 
 
+def _clave_limpia(clave, minimo=20):
+    """(clave sin espacios, "") o ("", el aviso de por qué no vale): entre `minimo` y 200 letras, y solo caracteres normales
+    (nada que pueda colarse en una cabecera)."""
+    clave = re.sub(r"\s+", "", str(clave or ""))
+    if not minimo <= len(clave) <= 200:
+        return "", f"La clave tiene que tener entre {minimo} y 200 letras."
+    if not re.fullmatch(r"[\x21-\x7e]+", clave):
+        return "", "La clave tiene letras raras: cópiala otra vez."
+    return clave, ""
+
+
 def guardar_clave(servicio: str, clave: str) -> dict:
     """Guarda la clave (y enciende el servicio). Devuelve {"ok", "aviso"}; nunca la clave."""
     _comprobar_con_clave(servicio)
-    clave = re.sub(r"\s+", "", str(clave or ""))
-    if not 20 <= len(clave) <= 200:
-        return {"ok": False, "aviso": "La clave tiene que tener entre 20 y 200 letras."}
-    if not re.fullmatch(r"[\x21-\x7e]+", clave):
-        return {"ok": False, "aviso": "La clave tiene letras raras: cópiala otra vez."}
+    clave, malo = _clave_limpia(clave)
+    if malo:
+        return {"ok": False, "aviso": malo}
     _escribir(servicio, key=clave, on=True)
     _soltar(_servicio(servicio)["url"])
     with _lock:
@@ -1759,3 +1777,54 @@ def quitar_clave(servicio: str) -> None:
 def poner_preferido(servicio: str) -> None:
     _comprobar(servicio)
     _escribir(preferido=servicio)
+
+
+# ---------------------------------------------------------------- la clave opcional del buscador (la usa `buscar.py`)
+
+TEXTO_BUSCADOR_NO_VALE = "La clave del buscador no vale: el servidor la ha rechazado. Revísala o quítala."
+MIN_CLAVE_BUSCADOR = 16
+
+
+def clave_buscador() -> str:
+    """La clave del buscador puesta en Ajustes, o "" (sin clave, archivo mal escrito o clave rara). No crea el archivo ni
+    lanza nada: la lee `buscar.py` en cada búsqueda a internet."""
+    try:
+        data = _json.loads(Path(ai.CONF).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return ""
+    c = data.get("clave_buscador") if isinstance(data, dict) else ""
+    if not isinstance(c, str):
+        return ""
+    c = c.strip()
+    if re.search(r"\s", c):      # (escrita a mano con un salto de línea dentro: no se arregla, no vale)
+        return ""
+    c, malo = _clave_limpia(c, MIN_CLAVE_BUSCADOR)
+    return "" if malo else c
+
+
+def guardar_clave_buscador(clave: str) -> dict:
+    """Guarda la clave del buscador (la misma forma y los mismos permisos que las de los motores). {"ok", "aviso"}; nunca
+    la clave."""
+    clave, malo = _clave_limpia(clave, MIN_CLAVE_BUSCADOR)
+    if malo:
+        return {"ok": False, "aviso": malo}
+    _escribir(buscador=clave)
+    return {"ok": True, "aviso": ""}
+
+
+def quitar_clave_buscador() -> None:
+    _escribir(buscador="")
+
+
+def estado_buscador(data=None) -> dict:
+    """La tarjeta del buscador en `estado()`: {"puesta", "final", "no_vale", "por_que"}. Nunca la clave entera."""
+    data = _conf() if data is None else data
+    c = "" if data.get("_roto") else str(data.get("clave_buscador") or "").strip()
+    puesta = bool(c)
+    try:
+        import buscar
+        no_vale = puesta and buscar.clave_no_vale(c)
+    except Exception:  # noqa: BLE001
+        no_vale = False
+    return {"puesta": puesta, "final": final_de_clave(c), "no_vale": bool(no_vale),
+            "por_que": TEXTO_BUSCADOR_NO_VALE if no_vale else ""}

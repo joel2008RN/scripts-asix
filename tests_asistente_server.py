@@ -114,6 +114,7 @@ class MotoresFalso:
 
     def __init__(self, suelta=False):
         self.claves, self.on, self.preferido, self.suelta = {}, {}, "nvidia", suelta
+        self.buscador = ""
         self.llamadas = []
 
     def estado(self):
@@ -121,8 +122,23 @@ class MotoresFalso:
             k = self.claves.get(s, "")
             return {"puesta": bool(k), "final": (k if self.suelta else "…" + k[-4:]) if k else "", "usar": self.on.get(s, bool(k)),
                     "listo": bool(k), "por_que": "" if k else "Sin clave."}
+        kb = self.buscador
         return {"roto": False, "hay_motor": bool(self.claves), "preferido": self.preferido, "en_uso": next(iter(self.claves), ""),
-                "servicios": {s: uno(s) for s in self.SERVICIOS}, "uso": {"hoy": 312, "tope": 1500}}
+                "servicios": {s: uno(s) for s in self.SERVICIOS}, "uso": {"hoy": 312, "tope": 1500},
+                "buscador": {"puesta": bool(kb), "final": (kb if self.suelta else "…" + kb[-4:]) if kb else "",
+                             "no_vale": False, "por_que": ""}}
+
+    def guardar_clave_buscador(self, clave):
+        self.llamadas.append(("guardar_clave_buscador",))
+        clave = clave.strip()
+        if not 16 <= len(clave) <= 200:
+            return {"ok": False, "aviso": "La clave tiene que tener entre 16 y 200 letras."}
+        self.buscador = clave
+        return {"ok": True, "aviso": ""}
+
+    def quitar_clave_buscador(self):
+        self.llamadas.append(("quitar_clave_buscador",))
+        self.buscador = ""
 
     def guardar_clave(self, s, clave):
         self.llamadas.append(("guardar_clave", s))
@@ -422,6 +438,53 @@ class Claves(Base):
         self.assertEqual((r["ok"], r["estado"]["servicios"]["gemini"]["puesta"]), (True, False))
         for malo in ({"servicio": "openai", "clave": CLAVE}, {"servicio": "gemini"}, {"servicio": "gemini", "clave": 5}):
             self.assertEqual(self.call("/api/asistente/claves", malo)[0], 400, malo)
+
+    CLAVE_BUSCADOR = "clave-de-prueba-buscador-" + "0003"
+
+    def test_la_clave_del_buscador_entra_y_no_vuelve(self):
+        k = self.CLAVE_BUSCADOR
+        code, r, _ = self.call("/api/asistente/claves", {"servicio": "buscador", "clave": f"  {k} "})
+        self.assertEqual((code, r["ok"], r["aviso"]), (200, True, ""))
+        self.assertEqual(r["estado"]["buscador"]["final"], "…0003")
+        self.assertEqual(self.motores.buscador, k)
+        self.assertNotIn(k, json.dumps(r))
+        self.assertNotIn(k, json.dumps(self.call("/api/asistente/estado")[1]))
+        self.motores.suelta = True                      # aunque el motor la soltara, la respuesta no la lleva
+        raw = self.call("/api/asistente/claves", {"servicio": "buscador", "clave": k})[1]
+        self.assertNotIn(k, json.dumps(raw))
+        self.motores.suelta = False
+        code, r, _ = self.call("/api/asistente/claves", {"servicio": "buscador", "clave": "corta"})
+        self.assertEqual((code, r["ok"], r["aviso"]), (200, False, "La clave tiene que tener entre 16 y 200 letras."))
+        self.assertNotIn("corta", json.dumps(r))
+        r = self.call("/api/asistente/claves", {"servicio": "buscador", "quitar": True})[1]
+        self.assertEqual((r["ok"], r["estado"]["buscador"]["puesta"], self.motores.buscador), (True, False, ""))
+        # no es un motor: ni se enciende, ni va sin clave ni sin nada, ni con una clave que no es texto
+        for malo in ({"servicio": "buscador"}, {"servicio": "buscador", "usar": True}, {"servicio": "buscador", "clave": 5}):
+            self.assertEqual(self.call("/api/asistente/claves", malo)[0], 400, malo)
+        self.assertEqual(self.call("/api/asistente/probar", {"servicio": "buscador"})[0], 400)
+
+    def test_un_error_al_guardar_la_del_buscador_no_la_ensena(self):
+        def revienta(c):
+            raise RuntimeError(f"no puedo guardar {c}")
+        self.motores.guardar_clave_buscador = revienta
+        code, r, _ = self.call("/api/asistente/claves", {"servicio": "buscador", "clave": self.CLAVE_BUSCADOR})
+        self.assertEqual(code, 500)
+        self.assertNotIn(self.CLAVE_BUSCADOR, json.dumps(r))
+
+    def test_la_del_buscador_con_el_motores_de_verdad(self):
+        import motores as real
+        import testkit_asistente
+        k = self.CLAVE_BUSCADOR
+        with testkit_asistente.servicios_falsos() as ruta, mock.patch.object(server, "motores", real):
+            code, r, _ = self.call("/api/asistente/claves", {"servicio": "buscador", "clave": k})
+            self.assertEqual((code, r["ok"], r["estado"]["buscador"]["final"]), (200, True, "…0003"))
+            self.assertNotIn(k, json.dumps(r))
+            self.assertNotIn(k, json.dumps(self.call("/api/asistente/estado")[1]))
+            self.assertEqual(json.loads(ruta.read_text(encoding="utf-8"))["clave_buscador"], k)
+            self.assertEqual(oct(ruta.stat().st_mode & 0o777), "0o600")
+            r = self.call("/api/asistente/claves", {"servicio": "buscador", "quitar": True})[1]
+            self.assertEqual(r["estado"]["buscador"]["puesta"], False)
+            self.assertNotIn("clave_buscador", json.loads(ruta.read_text(encoding="utf-8")))
 
     def test_probar(self):
         self.assertEqual(self.call("/api/asistente/probar", {"servicio": "gemini"})[1],
@@ -815,12 +878,14 @@ class Resultados(Base):
 
 
 class Abrir(Base):
-    def test_solo_dos_sitios(self):
+    def test_solo_tres_sitios(self):
         self.assertEqual(self.call("/api/asistente/abrir", {"sitio": "gemini"})[:2], (200, {"ok": True}))
         self.assertEqual(self.call("/api/asistente/abrir", {"sitio": "nvidia"})[:2], (200, {"ok": True}))
+        self.assertEqual(self.call("/api/asistente/abrir", {"sitio": "buscador"})[:2], (200, {"ok": True}))
         for malo in ("https://evil.com", "file:///etc/passwd", "google", "", None):
             self.assertEqual(self.call("/api/asistente/abrir", {"sitio": malo})[0], 400, malo)
-        self.assertEqual(self.abiertos, ["https://aistudio.google.com/apikey", "https://build.nvidia.com"])
+        self.assertEqual(self.abiertos, ["https://aistudio.google.com/apikey", "https://build.nvidia.com",
+                                         "https://dashboard.exa.ai/mcp-key"])
 
 
 class Cierre(Base):

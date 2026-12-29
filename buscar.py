@@ -13,6 +13,7 @@ no tiene. Reglas que aquí se cumplen siempre:
 Los textos son CC BY-SA 4.0: cada fuente lleva título, enlace, autor y licencia para citarla (`cita`)."""
 import email.utils
 import gzip
+import hashlib
 import html
 import json
 import os
@@ -296,7 +297,12 @@ class _SoloMismoDominio(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         if not _url_permitida(newurl):
             return None
-        return super().redirect_request(req, fp, code, msg, headers, newurl)
+        nueva = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if nueva is not None and (urllib.parse.urlsplit(newurl).hostname or "").lower() != HOST_EXA:
+            # urllib copia las cabeceras a la petición nueva: la clave del buscador no sale de su servidor, ni así
+            for nombre in [h for h in nueva.headers if h.lower() == CABECERA_CLAVE]:
+                del nueva.headers[nombre]
+        return nueva
 
 
 _opener = urllib.request.build_opener(_SoloMismoDominio())      # (como motores y ai: respeta el proxy del sistema)
@@ -319,6 +325,52 @@ def _sitio_de(host):
 
 _SITIOS_TEXTO = frozenset(("googlenews",))      # contesta en RSS (texto), no en JSON
 _SITIOS_CUERPO = frozenset(("exa",))            # los únicos a los que se les manda un cuerpo (una llamada JSON-RPC)
+
+# La clave gratuita y OPCIONAL del buscador (la del alumno: se saca en https://dashboard.exa.ai/mcp-key, sin tarjeta). La
+# guarda `motores` en el mismo archivo de claves que las otras; aquí solo se lee. Va en la cabecera x-api-key y solo a
+# HOST_EXA (nunca en una dirección, ni a otro sitio, ni en una redirección). Si el servidor la rechaza, se recuerda un rato
+# y se sigue sin ella, como antes de tenerla.
+HOST_EXA = "mcp.exa.ai"
+CABECERA_CLAVE = "x-api-key"
+ESPERA_CLAVE_MALA = 600       # segundos que no se manda una clave que el servidor ha rechazado (hasta que el alumno la cambie)
+_clave_mala = {"huella": "", "hasta": 0}      # la huella (SHA-256 corto) de la clave rechazada, nunca la clave
+
+
+def _huella(clave):
+    return hashlib.sha256(str(clave).encode("utf-8")).hexdigest()[:12]
+
+
+def _clave_buscador():
+    """La clave del buscador que el alumno ha puesto en Ajustes, o "" (nunca lanza)."""
+    try:
+        import motores
+        return str(motores.clave_buscador() or "")
+    except Exception:
+        return ""
+
+
+def _clave_rechazada(clave):
+    with _CERROJO:
+        return bool(clave) and _clave_mala["huella"] == _huella(clave) and _clave_mala["hasta"] > _ahora()
+
+
+def _rechazar_clave(clave):
+    with _CERROJO:
+        _clave_mala.update(huella=_huella(clave), hasta=_ahora() + ESPERA_CLAVE_MALA)
+
+
+def clave_no_vale(clave=None):
+    """¿El servidor ha rechazado hace poco (ESPERA_CLAVE_MALA s) la clave del buscador que hay puesta? Es lo que enseña
+    Ajustes. Una clave nueva vuelve a probarse sola (la huella ya no coincide)."""
+    return _clave_rechazada(clave if clave is not None else _clave_buscador())
+
+
+def _clave_para(host):
+    """La clave que se manda a ese host: solo a HOST_EXA, y solo si hay y no la ha rechazado ya. Si no, ""."""
+    if str(host or "").lower() != HOST_EXA:
+        return ""
+    clave = _clave_buscador()
+    return "" if _clave_rechazada(clave) else clave
 
 
 def _de_eventos(texto):
@@ -387,14 +439,19 @@ def _abrir(url, timeout=PLAZO, cuerpo=None):
     """La ÚNICA puerta a la red. Devuelve el JSON como dict; ante cualquier fallo (dirección no permitida, sin red, plazo, 429,
     respuesta rota) devuelve `{}` y no lanza nada. Un 429 apunta cuánto hay que esperar para ese sitio. Los sitios que
     contestan en RSS (`_SITIOS_TEXTO`) vuelven como `{"_texto": "<rss…"}`. `cuerpo` (un dict) se manda como JSON, y solo a
-    los sitios de `_SITIOS_CUERPO`; su respuesta puede venir como JSON o como eventos."""
+    los sitios de `_SITIOS_CUERPO`; su respuesta puede venir como JSON o como eventos. Si el alumno ha puesto la clave del
+    buscador, va en la cabecera x-api-key a mcp.exa.ai y a ningún otro sitio."""
     try:
         if not _url_permitida(url):
             return {}
-        sitio = _sitio_de(urllib.parse.urlsplit(url).hostname)
+        host = urllib.parse.urlsplit(url).hostname
+        sitio = _sitio_de(host)
         en_texto = sitio in _SITIOS_TEXTO
         cabeceras = {"User-Agent": AGENTE, "Accept-Encoding": "gzip",
                      "Accept": "application/rss+xml, application/xml;q=0.9, text/xml;q=0.8" if en_texto else "application/json"}
+        clave = _clave_para(host)      # (solo el buscador; "" si no hay o no vale)
+        if clave:
+            cabeceras[CABECERA_CLAVE] = clave
         mandar = None
         if cuerpo is not None:
             if sitio not in _SITIOS_CUERPO:
@@ -413,6 +470,8 @@ def _abrir(url, timeout=PLAZO, cuerpo=None):
             if e.code == 429:
                 with _CERROJO:
                     _hasta[sitio] = _ahora() + _segundos_espera(e.headers.get("Retry-After") if e.headers else None)
+            elif e.code in (401, 403) and clave:      # el buscador no acepta la clave: `_web_exa` repite sin ella
+                _rechazar_clave(clave)
             return {}
         if en_texto:
             return {"_texto": datos.decode("utf-8", "replace")}
@@ -1276,17 +1335,44 @@ def _lo_que_toca(resumen, consulta, tope):
     return texto if len(texto) <= tope else texto[:tope - 1].rstrip() + "…"
 
 
-def _web_exa(q, idioma):
-    """Una búsqueda en el servidor público de Exa: (fuentes, bien)."""
-    try:
-        d = _abrir(URL_WEB, cuerpo={"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
-            "name": "web_search_exa", "arguments": {"query": q, "numResults": MAX_WEB + 1}}})
-    except TypeError:      # (una puerta de mentira de las pruebas que no sabe de cuerpos: como si no hubiera red)
-        return [], False
+_CLAVE_MALA = re.compile(r"(?i)api.?key|unauthori[sz]ed|invalid")      # lo que dice el buscador de una clave que no vale
+
+
+def _pedir_exa(q):
+    return _abrir(URL_WEB, cuerpo={"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
+        "name": "web_search_exa", "arguments": {"query": q, "numResults": MAX_WEB + 1}}})
+
+
+def _res_exa(d):
+    """(res, texto) de una respuesta del buscador: el resultado (dict o None) y el texto de sus bloques."""
     res = d.get("result") if isinstance(d, dict) else None
     texto = ""
     if isinstance(res, dict):
         texto = "\n".join(c["text"] for c in res.get("content") or [] if isinstance(c, dict) and isinstance(c.get("text"), str))
+    return res, texto
+
+
+def _web_exa(q, idioma):
+    """Una búsqueda en el servidor público de Exa: (fuentes, bien). Con la clave del alumno, si el servidor la rechaza (401,
+    403 o un error que habla de la clave) se repite UNA vez sin ella y se recuerda ESPERA_CLAVE_MALA s que no vale."""
+    clave = _clave_buscador()
+    llevaba = bool(clave) and not _clave_rechazada(clave)
+    try:
+        d = _pedir_exa(q)
+    except TypeError:      # (una puerta de mentira de las pruebas que no sabe de cuerpos: como si no hubiera red)
+        return [], False
+    res, texto = _res_exa(d)
+    if llevaba:
+        malo = _clave_rechazada(clave)      # (`_abrir` ya la apuntó si fue un 401 o un 403)
+        if not malo and isinstance(res, dict) and res.get("isError") and not _CORTE_WEB.search(texto) and _CLAVE_MALA.search(texto):
+            _rechazar_clave(clave)
+            malo = True
+        if malo:
+            try:
+                d = _pedir_exa(q)      # (ya no la lleva)
+            except TypeError:
+                return [], False
+            res, texto = _res_exa(d)
     if not isinstance(res, dict) or res.get("isError"):
         # (de verdad, 25-12: sin clave el buscador corta al pasarse de su límite y lo dice en el texto) que descanse un
         # rato en vez de insistir; mientras, quien quiera tiene el plan B de `web`
@@ -1312,7 +1398,8 @@ def _web_exa(q, idioma):
 
 
 def web(consulta, idioma="es", tarea=None, cuantas=MAX_WEB, plan_b=False):
-    """Busca en la WEB ENTERA (el buscador para IA de Exa, sin clave): título, dirección y lo que cada página dice de eso.
+    """Busca en la WEB ENTERA (el buscador para IA de Exa, sin clave o con la gratuita del alumno): título, dirección y lo
+    que cada página dice de eso.
     Para lo que no está en Wikipedia ni en los foros: cosas de hoy, versiones, productos, cualquier duda. Son PISTAS
     (`"pista": True`, `"clase": "web"`): páginas de cualquiera. Una petición. Hasta `cuantas`.
     Con `plan_b`, si el buscador no contesta (sin clave tiene un límite, y lo comparten los que salen por la misma

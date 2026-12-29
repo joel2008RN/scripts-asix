@@ -667,6 +667,84 @@ class Claves(Base):
         self.assertEqual(len(fake.seen), 1)
 
 
+class ClaveBuscador(Base):
+    """La tercera clave, opcional: la del buscador de la web. Mismo archivo, mismos permisos y misma máscara que las otras."""
+    CLAVE = "clave-de-prueba-buscador-" + "0003"
+
+    def test_guardar_leer_y_quitar(self):
+        with tka.servicios_falsos(gemini=GEMINI) as ruta:
+            antes = json.loads(ruta.read_text(encoding="utf-8"))
+            motores_de_practicas = [x["name"] for x in ai.services()]
+            self.assertEqual(motores.clave_buscador(), "")
+            e = motores.estado()["buscador"]
+            self.assertEqual(e, {"puesta": False, "final": "", "no_vale": False, "por_que": ""})
+            self.assertEqual(motores.guardar_clave_buscador("  " + self.CLAVE + "\n"), {"ok": True, "aviso": ""})
+            self.assertEqual(stat.S_IMODE(os.stat(ruta).st_mode), 0o600)
+            self.assertEqual([p.name for p in ruta.parent.iterdir() if p.name.endswith(".tmp")], [])      # nada a medias
+            data = json.loads(ruta.read_text(encoding="utf-8"))
+            self.assertEqual(data["clave_buscador"], self.CLAVE)
+            self.assertEqual(data["servicios"], antes["servicios"])      # no es un motor: la lista de servicios no cambia
+            self.assertEqual(data["preferido"], antes["preferido"])
+            self.assertEqual([x["name"] for x in ai.services()], motores_de_practicas)      # el motor de prácticas no la ve
+            self.assertEqual(motores.clave_buscador(), self.CLAVE)
+            e = motores.estado()
+            self.assertEqual(e["buscador"], {"puesta": True, "final": "…0003", "no_vale": False, "por_que": ""})
+            self.assertNotIn(self.CLAVE, json.dumps(e))
+            self.assertEqual(e["servicios"]["gemini"]["final"], "…0001")      # las otras siguen como estaban
+            motores.quitar_clave_buscador()
+            self.assertNotIn("clave_buscador", json.loads(ruta.read_text(encoding="utf-8")))
+            self.assertEqual((motores.clave_buscador(), motores.estado()["buscador"]["puesta"]), ("", False))
+
+    def test_claves_que_no_valen_no_se_guardan(self):
+        with tka.servicios_falsos() as ruta:
+            antes = ruta.read_text(encoding="utf-8")
+            r = motores.guardar_clave_buscador("corta")
+            self.assertEqual((r["ok"], r["aviso"]), (False, "La clave tiene que tener entre 16 y 200 letras."))
+            self.assertNotIn("corta", json.dumps(r))
+            self.assertEqual(motores.guardar_clave_buscador("x" * 201)["ok"], False)
+            r = motores.guardar_clave_buscador("clave-con-letras-raras-ñ-1234")
+            self.assertEqual((r["ok"], r["aviso"]), (False, "La clave tiene letras raras: cópiala otra vez."))
+            self.assertEqual(ruta.read_text(encoding="utf-8"), antes)
+            # (a mano en el archivo, una clave con un salto de línea no llega nunca a una cabecera)
+            data = json.loads(antes)
+            data["clave_buscador"] = self.CLAVE + "\nX-Otra: 1"
+            ruta.write_text(json.dumps(data), encoding="utf-8")
+            self.assertEqual(motores.clave_buscador(), "")
+
+    def test_archivo_estropeado_no_se_pisa_y_no_da_clave(self):
+        with tka.servicios_falsos() as ruta:
+            ruta.write_text("{esto no es json", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                motores.guardar_clave_buscador(self.CLAVE)
+            with self.assertRaises(ValueError):
+                motores.quitar_clave_buscador()
+            self.assertEqual(ruta.read_text(encoding="utf-8"), "{esto no es json")
+            self.assertEqual(motores.clave_buscador(), "")
+            self.assertEqual(motores.estado()["buscador"]["puesta"], False)
+
+    def test_el_servidor_la_rechazo_lo_dice_ajustes_y_una_nueva_lo_borra(self):
+        import buscar
+        buscar._clave_mala.update(huella="", hasta=0)
+        self.addCleanup(buscar._clave_mala.update, huella="", hasta=0)
+        with tka.servicios_falsos():
+            motores.guardar_clave_buscador(self.CLAVE)
+            buscar._rechazar_clave(self.CLAVE)
+            e = motores.estado()["buscador"]
+            self.assertEqual((e["puesta"], e["no_vale"]), (True, True))
+            self.assertEqual(e["por_que"], motores.TEXTO_BUSCADOR_NO_VALE)
+            self.assertNotIn(self.CLAVE, json.dumps(e))
+            motores.guardar_clave_buscador(self.CLAVE[:-1] + "9")
+            self.assertEqual(motores.estado()["buscador"]["no_vale"], False)
+
+    def test_no_se_usa_en_los_motores(self):
+        with tka.servicios_falsos(gemini=GEMINI):
+            motores.guardar_clave_buscador(self.CLAVE)
+            for f in (motores.guardar_clave, motores.usar):
+                with self.assertRaises(ValueError):
+                    f("buscador", "x" * 30)
+            self.assertEqual(motores.estado()["servicios"].keys(), {"gemini", "nvidia", "local"})
+
+
 class Dobles(Base):
     def test_conversar_por_guion(self):
         avisos, trozos = Avisos(), []
@@ -1662,7 +1740,7 @@ class IAIntegrada(Base):
     def test_estado_forma_nueva(self):
         self.local(local=[], gemini=[], claves=("gemini",))
         e = motores.estado()
-        self.assertEqual(set(e), {"roto", "hay_motor", "preferido", "en_uso", "servicios", "uso", "ia_local"})
+        self.assertEqual(set(e), {"roto", "hay_motor", "preferido", "en_uso", "servicios", "uso", "ia_local", "buscador"})
         self.assertEqual(set(e["servicios"]), {"gemini", "nvidia", "local"})
         self.assertEqual(e["servicios"]["local"], {"puesta": True, "final": "", "usar": True, "listo": True, "por_que": ""})
         self.assertEqual(e["ia_local"]["fase"], "lista")
