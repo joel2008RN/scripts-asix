@@ -579,10 +579,16 @@ class Pantalla(Base):
         self.assertEqual(r["prueba"]["tipo"], "pantalla")
 
     def test_apagada_y_error(self):
-        r = H.mirar_pantalla(self.ctx, "Windows 10")
+        # (una apagada la enciende el programa: XEncender. Una colgada de VirtualBox, no: como siempre)
+        with mock.patch("fleet.inventory", lambda: [{"name": "Windows 10", "state": "gurumeditation",
+                                                     "ostype": "Windows10_64"}]):
+            H.olvidar_inventario()
+            r = H.mirar_pantalla(self.ctx, "Windows 10")
+        H.olvidar_inventario()
         self.assertEqual((r["ok"], r["estado"], r["texto"]),
-                         (False, "apagada", "La máquina «Windows 10» está apagada: no puedo ver su pantalla."))
+                         (False, "apagada", "La máquina «Windows 10» está gurumeditation: no puedo ver su pantalla."))
         self.assertEqual(self.de_tipo("herramienta")[0]["estado"], "fallo")
+        self.assertEqual(self.puesto.creados, [])
         import vm
 
         class Rota:
@@ -3841,6 +3847,491 @@ class ZRepaso(Base):
         m = llamadas[3]["mensajes"][0]["content"]
         self.assertIn("2.a", self.guardado())
         self.assertGreater(m.count("\n"), 8)      # (todos los renglones de los tres ejercicios en una sola consulta)
+
+
+# ---- PH: encender al mirar, acta, ayuda de la máquina, sesiones, escribir por ejercicios (DISENO C/D)
+
+class RunEncender:
+    """Un Run de mentira para la mini-práctica de encender: hace lo de engine.Run.prepare con fleet de mentira (la
+    cuenta de memoria, la tarjeta «¿Sigo con las que caben?», fleet.start y el estado de cada máquina)."""
+
+    def __init__(self, doc, prueba, plan):
+        self.doc, self.prueba, self.plan = doc, prueba, plan
+        self.vars, self.status, self.log, self.estado = {}, "running", [], "buscándola"
+
+    def secrets(self):
+        return []
+
+    def machines(self):
+        return [{"id": "m", "name": self.doc["steps"][0]["a"][1], "estado": self.estado}]
+
+    def stop(self):
+        self.status = "stopped"
+
+    def _main(self):
+        import fleet
+        nombre = self.doc["steps"][0]["a"][1]
+        cabe, msg = fleet.ram_ok([nombre], fleet.inventory())
+        if not cabe:
+            if self.plan == "parar":      # (el alumno contesta «Parar» en la tarjeta)
+                self.status = "stopped"
+                return
+            self.estado, self.status = engine.NO_ROOM, "done"
+            return
+        ok, dicho = fleet.start(nombre)
+        if not ok:
+            self.log.append({"kind": "error", "msg": dicho})
+            self.estado, self.status = "no he podido encenderla", "done"
+            return
+        for m in self.prueba.inv:
+            if m["name"] == nombre:
+                m["state"] = "running"
+        self.estado, self.status = "lista", "done"
+
+
+class XEncender(Pantalla):
+    """mirar_pantalla de una máquina apagada: la enciende el programa con una mini-práctica (como `orden`), y dice por
+    qué no si no cabe, si el alumno dice «Parar», si no arranca, con Parar o con el puesto ocupado."""
+
+    def setUp(self):
+        super().setUp()
+        self.inv = [{"name": "Ubuntu Server", "state": "running", "ostype": "Ubuntu_64"},
+                    {"name": "Windows 10", "state": "poweroff", "ostype": "Windows10_64"}]
+        self.ram_ok = mock.Mock(return_value=(True, ""))
+        self.start = mock.Mock(return_value=(True, "«Windows 10» encendida."))
+        self.plan, self.runs = "seguir", []
+        for nombre, valor in (("fleet.inventory", lambda: [dict(m) for m in self.inv]), ("fleet.ram_ok", self.ram_ok),
+                              ("fleet.start", self.start)):
+            p = mock.patch(nombre, valor)
+            p.start()
+            self.addCleanup(p.stop)
+
+        def fn(doc, layout, start, out, onfail, verify, settings):
+            self.runs.append({"doc": doc, "start": start, "onfail": onfail, "verify": verify})
+            return RunEncender(doc, self, self.plan)
+        p = mock.patch.object(H, "nuevo_run", fn)
+        p.start()
+        self.addCleanup(p.stop)
+        H.olvidar_inventario()
+
+    def test_apagada_la_enciende_el_programa_y_mira(self):
+        r = H.mirar_pantalla(self.ctx, "Windows 10")
+        self.assertEqual((r["ok"], r["estado"], r.get("encendida")), (True, "hecha", True))
+        self.assertTrue(r["texto"].startswith(H.TEXTO_ENCENDIDA_PROGRAMA.format(maquina="Windows 10", estado="apagada")))
+        self.assertIn("Papelera de reciclaje", r["texto"])
+        self.start.assert_called_once_with("Windows 10")
+        self.ram_ok.assert_called_once()
+        # la mini-práctica: solo su `vm` (sin pasos), desde el principio y sin revisor
+        (run,) = self.runs
+        self.assertEqual([st["fn"] for st in run["doc"]["steps"]], ["vm"])
+        self.assertEqual((run["start"], run["onfail"], run["verify"]), (0, "auto", False))
+        textos = [e["texto"] for e in self.eventos if e["tipo"] == "herramienta"]
+        self.assertIn(H.TEXTO_ENCENDIENDO.format(maquina="Windows 10"), textos)
+        self.assertEqual(self.cerradas, ["Windows 10"])
+
+    def test_no_cabe_en_la_memoria(self):
+        self.ram_ok.return_value = (False, "No caben todas en la memoria.")
+        r = H.mirar_pantalla(self.ctx, "Windows 10")
+        self.assertEqual((r["ok"], r["estado"]), (False, "apagada"))
+        self.assertEqual(r["texto"], H.TEXTO_NO_CABE.format(maquina="Windows 10", estado="apagada"))
+        self.start.assert_not_called()
+        self.assertEqual(self.cerradas, [])
+
+    def test_no_cabe_y_el_alumno_dice_parar(self):
+        self.ram_ok.return_value = (False, "No caben todas en la memoria.")
+        self.plan = "parar"
+        r = H.mirar_pantalla(self.ctx, "Windows 10")
+        self.assertEqual(r["texto"], H.TEXTO_NO_CABE_PARAR.format(maquina="Windows 10", estado="apagada"))
+        self.assertFalse(r["ok"])
+        self.start.assert_not_called()
+
+    def test_no_arranca_dice_por_que(self):
+        self.start.return_value = (False, "VirtualBox no ha podido encender «Windows 10».")
+        r = H.mirar_pantalla(self.ctx, "Windows 10")
+        self.assertFalse(r["ok"])
+        self.assertTrue(r["texto"].startswith("La máquina «Windows 10» está apagada y no he podido encenderla: "))
+        self.assertIn("VirtualBox no ha podido encender", r["texto"])
+        self.assertEqual(self.cerradas, [])
+
+    def test_con_parar_no_enciende(self):
+        self.ctx.parar.set()
+        r = H.mirar_pantalla(self.ctx, "Windows 10")
+        self.assertEqual((r["ok"], r["parado"]), (False, True))
+        self.assertEqual(r["texto"], H.TEXTO_ENCENDER_PARADO.format(maquina="Windows 10"))
+        self.assertEqual((self.runs, self.start.call_count), ([], 0))
+
+    def test_con_el_puesto_ocupado_no_enciende(self):
+        class Ocupando:
+            status = "running"
+
+            def state(self):
+                return {"vm": "Ubuntu Server"}
+        self.puesto.run = Ocupando()
+        r = H.mirar_pantalla(self.ctx, "Windows 10")
+        self.assertEqual((r["ok"], r["estado"]), (False, "ocupado"))
+        self.assertEqual(r["texto"], H.TEXTO_NO_ENCENDIDA_OCUPADO.format(maquina="Windows 10", estado="apagada"))
+        self.assertEqual((self.runs, self.start.call_count), ([], 0))
+        self.assertIn(H.TEXTO_OCUPADO, [e["texto"] for e in self.eventos if e["tipo"] == "aviso"])
+
+    def test_guardada_y_abortada_tambien(self):
+        for estado, dicho in (("saved", "guardada"), ("aborted", "abortada")):
+            self.inv[1]["state"] = estado
+            H.olvidar_inventario()
+            r = H.mirar_pantalla(self.ctx, "Windows 10")
+            self.assertTrue(r["ok"], r)
+            self.assertTrue(r["texto"].startswith(H.TEXTO_ENCENDIDA_PROGRAMA.format(maquina="Windows 10", estado=dicho)))
+
+    def test_lo_de_siempre_no_cambia(self):
+        r = H.mirar_pantalla(self.ctx, "Ubuntu Server")      # (encendida: ni mini-práctica ni texto de encender)
+        self.assertTrue(r["texto"].startswith("Pantalla de «Ubuntu Server» (encendida)."))
+        self.assertEqual((self.runs, self.start.call_count), ([], 0))
+
+
+# Una práctica inventada de tres ejercicios encadenados por el puerto 2222 (usuarios inventados prova1 y mosso8).
+ENUNCIADO_SSH = """ASIX1: Mòdul de prova
+A3.1: Pràctica de prova SSH
+Exercici 1 – Servidor SSH
+a. Instal·la el servidor SSH.
+b. Comprova que el servei ssh funciona.
+c. Mira amb nmap quins ports té oberts.
+Exercici 2 – Port nou
+a. Canvia el port del servidor al 2222.
+b. Reinicia el servei i comprova el port.
+Exercici 3 – Còpia
+a. Entra des del client amb l'usuari mosso8 pel port nou.
+b. Copia un fitxer amb scp pel port nou.
+"""
+SSH_EJ1 = """PRACTICA="ASIX-SSH"
+TITOL="Pràctica de prova SSH"
+context "Objectiu: instal·lar SSH, canviar-ne el port i copiar fitxers."
+vm srv "Ubuntu Server" ubuntu-server
+terminal
+titol "1.a" "Instal·lar el servidor SSH"
+executa "sudo apt-get install -y openssh-server" 300
+executa "dpkg -l openssh-server"
+ha_de_sortir "openssh-server"
+titol "1.b" "Comprovar que el servei està actiu"
+executa "systemctl status ssh --no-pager"
+ha_de_sortir "active"
+titol "1.c" "Mirar els ports amb nmap"
+executa "sudo apt-get install -y nmap" 300
+executa "nmap -p 22,2222 localhost"
+ha_de_sortir "22/tcp"
+final
+"""
+SSH_EJ2 = """vm srv "Ubuntu Server" ubuntu-server
+terminal
+titol "2.a" "Canviar el port al 2222"
+executa "sudo sed -i 's/^#Port 22/Port 2222/' /etc/ssh/sshd_config"
+titol "2.b" "Reiniciar i comprovar el port"
+executa "sudo systemctl restart ssh"
+executa "ss -tln"
+ha_de_sortir "2222"
+"""
+SSH_EJ3 = """vm srv "Ubuntu Server" ubuntu-server
+terminal
+titol "3.a" "Entrar amb mosso8 pel port nou"
+executa "ssh -o StrictHostKeyChecking=accept-new -p 2222 mosso8@localhost"
+executa "hostname"
+executa "exit"
+titol "3.b" "Copiar un fitxer amb scp"
+executa "scp -o StrictHostKeyChecking=accept-new -P 2222 /etc/hostname mosso8@localhost:/tmp/"
+"""
+SSH_TODO = SSH_EJ1.replace("final\n", "") + SSH_EJ2 + SSH_EJ3.replace('executa "exit"\n', "") + "final\n"
+
+
+class XLetraALetra(XPorEjercicios):
+    """Sin solo_primero, anadir, acta ni ayuda, escribir_codigo hace LETRA A LETRA lo de antes: los mensajes (sin las
+    marcas al azar), el resultado (sin el id) y el código guardado dan la misma huella que antes del cambio."""
+
+    HUELLAS = {"tres": "c9d2de6ca43e0187dbf58496f98887819341331b5a4d901064dd956f17cd6eac",
+               "vuelta": "b6a3d4f60f52a54d50d3a98bfae7708df74031fbd1c9d8bbdc290b2f85d8c465"}
+
+    def huella_de(self, guion):
+        import hashlib
+        e, llamadas = self.escribir(guion)
+        e = dict(e)
+        e.pop("doc_id", None)
+        out = [[re.sub(r"⟦[a-z0-9]{4}⟧", "⟦·⟧", ll["mensajes"][0]["content"]) for ll in llamadas], e,
+               self.codigo_guardado()]
+        return hashlib.sha256(json.dumps(out, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
+
+    def test_tres_ejercicios_igual_que_antes(self):
+        self.assertEqual(self.huella_de([bloque(X_EJ1), bloque(X_EJ2), bloque(X_EJ3)]), self.HUELLAS["tres"])
+
+    def test_con_vuelta_igual_que_antes(self):
+        mal = X_EJ2.replace('ha_de_sortir "active"', 'ha_de_sortir "active"\nespera_text')
+        self.assertEqual(self.huella_de([bloque(X_EJ1), bloque(mal), bloque(X_EJ2), bloque(X_EJ3)]),
+                         self.HUELLAS["vuelta"])
+
+
+class XAnadir(Base):
+    """solo_primero y anadir: el primer ejercicio solo, y luego cada uno detrás de lo guardado, con LO QUE PASÓ DE VERDAD
+    y AYUDA DE LA MÁQUINA en su mensaje; lo anterior no cambia."""
+
+    def setUp(self):
+        super().setUp()
+        self.ctx.peticion = ENUNCIADO_SSH
+
+    def escribir(self, guion, **kw):
+        with tka.conversar_por_guion(guion) as llamadas:
+            e = H.escribir_codigo(self.ctx, "Fer la pràctica SSH a l'Ubuntu Server", ["linux"], ["Ubuntu Server"], **kw)
+        return e, [re.sub(r"⟦[^⟧]*⟧", "⟦⟧", ll["mensajes"][0]["content"]) for ll in llamadas]
+
+    def guardado(self):
+        return self.puesto.cargar_doc(self.tarea["doc_id"])
+
+    def test_solo_primero_y_luego_anadir_dos_veces(self):
+        e, ms = self.escribir([bloque(SSH_EJ1)], solo_primero=True)
+        self.assertTrue(e["ok"], e)
+        self.assertEqual(len(ms), 1)
+        self.assertEqual(e["lista_ejercicios"], ["1", "2", "3"])
+        self.assertEqual(e["titulos"].get("2"), "Port nou")
+        self.assertNotIn("2.a", dsl.build_doc(self.guardado())[2])
+        antes = len(self.guardado()["steps"])
+        huellas_1 = H.huellas_pasos(self.guardado())
+        version = self.tarea["version"]
+        acta = ("Ejercicio 1 «Servidor SSH» (pasos 1-15): hecho\nMáquina srv: puertos 22 abierto (nmap)")
+        e, ms = self.escribir([bloque(SSH_EJ2)], anadir="2", acta=acta, ayuda="Port 22 (de fábrica, comentado)")
+        self.assertTrue(e["ok"], e)
+        self.assertEqual(len(ms), 1)
+        self.assertIn(H.ENCABEZADO_ACTA, ms[0])
+        self.assertIn("puertos 22 abierto (nmap)", ms[0])
+        self.assertIn(H.ENCABEZADO_AYUDA, ms[0])
+        self.assertIn("Port 22 (de fábrica, comentado)", ms[0])
+        self.assertIn("LO YA ESCRITO", ms[0])
+        self.assertEqual((e["desde"], e["entra"], e["mismo_inicio"], e["anadir"]), (antes + 1, True, True, "2"))
+        doc = self.guardado()
+        self.assertEqual(H.huellas_pasos(doc)[:antes], huellas_1)      # (lo de antes, igual)
+        self.assertGreater(len(doc["steps"]), antes)
+        self.assertEqual(self.tarea["version"], version + 1)
+        self.assertIn("2.a", dsl.build_doc(doc)[2])
+        # el tercero, con una sesión sin cerrar: una vuelta con el aviso, y entra con su `exit`
+        sin_exit = SSH_EJ3.replace('executa "exit"\n', "")
+        antes2 = len(doc["steps"])
+        e, ms = self.escribir([bloque(sin_exit), bloque(SSH_EJ3)], anadir="3")
+        self.assertTrue(e["ok"], e)
+        self.assertEqual(len(ms), 2)
+        self.assertIn(H.INICIO_SESION_ABIERTA, ms[1])
+        self.assertEqual(e["desde"], antes2 + 1)
+        self.assertEqual(H.huellas_pasos(self.guardado())[:antes2], H.huellas_pasos(doc))
+        self.assertIn('executa "exit"', dsl.build_doc(self.guardado())[2])
+
+    def test_anadir_que_no_valida_no_entra_ni_cambia_nada(self):
+        self.escribir([bloque(SSH_EJ1)], solo_primero=True)
+        viejo = dsl.build_doc(self.guardado())[2]
+        version = self.tarea["version"]
+        roto = 'vm srv "Ubuntu Server" ubuntu-server\nterminal\ntitol "2.a" "x"\nexecuta_malament "ls"\n'
+        e, ms = self.escribir([bloque(roto)] * 8, anadir="2")
+        self.assertFalse(e["ok"])
+        self.assertFalse(e["entra"])
+        self.assertTrue(e["errores_bloque"])
+        self.assertEqual(dsl.build_doc(self.guardado())[2], viejo)
+        self.assertEqual(self.tarea["version"], version)
+
+    def test_anadir_sin_codigo_guardado(self):
+        e, ms = self.escribir([], anadir="2")
+        self.assertEqual((e["ok"], e["entra"], ms), (False, False, []))
+        self.assertEqual(e["desde"], 1)
+
+    def test_solo_primero_avisa_de_la_sesion_sin_cerrar(self):
+        con_ssh = SSH_EJ1.replace('final\n', 'executa "ssh -o StrictHostKeyChecking=accept-new mosso8@localhost"\nfinal\n')
+        e, ms = self.escribir([bloque(con_ssh), bloque(SSH_EJ1)], solo_primero=True)
+        self.assertTrue(e["ok"], e)
+        self.assertEqual(len(ms), 2)
+        self.assertIn(H.INICIO_SESION_ABIERTA, ms[1])
+
+    def test_sesiones_abiertas(self):
+        self.assertEqual(H.sesiones_abiertas(SSH_EJ3), [])
+        self.assertEqual(H.sesiones_abiertas(SSH_EJ3.replace('executa "exit"\n', "")), [4])
+        self.assertEqual(H.sesiones_abiertas('executa "sudo su - prova1"\nexecuta "whoami"\n'), [1])
+        self.assertEqual(H.sesiones_abiertas('executa "ssh srv ls /tmp"\nexecuta "scp a b:/tmp"\n'), [])
+        self.assertIn("línea 4", H.TEXTO_SESION_ABIERTA.format(lineas="4"))
+
+
+class XActa(Base):
+    """acta_de y acta_texto: solo hechos de las salidas reales, variables por su nombre, sin datos del alumno."""
+
+    def setUp(self):
+        super().setUp()
+        p = mock.patch("core.load_student", return_value={"nom": "Alumne Prova", "USUARI": "alumne"})
+        p.start()
+        self.addCleanup(p.stop)
+        self.codigo = SSH_TODO.replace('vm srv "Ubuntu Server" ubuntu-server\nterminal\ntitol "3.a"',
+                                       'vm cli "Ubuntu Client" ubuntu\nterminal\nip_de SRV_IP srv\ntitol "3.a"')
+        self.codigo = self.codigo.replace("mosso8@localhost", "mosso8@$SRV_IP")
+        for ej, titulo in (("1", "Servidor SSH"), ("2", "Port nou"), ("3", "Còpia")):      # (el padre de cada ejercicio)
+            self.codigo = self.codigo.replace(f'titol "{ej}.a"', f'titol "{ej}" "{titulo}"\ntitol "{ej}.a"')
+        self.doc, problemas = dsl.import_script(self.codigo)
+        self.assertEqual(problemas, [])
+        self.us = H.apartados_enunciado(ENUNCIADO_SSH)
+        steps = self.doc["steps"]
+
+        def i(t):
+            return next(k for k, st in enumerate(steps) if t in str((st.get("a") or [""])[0]))
+        salidas = {i("apt-get install -y openssh"): "Setting up openssh-server ...",
+                   i("systemctl status"): "● ssh.service - OpenBSD Secure Shell server\n  Active: active (running) since",
+                   i("apt-get install -y nmap"): "E: Unable to locate package nmap",
+                   i("nmap -p"): "nmap: command not found",
+                   i("ss -tln"): "State Recv-Q Send-Q Local Address:Port Peer Address:Port\n"
+                                 "LISTEN 0      128          0.0.0.0:2222      0.0.0.0:*",
+                   i("ssh -o"): "mosso8@192.168.56.10's password:\nWelcome Alumne Prova"}
+        mal = {i("apt-get install -y nmap"): "La orden no ha terminado bien", i("nmap -p"): "No ha salido «22/tcp»"}
+        run = tka.RunFalso(self.doc, segundos=0, salidas=salidas, pasos_mal=mal)
+        H.capturar(run)
+        run._main()
+        self.r = H.resumen_ejecucion(run, 1)
+        vms = [k + 1 for k, st in enumerate(steps) if st["fn"] == "vm"]
+        self.tramos = {"1": (1, vms[1] - 1), "2": (vms[1], vms[2] - 1), "3": (vms[2], len(steps))}
+
+    def acta(self, ej):
+        return H.acta_de(self.doc, self.r, *self.tramos[ej], ej, self.us)
+
+    def test_ejercicio_1_paquete_servicio_y_fallo(self):
+        a = self.acta("1")
+        self.assertEqual((a["ej"], a["titulo"], a["estado"]), ("1", "Servidor SSH", "a_medias"))
+        self.assertEqual(a["apartados"], {"1.a": "hecho", "1.b": "hecho", "1.c": "fallo"})
+        srv = a["maquinas"]["srv"]
+        self.assertEqual(srv["paquetes"], ["openssh-server"])      # (nmap no: su apt ha fallado)
+        self.assertEqual(srv["servicios"], ["ssh activo"])
+        f = a["fallos"][0]
+        self.assertEqual((f["apartado"], f["orden"], f["arreglado"]), ("1.c", "sudo apt-get install -y nmap", False))
+        self.assertIn("Unable to locate package nmap", f["error"])
+        self.assertLessEqual(len(a["ordenes"]), H.MAX_ACTA_ORDENES)
+        self.assertFalse(a["ordenes"][0]["ok"])      # (primero lo que ha fallado)
+        self.assertTrue(all(len(o["salida"]) <= H.MAX_ACTA_SALIDA for o in a["ordenes"]))
+        self.assertEqual(set(a), {"ej", "titulo", "desde", "hasta", "estado", "apartados", "ordenes", "fallos",
+                                  "pendiente", "maquinas", "ayuda"})
+
+    def test_ejercicio_2_puerto_y_archivo_cambiado(self):
+        a = self.acta("2")
+        self.assertEqual(a["estado"], "hecho")
+        srv = a["maquinas"]["srv"]
+        self.assertEqual(srv["puertos"], ["2222 escuchando (ss)"])
+        self.assertEqual(srv["cambiados"], ["/etc/ssh/sshd_config"])
+
+    def test_ejercicio_3_variable_por_nombre_sin_ip_ni_alumno_y_sesion(self):
+        a = self.acta("3")
+        todo = json.dumps(a, ensure_ascii=False)
+        self.assertIn("$SRV_IP", todo)
+        self.assertNotIn("192.168.56.10", todo)
+        self.assertNotIn("Alumne Prova", todo)
+        self.assertIn("[IP]", todo)
+        self.assertIn("sin cerrar desde el paso", a["maquinas"]["cli"]["sesion"])
+
+    def test_nmap_de_verdad(self):
+        c = ('PRACTICA="P"\nTITOL="T"\nvm srv "Ubuntu Server" ubuntu-server\nterminal\ntitol "1.a" "Ports"\n'
+             'executa "nmap -p 22,2222 localhost"\nha_de_sortir "2222"\nfinal\n')
+        doc = dsl.import_script(c)[0]
+        run = tka.RunFalso(doc, segundos=0, salidas={3: "PORT     STATE  SERVICE\n22/tcp   closed ssh\n"
+                                                         "2222/tcp open   EtherNetIP-1"})
+        H.capturar(run)
+        run._main()
+        a = H.acta_de(doc, H.resumen_ejecucion(run, 1), 1, len(doc["steps"]), "1", self.us)
+        self.assertEqual(a["maquinas"]["srv"]["puertos"], ["22 cerrado (nmap)", "2222 abierto (nmap)"])
+
+    def test_acta_texto_con_tope(self):
+        actas = [self.acta(ej) for ej in ("1", "2", "3")]
+        t = H.acta_texto(actas)
+        self.assertLessEqual(len(t), H.MAX_ACTA)
+        for cosa in ("Servidor SSH", "Port nou", "2222 escuchando (ss)", "ssh activo", "Unable to locate package nmap"):
+            self.assertIn(cosa, t)
+        corto = H.acta_texto(actas, 300)
+        self.assertLessEqual(len(corto), 300)
+        self.assertIn("CÒPIA", corto.upper())      # (lo último se queda)
+        self.assertEqual(H.acta_texto([]), "")
+
+
+class XAyuda(Base):
+    """orden_ayuda, ayuda_maquina y error_de_uso: la ayuda real de lo instalado, solo lectura y sin colar órdenes."""
+
+    def test_orden_ayuda_solo_lectura_y_no_peligrosa(self):
+        for args in (("nmap",), ("scp", "-P"), ("ssh", "StrictHostKeyChecking"), ("sshd_config",),
+                     ("sshd_config", "MaxAuthTries"), ("apache2.conf", "Listen")):
+            o = H.orden_ayuda(*args)
+            self.assertTrue(o, args)
+            self.assertTrue(peligro.solo_lectura(o), o)
+            self.assertFalse(peligro.peligrosa(o), o)
+            self.assertEqual(dsl.check_code(f'PRACTICA="P"\nTITOL="T"\nvm s "Ubuntu Server"\nterminal\n'
+                                            f'executa {dsl.quote(o, set())}\nfinal\n')[0], [])
+
+    def test_orden_ayuda_no_cuela_nada(self):
+        for args in (("nmap; rm -rf /",), ("nmap", "x; reboot"), ("scp", "$(reboot)"), ("ssh", "'a'"), ("ssh", "a b"),
+                     ("../bin/sh",), ("",), ("nmap", "`id`")):
+            self.assertEqual(H.orden_ayuda(*args), "", args)
+        self.assertEqual(H.orden_ayuda("ipconfig", "", "Windows 10"), "")
+
+    def test_error_de_uso(self):
+        self.assertEqual(H.error_de_uso("scp -p 2222 a b", "unknown option -- p\nusage: scp [-346ABCOpqRrsTv]"),
+                         ("scp", "-p"))
+        self.assertEqual(H.error_de_uso("sudo sshd -t", "/etc/ssh/sshd_config: line 14: Bad configuration option: Portt"),
+                         ("sshd_config", "Portt"))
+        self.assertEqual(H.error_de_uso("nmap -p 22 localhost", "nmap: command not found"), ("nmap", ""))
+        self.assertIsNone(H.error_de_uso("ls /tmp/x", "ls: cannot access '/tmp/x': No such file or directory"))
+
+    def test_ayuda_maquina(self):
+        llamadas = []
+
+        def orden_falsa(ctx, maquina, orden, segundos=15, sistema="", *, cuenta=False):
+            llamadas.append((maquina, orden, segundos))
+            return {"ok": True, "ejecutada": True, "estado": "hecha", "parado": False,
+                    "salida": orden + "\nusage: scp [-346ABCOpqRrsTv] [-P port] source target"}
+        with mock.patch.object(H, "orden", orden_falsa):
+            r = H.ayuda_maquina(self.ctx, "Ubuntu Server", "scp", "-P")
+            self.assertTrue(r["ok"], r)
+            self.assertEqual(llamadas, [("Ubuntu Server", H.orden_ayuda("scp", "-P"), 15)])
+            self.assertIn("[-P port]", r["texto"])
+            self.assertNotIn("grep", r["texto"])      # (sin el renglón de la orden tecleada)
+            self.assertIn(H.TEXTO_MIRANDO_AYUDA.format(programa="scp", maquina="Ubuntu Server"),
+                          [e["texto"] for e in self.eventos if e["tipo"] == "herramienta"])
+            no = H.ayuda_maquina(self.ctx, "Ubuntu Server", "scp; reboot")
+            self.assertEqual((no["ok"], no["orden"]), (False, ""))
+            win = H.ayuda_maquina(self.ctx, "Windows 10", "ipconfig", "", "Windows 10")
+            self.assertEqual((win["ok"], win["texto"]), (False, H.TEXTO_AYUDA_WINDOWS))
+            self.assertEqual(len(llamadas), 1)
+            self.ctx.parar.set()
+            with self.assertRaises(H.Parado):
+                H.ayuda_maquina(self.ctx, "Ubuntu Server", "scp")
+
+
+class XConsultarMan(PensarA):
+    """«man» en lo que hay que consultar: se apunta en la tarea (ayudas_pedidas) y no se ejecuta nada."""
+
+    def test_leer_consultas_con_man(self):
+        us = H.apartados_enunciado(ENUNCIADO_X)
+        t = json.dumps({"1.c": {"wiki": "Grup secundari"}, "2.a": {"man": "apache2.conf Listen"},
+                        "2.b": {"man": "curl; rm -rf /"}, "1.a": {"como": "groupadd", "man": "groupadd -g"}})
+        out = H._leer_consultas(t, us, 1)
+        self.assertEqual(list(out), ["1.a", "2.a"])
+        self.assertEqual(out["2.a"], {"wiki": None, "como": None, "man": ["apache2.conf", "Listen"]})
+        self.assertEqual(out["1.a"]["man"], ["groupadd", "-g"])
+        self.assertNotIn("2.b", out)
+        self.assertNotIn("1.c", out)      # (el tope es de lo que se busca en internet)
+        sin_man = json.dumps({"1.c": {"wiki": "Grup secundari"}})
+        self.assertEqual(H._leer_consultas(sin_man, us, 6), {"1.c": {"wiki": "Grup secundari", "como": None}})
+
+    def test_preparar_apuntes_apunta_sin_ejecutar(self):
+        consultas = json.dumps({"1.c": {"wiki": "Grup secundari"}, "2.a": {"man": "apache2.conf Listen"}})
+        with mock.patch.object(H, "orden") as orden:
+            e, ms, llamadas = self.escribir([consultas, bloque(X_EJ1), bloque(X_EJ2), bloque(X_EJ3)])
+            orden.assert_not_called()
+        self.assertTrue(e["ok"], e)
+        self.assertEqual(self.tarea.get("ayudas_pedidas"), {"2.a": ["apache2.conf", "Listen"]})
+        self.assertEqual(self.teoria.call_count, 1)
+        self.assertEqual(self.como.call_count, 0)
+
+
+class XInstrucciones(unittest.TestCase):
+    """Los renglones nuevos de escritor.md y consultar.md (cortos: los modelos son flojos y el programa comprueba)."""
+
+    def test_renglones(self):
+        d = Path(H.__file__).parent / "instrucciones"
+        esc, con = ((d / n).read_text(encoding="utf-8") for n in ("escritor.md", "consultar.md"))
+        for trozo in ("Si hay LO QUE PASÓ DE VERDAD, manda sobre lo que tú creas", "`scp -P 2222`",
+                      "AYUDA DE LA MÁQUINA es la ayuda real", "`-o StrictHostKeyChecking=accept-new`",
+                      'se cierra con `executa "exit"` en el mismo ejercicio', "`dpkg -l` o `systemctl status`"):
+            self.assertIn(trozo, esc)
+        self.assertIn('`man`: "programa palabra" si dudas de una opción o un archivo de configuración.', con)
 
 
 if __name__ == "__main__":
