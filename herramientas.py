@@ -1461,11 +1461,12 @@ def _encender(ctx, nombre: str, estado: str) -> dict:
         _borrar_tmp(tmp)
 
 
-def mirar_pantalla(ctx, maquina: str) -> dict:
+def mirar_pantalla(ctx, maquina: str, encender: bool = True) -> dict:
     """La pantalla de una máquina (de la práctica en marcha si va en esa máquina; si no, vm.VM + screenshot + close) leída
     con OCR; eventos herramienta y pantalla. Devuelve {"ok", "estado", "maquina", "renglones", "texto", "prueba",
     "parado"}. Si está apagada, guardada o abortada, la enciende el programa primero (_encender: memoria, encender,
-    esperar e «Inicia sesión», como una práctica) y el texto lo dice; si no puede, el texto dice por qué."""
+    esperar e «Inicia sesión», como una práctica) y el texto lo dice; si no puede, el texto dice por qué. Con
+    `encender=False` (las miradas automáticas del agente, que nadie ha pedido) no se enciende: estado "apagada"."""
     h = ctx.ev("herramienta", texto=TEXTO_MIRAR.format(maquina=maquina), estado="en_marcha")
     ok, run_png, png = False, None, None
     res = {"ok": False, "estado": "error", "maquina": maquina, "renglones": "", "texto": "", "prueba": None, "parado": False}
@@ -1487,7 +1488,7 @@ def mirar_pantalla(ctx, maquina: str) -> dict:
             entrada = next((m for m in inventario() if str(m.get("name", "")).lower() == str(maquina).lower()), None)
             if entrada and entrada.get("state") not in ("running", "paused"):
                 estado = ESTADOS_VM.get(entrada.get("state", ""), entrada.get("state", ""))
-                if entrada.get("state") not in _ESTADOS_ENCENDER:
+                if entrada.get("state") not in _ESTADOS_ENCENDER or not encender:
                     res.update(estado="apagada", texto=TEXTO_APAGADA.format(maquina=maquina, estado=estado))
                     return res
                 enc = _encender(ctx, str(entrada.get("name") or maquina), estado)

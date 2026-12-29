@@ -128,8 +128,9 @@ class Manos:
         r.update(extra)
         return r
 
-    def mirar_pantalla(self, ctx, maquina):
+    def mirar_pantalla(self, ctx, maquina, encender=True):
         self.llamadas["mirar_pantalla"].append({"maquina": maquina})
+        self.encender = getattr(self, "encender", []) + [encender]      # (las miradas automáticas no encienden)
         r = {"ok": True, "estado": "hecha", "maquina": maquina, "renglones": self.pantalla,
              "texto": f"Pantalla de «{maquina}» (encendida). Lo que se lee:\n" + H.ajeno(self.pantalla),
              "prueba": {"tipo": "pantalla", "texto": f"Pantalla de {maquina}:\n{self.pantalla}"}, "parado": False}
@@ -1281,6 +1282,7 @@ class Dudosos(Base):
         self.assertIn(f"El paso {n} se ha dado por bueno sin poder comprobarlo", m.llamadas["escribir_codigo"][1]["corregir"])
         # sin rondas que valgan: una mirada a la pantalla de su máquina (no se ve «uid=»: sigue sin comprobar)
         self.assertEqual(m.llamadas["mirar_pantalla"], [{"maquina": "Ubuntu Server"}])
+        self.assertEqual(m.encender, [False])      # (paquete PA: la mirada automática nunca enciende una máquina)
         f = self.final(evs)
         self.assertEqual(f["estado"], "con_dudas")
         self.assertEqual(f["dudosos"], [{"paso": n, "texto": DUDA.format(t="uid=") + " " + agente.TEXTO_DUDA_MIRADA}])
@@ -2138,10 +2140,10 @@ class R1Dudosos(Base):
         """La pantalla de cada mirada, en orden (la última se repite)."""
         vistas, original = list(vistas), m.mirar_pantalla
 
-        def mirar(ctx, maquina):
+        def mirar(ctx, maquina, encender=True):
             if vistas:
                 m.pantalla = vistas.pop(0)
-            return original(ctx, maquina)
+            return original(ctx, maquina, encender)
         p = mock.patch.object(H, "mirar_pantalla", mirar)
         p.start()
         self.addCleanup(p.stop)
@@ -4541,28 +4543,271 @@ class XPracticaLarga(Base):
         self.assertIn("De l'exercici 3 he fet l'opció 1.", r)
         self.assertNotIn("[opció", dsl.build_doc(agente._PUESTO.cargar_doc(t["doc_id"]))[2])
 
-    def test_las_rondas_cambian_de_apartado_tras_dos_intentos(self):
+    def test_las_rondas_de_un_ejercicio_se_quedan_en_el_y_lo_dejado_llega_al_siguiente(self):
+        """(DISENO C: antes, una sola ejecución de todo y la tercera ronda iba al 3.b) Ahora cada ejercicio se ronda
+        dentro de él: dos rondas en el 2.b (no cambian nada: se tiran), el fallo queda dejado y apuntado en el acta que
+        recibe el escritor del ejercicio 3, el 3.b se ronda en su ejercicio y el final no acaba «hecho»."""
         pasos = doc_de(X_SENCER)["steps"]
         p2b = next(k for k, st in enumerate(pasos, 1) if st["fn"] == "ha_de_sortir" and st["a"][0] == "200")
         p3b = next(k for k, st in enumerate(pasos, 1) if st["fn"] == "ha_de_sortir" and st["a"][0] == "srv/web")
-        arreglo = X_SENCER.replace('ha_de_sortir "srv/web"', 'executa "sudo tar -tzf /tmp/web.tgz"\nha_de_sortir "srv/web"')
-        creados = self.runs(planes=[{p2b - 1: "No ha salido «200».", p3b - 1: "No ha salido «srv/web»."}, {}])
-        guion = [J("escribir_codigo", ENCARGO_X, plan=PLAN_X, paso=1), bloque(TH.X_EJ1), bloque(TH.X_EJ2),
-                 bloque(TH.X_EJ3), bloque(X_SENCER), bloque(X_SENCER), bloque(arreglo), RuntimeError("sin resumen IA")]
+        creados = self.runs(planes=[{}, {p2b - 1: "No ha salido «200»."}, {p3b - 1: "No ha salido «srv/web»."}, {}])
+        guardado = lambda: dsl.build_doc(next(iter(self.puesto.docs.values())))[2]      # noqa: E731
+        arreglo = Tarde(lambda: bloque(guardado().replace('ha_de_sortir "srv/web"',
+                                                          'executa "sudo tar -tzf /tmp/web.tgz"\nha_de_sortir "srv/web"')))
+        igual = Tarde(lambda: bloque(guardado()))
+        # (cada ronda del 2.b gasta 2 consultas: herramientas le pide también el «/srv/web» del ejercicio 3, que aún no
+        # está escrito; ver «dudas» del paquete PA)
+        guion = [J("escribir_codigo", ENCARGO_X, plan=PLAN_X, paso=1), bloque(TH.X_EJ1), bloque(TH.X_EJ2), igual, igual,
+                 igual, igual, bloque(TH.X_EJ3), arreglo, RuntimeError("sin resumen IA")]
         with tka.conversar_por_guion(guion) as ll:
             evs = self.enviar(TH.ENUNCIADO_X)
         t = self.tarea()
-        # dos rondas en el 2.b (no cambian nada: se tiran), y la tercera va al fallo del 3.b
         self.assertEqual([(x["paso"], x["motivo"]) for x in t["rondas_motivos"]], [(p2b, "igual"), (p2b, "igual")])
-        self.assertIn(f"Ha fallado el paso {p3b}", ll[6]["mensajes"][0]["content"])
-        self.assertEqual(t["fallos_dejados"][0]["apartado"], "2.b")
-        self.assertEqual(len(creados), 2)
-        self.assertGreater(creados[1].start, p2b - 1)
-        # el fallo dejado sale en el final: no acaba «hecho»
+        self.assertEqual(t["fallos_dejados"][0]["paso"], p2b)
+        # el escritor del ejercicio 3 sabe que el 2.b no salió (lo que pasó de verdad), y su ronda va al 3.b
+        textos = [x["mensajes"][0]["content"] for x in ll]
+        e3 = next(i for i, c in enumerate(textos) if "AÑADIR · EJERCICIO 3 " in c)
+        self.assertIn(H.ENCABEZADO_ACTA, textos[e3])
+        self.assertIn("2.b no salió", textos[e3])
+        self.assertIn(f"Ha fallado el paso {p3b}", textos[e3 + 1])
+        self.assertEqual(len(creados), 4)
+        self.assertEqual([c.start for c in creados[:3]], [0, t["ej_inicios"]["2"] - 1, t["ej_inicios"]["3"] - 1])
+        self.assertGreaterEqual(creados[3].start, t["ej_inicios"]["3"] - 1)
         f = self.final(evs)
         self.assertIn(p2b, [x["paso"] for x in f["fallos"]])
         self.assertNotEqual(f["estado"], "hecho")
         self.assertEqual(t["contadores"]["rondas"], 3)
+        self.assertEqual([e["ej"] for e in f["ejercicios"]], ["1", "2", "3"])
+
+
+ENUNCIADO_SSH_ES = TH.ENUNCIADO_SSH
+ENCARGO_SSH = {"encargo": "A l'Ubuntu Server: servidor SSH, port 2222 i una còpia amb scp amb mosso8.",
+               "temas": ["linux"], "maquinas": ["Ubuntu Server"]}
+PLAN_SSH = {"objetivo": "Fer la pràctica SSH", "hecho_si": "Es veu tot al document",
+            "pasos": ["Servidor SSH", "Port nou", "Còpia"]}
+
+
+class Segun:
+    """Un escritor de mentira que contesta según lo que le piden: el bloque de cada ejercicio, y en una ronda (o una
+    vuelta del validador) el mismo código guardado; a cualquier otro papel (el resumen), un error."""
+
+    def __init__(self, test, ej1=TH.SSH_EJ1, ej2=TH.SSH_EJ2, ej3=TH.SSH_EJ3):
+        self.test, self.ll, self.ej = test, None, {"2": ej2, "3": ej3, "1": ej1}
+
+    def __str__(self):
+        ultima = self.ll[-1]
+        if ultima["papel"] != "escritor":
+            raise RuntimeError("sin resumen IA")
+        texto = ultima["mensajes"][0]["content"]
+        for ej in ("2", "3"):
+            if f"AÑADIR · EJERCICIO {ej} " in texto:
+                return bloque(self.ej[ej])
+        if "QUÉ PASÓ AL EJECUTAR" in texto or "ERRORES DEL VALIDADOR" in texto:
+            return bloque(dsl.build_doc(next(iter(self.test.puesto.docs.values())))[2])
+        return bloque(self.ej["1"])
+
+
+class XPorEjercicio(Base):
+    """DISENO C (paquete PA): una práctica de varios ejercicios se escribe Y se ejecuta ejercicio a ejercicio, sin
+    consultar al agente: un documento, una ejecución por ejercicio (desde su primer paso), el acta de lo que pasó de
+    verdad para el siguiente, fallos que llegan al final y «Seguir» que continúa con los ejercicios que faltan."""
+
+    def setUp(self):
+        super().setUp()
+        self.alumno("empezar")
+
+    def runs_ssh(self, planes=(), salidas_de=None):
+        """Como Base.runs, pero las prácticas también llevan `salidas_de(doc)` ({i: texto}, lo que sale en pantalla)."""
+        planes, creados = list(planes), []
+
+        def fn(doc, layout, start, out, onfail, verify, settings):
+            mal = planes.pop(0) if planes else {}
+            r = tka.RunFalso(doc, pasos_mal=mal, segundos=0.002, salidas=salidas_de(doc) if salidas_de else None,
+                             layout=layout, start=start, out_root=out, onfail=onfail, verify=verify, settings=settings)
+            creados.append(r)
+            return r
+        p = mock.patch.object(H, "nuevo_run", fn)
+        p.start()
+        self.addCleanup(p.stop)
+        return creados
+
+    @staticmethod
+    def indice(doc, fn, texto):
+        """El índice (de 0) del primer paso `fn` cuyo primer argumento contiene `texto`."""
+        return next(i for i, st in enumerate(doc["steps"]) if st["fn"] == fn and texto in str((st.get("a") or [""])[0]))
+
+    def enviar_ssh(self, escritor=None):
+        escritor = escritor or Segun(self)
+        with tka.conversar_por_guion([J("escribir_codigo", ENCARGO_SSH, plan=PLAN_SSH, paso=1)] + [escritor] * 30) as ll:
+            escritor.ll = ll
+            evs = self.enviar(ENUNCIADO_SSH_ES)
+        return evs, ll
+
+    def test_tres_ejercicios_tres_ejecuciones_y_el_acta_llega_al_siguiente(self):
+        creados = self.runs_ssh(salidas_de=lambda doc: {
+            i: "PORT     STATE SERVICE\n22/tcp   open  ssh\n2222/tcp open  unknown"
+            for i, st in enumerate(doc["steps"]) if st["fn"] == "executa" and "nmap" in st["a"][0]})
+        evs, ll = self.enviar_ssh()
+        t = self.tarea()
+        self.assertTrue(t["por_ejercicio"])
+        self.assertEqual(len(self.puesto.docs), 1)                                 # un solo documento
+        self.assertEqual([x["papel"] for x in ll].count("agente"), 1)              # el bucle no consulta al agente
+        self.assertEqual(len(creados), 3)                                          # una ejecución por ejercicio
+        self.assertEqual([c.start for c in creados], [0, t["ej_inicios"]["2"] - 1, t["ej_inicios"]["3"] - 1])
+        textos = [x["mensajes"][0]["content"] for x in ll]
+        e2 = next(c for c in textos if "AÑADIR · EJERCICIO 2 " in c)
+        self.assertIn(H.ENCABEZADO_ACTA, e2)
+        self.assertIn("2222/tcp open", e2)                                        # lo que salió de verdad en el 1
+        e3 = next(c for c in textos if "AÑADIR · EJERCICIO 3 " in c)
+        self.assertIn("EJERCICIO 2", e3)
+        f = self.final(evs)
+        self.assertEqual([e["ej"] for e in f["ejercicios"]], ["1", "2", "3"])
+        self.assertEqual(f["fallos"], [])
+
+    def test_un_fallo_del_1_llega_al_final_y_no_cuenta_como_hecho(self):
+        doc1 = dsl.import_script(H.poner_padres(TH.SSH_EJ1, {"1": "Servidor SSH"}))[0]
+        mal = self.indice(doc1, "ha_de_sortir", "22/tcp")
+        self.runs_ssh(planes=[{mal: "No ha salido «22/tcp»."}, {mal: "No ha salido «22/tcp»."},
+                              {mal: "No ha salido «22/tcp»."}])
+        evs, ll = self.enviar_ssh()
+        t, f = self.tarea(), self.final(evs)
+        self.assertIn(mal + 1, [x["paso"] for x in f["fallos"]])
+        self.assertNotEqual(f["estado"], "hecho")
+        self.assertNotEqual(f["ejercicios"][0]["estado"], "hecho")
+        self.assertIn(mal + 1, t["pasos_fallados"])
+        e2 = next(x["mensajes"][0]["content"] for x in ll if "AÑADIR · EJERCICIO 2 " in x["mensajes"][0]["content"])
+        self.assertIn("1.c", e2)                                                  # el escritor del 2 sabe que falló
+        self.assertTrue(any("AÑADIR · EJERCICIO 3 " in x["mensajes"][0]["content"] for x in ll))  # y se sigue
+
+    def test_parar_en_el_2_y_seguir_hace_el_3(self):
+        self.runs_ssh()
+        real, vistas = H.ejecutar_practica, []
+
+        def ejecutar(ctx, *a, **k):
+            vistas.append(k.get("desde", a[0] if a else 1))
+            if len(vistas) == 2:
+                ctx.parar.set()      # (el alumno pulsa Parar durante la ejecución del ejercicio 2)
+            return real(ctx, *a, **k)
+        with mock.patch.object(H, "ejecutar_practica", ejecutar):
+            evs, ll = self.enviar_ssh()
+        f, t = self.final(evs), self.tarea()
+        self.assertEqual(f["estado"], "parado")
+        self.assertFalse(any("AÑADIR · EJERCICIO 3 " in x["mensajes"][0]["content"] for x in ll))
+        self.assertEqual(f["reintentar_desde"], t["ej_inicios"]["2"])            # desde el principio del 2
+        desde = conversaciones.CANAL.ultimo()
+        escritor = Segun(self)
+        with tka.conversar_por_guion([escritor] * 20) as ll2:
+            escritor.ll = ll2
+            agente.reintentar(self.cid, f["reintentar_desde"], tarea=t["id"])
+            evs2 = self.esperar(desde)
+        self.assertTrue(any("AÑADIR · EJERCICIO 3 " in x["mensajes"][0]["content"] for x in ll2))
+        self.assertNotIn("agente", [x["papel"] for x in ll2])
+        f2 = self.final(evs2)
+        self.assertEqual([e["ej"] for e in f2["ejercicios"]], ["1", "2", "3"])
+        self.assertIn("3", self.tarea()["ej_inicios"])
+
+    def test_sin_consultas_para_el_3_lo_dice_y_no_lo_inventa(self):
+        self.runs_ssh()
+        real = agente._Hacer.ejercicio
+
+        def ejercicio(yo, k, ej, *a, **kw):
+            if k == 3:
+                yo.ctx.quedan = lambda: agente.MIN_EJERCICIO - 1      # (se ha acabado el cupo justo antes del 3)
+            return real(yo, k, ej, *a, **kw)
+        with mock.patch.object(agente._Hacer, "ejercicio", ejercicio):
+            evs, ll = self.enviar_ssh()
+        f = self.final(evs)
+        self.assertFalse(any("AÑADIR · EJERCICIO 3 " in x["mensajes"][0]["content"] for x in ll))
+        self.assertNotEqual(f["estado"], "hecho")
+        self.assertEqual(f.get("parado_antes_de"), "3")
+        self.assertIsNone(f["ejercicios"][2]["estado"])                          # (sin empezar)
+        self.assertIn("Ejercicio 3", "\n".join(agente.lineas_ejercicios(f)))
+
+    def test_con_la_ia_integrada_o_un_ejercicio_como_hoy(self):
+        self.runs_ssh()
+        with mock.patch.object(agente, "_va_local", lambda papel="", solo=None: papel == "escritor"), \
+                mock.patch.object(agente._Hacer, "por_ejercicios", side_effect=AssertionError("no toca")):
+            evs, _ = self.enviar_ssh()
+        self.assertFalse(self.tarea().get("por_ejercicio"))
+        with mock.patch.object(agente._Hacer, "por_ejercicios", side_effect=AssertionError("no toca")):
+            with tka.conversar_por_guion([J("escribir_codigo", ENCARGO, plan=PLAN, paso=1), bloque(CODIGO), "Res."]):
+                evs = self.enviar("Haz la práctica de prova1")
+        self.assertFalse(self.tarea().get("por_ejercicio"))
+
+    def test_ayuda_de_la_maquina_tras_un_error_de_uso_con_su_tope(self):
+        m = self.manos()
+        uso = {"ok": False, "salida": "unknown option -- X\nusage: scp [-346ABCOpqRrsTv] source target"}
+        m.ordenes = [dict(uso), dict(uso), dict(uso)]
+        pedidas = []
+
+        def ayuda(ctx, maquina, programa, palabra="", sistema=""):
+            pedidas.append((maquina, programa, palabra))
+            return {"ok": True, "orden": f"{programa} --help", "texto": "usage: scp [-P port] source target",
+                    "maquina": maquina}
+        o = {"maquina": "Ubuntu Server", "orden": "scp -X /etc/hostname mosso8@localhost:/tmp/"}
+        plan = {"objetivo": "Copiar un fitxer", "hecho_si": "Es copia", "pasos": ["Copiar amb scp"]}
+        o2, o3 = dict(o, orden=o["orden"].replace("-X", "-X -q")), dict(o, orden=o["orden"].replace("-X", "-X -v"))
+        fin = J("terminar", {"estado": "no_se_pudo", "respuesta": "No ha salido."}, paso=1)
+        with mock.patch.object(H, "ayuda_maquina", ayuda), \
+                tka.conversar_por_guion([J("orden", o, plan=plan, paso=1), J("orden", o2, paso=1), J("orden", o3, paso=1),
+                                         fin, fin]) as ll:
+            self.enviar("Copia /etc/hostname a mosso8 amb scp")
+        self.assertEqual(len(m.llamadas["orden"]), 3)
+        self.assertEqual(pedidas, [("Ubuntu Server", "scp", "-X")] * agente.AYUDAS_TAREA)   # 2 como mucho
+        segunda = json.dumps(ll[1]["mensajes"], ensure_ascii=False)
+        self.assertIn(H.ENCABEZADO_AYUDA, segunda)
+        self.assertIn("usage: scp [-P port]", segunda)
+
+
+class BuscarAyuda(Base):
+    """Paquete PA: la clave «ayuda» de «buscar» («programa palabra») lee la ayuda del programa en la máquina con
+    herramientas.ayuda_maquina (la orden la construye el programa), aunque la búsqueda en internet esté apagada."""
+
+    def test_buscar_ayuda_en_la_maquina_encendida(self):
+        self.alumno("empezar")
+        self.manos()
+        pedidas = []
+
+        def ayuda(ctx, maquina, programa, palabra="", sistema=""):
+            pedidas.append((maquina, programa, palabra))
+            return {"ok": True, "orden": "man scp | grep -i port", "texto": "-P port  Specifies the port",
+                    "maquina": maquina}
+        b = J("buscar", {"ayuda": "scp port"}, plan={"objetivo": "Saber el puerto de scp", "hecho_si": "Lo sé",
+                                                     "pasos": ["Mirar la ayuda de scp"]}, paso=1)
+        fin = J("terminar", {"estado": "hecho", "respuesta": "Con -P."}, paso=1)
+        with mock.patch.object(H, "ayuda_maquina", ayuda), tka.conversar_por_guion([b, fin, fin]) as ll:
+            self.enviar("¿Cómo le digo el puerto a scp?")
+        self.assertEqual(pedidas, [("Ubuntu Server", "scp", "port")])      # (la única encendida del inventario)
+        segunda = json.dumps(ll[1]["mensajes"], ensure_ascii=False)
+        self.assertIn("Specifies the port", segunda)
+        self.assertIn("RESULTADO de buscar (ok)", segunda)
+
+
+class MirarSinEncender(Base):
+    """Paquete PA, punto 7: herramientas.mirar_pantalla enciende una máquina apagada, salvo con encender=False (lo que
+    usan las miradas automáticas del agente): entonces dice que está apagada y no toca la máquina."""
+
+    def test_con_encender_false_no_enciende(self):
+        ctx = agente._contexto(self.cid, {"id": "t-prueba", "contadores": {}}, 5, "mira", [])
+        with mock.patch.object(H, "_encender", side_effect=AssertionError("no se enciende")), \
+                mock.patch.object(H.vm, "VM", side_effect=AssertionError("no se toca")):
+            r = H.mirar_pantalla(ctx, "Windows 10", encender=False)      # (apagada en el inventario de mentira)
+        self.assertEqual((r["ok"], r["estado"]), (False, "apagada"))
+        llamadas = []
+        with mock.patch.object(H, "_encender", lambda c, nombre, estado: llamadas.append(nombre) or
+                               {"ok": False, "estado": "error", "texto": "no", "parado": False}):
+            H.mirar_pantalla(ctx, "Windows 10")      # (sin el interruptor, como antes: la enciende)
+        self.assertEqual(llamadas, ["Windows 10"])
+
+
+class Tarde:
+    """Una respuesta del guion que se escribe en el momento de la consulta (para devolver el código ya guardado)."""
+
+    def __init__(self, fn):
+        self.fn = fn
+
+    def __str__(self):
+        return self.fn()
 
 
 if __name__ == "__main__":
@@ -5947,6 +6192,52 @@ class OrdenadorDirecto(Base):
             evs = self.enviar("Abre Chrome y busca las noticias de hoy", "hacer")
         self.assertEqual(self.final(evs)["estado"], "no_se_pudo")
         self.assertEqual(self.de(evs, "respuesta")[-1]["texto"], agente.TEXTO_PC_ERROR)
+
+
+class OrdenadorPcDeVerdad(Base):
+    """Paquete PA: con el pc.py DE VERDAD (solo `pc._lanzar` de mentira, y los programas y accesos del escritorio
+    falsos, como en tests_pc): «abre Chrome y busca las noticias de hoy» acaba pidiendo a pc._lanzar Chrome con las
+    noticias, en «Hacer» y en «Preguntar», sin consultar al modelo; y «abre la terminal en el servidor» (una máquina
+    virtual) no lanza nada en el ordenador."""
+
+    NOTICIAS = ["google-chrome", "https://news.google.com/?hl=es&gl=ES&ceid=ES:es"]
+
+    def setUp(self):
+        super().setUp()
+        raiz = Path(tempfile.mkdtemp(prefix="pc-", dir=testkit.TMP))
+        self.addCleanup(shutil.rmtree, str(raiz), True)
+        (raiz / "casa").mkdir()
+        (raiz / "share" / "applications").mkdir(parents=True)
+        (raiz / "share" / "applications" / "google-chrome.desktop").write_text(
+            "[Desktop Entry]\nType=Application\nName=Google Chrome\nExec=programa-de-mentira\n", encoding="utf-8")
+        programas = {"xdg-open", "gio", "google-chrome", "firefox"}
+        for p in (mock.patch.dict(os.environ, {"HOME": str(raiz / "casa"), "XDG_DATA_DIRS": str(raiz / "share")}),
+                  mock.patch.object(pc, "_APPS_EXTRA", ()),
+                  mock.patch.object(pc, "_sistema", return_value="linux"),
+                  mock.patch.object(pc, "_which", side_effect=lambda n: "/usr/bin/" + n if n in programas else None),
+                  mock.patch("subprocess.Popen", side_effect=AssertionError("las pruebas no lanzan nada de verdad")),
+                  mock.patch("webbrowser.open", side_effect=AssertionError("las pruebas no abren el navegador"))):
+            p.start()
+            self.addCleanup(p.stop)
+        self.lanzar = mock.patch.object(pc, "_lanzar", return_value=True).start()
+        self.addCleanup(mock.patch.stopall)
+
+    def test_noticias_en_hacer_y_en_preguntar_sin_el_modelo(self):
+        for modo in ("hacer", "preguntar"):
+            self.lanzar.reset_mock()
+            with tka.conversar_por_guion([]) as ll:
+                evs = self.enviar("abre Chrome y busca las noticias de hoy", modo)
+            self.assertEqual(ll, [], modo)
+            self.assertEqual([c.args[0] for c in self.lanzar.call_args_list], [self.NOTICIAS], modo)
+            self.assertEqual(self.de(evs, "respuesta")[-1]["texto"], TEXTO_CHROME, modo)
+
+    def test_la_terminal_del_servidor_no_lanza_nada_en_el_ordenador(self):
+        self.manos()
+        pregunta = J("preguntar", {"pregunta": "¿En qué máquina abro la terminal?", "opciones": ["Ubuntu Server", "Debian"]})
+        with tka.conversar_por_guion([pregunta]) as ll:
+            self.enviar("abre la terminal en el servidor", "hacer")
+        self.assertEqual([x["papel"] for x in ll], ["agente"])      # (va al agente: no es el camino del ordenador)
+        self.assertEqual(self.lanzar.call_args_list, [])
 
 
 class OrdenadorAccion(Base):

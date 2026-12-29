@@ -41,7 +41,7 @@ mirar_pantalla (el nombre de la máquina; "" = la única encendida):
 {"pienso":"Quiero ver qué hay abierto.","paso":1,"accion":"mirar_pantalla","args":{"maquina":"Windows 10"}}
 orden (una sola línea, para la máquina; segundos de 5 a 120):
 {"pienso":"Un dato rápido.","paso":1,"accion":"orden","args":{"maquina":"Ubuntu Server","orden":"systemctl is-active apache2","segundos":15}}
-buscar (al menos uno: «como», de 2 a 4 palabras clave en inglés; «teoria», un concepto; «error», el mensaje de error tal cual; «web», lo que escribirías en un buscador para cualquier otra duda):
+buscar (al menos uno: «como», de 2 a 4 palabras clave en inglés; «teoria», un concepto; «error», el mensaje de error tal cual; «web», lo que escribirías en un buscador para cualquier otra duda; «ayuda», «programa palabra» para leer la ayuda del programa instalado en la máquina, por ejemplo "scp port"):
 {"pienso":"No sé la orden exacta.","paso":1,"accion":"buscar","args":{"como":"lock user account","teoria":"","error":"","web":""}}
 ordenador (abrir algo en el ORDENADOR del alumno, no en una máquina virtual; solo abre: no ejecuta órdenes y no ve la pantalla). «que»: web (valor = dirección), buscar (valor = lo buscado; «donde»: google, noticias, youtube, imagenes, mapas, wikipedia), programa (valor = nombre) o ruta (carpeta o documento suyo). «navegador» opcional: chrome, chromium, firefox, edge, brave. Las contraseñas las escribe siempre el alumno:
 {"pienso":"Quiere las noticias en Chrome.","paso":1,"accion":"ordenador","args":{"que":"buscar","donde":"noticias","valor":"","navegador":"chrome"},"plan":{"objetivo":"Abrir las noticias de hoy en Chrome","hecho_si":"El sistema acepta abrirlas","pasos":["Abrir las noticias de hoy en Chrome"]}}
