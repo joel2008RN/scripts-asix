@@ -299,12 +299,14 @@ class Css(unittest.TestCase):
 
     def test_paleta_de_contratos_en_claro_y_oscuro(self):
         css = leer("app.css")
+        # (rediseño «sala de máquinas»: oscuro grafito con turquesa eléctrico; en claro, acento y verde un punto más
+        # oscuros para que el texto pase de 4,5:1 también sobre --side y --acc-suave)
         claro = {"bg": "#f3f6f7", "side": "#e8eef0", "card": "#ffffff", "line": "#d3dde0", "ink": "#14232a", "soft": "#50646b",
-                 "acc": "#0d7a72", "acc-ink": "#ffffff", "acc-suave": "#d7efec", "code": "#0f1c21", "code-ink": "#d6ece8",
-                 "warn": "#fff3d1", "warn-ink": "#6a4a00", "ok": "#157a3d", "err": "#b3261e", "info": "#1d5fa8"}
-        oscuro = {"bg": "#0e1719", "side": "#0a1214", "card": "#152327", "line": "#27393e", "ink": "#e2eced", "soft": "#9ab0b5",
-                  "acc": "#33b5a8", "acc-ink": "#04201d", "acc-suave": "#123a37", "code": "#081012", "code-ink": "#cfe6e2",
-                  "warn": "#3a2f10", "warn-ink": "#f0d58a", "ok": "#4cc27a", "err": "#ff8a80", "info": "#7fb4f0"}
+                 "acc": "#0a6f68", "acc-ink": "#ffffff", "acc-suave": "#d7efec", "code": "#0f1c21", "code-ink": "#d6ece8",
+                 "warn": "#fff3d1", "warn-ink": "#6a4a00", "ok": "#136f38", "err": "#b3261e", "info": "#1d5fa8"}
+        oscuro = {"bg": "#0b0f12", "side": "#080b0d", "card": "#11171b", "line": "#243036", "ink": "#e4ecee", "soft": "#93a5ab",
+                  "acc": "#2bd9be", "acc-ink": "#02211c", "acc-suave": "#0d302b", "code": "#06090b", "code-ink": "#cfe8e3",
+                  "warn": "#32270b", "warn-ink": "#f3d58c", "ok": "#4fd28e", "err": "#ff8f85", "info": "#86b9f2"}
         bloque_claro = css[css.index(":root {"):css.index("}", css.index(":root {"))]
         for k, v in claro.items():
             self.assertRegex(bloque_claro, rf"--{k}: {v};", k)
@@ -314,6 +316,43 @@ class Css(unittest.TestCase):
         for bloque in (css[media:css.index("}", media)], css[forzado:css.index("}", forzado)]):
             for k, v in oscuro.items():
                 self.assertRegex(bloque, rf"--{k}: {v};", k)
+
+    def test_contraste_del_texto_en_claro_y_oscuro(self):
+        # el texto de la paleta se lee en los dos temas: 4,5:1 como mínimo sobre los fondos donde va (pauta WCAG AA)
+        def luz(h):
+            c = [int(h[i:i + 2], 16) / 255 for i in (1, 3, 5)]
+            c = [x / 12.92 if x <= 0.03928 else ((x + 0.055) / 1.055) ** 2.4 for x in c]
+            return 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]
+
+        def contraste(a, b):
+            la, lb = sorted((luz(a), luz(b)), reverse=True)
+            return (la + 0.05) / (lb + 0.05)
+
+        css = leer("app.css")
+        claro = css[css.index(":root {"):css.index("}", css.index(":root {"))]
+        forzado = css.index(':root[data-tema="oscuro"]')
+        for nombre, bloque in (("claro", claro), ("oscuro", css[forzado:css.index("}", forzado)])):
+            p = dict(re.findall(r"--([\w-]+): (#[0-9a-f]{6});", bloque))
+            pares = [(t, f) for t in ("ink", "soft", "acc", "ok", "err", "info") for f in ("bg", "side", "card", "acc-suave")]
+            pares += [("acc-ink", "acc"), ("warn-ink", "warn"), ("code-ink", "code")]
+            for t, f in pares:
+                self.assertGreaterEqual(contraste(p[t], p[f]), 4.5, f"{nombre}: --{t} sobre --{f}")
+
+    def test_movimiento_ligero_y_que_se_puede_apagar(self):
+        # las animaciones solo mueven transform y opacity (no hacen trabajar al ordenador), nada de desenfoques ni de
+        # cosas experimentales, y con «reducir movimiento» se apagan en las dos hojas
+        for nombre in ("app.css", "asistente.css"):
+            css = re.sub(r"/\*.*?\*/", "", leer(nombre), flags=re.S)
+            for m in re.finditer(r"@keyframes ([\w-]+) \{", css):
+                nivel, k = 1, m.end()
+                while nivel:
+                    nivel += {"{": 1, "}": -1}.get(css[k], 0)
+                    k += 1
+                props = set(re.findall(r"([\w-]+)\s*:", css[m.end():k]))
+                self.assertLessEqual(props, {"transform", "opacity"}, f"{nombre}: @keyframes {m.group(1)}")
+            self.assertNotRegex(css, r"backdrop-filter|filter:\s*blur|view-transition|@starting-style|animation-timeline", nombre)
+            reducir = css[css.index("@media (prefers-reduced-motion: reduce)"):]
+            self.assertIn("animation: none !important; transition: none !important;", reducir, nombre)
 
     def test_app_css_body_en_columna_y_rejilla_en_tab_codigo(self):
         css = leer("app.css")

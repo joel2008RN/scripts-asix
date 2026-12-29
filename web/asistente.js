@@ -176,7 +176,11 @@
       document.execCommand("copy");
       t.remove();
     }
-    if (b) { b.textContent = "Copiado ✓"; setTimeout(() => { b.textContent = normal; }, 1500); }
+    if (b) {
+      b.textContent = "Copiado ✓";
+      b.classList.add("copiado");          // (solo para el aspecto: asistente.css lo hace brillar un momento)
+      setTimeout(() => { b.textContent = normal; b.classList.remove("copiado"); }, 1500);
+    }
   }
 
   // ------------------------------------------------------------------ estado de la página
@@ -209,6 +213,8 @@
   // dos clics, la frase de un fallo al pedir) y la tarjeta del primer uso, si está pintada
   const L = { pidiendo: false, probando: false, armado: null, aviso: null, avisoT: null };
   let piezasPrimerUso = null;
+  // solo para el aspecto: el último estado visto de cada paso del plan y de los apartados (lo usa recien())
+  const vistos = new Map();
 
   // ------------------------------------------------------------------ pestañas y teclado
 
@@ -593,6 +599,7 @@
     S.seq = 0;
     S.ultimaTarea = S.esperando = null;
     S.objetivos.clear();
+    vistos.clear();
     pintarSigues();
     hilo().replaceChildren();
     quitarPensando();
@@ -1015,13 +1022,22 @@
 
   // -- plan
   const SIMBOLO = { pendiente: "○", en_marcha: "◐", hecho: "✓", fallo: "✕", ok: "✓", duda: "?" };
-  function listaPlan(pasos) {
+  // solo para el aspecto: un paso que estaba en marcha y acaba de pasar a «hecho» (según `vistos`) lleva data-recien y
+  // asistente.css dibuja su marca una vez; al repintar sin cambios ya no la lleva (ni al abrir una conversación)
+  function recien(clave, estado) {
+    if (!clave) return false;
+    const antes = vistos.get(clave);
+    vistos.set(clave, estado);
+    return antes === "en_marcha" && (estado === "hecho" || estado === "ok");
+  }
+  function listaPlan(pasos, clave) {
     const ol = nodo("ol", "a-pasos");
-    for (const p of pasos || []) {
+    (pasos || []).forEach((p, i) => {
       const li = nodo("li", "e-" + (p.estado || "pendiente"));
+      if (recien(clave && clave + "|" + i, p.estado || "pendiente")) li.dataset.recien = "";
       li.append(nodo("span", "a-sym", SIMBOLO[p.estado] || "○"), nodo("span", "a-paso-t", p.texto || ""));
       ol.append(li);
-    }
+    });
     return ol;
   }
   function pintaPlan(ev) {
@@ -1029,7 +1045,7 @@
     const m = nodo("div", "a-tarjeta-chat a-plan-chat");
     const cab = nodo("div", "a-tc-cab");
     cab.append(nodo("span", "a-tc-rotulo", "Plan"), nodo("span", "a-tc-titulo", ev.objetivo || ""));
-    m.append(cab, listaPlan(ev.pasos));
+    m.append(cab, listaPlan(ev.pasos, "chat|" + (ev.tarea || ev.id || "")));
     pintarTrabajo();
     return m;
   }
@@ -1069,6 +1085,16 @@
         if (quedan > 0) setTimeout(tic, 250);
       };
       tic();
+      // solo para el aspecto: una raya que se vacía en los segundos que quedan (la duración va en la raya de dentro)
+      const quedan = (fin - Date.now()) / 1000;
+      if (quedan > 0.3) {
+        const raya = nodo("span", "a-cuenta-barra");
+        raya.setAttribute("aria-hidden", "true");
+        const dentro = nodo("span");
+        dentro.style.animationDuration = quedan.toFixed(2) + "s";
+        raya.append(dentro);
+        m.append(raya);
+      }
       if (ev.solo_lectura) sub.push("Solo voy a mirar: no cambio nada en la máquina.");
     }
     if (ev.pc) sub.push("Esta práctica usa Packet Tracer en este PC.");
@@ -1506,12 +1532,36 @@
     }
   }
 
+  // la línea «He consultado: Sitio («Título»), Otro («…»).» que pone el programa al final, con cada fuente en una ficha.
+  // Solo si es texto llano y se entiende entera; si no, se pinta como un párrafo más. El texto no cambia: las comas y el
+  // punto siguen dentro (fuera de la vista), así que se lee y se copia igual
+  const RE_CONSULTADO = /^(He consultado|He consultat|I looked up): (.+?)\.?$/;
+  function fichasConsultado(b) {
+    if (!b || b.t !== "p" || !(b.hijos || []).length || b.hijos.some((n) => n.t !== "txt")) return null;
+    const t = b.hijos.map((n) => n.v).join("");
+    const m = RE_CONSULTADO.exec(t.trim());
+    if (!m) return null;
+    const fuentes = m[2].match(/[^,«»]+?\(«[^»]*»\)/g) || [];
+    if (!fuentes.length || fuentes.map((f) => f.trim()).join(", ") !== m[2]) return null;
+    const p = nodo("p", "a-consultado");
+    p.append(nodo("span", "a-cons-rotulo", m[1] + ":"), document.createTextNode(" "));
+    fuentes.forEach((f, i) => {
+      if (i) p.append(nodo("span", "a-cons-sep", ", "));
+      const ficha = nodo("span", "a-fuente");
+      const k = f.indexOf(" («");
+      ficha.append(nodo("b", "", f.slice(0, k).trim()), document.createTextNode(" "), nodo("span", "", f.slice(k + 1).trim()));
+      p.append(ficha);
+    });
+    if (t.trim().endsWith(".")) p.append(nodo("span", "a-cons-sep", "."));
+    return p;
+  }
+
   function pintarMd(texto) {
     const frag = document.createDocumentFragment();
     let arbol;
     try { arbol = MD.parseMd(texto); }        // eslint-disable-line no-undef
     catch (e) { arbol = [{ t: "plano", texto }]; }
-    arbol.forEach((b) => frag.append(bloque(b)));
+    arbol.forEach((b, i) => frag.append((i === arbol.length - 1 && fichasConsultado(b)) || bloque(b)));
     return frag;
   }
 
@@ -1853,7 +1903,8 @@
     const plan = $("a-plan");
     plan.replaceChildren();
     if (S.plan) {
-      plan.append(nodo("div", "a-rotulo", "Plan"), nodo("div", "a-plan-obj", S.plan.objetivo || ""), listaPlan(S.plan.pasos));
+      plan.append(nodo("div", "a-rotulo", "Plan"), nodo("div", "a-plan-obj", S.plan.objetivo || ""),
+        listaPlan(S.plan.pasos, "trabajo|" + (S.plan.tarea || S.plan.id || "")));
     }
     pintarRun();
   }
@@ -1900,19 +1951,43 @@
       if (clave !== claveRun) { claveRun = clave; pintarApartados(box, p, mio ? r : null); }
       box.hidden = false;
     }
-    // máquinas
+    // máquinas (solo se repintan si han cambiado: así el piloto de la que arranca late seguido)
     const maq = $("a-maquinas");
     const lista = vale && r.machines ? r.machines : [];
     maq.hidden = !lista.length;
-    maq.replaceChildren();
-    if (lista.length) {
-      maq.append(nodo("div", "a-rotulo", "Máquinas"));
-      const fila = nodo("div", "a-chips");
-      lista.forEach((m) => fila.append(chipMaquina(m)));
-      maq.append(fila);
+    const claveMaq = JSON.stringify(lista);
+    if (claveMaq !== maq.dataset.clave) {
+      maq.dataset.clave = claveMaq;
+      maq.replaceChildren();
+      if (lista.length) {
+        maq.append(nodo("div", "a-rotulo", "Máquinas"));
+        const fila = nodo("div", "a-chips");
+        lista.forEach((m) => fila.append(chipMaquina(m)));
+        maq.append(fila);
+      }
     }
+    pintarAvance(p, mio ? r : null);
     pintarTarjetaMotor(vale && enMarcha(r) ? r : null);
     $("a-pantalla").hidden = !(vale && enMarcha(r)) || !$("a-pantalla").querySelector("img").src;
+  }
+
+  // solo para el aspecto: la barra fina bajo la cabecera de Trabajo. Cuenta los pasos hechos de la práctica (como
+  // Apartados) o, sin práctica, los del plan. El texto («Paso 6 de 8», los ✓) ya lo dice: la barra no añade nada nuevo
+  function pintarAvance(p, r) {
+    const barra = document.querySelector("#a-trabajo .a-avance");
+    if (!barra) return;
+    let hechos = 0, total = 0;
+    if (p && (r || finalDePractica(p))) {
+      const est = estadoPasos(p, r, finalDePractica(p));
+      total = est.length;
+      hechos = est.filter((e) => e === "hecho" || e === "duda").length;
+    } else if (S.plan && (S.plan.pasos || []).length) {
+      total = S.plan.pasos.length;
+      hechos = S.plan.pasos.filter((x) => x.estado === "hecho" || x.estado === "ok").length;
+    }
+    const parte = total ? Math.min(1, hechos / total) : 0;
+    barra.firstElementChild.style.transform = `scaleX(${parte})`;
+    if (parte >= 1) barra.dataset.lleno = ""; else delete barra.dataset.lleno;
   }
 
   // el Final de la práctica que se ve, si ha llegado después de su última ejecución: entonces manda él (PAG-3)
@@ -2005,6 +2080,7 @@
       const estAp = de.includes("fallo") ? "fallo" : de.includes("en_marcha") ? "en_marcha" : de.includes("duda") ? "duda"
         : de.length && de.every((e) => e === "hecho") ? "hecho" : "pendiente";
       const li = nodo("li", "e-" + estAp);
+      if (recien(`ap|${p.id || p.tarea}|${k}`, estAp)) li.dataset.recien = "";
       const d = nodo("details");
       if (estAp === "en_marcha" && apartadoActual !== k) { apartadoActual = k; abiertos.add(k); }
       d.open = abiertos.has(k);
@@ -2025,6 +2101,7 @@
         if (!t) continue;
         const pli = nodo("li", "e-" + pe);
         if (pe === "en_marcha") pli.classList.add("actual");
+        if (recien(`paso|${p.id || p.tarea}|${i}`, pe)) pli.dataset.recien = "";
         const pt = nodo("span", "a-ap-pt", recorta(t, 90));
         pt.title = t;
         pli.append(nodo("span", "a-sym", SIMBOLO[pe]), nodo("span", "a-ap-pn", String(i + 1)), pt);
