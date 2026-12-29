@@ -4247,7 +4247,8 @@ class XAyuda(Base):
 
     def test_orden_ayuda_solo_lectura_y_no_peligrosa(self):
         for args in (("nmap",), ("scp", "-P"), ("ssh", "StrictHostKeyChecking"), ("sshd_config",),
-                     ("sshd_config", "MaxAuthTries"), ("apache2.conf", "Listen")):
+                     ("sshd_config", "MaxAuthTries"), ("apache2.conf", "Listen"), ("fstab",), ("sudoers", "NOPASSWD"),
+                     ("ssh-keygen", "-t")):
             o = H.orden_ayuda(*args)
             self.assertTrue(o, args)
             self.assertTrue(peligro.solo_lectura(o), o)
@@ -4255,11 +4256,67 @@ class XAyuda(Base):
             self.assertEqual(dsl.check_code(f'PRACTICA="P"\nTITOL="T"\nvm s "Ubuntu Server"\nterminal\n'
                                             f'executa {dsl.quote(o, set())}\nfinal\n')[0], [])
 
+    def test_orden_ayuda_primero_el_manual(self):
+        o = H.orden_ayuda("sshd_config", "MaxAuthTries")
+        self.assertTrue(o.startswith("man 5 sshd_config 2>/dev/null | grep -i -m 4 -A 2 -- 'MaxAuthTries' || "), o)
+        self.assertIn("--include='sshd_config*'", o.split(" || ", 1)[1])      # (y, si no sale nada, lo de siempre)
+        self.assertTrue(H.orden_ayuda("scp").startswith("man scp 2>/dev/null | grep -m 14 -- "))
+        self.assertTrue(H.orden_ayuda("scp", "-P").startswith("man scp 2>/dev/null | grep -m 4 -A 2 -- '-P' || "))
+        self.assertIn("usage:", H.orden_ayuda("scp").split(" || ", 1)[1])
+        self.assertIn("/usr/bin/scp", H.orden_ayuda("scp", "-P").split(" || ", 1)[1])
+        for config in ("sshd_config", "apache2.conf", "fstab", "sudoers", "passwd", "my.cnf"):      # (sección 5)
+            self.assertTrue(H.orden_ayuda(config).startswith(f"man 5 {config} 2>/dev/null | "), config)
+        for programa in ("scp", "nmap", "ssh-keygen", "g++"):      # (sin sección)
+            self.assertTrue(H.orden_ayuda(programa).startswith(f"man {programa} 2>/dev/null | "), programa)
+        self.assertNotIn("--help", H.orden_ayuda("scp"))
+        self.assertNotIn("sudo", H.orden_ayuda("scp"))
+        self.assertLessEqual(len(H.orden_ayuda("sshd_config", "x" * 30)), 400)
+
     def test_orden_ayuda_no_cuela_nada(self):
         for args in (("nmap; rm -rf /",), ("nmap", "x; reboot"), ("scp", "$(reboot)"), ("ssh", "'a'"), ("ssh", "a b"),
-                     ("../bin/sh",), ("",), ("nmap", "`id`")):
+                     ("../bin/sh",), ("",), ("nmap", "`id`"), ("nmap'", "x"), ("n\"map",), ("nmap|sh",), ("nmap\nid",),
+                     ("nmap", "a\nb"), ("nmap", "a|b"), ("nmap", "a'b"), ("nmap", 'a"b'), ("nmap", "a\tb"),
+                     ("sshd_config; id", "Port"), ("sshd_config", "$(id)"), ("sshd_config", "a;b"), ("nmap", "-P x"),
+                     ("-P", "x"), ("--html=x",), ("nmap", "a" * 31), ("a" * 32,), ("nmap", "a"), ("nmap && id",),
+                     ("nmap", "&"), ("nmap", ">x"), ("nmap", "a b; id")):
             self.assertEqual(H.orden_ayuda(*args), "", args)
         self.assertEqual(H.orden_ayuda("ipconfig", "", "Windows 10"), "")
+        self.assertEqual(H.orden_ayuda("sshd_config", "Port", "Windows 11"), "")
+        # y la orden solo tiene el «||» que une el manual con lo de siempre: ni «;», ni «$», ni comillas invertidas…
+        for p, w in (("scp", "-P"), ("sshd_config", "MaxAuthTries"), ("nmap", "")):
+            o = H.orden_ayuda(p, w)
+            self.assertEqual(o.count("||"), 1, o)
+            self.assertEqual(re.findall(r"[;`$<>&\n]", o.replace(" 2>/dev/null ", " ")), [], o)
+
+    def test_ayuda_maquina_topes_y_renglones_de_la_orden(self):
+        manual = "\n".join(f"       renglon {k} del manual con algo de texto para llenar" for k in range(60))
+
+        def orden_falsa(ctx, maquina, orden, segundos=15, sistema="", *, cuenta=False):
+            cmd = orden
+            partido = [cmd[:40], cmd[40:80], cmd[80:]]      # (la pantalla parte la orden tecleada en varios renglones)
+            return {"ok": True, "ejecutada": True, "estado": "hecha", "parado": False,
+                    "salida": "prova1@srv:~$ " + partido[0] + "\n" + "\n".join(partido[1:]) + "\n" + manual}
+        with mock.patch.object(H, "orden", orden_falsa):
+            r = H.ayuda_maquina(self.ctx, "Ubuntu Server", "sshd_config", "MaxAuthTries")
+        self.assertTrue(r["ok"], r)
+        self.assertNotIn("grep", r["texto"])      # (ni la orden ni sus trozos)
+        self.assertNotIn("sshd_config 2>", r["texto"])
+        self.assertLessEqual(len(r["texto"]), H.MAX_AYUDA + 200)      # (más las marcas de datos)
+        self.assertLessEqual(len([x for x in r["texto"].splitlines() if "renglon" in x]), H.MAX_LINEAS_AYUDA)
+        self.assertIn("renglon 0 ", r["texto"])
+        sin_nada = {"ok": True, "ejecutada": True, "estado": "hecha", "parado": False, "salida": "\n  \n"}
+        with mock.patch.object(H, "orden", lambda *a, **k: sin_nada):
+            r = H.ayuda_maquina(self.ctx, "Ubuntu Server", "sshd_config", "MaxAuthTries")
+        self.assertFalse(r["ok"], r)
+        self.assertIn("sshd_config", r["texto"])
+
+    def test_ayuda_maquina_no_ejecuta_si_el_nombre_o_la_palabra_no_valen(self):
+        with mock.patch.object(H, "orden") as orden:
+            for p, w in (("scp'; id", ""), ("scp", "$(id)"), ("scp", "a;b"), ("scp", "a|b"), ("scp", "a\nb"),
+                         ("scp", "'x'"), ("scp\nid", ""), ("scp", "a b"), ("scp|sh", "")):
+                r = H.ayuda_maquina(self.ctx, "Ubuntu Server", p, w)
+                self.assertEqual((r["ok"], r["orden"]), (False, ""), (p, w))
+            orden.assert_not_called()
 
     def test_error_de_uso(self):
         self.assertEqual(H.error_de_uso("scp -p 2222 a b", "unknown option -- p\nusage: scp [-346ABCOpqRrsTv]"),
@@ -4286,9 +4343,12 @@ class XAyuda(Base):
                           [e["texto"] for e in self.eventos if e["tipo"] == "herramienta"])
             no = H.ayuda_maquina(self.ctx, "Ubuntu Server", "scp; reboot")
             self.assertEqual((no["ok"], no["orden"]), (False, ""))
+            largo = H.ayuda_maquina(self.ctx, "Ubuntu Server", "nmap")
+            self.assertTrue(largo["ok"], largo)
+            self.assertTrue(largo["orden"].startswith("man nmap 2>/dev/null | "), largo["orden"])
             win = H.ayuda_maquina(self.ctx, "Windows 10", "ipconfig", "", "Windows 10")
             self.assertEqual((win["ok"], win["texto"]), (False, H.TEXTO_AYUDA_WINDOWS))
-            self.assertEqual(len(llamadas), 1)
+            self.assertEqual(len(llamadas), 2)      # (scp y nmap; ni lo que no vale ni Windows llegan a la máquina)
             self.ctx.parar.set()
             with self.assertRaises(H.Parado):
                 H.ayuda_maquina(self.ctx, "Ubuntu Server", "scp")

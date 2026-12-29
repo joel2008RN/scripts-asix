@@ -1014,6 +1014,33 @@ class Reparacion3(unittest.TestCase):
                 self.assertFalse(peligro.solo_lectura(orden))
 
 
+class ManSoloLectura(unittest.TestCase):
+    """«man» es de solo lectura únicamente como «man [sección] página» (sin opciones, sin sudo, sin variables delante),
+    solo o en una tubería de solo lectura; y «man … || orden de solo lectura» (el manual y, si no sale nada, lo de siempre)."""
+
+    SI = ["man ls", "man scp | head -n 14", "man 5 sshd_config 2>/dev/null | grep -i -m 6 -A 2 -- 'MaxAuthTries'",
+          "man 1p ls", "man 5 sshd_config 2>/dev/null | grep -m 14 -- '[[:alnum:]]'", "man g++", "man ssh-keygen",
+          "man 5 sshd_config 2>/dev/null | grep -i -m 4 -A 2 -- 'MaxAuthTries' || grep -r -h -s -i -m 6 "
+          "--include='sshd_config*' -- 'MaxAuthTries' /etc | head -n 15"]
+    NO = ["man -P 'sh -c id' ls", "man --html=x ls", "man ls; rm x", "MANPAGER=sh man ls", "man $(id)",
+          "man -l /etc/shadow", "man 'ls'", "man \"ls\"", "man l;s", "man -k x", "man -H ls", "man -t ls", "man -K x",
+          "man --pager=sh ls", "man ls ls ls", "man 0 ls", "man 5x7 ls", "sudo man ls", "man ./x", "man a/b", "man",
+          "man ls | sh", "man ls | tee x", "man ls > x", "man ls &", "man x || rm y",
+          "man x | grep y || rm z", "man x || ls || id", "man ls && id", "man x || ls; rm z", "man x || echo $(id)",
+          "ls || man ls", "man ls\nrm x", "man `id`", "man ls | grep a || sh", "PAGER=sh man ls", "env man ls"]
+
+    def test_la_forma_inocua_si(self):
+        for orden in self.SI:
+            with self.subTest(orden=orden):
+                self.assertTrue(peligro.solo_lectura(orden))
+                self.assertFalse(peligro.peligrosa(orden))
+
+    def test_lo_demas_no(self):
+        for orden in self.NO:
+            with self.subTest(orden=orden):
+                self.assertFalse(peligro.solo_lectura(orden))
+
+
 class CadenasDeSoloMirar(unittest.TestCase):
     """Integración Z6A/Z7: una cadena con `&&`, `||` o `;` hecha de UN trozo que solo mira y `echo`/`printf` sin
     redirección no cambia nada; un solo trozo que escriba la hace False, y dos órdenes de verdad encadenadas siguen

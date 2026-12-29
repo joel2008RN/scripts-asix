@@ -2776,12 +2776,30 @@ _AMP_SUELTO = re.compile(r"(?<!&)&(?!&)")
 _CADENA = re.compile(r"&&|\|\||;")
 
 
+_RE_PAGINA_MAN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+-]*")
+_RE_SECCION_MAN = re.compile(r"[1-9][A-Za-z]?")
+
+
+def _man_inocuo(resto: list[str]) -> bool:
+    """«man» solo en su forma inocua: una sección opcional (1 a 9, con una letra opcional) y UN nombre de página sin
+    comillas ni barras, y NINGUNA opción (-P/--pager, -H, -t, -l, -K… ejecutan órdenes o leen cualquier archivo)."""
+    if len(resto) not in (1, 2):
+        return False
+    if len(resto) == 2 and not _RE_SECCION_MAN.fullmatch(resto[0]):
+        return False
+    return bool(_RE_PAGINA_MAN.fullmatch(resto[-1]))
+
+
 def _cadena_solo_lectura(orden: str) -> bool:
     """Una cadena con `&&`, `||` o `;` solo mira si tiene UN trozo que mira (de solo lectura, mirado por separado) y lo
     demás son `echo` / `printf` (sin redirección: `>` ya se ha descartado antes). Así «test -d /srv/web && echo sigue»
     o «[ -d /srv/web ] || echo no» cuentan como no haber cambiado nada (H2), y un solo trozo que escriba («test -d x &&
     rm -rf x») la hace False. Dos órdenes de verdad encadenadas («id && ls») siguen siendo False, como antes: con la
     duda, no es de solo lectura. Un trozo vacío («ls ;» o «&& ls») es una orden rara: False."""
+    if "||" in orden and ";" not in orden and "&&" not in orden:      # «man x | grep y || grep -r y /etc»
+        a, _, b = orden.partition("||")
+        if a.split()[:1] == ["man"] and "||" not in b:
+            return solo_lectura(a) and solo_lectura(b)
     trozos = [t.strip() for t in _CADENA.split(orden)]
     if any(not t for t in trozos):
         return False
@@ -2795,7 +2813,8 @@ def solo_lectura(orden: str) -> bool:
     sin /add, /delete ni /active, `find` sin -delete, -exec, -ok ni -fprint/-fls, `date` sin fecha suelta ni -s, `ss`
     sin -K, `journalctl` sin --vacuum/--rotate/--flush, `file` sin -C, `[ … ]` cerrado; y en toda la orden ni `>`,
     `>>`, `tee`, `$(`, comilla invertida, `&` suelto, ni un `|` seguido de algo que no sea de `TUBERIA_OK` (ni `sort
-    -o`). Las cadenas con `;`, `&&` o `||`, trozo a trozo (`_cadena_solo_lectura`). Mandar la salida a /dev/null (2>/dev/null, 2>&1) no escribe nada: no cuenta. La usan también el agente y
+    -o`). `man` solo como «man [sección] página» (`_man_inocuo`: sin opciones, sin sudo, sin variables delante). Las
+    cadenas con `;`, `&&` o `||`, trozo a trozo (`_cadena_solo_lectura`; «man … || orden de solo lectura» también). Mandar la salida a /dev/null (2>/dev/null, 2>&1) no escribe nada: no cuenta. La usan también el agente y
     las herramientas para saber si, tras un «No», se ha cambiado algo (S5): `touch` y lo que escribe nunca es True."""
     orden = str(orden or "").strip()
     orden = _SIN_SALIDA.sub(" ", orden).strip()      # (2>/dev/null, >/dev/null, 2>&1: no escriben en ningún archivo)
@@ -2814,7 +2833,9 @@ def solo_lectura(orden: str) -> bool:
                                    or re.fullmatch(r"-[a-zA-Z]*o\S*", x) for x in ws[1:]):
             return False      # sort -o escribe en un archivo
     ws = partes[0].split()
+    con_sudo = False
     if ws and ws[0] == "sudo":
+        con_sudo = True
         ws = ws[1:]
         if ws and ws[0].startswith("-"):      # sudo con opciones: no sé qué hace
             return False
@@ -2824,6 +2845,8 @@ def solo_lectura(orden: str) -> bool:
     low, rlow = prog.lower(), [x.lower() for x in resto]
     if low.startswith("get-"):
         return True
+    if prog == "man":      # solo «man [sección] página» (sin sudo ni opciones: _man_inocuo)
+        return not con_sudo and _man_inocuo(resto)
     if low in [x.lower() for x in SOLO_LECTURA + SOLO_LECTURA_EXTRA]:
         # algunas de la lista también cambian cosas con según qué argumentos
         if low == "ip":
