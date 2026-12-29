@@ -2769,7 +2769,8 @@ def _juntar_renglones(renglones: list[str]) -> list[str]:
     return out
 
 
-_SIN_SALIDA = re.compile(r"(?:(?<=\s)|^)(?:\d*>>?|&>>?)\s*/dev/null(?=\s|$)|(?:(?<=\s)|^)\d*>&\d(?=\s|$)")
+_SIN_SALIDA = re.compile(r"(?:(?<=\s)|^)(?:\d*>>?|&>>?)\s*/dev/null(?=\s|$|[;|&)])"
+                         r"|(?:(?<=\s)|^)\d*>&\d(?=\s|$|[;|&)])")      # (también pegado a «;», «|», «&» o «)»: «2>/dev/null;»)
 
 
 _AMP_SUELTO = re.compile(r"(?<!&)&(?!&)")
@@ -2791,11 +2792,13 @@ def _man_inocuo(resto: list[str]) -> bool:
 
 
 def _cadena_solo_lectura(orden: str) -> bool:
-    """Una cadena con `&&`, `||` o `;` solo mira si tiene UN trozo que mira (de solo lectura, mirado por separado) y lo
-    demás son `echo` / `printf` (sin redirección: `>` ya se ha descartado antes). Así «test -d /srv/web && echo sigue»
-    o «[ -d /srv/web ] || echo no» cuentan como no haber cambiado nada (H2), y un solo trozo que escriba («test -d x &&
-    rm -rf x») la hace False. Dos órdenes de verdad encadenadas («id && ls») siguen siendo False, como antes: con la
-    duda, no es de solo lectura. Un trozo vacío («ls ;» o «&& ls») es una orden rara: False."""
+    """Una cadena con `&&`, `||` o `;` solo mira si TODOS sus trozos, mirados uno a uno, son de solo lectura o son
+    `echo` / `printf` (sin redirección: `>` ya se ha descartado antes), y al menos uno mira. Así «test -d /srv/web &&
+    echo sigue», «[ -d /srv/web ] || echo no» y la comprobación de varias cosas de una vez («id prova1; id prova2;
+    ls /srv/web») cuentan como no haber cambiado nada, y un solo trozo que escriba («test -d x && rm -rf x») la hace
+    False. (Antes dos órdenes que miran encadenadas daban False «por si acaso»: en una prueba real, la comprobación
+    final de una limpieza no contó como mirada y el resultado salió «a medias» estando todo bien.) Un trozo vacío
+    («ls ;» o «&& ls») es una orden rara: False; solo `echo`/`printf`, también."""
     if "||" in orden and ";" not in orden and "&&" not in orden:      # «man x | grep y || grep -r y /etc»
         a, _, b = orden.partition("||")
         if a.split()[:1] == ["man"] and "||" not in b:
@@ -2804,7 +2807,7 @@ def _cadena_solo_lectura(orden: str) -> bool:
     if any(not t for t in trozos):
         return False
     miran = [t for t in trozos if t.split()[0] not in ("echo", "printf")]
-    return len(miran) == 1 and solo_lectura(miran[0])
+    return bool(miran) and all(solo_lectura(t) for t in miran)
 
 
 def solo_lectura(orden: str) -> bool:

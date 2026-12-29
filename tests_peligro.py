@@ -340,7 +340,7 @@ class SoloLectura(unittest.TestCase):
 
     def test_no(self):
         for orden in ("ip link set enp0s3 down", "ip addr add 10.0.0.1/24 dev eth0", "ls > a.txt", "cat a >> b", "ls | tee x",
-                      "echo $(id)", "echo `id`", "id; reboot", "id && ls", "ls || ls", "ls | xargs rm", "ping 8.8.8.8",
+                      "echo $(id)", "echo `id`", "id; reboot", "id && reboot", "ls || touch x", "ls | xargs rm", "ping 8.8.8.8",
                       "systemctl restart ssh", "journalctl -f", "net user prova Clau1 /add", "net user prova /active:no",
                       "find / -name x -delete", "find . -exec rm {} ;", "hostname nuevo", "date -s 10:00", "ipconfig /release",
                       "touch x", "sudo -u alumne ls", "", "ifconfig eth0 down", "useradd prova"):
@@ -1026,8 +1026,11 @@ class ManSoloLectura(unittest.TestCase):
           "man -l /etc/shadow", "man 'ls'", "man \"ls\"", "man l;s", "man -k x", "man -H ls", "man -t ls", "man -K x",
           "man --pager=sh ls", "man ls ls ls", "man 0 ls", "man 5x7 ls", "sudo man ls", "man ./x", "man a/b", "man",
           "man ls | sh", "man ls | tee x", "man ls > x", "man ls &", "man x || rm y",
-          "man x | grep y || rm z", "man x || ls || id", "man ls && id", "man x || ls; rm z", "man x || echo $(id)",
-          "ls || man ls", "man ls\nrm x", "man `id`", "man ls | grep a || sh", "PAGER=sh man ls", "env man ls"]
+          "man x | grep y || rm z", "man x || ls; rm z", "man x || echo $(id)", "man ls && reboot",
+          "man -P 'sh -c id' ls && id", "MANPAGER=sh man ls; id",
+          "man ls\nrm x", "man `id`", "man ls | grep a || sh", "PAGER=sh man ls", "env man ls"]
+    # (encadenado con otras órdenes que solo miran también es de solo lectura: cada trozo se mira por separado)
+    CADENA_SI = ["man x || ls || id", "man ls && id", "ls || man ls"]
 
     def test_la_forma_inocua_si(self):
         for orden in self.SI:
@@ -1040,18 +1043,29 @@ class ManSoloLectura(unittest.TestCase):
             with self.subTest(orden=orden):
                 self.assertFalse(peligro.solo_lectura(orden))
 
+    def test_encadenado_con_ordenes_que_miran(self):
+        for orden in self.CADENA_SI:
+            with self.subTest(orden=orden):
+                self.assertTrue(peligro.solo_lectura(orden))
+                self.assertFalse(peligro.peligrosa(orden))
+
 
 class CadenasDeSoloMirar(unittest.TestCase):
-    """Integración Z6A/Z7: una cadena con `&&`, `||` o `;` hecha de UN trozo que solo mira y `echo`/`printf` sin
-    redirección no cambia nada; un solo trozo que escriba la hace False, y dos órdenes de verdad encadenadas siguen
-    en False (con la duda, no). Y un `&` suelto ejecuta lo que va detrás: «ls & rm -rf /srv/web» no es de solo
-    lectura (antes daba True y, tras un «No», se colaba como «solo mira»)."""
+    """Integración Z6A/Z7: una cadena con `&&`, `||` o `;` cuyos trozos, uno a uno, solo miran (o son `echo`/`printf`
+    sin redirección) no cambia nada; un solo trozo que escriba la hace False. Varias órdenes que miran encadenadas
+    («id a; id b; ls c») también son de solo lectura: es como se comprueba una limpieza de una vez. Y un `&` suelto
+    ejecuta lo que va detrás: «ls & rm -rf /srv/web» no es de solo lectura (antes daba True y, tras un «No», se
+    colaba como «solo mira»)."""
 
     SI = ["test -d /srv/web && echo sigue", "[ -d /srv/web ] || echo no", "test -e /etc/x && echo si || echo no",
           "stat /srv/web 2>/dev/null || echo no existe", "cat /etc/hostname; printf '%s' fin", "ls 2>&1 && echo ok",
-          "sudo test -f /etc/shadow && echo hay", "cat a | grep b; echo fin"]
+          "sudo test -f /etc/shadow && echo hay", "cat a | grep b; echo fin",
+          "ls -la /srv; df -h", "id alumne && getent group sudo", "id && ls", "ls || ls",
+          "id prova12a; id prova12b; getent group taller12; ls /srv/taller12",
+          "ls /srv && cat /etc/hostname || echo no", "id prova1 2>/dev/null; getent passwd prova1 | grep prova1"]
     NO = ["ls & rm -rf /srv/web", "ls -l /etc/passwd &", "cat a | grep b & rm c", "test -d x && rm -rf x",
-          "ls -la /srv; df -h", "id alumne && getent group sudo",
+          "id prova12a; sudo userdel -r prova12a", "id prova1 && sudo passwd -l prova1", "ls /srv; cd /srv; rm x",
+          "id a; id b; ls c > lista.txt", "id a; ls $(cat x)",
           "[ -d /srv/web ] || mkdir /srv/web", "ls; touch a", "echo a; echo b", "echo hola && echo adios", "ls ;",
           "&& ls", "ls && printf x > f", "test -d /srv && echo x | tee y", "stat x || sudo rm x",
           "test -d /srv/web && echo $(rm -rf /srv/web)"]
