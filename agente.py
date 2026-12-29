@@ -32,6 +32,7 @@ import buscar
 import conversaciones
 import dsl
 import herramientas
+import pc
 import peligro
 
 try:
@@ -45,7 +46,8 @@ except ImportError:
 
 # ---------------------------------------------------------------- acciones, temas y topes
 
-ACCIONES = ("preguntar", "plan", "mirar_pantalla", "orden", "buscar", "escribir_codigo", "ejecutar_practica", "responder", "terminar")
+ACCIONES = ("preguntar", "plan", "mirar_pantalla", "orden", "buscar", "escribir_codigo", "ejecutar_practica", "ordenador",
+            "responder", "terminar")
 TEMAS = ("linux", "linux_escritorio", "windows", "windows_server", "redes", "packet_tracer", "seguridad")
 MODOS = ("preguntar", "hacer", "olvidar")
 
@@ -56,6 +58,7 @@ TOPE_ORDENES = 12
 TOPE_ESCRIBIR = 3            # escribir_codigo por tarea, contando las rondas de reparación
 TOPE_EJECUCIONES = 3         # ejecuciones de la práctica por tarea (1 + 2 rondas)
 TOPE_PLANES = 3
+TOPE_ORDENADOR = 6           # acciones «ordenador» (abrir cosas en el PC del alumno) por tarea
 RONDAS = 2                   # reparaciones automáticas por tarea (P2 del dueño)
 MALAS_SEGUIDAS = 2           # respuestas inservibles seguidas al mismo motor; la siguiente va al otro servicio
 MALAS_TOPE = 4               # inservibles (de formato) en toda la tarea → «no_se_pudo»
@@ -108,6 +111,20 @@ M_EJECUCIONES = "Ya has hecho las {n} ejecuciones de esta tarea. Termina con lo 
 M_PLANES = "Ya has hecho {n} planes. Sigue con el que hay."
 M_LINEA = "La orden tiene que ser de una sola línea y de 300 letras como mucho."
 M_TEMAS = "En «escribir_codigo», «temas» tiene que llevar de 1 a 3 de: " + ", ".join(TEMAS) + "."
+# la acción «ordenador»: abrir cosas en el PC del alumno (lista cerrada; nada de órdenes de consola)
+QUE_PC = ("web", "buscar", "programa", "ruta")
+DONDE_PC = ("google", "noticias", "youtube", "imagenes", "mapas", "wikipedia")
+NAVEGADORES = ("chrome", "chromium", "firefox", "edge", "brave")
+M_PC_QUE = ("En «ordenador», «que» tiene que ser web, buscar, programa o ruta. «ordenador» no ejecuta órdenes: para eso "
+            "está «orden», en una máquina.")
+M_PC_NAVEGADOR = "En «ordenador», «navegador» tiene que ser uno de: " + ", ".join(NAVEGADORES) + " (o vacío: el de siempre)."
+M_PC_DONDE = "En «ordenador» con «buscar», «donde» tiene que ser uno de: " + ", ".join(DONDE_PC) + "."
+M_PC_URL = ("Esa dirección no se puede abrir: tiene que ser http o https, con un nombre de sitio válido y sin usuario ni "
+            "contraseña dentro.")
+M_PC_CLAVE = "Esa dirección lleva algo que parece una clave o una contraseña: no se abre."
+M_PC_TOPE = "Ya has usado las {n} acciones «ordenador» de esta tarea. Termina con lo que tienes."
+M_PC_TERMINAL = ("«ordenador» no abre la terminal de una máquina virtual ni ejecuta órdenes: usa «orden» con el nombre de "
+                 "la máquina.")
 M_OPCIONES = "En «preguntar», «opciones» tiene que ser una lista de 2 a 4 respuestas cortas."
 M_PASOS = "En «plan», «pasos» tiene que ser una lista de 1 a 8 pasos cortos."
 M_RESPONDER = ("Has hecho un plan para la máquina y aún no has mirado nada en ella: usa «orden» o «mirar_pantalla», "
@@ -129,6 +146,13 @@ N_PLAN_META = ("He quitado del plan lo que hace la app sola ({pasos}): el plan d
                "escribir el código, ejecutarlo ni entregar el Word.")
 N_PLAN_OBJETIVO = "Tu «plan» venía sin objetivo claro: he puesto de objetivo la petición del alumno."
 N_MAQUINA_UNICA = "He usado «{maquina}»: es la única máquina encendida que encaja con «{nombre}»."
+N_MAQUINA_APAGADA = ("He usado «{maquina}»: es la única máquina que encaja con «{nombre}». Está apagada: el programa la "
+                     "enciende sola y el alumno solo tendrá que iniciar sesión (ya se lo he dicho).")
+N_MAQUINA_SOLA = ("Solo hay una máquina («{maquina}») y está apagada: la he usado. El programa la enciende solo y el alumno "
+                  "solo tendrá que iniciar sesión (ya se lo he dicho).")
+M_ELIGE_APAGADA = ("No hay ninguna máquina encendida y no has dicho cuál. Elige tú la que haga falta entre las apagadas y "
+                   "úsala por su nombre: el programa la enciende sola y el alumno solo tendrá que iniciar sesión. No "
+                   "preguntes al alumno salvo que de verdad no se pueda saber. Apagadas: {lista}.")
 N_NO_PREGUNTO = ("No hace falta preguntar: de esas máquinas solo «{maquina}» está encendida, así que es esa (ya se lo he "
                  "dicho al alumno). Sigue con ella.")
 N_ADJ_SIGUE = "(El adjunto sigue y no lo ves: aquí solo van sus primeras {n} letras.)"
@@ -155,6 +179,13 @@ TEXTO_AUSENTE_EN = "Lo he parado: la ventana estaba cerrada y no has vuelto a ti
 # la tarjeta de permiso se quedó sin contestar (herramientas: estado "sin_respuesta"): no es un «No» (P4; acuerdo del cierre)
 TEXTO_SIN_RESPUESTA = "No lo he hecho: no has contestado a la pregunta de permiso. Si quieres, pídemelo otra vez."
 TEXTO_MAQUINA_UNICA = "Lo hago en «{maquina}»: es la única de esas máquinas que está encendida."          # (R11)
+# el programa enciende solo las máquinas apagadas que hacen falta (engine.Run.prepare); al alumno solo le queda iniciar sesión
+TEXTO_ENCIENDO = "Enciendo «{maquina}»: cuando arranque, inicia sesión y sigo sola."
+# lo que se hace en el PC del alumno (acción «ordenador» y camino directo): sin darlo por visto, el programa no ve su pantalla
+TEXTO_PC_EN_MARCHA = "▸ Pidiendo a tu ordenador que abra {que}…"
+TEXTO_PC_ERROR = "No he podido pedirle eso a tu ordenador."
+TEXTO_PC_NO_PERMISO = "El alumno ha dicho que no a abrir esa dirección: busca otra forma o termina."
+MOTIVO_PC = "abrir esta dirección en tu ordenador"
 TEXTO_CLAVE_CHAT = "Las contraseñas no me las des: cuando la máquina la pida, escríbela tú allí."
 TEXTO_CLAVE_QUITADA = "(contraseña quitada)"
 TEXTO_DUDA_CORREGIR = ("El paso {n} se ha dado por bueno sin poder comprobarlo ({texto}). Hazlo de forma que el programa "
@@ -333,6 +364,9 @@ ALIAS_ACCION = {
                         "generar_codigo", "escriure_codi", "escribir_el_codigo", "crear_codigo"),
     "ejecutar_practica": ("ejecutar_practica", "run_practice", "executa_practica", "executar_practica", "run_practica",
                           "ejecutar_la_practica", "executa_la_practica", "lanzar_practica"),
+    "ordenador": ("ordenador", "ordinador", "pc", "computer", "mi_ordenador", "el_ordenador", "abrir_en_ordenador",
+                  "abrir_en_el_ordenador", "abrir_en_pc", "abrir_pc", "abrir_web", "abrir_pagina", "abrir_programa", "open_url",
+                  "open_web", "pc_alumno", "ordenador_alumno"),
     "responder": ("responder", "answer", "respon", "reply", "contestar", "respondre", "explicar", "respuesta"),
     "terminar": ("terminar", "finish", "done", "acaba", "fi", "end", "final", "finalizar", "acabar", "terminate", "fin",
                  "acabat", "terminado"),
@@ -347,6 +381,7 @@ CLAVES = {      # argumentos de cada acción (los que se reconocen; lo demás se
     "buscar": ("como", "teoria", "error", "web"),
     "escribir_codigo": ("encargo", "temas", "maquinas", "corregir", "no_tocar_antes_de"),
     "ejecutar_practica": ("desde",),
+    "ordenador": ("que", "valor", "donde", "navegador"),
     "responder": (),
     "terminar": ("estado", "reintentar_desde", "nota", "respuesta"),
 }
@@ -374,6 +409,11 @@ ALIAS_ARGS = {
     "teoria": ("teoria", "theory", "concepto", "concept", "wiki", "wikipedia", "titulo", "title", "tema_wiki"),
     "error": ("error", "err", "mensaje_error", "error_message", "missatge_error"),
     "web": ("web", "internet", "buscador", "google", "pregunta", "question", "search"),
+    "que": ("que", "what", "tipo", "type", "kind", "clase", "accion_pc", "abrir"),
+    "valor": ("valor", "value", "url", "direccion", "adreca", "address", "link", "enlace", "programa", "ruta", "path",
+              "nombre", "name", "texto", "consulta", "query", "busqueda", "termino"),
+    "donde": ("donde", "where", "en", "sitio", "site", "motor", "engine", "lugar", "buscador"),
+    "navegador": ("navegador", "browser", "con", "navegador_web", "navigator"),
 }
 ALIAS_TEMA = {
     "linux": ("linux", "ubuntu", "ubuntu_server", "debian", "terminal", "consola", "linux_server", "servidor_linux"),
@@ -393,6 +433,29 @@ ALIAS_ESTADO = {
     "no_se_pudo": ("no_se_pudo", "failed", "fallo", "error", "no_es_pot", "imposible", "fail", "no_s_ha_pogut", "fallado"),
 }
 _ESTADO = {alias: k for k, v in ALIAS_ESTADO.items() for alias in v}
+# la acción «ordenador»: lo que escribe el modelo, a los valores de la lista cerrada de pc.py
+ALIAS_QUE_PC = {
+    "web": ("web", "url", "pagina", "enlace", "link", "direccion", "sitio", "abrir_web", "open_url", "website", "pagina_web"),
+    "buscar": ("buscar", "busqueda", "search", "cerca", "cercar", "google", "buscador"),
+    "programa": ("programa", "app", "aplicacion", "aplicatiu", "application", "program", "software", "abrir_programa"),
+    "ruta": ("ruta", "carpeta", "archivo", "fichero", "documento", "folder", "file", "path", "directorio", "document"),
+}
+_QUE_PC = {alias: k for k, v in ALIAS_QUE_PC.items() for alias in v}
+ALIAS_DONDE_PC = {
+    "google": ("google", "buscador", "web", "internet", "search", "defecto"),
+    "noticias": ("noticias", "noticia", "news", "notícies", "noticies", "google_news", "google_noticias"),
+    "youtube": ("youtube", "video", "videos", "vídeos"),
+    "imagenes": ("imagenes", "imagen", "images", "image", "imatges", "fotos", "google_imagenes"),
+    "mapas": ("mapas", "mapa", "maps", "map", "mapes", "google_maps"),
+    "wikipedia": ("wikipedia", "wiki", "viquipedia", "viquipèdia"),
+}
+_DONDE_PC = {_clave(alias): k for k, v in ALIAS_DONDE_PC.items() for alias in v}
+ALIAS_NAVEGADOR = {
+    "chrome": ("chrome", "google_chrome", "googlechrome"), "chromium": ("chromium",),
+    "firefox": ("firefox", "mozilla", "mozilla_firefox"), "edge": ("edge", "microsoft_edge", "msedge"), "brave": ("brave",),
+}
+_NAVEGADOR = {alias: k for k, v in ALIAS_NAVEGADOR.items() for alias in v}
+_SIN_NAVEGADOR = frozenset(("", "predeterminado", "default", "defecto", "el_de_siempre", "ninguno", "auto", "automatico", "none"))
 
 
 def _fuera_de_cadenas(s, cambio):
@@ -689,6 +752,32 @@ def _normalizar_args(accion, a):
     elif accion == "ejecutar_practica":
         n = _entero(a.get("desde"))
         out["desde"] = n if n and n >= 1 else 1
+    elif accion == "ordenador":
+        if not _texto(a.get("que")):
+            # (sin «que» pero con una dirección clara en «valor»: es una página; si no, falta)
+            if not re.fullmatch(r"(?i)(?:https?://)?[\w-]+(?:\.[\w-]+)+(?:[/?#:]\S*)?", _texto(a.get("valor"))):
+                raise falta("que")
+            a = dict(a, que="web")
+        que = _QUE_PC.get(_clave(a.get("que")))
+        if que is None:
+            raise TurnoMalo(M_PC_QUE)
+        crudo = _texto(a.get("valor"))
+        # (una dirección no se corta: pasada de 2000 letras, pc.url_valida la rechaza; lo demás son palabras sueltas)
+        valor = crudo[:2001] if que == "web" else " ".join(crudo.split())[:200]
+        donde = ""
+        if que == "buscar":
+            donde = _DONDE_PC.get(_clave(a.get("donde") or "google"))
+            if donde is None:
+                raise TurnoMalo(M_PC_DONDE)
+        if not valor and not (que == "buscar" and donde == "noticias"):      # («noticias» sin tema = la portada de hoy)
+            raise falta("valor")
+        nav = ""
+        if que in ("web", "buscar"):
+            nombre = _clave(a.get("navegador") or "")
+            nav = "" if nombre in _SIN_NAVEGADOR else _NAVEGADOR.get(nombre)
+            if nav is None:
+                raise TurnoMalo(M_PC_NAVEGADOR)
+        out.update(que=que, valor=valor, donde=donde, navegador=nav)
     elif accion == "terminar":
         estado = _ESTADO.get(_clave(a.get("estado") or "hecho"))
         out["estado"] = estado or "a_medias"
@@ -1179,6 +1268,23 @@ def unica_encendida(nombre, inv=None):
             inv = []
     encajan = [m for m in inv or [] if clave in _plano(m.get("name")) or clave in _plano(m.get("ostype"))]
     encendidas = [m.get("name") for m in encajan if m.get("state") == "running" and m.get("name")]
+    return encendidas[0] if len(encendidas) == 1 else None
+
+
+def unica_que_encaja(nombre, inv=None):
+    """Si `nombre` («Windows», «ubuntu», «Linux») encaja, por su nombre, por su `ostype` o por su sistema en llano
+    (`herramientas.sistema_de`), con UNA sola máquina del inventario: su nombre de VirtualBox, esté encendida o no (el
+    programa la enciende solo). Si encajan varias, la única encendida de ellas (`unica_encendida`). Si no, None."""
+    clave = _plano(nombre)
+    if len(clave) < 3:
+        return None
+    if inv is None:
+        inv = _inventario()
+    encajan = [m for m in inv or [] if m.get("name") and (clave in _plano(m.get("name")) or clave in _plano(m.get("ostype"))
+                                                           or clave in _plano(herramientas.sistema_de(m)))]
+    if len(encajan) == 1:
+        return encajan[0]["name"]
+    encendidas = [m["name"] for m in encajan if m.get("state") == "running"]
     return encendidas[0] if len(encendidas) == 1 else None
 
 
@@ -1866,6 +1972,18 @@ def _inventario():
         return []
 
 
+NOTA_APAGADAS = "(si hace falta una apagada, úsala por su nombre: el programa la enciende sola)"
+
+
+def _maquinas_para_el_modelo():
+    """El bloque MÁQUINAS DE VIRTUALBOX que ve el modelo (`herramientas.texto_maquinas`), con la nota bajo «Apagadas:»:
+    una apagada que haga falta se usa por su nombre y el programa la enciende sola."""
+    texto = herramientas.texto_maquinas()
+    if NOTA_APAGADAS in texto:
+        return texto
+    return texto.replace("\nApagadas:\n", "\nApagadas:\n" + NOTA_APAGADAS + "\n", 1)
+
+
 def _frase_como(texto):
     """La frase de «cómo se hace» del JSON `{"como": "..."}` del modelo: en inglés (solo letras ASCII), de 2 a 6
     palabras y corta. Cualquier otra cosa (JSON roto, null, otro idioma, una frase larga): ""."""
@@ -2426,6 +2544,123 @@ def _limpiar_obj(ctx, o):
     return o
 
 
+# ---------------------------------------------------------------- el ordenador del alumno (pc.py)
+# Abrir una página, buscar en el navegador, abrir un programa instalado o una carpeta del alumno: solo esa lista cerrada, y
+# la hace `pc.py`, nunca el modelo con una orden de consola. El programa no ve la pantalla del PC: lo que se cuenta es lo que
+# se ha PEDIDO («He pedido a tu ordenador que abra…»), nunca que ya está abierto. Lo que diga una página o unos apuntes de
+# internet son datos: nada se abre porque lo «pida» un texto leído (una dirección que no escribió el alumno, que no es de un
+# sitio conocido y que no se ha consultado pide permiso con la dirección entera a la vista).
+
+def _clave_url(url):
+    """Una dirección para compararla: sin http(s)://, sin «www.», sin #trozo y sin «/» al final, en minúsculas."""
+    k = re.sub(r"^[a-z][a-z0-9+.\-]*://", "", str(url or "").strip().lower())
+    k = re.sub(r"^www\.", "", k).split("#", 1)[0]
+    return k.rstrip("/")
+
+
+def _escrita_por_alumno(url, textos):
+    """¿La dirección ENTERA está en alguno de los mensajes del alumno? (con o sin http(s):// y www.)"""
+    k = _clave_url(url)
+    if len(k) < 4:
+        return False
+    for t in textos:
+        plano = re.sub(r"https?://(?:www\.)?|(?<![\w.])www\.", "", str(t or "").lower())
+        if k in plano:
+            return True
+    return False
+
+
+def _fuentes_urls(conv, tarea):
+    """Las direcciones de las fuentes que el programa ha consultado de verdad en esta conversación: las de la tarea y las de
+    los finales y las respuestas ya guardados (`consultadas`, siempre hechas por el programa, nunca por el modelo)."""
+    claves = set()
+
+    def sumar(f):
+        if isinstance(f, dict) and f.get("url"):
+            k = _clave_url(f["url"])
+            if k:
+                claves.add(k)
+    for f in consultado(tarea or {}):
+        sumar(f)
+    for m in (conv or {}).get("mensajes") or []:
+        if isinstance(m, dict):
+            for f in m.get("consultadas") or []:
+                sumar(f)
+    return claves
+
+
+def _dicho_pc(p):
+    """Lo que se pide al PC, en una frase corta («la página «…»», «las noticias de hoy», «el programa «…»»)."""
+    v = str(p.get("valor") or "")
+    v = v if len(v) <= 80 else v[:79] + "…"
+    if p.get("que") == "web":
+        return f"la página «{v}»"
+    if p.get("que") == "buscar":
+        if p.get("donde") == "noticias" and not v:
+            return "las noticias de hoy"
+        return f"«{v}» en {p.get('donde') or 'google'}" if v else f"{p.get('donde') or 'google'}"
+    if p.get("que") == "programa":
+        return f"el programa «{v}»"
+    return f"«{v}»"
+
+
+def _res_pc(r, pedido):
+    """El resultado de `pc.hacer` ya limpio: siempre {"ok", "estado", "texto", "parecidos"…}; lo que no cuadra (o lo que
+    lance pc) sale como un error honrado, nunca como «hecho». `ok` solo con el estado «pedido»."""
+    r = r if isinstance(r, dict) else {}
+    estado = str(r.get("estado") or "error")
+    texto = " ".join(str(r.get("texto") or "").split()) or TEXTO_PC_ERROR
+    parecidos = [str(x) for x in (r.get("parecidos") or []) if str(x).strip()][:5] if isinstance(r.get("parecidos"), list) else []
+    return {"ok": bool(r.get("ok")) and estado == "pedido", "estado": estado, "que": str(r.get("que") or pedido.get("que") or ""),
+            "valor": str(r.get("valor") or pedido.get("valor") or ""), "navegador": str(r.get("navegador") or ""),
+            "texto": texto, "parecidos": parecidos}
+
+
+def pedido_pc(texto):
+    """El pedido directo de una frase del alumno («abre Chrome y busca las noticias de hoy»): lo reconoce `pc.entender` sin
+    ningún modelo. None si no está claro, o si la frase habla de una máquina virtual (eso no es del PC: «abre la terminal en
+    el servidor»; aquí se mira además de lo que diga pc)."""
+    t = str(texto or "").strip()
+    if not t or nombra_maquina(t):
+        return None
+    try:
+        p = pc.entender(t)
+    except Exception:  # noqa: BLE001  (un fallo del reconocedor no rompe el turno: sigue el camino de siempre)
+        return None
+    if not isinstance(p, dict) or p.get("que") not in QUE_PC:
+        return None
+    return {"que": p["que"], "valor": str(p.get("valor") or "")[:2001], "donde": str(p.get("donde") or ""),
+            "navegador": str(p.get("navegador") or "")}
+
+
+# programas que son la terminal de una máquina (no un programa del PC del alumno): «ordenador» no ejecuta órdenes
+_TERMINAL_PC = re.compile(r"(?:^|\W)(?:terminal|consola|console|shell|bash|cmd|powershell|simbolo del sistema|command prompt)(?:$|\W)")
+
+# lo que dice un texto del modelo cuando afirma que algo ya está abierto o se ve: el programa no puede verlo
+_AFIRMA_ABIERTO = re.compile(r"(?i)\b(?:abiert[oa]s?|obert[a]?s?|opened|lanzad[oa]s?|llan[cç]at\w*|se\s+ven?|es\s+veu(?:en)?"
+                             r"|you\s+can\s+see|ya\s+tienes|ja\s+tens)\b")
+_PEDIDO_DICHO = re.compile(r"(?i)\b(?:pedido|demanat|asked|requested|no\s+puedo\s+ver|no\s+puc\s+veure)\b")
+
+
+def _frases(texto):
+    return [f for linea in str(texto or "").split("\n") for f in (re.split(r"(?<=[.!?])\s+", linea) if linea.strip() else [""])]
+
+
+def afirma_abierto(texto):
+    """¿Algún renglón dice que algo YA está abierto o se ve (sin decir que solo se ha pedido)?"""
+    return any(_AFIRMA_ABIERTO.search(f) and not _PEDIDO_DICHO.search(f) for f in _frases(texto))
+
+
+def sin_afirmar_abierto(texto):
+    """El texto sin las frases que dan por abierto o visto algo del ordenador (se queda lo demás)."""
+    lineas = []
+    for linea in str(texto or "").split("\n"):
+        buenas = [f for f in re.split(r"(?<=[.!?])\s+", linea) if f.strip()
+                  and not (_AFIRMA_ABIERTO.search(f) and not _PEDIDO_DICHO.search(f))]
+        lineas.append(" ".join(buenas))
+    return re.sub(r"\n{3,}", "\n\n", "\n".join(lineas)).strip()
+
+
 # ================================================================ un turno (Preguntar o Hacer)
 
 class _Turno:
@@ -2538,11 +2773,13 @@ class _Turno:
         return _juntar(msgs)
 
     def responder_charla(self, mensajes, sistema, imagen=None, id_respuesta=None, chip=False, papel="charla",
-                         transformar=None, pie=""):
+                         transformar=None, pie="", fuentes=None):
         """Una respuesta poco a poco (trozo → respuesta). Con Parar, lo que haya salido + «(cortado)». `transformar`
         cambia el texto final antes de emitirlo (marcas de «no comprobado», frases que piden una contraseña). `pie` es una
         línea del programa que va al final, también si se corta («He consultado: …», PENSAR-C): va en el evento
-        «respuesta», que es lo que se guarda en la conversación."""
+        «respuesta», que es lo que se guarda en la conversación. `fuentes`: las que de verdad se han consultado
+        (`consultado`), que se guardan en ese mismo evento como `consultadas` (la acción «ordenador» sabe así qué
+        direcciones vienen de una consulta del programa y cuáles no)."""
         rid = id_respuesta or self.ctx.nuevo_id("r")
         salido = []
 
@@ -2564,13 +2801,51 @@ class _Turno:
             texto = transformar(texto)
         if pie:
             texto = (texto.rstrip() + "\n\n" if str(texto or "").strip() else "") + pie
-        self.ev("respuesta", rid, texto=texto, motor=r.etiqueta, cortada=bool(r.cortada), chip_hacer=bool(chip))
+        extra = {"consultadas": consultado({"fuentes": list(fuentes)})} if fuentes else {}
+        self.ev("respuesta", rid, texto=texto, motor=r.etiqueta, cortada=bool(r.cortada), chip_hacer=bool(chip), **extra)
         return r
+
+    # ---------------------------------------------------------------- el ordenador del alumno
+
+    def pc_hacer(self, pedido, lengua="es"):
+        """Pide a `pc.hacer` un pedido de la lista cerrada y lo cuenta en el chat con el MISMO tipo de suceso que una búsqueda
+        o una orden (`herramienta`: en marcha → ok o fallo). Nunca lanza (salvo Parar). Devuelve el resultado limpio
+        (`_res_pc`) y, en una tarea, lo apunta en `ordenador` para el final. No cambia ninguna máquina."""
+        h = self.ev("herramienta", texto=TEXTO_PC_EN_MARCHA.format(que=_dicho_pc(pedido)), estado="en_marcha")
+        try:
+            r = _res_pc(pc.hacer(dict(pedido), lengua), pedido)
+        except herramientas.Parado:
+            raise
+        except Exception:  # noqa: BLE001
+            traceback.print_exc()
+            r = _res_pc(None, pedido)
+        self.ev("herramienta", h.get("id"), texto=self.ctx.limpiar(r["texto"]), estado="ok" if r["ok"] else "fallo")
+        if self.t is not None:
+            lista = self.t.setdefault("ordenador", [])
+            if len(lista) < 20:
+                lista.append({"que": r["que"], "valor": r["valor"][:300], "donde": str(pedido.get("donde") or ""),
+                              "estado": r["estado"], "texto": r["texto"][:400]})
+            self.guardar()
+        return r
+
+    def directo_pc(self, texto):
+        """El camino directo de Preguntar: si lo que escribe el alumno es un pedido claro para su ordenador
+        (`pedido_pc`), el programa lo hace y contesta con lo que dice `pc.hacer`, sin gastar ninguna consulta al modelo
+        (vale con la IA integrada y aunque ningún motor conteste). True si lo ha hecho."""
+        pedido = pedido_pc(texto)
+        if pedido is None:
+            return False
+        r = self.pc_hacer(pedido, idioma_resumen(texto) or "es")
+        self.ev("respuesta", self.ctx.nuevo_id("r"), texto=self.ctx.limpiar(r["texto"]), motor="", cortada=False,
+                chip_hacer=False)
+        return True
 
     # ---------------------------------------------------------------- Preguntar
 
     def charla(self, texto, adjuntos, id_mensaje, hay_espera=False):
         try:
+            if self.directo_pc(texto):      # (abrir algo en su PC: sin modelo, también con la IA integrada)
+                return
             self._charla(texto, adjuntos, id_mensaje, hay_espera)
         except herramientas.Parado:
             pass      # (la respuesta cortada ya se ha emitido, si había empezado)
@@ -2617,7 +2892,7 @@ class _Turno:
         mensajes = _juntar(self.historial(conv, id_mensaje, self.tope_historial(local, sistema, contenido))
                            + [{"role": "user", "content": contenido}])
         extra = ({"transformar": lambda x: sin_citas_inventadas(x, halladas),
-                  "pie": linea_consultado_charla(halladas, _lengua_pregunta(texto))} if halladas else {})
+                  "pie": linea_consultado_charla(halladas, _lengua_pregunta(texto)), "fuentes": halladas} if halladas else {})
         self.responder_charla(mensajes, sistema, imagen=imagen, chip=False if hay_espera else nombra_maquina(texto), **extra)
 
     def investigar(self, texto, adjs, conv, local):
@@ -2753,11 +3028,33 @@ class _Hacer(_Turno):
     # ---------------------------------------------------------------- arranques
 
     def nueva(self, conv, texto, adjuntos, id_mensaje):
-        """Primera vuelta de una tarea nueva: monta el primer mensaje y entra en el bucle."""
+        """Primera vuelta de una tarea nueva: monta el primer mensaje y entra en el bucle. Si lo pedido es abrir algo en el
+        PC del alumno y se entiende a la primera (`pedido_pc`), no entra en el bucle: lo hace el programa, sin consultar
+        al modelo (`directo_pc_tarea`)."""
+        pedido = pedido_pc(texto)
+        if pedido is not None:
+            return self.trabajar(lambda: self.directo_pc_tarea(texto, pedido))
         conv = self.compactar(conv, id_mensaje, local=self.local())
         self.t["primer_mensaje"] = self.primer_mensaje(conv, texto, adjuntos, id_mensaje)
         self.guardar()
         return self.trabajar(self.bucle)
+
+    def directo_pc_tarea(self, texto, pedido):
+        """Una tarea de un paso para el ordenador del alumno, sin consultar al modelo: el plan es ese paso, `pc.hacer` lo
+        pide, el paso queda hecho solo si el sistema aceptó el pedido, y la tarea acaba «hecho» o, si no se pudo, «no se pudo»
+        con el motivo (el «texto» de pc, honrado: no se ve su pantalla)."""
+        t = self.t
+        t["primer_mensaje"] = "PETICIÓN DEL ALUMNO\n" + texto
+        paso = "Abrir " + _dicho_pc(pedido)
+        t.update(objetivo=paso[:160], hecho_si="El sistema acepta el pedido",
+                 plan=[{"texto": paso[:90], "estado": "en_marcha"}])
+        t["contadores"]["ordenador"] = 1
+        self.emitir_plan()
+        self.guardar()
+        r = self.pc_hacer(pedido, idioma_resumen(texto) or "es")
+        if r["ok"]:
+            self.marcar_pc(1, True)
+        self.final(estado_modelo="hecho" if r["ok"] else "no_se_pudo", respuesta=r["texto"], terminar=True)
 
     def seguir(self, texto, nuevos=()):
         """La tarea esperaba al alumno (pregunta o «Cambiar»): su mensaje va al resultado pendiente y se sigue. Los
@@ -2836,7 +3133,7 @@ class _Hacer(_Turno):
         return min(MAX_ADJ_AGENTE, LOCAL_ADJUNTOS) if self.local() else MAX_ADJ_AGENTE
 
     def primer_mensaje(self, conv, texto, adjuntos, id_mensaje):
-        partes = ["MÁQUINAS DE VIRTUALBOX\n" + herramientas.texto_maquinas()]
+        partes = ["MÁQUINAS DE VIRTUALBOX\n" + _maquinas_para_el_modelo()]
         msgs = _charla_de(conv, id_mensaje)
         anterior = "\n".join(("Alumno: " if m["tipo"] == "alumno" else "Asistente: ") + _texto_mensaje(m) for m in msgs)
         anterior = anterior[-(LOCAL_ANTERIOR if self.local() else MAX_ANTERIOR):]
@@ -3009,6 +3306,8 @@ class _Hacer(_Turno):
             self.final(forzado="parado", negado=True)
         elif self.t["pruebas"]:
             self.final(estado_modelo="a_medias", responder=True)
+        elif self.t.get("ordenador"):      # (solo se ha pedido algo al PC: lo cuenta el programa, con lo que salió)
+            self.final(estado_modelo="hecho" if self.pc_bien() else "no_se_pudo", terminar=True)
         else:
             sin_codigo = self.t.get("doc_id") and not self.t.get("codigo_valido")
             n = int(self.t["contadores"].get("rechazos") or 0) + int(self.t["contadores"].get("malas") or 0)
@@ -3105,6 +3404,8 @@ class _Hacer(_Turno):
             if c["escribir"] >= self.topes()["escribir"]:
                 raise Rechazo(M_ESCRIBIR.format(n=self.topes()["escribir"]), "tope")
             a["maquinas"] = list(dict.fromkeys(self.resolver_maquina(m) for m in a["maquinas"]))
+        elif accion == "ordenador":
+            self.validar_pc(a)
         elif accion == "ejecutar_practica":
             if not t["doc_id"] or not t["codigo_valido"]:
                 raise Rechazo(M_CODIGO)
@@ -3113,6 +3414,44 @@ class _Hacer(_Turno):
             if f"{t['version']}|{a['desde']}" in t["ejecuciones_fallidas"]:
                 raise Rechazo(M_IGUAL)
         return notas
+
+    def validar_pc(self, a):
+        """La acción «ordenador»: el tope de la tarea, que no sea la terminal de una máquina virtual y, si es una página, que
+        la dirección valga (`pc.url_valida`, ya normalizada) y no lleve nada que parezca una clave si va a pedir permiso."""
+        t, c = self.t, self.t["contadores"]
+        if int(c.get("ordenador") or 0) >= TOPE_ORDENADOR:
+            raise Rechazo(M_PC_TOPE.format(n=TOPE_ORDENADOR), "tope")
+        if a["que"] == "programa" and nombra_maquina(t.get("peticion")) and _TERMINAL_PC.search(_plano(a["valor"])):
+            raise Rechazo(M_PC_TERMINAL)
+        if a["que"] == "web":
+            try:
+                url = pc.url_valida(a["valor"])
+            except Exception:  # noqa: BLE001
+                url = ""
+            if not url:
+                raise Rechazo(M_PC_URL)
+            a["valor"] = url
+            if self.pc_pide_permiso(url) and (self.ctx.limpiar(url) != url
+                                              or peligro.quitar_claves(peligro.quitar_contrasenas(url)) != url):
+                raise Rechazo(M_PC_CLAVE)      # (la tarjeta enseña la dirección entera: no puede llevar una clave dentro)
+
+    def pc_pide_permiso(self, url):
+        """¿Abrir esta dirección pide permiso al alumno? Sí, salvo que sea de un sitio conocido (`pc.sitio_conocido`), la
+        escribiera el alumno entera en alguno de sus mensajes de esta conversación, o esté entre las fuentes que el
+        programa ha consultado en ella."""
+        try:
+            if pc.sitio_conocido(url):
+                return False
+        except Exception:  # noqa: BLE001  (sin poder saberlo, se pregunta)
+            pass
+        try:
+            conv = conversaciones.cargar(self.cid)
+        except (OSError, ValueError):
+            conv = {}
+        textos = [m.get("texto") for m in conv.get("mensajes") or [] if isinstance(m, dict) and m.get("tipo") == "alumno"]
+        if _escrita_por_alumno(url, textos + [self.t.get("peticion")]):
+            return False
+        return _clave_url(url) not in _fuentes_urls(conv, self.t)
 
     def falta_entrega(self, turno):
         """¿Este turno acabaría la tarea «hecho» sin ninguna práctica, y el alumno pidió una captura o un documento
@@ -3130,17 +3469,39 @@ class _Hacer(_Turno):
         return pide_entrega(t.get("peticion"))
 
     def resolver_maquina(self, nombre):
-        """El nombre de VirtualBox de la máquina (herramientas.resolver_maquina). Si el nombre encaja con varias (por el
-        nombre o por el sistema: «Windows») pero solo UNA está encendida, es esa, sin preguntar, y se dice cuál (R11).
+        """El nombre de VirtualBox de la máquina (herramientas.resolver_maquina). El Asistente enciende él solo las que hacen
+        falta (el motor las enciende al usarlas): una apagada vale igual que una encendida.
+        - Un nombre que encaja (por el nombre, por el `ostype` o por el sistema: «Windows») con UNA sola máquina del
+          inventario, esté como esté, es esa, sin preguntar y diciendo cuál (R11). Con varias, la única encendida de ellas.
+        - Sin nombre y sin ninguna encendida: si solo hay una máquina, esa; si no, un Rechazo que le dice al modelo que elija
+          él entre las apagadas (y que el programa la enciende sola).
         Si no, Rechazo con el motivo de herramientas."""
         try:
             return herramientas.resolver_maquina(nombre)
         except ValueError as e:
-            unica = unica_encendida(nombre)
-            if not unica:
-                raise Rechazo(str(e))
-            self.avisos_maquina.append((unica, N_MAQUINA_UNICA.format(maquina=unica, nombre=str(nombre).strip())))
-            return unica
+            motivo = str(e)
+        inv = herramientas.inventario(True)      # (el de hace unos segundos puede estar viejo: una se acaba de encender)
+        try:
+            return herramientas.resolver_maquina(nombre, inv)
+        except ValueError as e:
+            motivo = str(e)
+        nombre = str(nombre or "").strip()
+        if not nombre:
+            if inv and not any(m.get("state") == "running" for m in inv):
+                if len(inv) == 1:
+                    solo = inv[0].get("name")
+                    self.avisos_maquina.append((solo, N_MAQUINA_SOLA.format(maquina=solo)))
+                    return solo
+                lista = ", ".join(f"«{m.get('name')}» ({herramientas.sistema_de(m)})" for m in inv if m.get("name"))
+                raise Rechazo(M_ELIGE_APAGADA.format(lista=lista))
+            raise Rechazo(motivo)
+        unica = unica_que_encaja(nombre, inv)
+        if not unica:
+            raise Rechazo(motivo)
+        encendida = any(m.get("name") == unica and m.get("state") == "running" for m in inv)
+        nota = (N_MAQUINA_UNICA if encendida else N_MAQUINA_APAGADA).format(maquina=unica, nombre=nombre)
+        self.avisos_maquina.append((unica, nota))
+        return unica
 
     def actuar(self, turno, notas):
         """Hace la acción y apunta el turno. Devuelve True si el turno del alumno se acaba aquí."""
@@ -3200,10 +3561,14 @@ class _Hacer(_Turno):
         if accion == "orden":
             if self.orden_negada(a["maquina"], a["orden"]):
                 return self.insiste(apuntar)
+            self.avisar_encendido(a["maquina"])
             return self.orden(a, paso, apuntar, explicito=bool(turno.get("paso")), tambien=tambien)
         if accion == "buscar":
             return self.buscar(a, apuntar)
+        if accion == "ordenador":
+            return self.ordenador(a, paso, apuntar, explicito=bool(turno.get("paso")), tambien=tambien)
         if accion == "escribir_codigo":
+            self.avisar_encendido(*a["maquinas"])
             return self.escribir(a, paso, apuntar)
         if accion == "ejecutar_practica":
             if self.ya_negada(clave_practica(self.t["doc_id"], a["desde"])):
@@ -3432,11 +3797,30 @@ class _Hacer(_Turno):
             self.t["pruebas"].append(r["prueba"])
 
     def avisar_maquina(self, maquina):
-        """«Lo hago en «X»: es la única encendida» (R11), una sola vez por máquina en la tarea."""
+        """«Lo hago en «X»: es la única encendida» (R11), una sola vez por máquina en la tarea. Si está apagada, lo que se
+        dice es que el programa la enciende (`avisar_encendido`)."""
+        if self.apagada(maquina):
+            self.avisar_encendido(maquina)
+            return
         avisadas = self.t.setdefault("avisadas", [])
         if maquina not in avisadas:
             avisadas.append(maquina)
             self.ev("aviso", texto=TEXTO_MAQUINA_UNICA.format(maquina=maquina), nivel="info")
+
+    @staticmethod
+    def apagada(maquina):
+        """¿Esa máquina está ahora apagada (también guardada o abortada: el programa la enciende al usarla)?"""
+        return any(m.get("name") == maquina and m.get("state") in ("poweroff", "saved", "aborted") for m in _inventario())
+
+    def avisar_encendido(self, *maquinas):
+        """«Enciendo «X»: cuando arranque, inicia sesión y sigo sola.» Una vez por máquina y tarea, y solo si está apagada. Lo
+        que enciende es el motor (engine.Run.prepare) al usarla; el alumno solo tiene que iniciar sesión, y la contraseña la
+        escribe él. Al acabar la tarea no se apaga nada."""
+        hechas = self.t.setdefault("encendidas", [])
+        for nombre in dict.fromkeys(maquinas):
+            if nombre not in hechas and self.apagada(nombre):
+                hechas.append(nombre)
+                self.ev("aviso", texto=TEXTO_ENCIENDO.format(maquina=nombre), nivel="info")
 
     def preguntar(self, a, apuntar):
         unica = unica_de_opciones(a["opciones"])
@@ -3532,6 +3916,88 @@ class _Hacer(_Turno):
             texto += self.pistas_orden(a, r)
         apuntar(bool(r.get("ok")), texto)
         return False
+
+    # ---------------------------------------------------------------- el ordenador del alumno (acción «ordenador»)
+
+    def ordenador(self, a, paso, apuntar, explicito=False, tambien=()):
+        """La acción «ordenador»: abrir una página, buscar en el navegador, abrir un programa instalado o una carpeta en el
+        PC del alumno (lista cerrada, la hace `pc.pc.hacer`; el modelo nunca escribe una orden de consola). Una dirección que
+        no escribió el alumno, que no es de un sitio conocido y que no se ha consultado pide permiso con la tarjeta de
+        siempre y con la dirección ENTERA: un «No» se recuerda (no se vuelve a pedir) y sin respuesta no se abre. No cambia
+        ninguna máquina ni deja pruebas: si el sistema acepta el pedido (estado «pedido») marca hecho el paso que declare; el
+        resultado que vuelve al modelo es el «texto» honrado de pc (el programa no ve la pantalla del PC)."""
+        c = self.t["contadores"]
+        c["ordenador"] = int(c.get("ordenador") or 0) + 1
+        url = a["valor"] if a["que"] == "web" else ""
+        clave = clave_orden("ordenador", _clave_url(url)) if url else ""
+        if clave and self.ya_negada(clave):
+            return self.insiste(apuntar)
+        if url and self.pc_pide_permiso(url):
+            permiso = herramientas.pedir_permiso(self.ctx, [{"paso": None, "orden": url, "motivo": MOTIVO_PC}])
+            if permiso == "parado" or self.ctx.parar.is_set():
+                apuntar(False, "Parado antes de contestar: no lo he abierto.")
+                raise herramientas.Parado()
+            if permiso == "sin_respuesta":      # nadie contestó: no es un «No»; no se abre y se acaba aquí
+                apuntar(False, herramientas.TEXTO_SIN_RESPUESTA)
+                self.final(forzado="parado", sin_respuesta=True)
+                return True
+            if permiso != "si":
+                self.anotar_negada(clave, paso)
+                apuntar(False, TEXTO_PC_NO_PERMISO)
+                if not self.queda_otro_paso(fuera=(paso,) if paso else ()):
+                    self.final(forzado="parado", negado=True)      # (nada más que hacer: como un «No» a una orden)
+                    return True
+                return False
+        pedido = {k: a.get(k) or "" for k in ("que", "valor", "donde", "navegador")}
+        r = self.pc_hacer(pedido, idioma_resumen(self.t.get("peticion") or "") or "es")
+        if r["ok"]:
+            self.marcar_pc(paso, explicito, tambien)
+            plan = self.t["plan"]
+            if plan and max([paso or 0, *tambien]) == len(plan):
+                self.esperada = "terminar"
+        if c["ordenador"] >= TOPE_ORDENADOR:
+            self.esperada = "terminar"
+        texto = r["texto"]
+        if r["parecidos"] and not all(x in texto for x in r["parecidos"]):
+            texto += " Se parecen: " + ", ".join(f"«{x}»" for x in r["parecidos"]) + "."
+        apuntar(r["ok"], texto)
+        return False
+
+    def marcar_pc(self, paso, explicito, tambien=()):
+        """El pedido al PC ha sido aceptado (estado «pedido»): el paso del plan que la acción declara queda hecho (también
+        los de `tambien`). Sin declarar, solo si el plan tiene un único paso sin hacer. No es una prueba de nada visto en una
+        máquina (`pruebas`) ni un cambio en ninguna (`cambios`)."""
+        plan = self.t["plan"] or []
+        ks = ([paso] if explicito and paso else []) + [x for x in tambien if isinstance(x, int)]
+        if not ks and len(plan) == 1 and plan[0]["estado"] in ("pendiente", "en_marcha"):
+            ks = [1]
+        for k in ks:
+            if 1 <= k <= len(plan):
+                plan[k - 1].update(tocado="paso", actuado=True)
+                self.marcar(k, "hecho")
+
+    def pc_bien(self):
+        """¿Algún pedido al PC ha sido aceptado (estado «pedido»)?"""
+        return any(x.get("estado") == "pedido" for x in self.t.get("ordenador") or [])
+
+    def pc_pendiente(self):
+        """¿Hay algún pedido al PC que falló y que luego no se ha conseguido (mismo qué, valor y dónde)?"""
+        lista = self.t.get("ordenador") or []
+        bien = {(x.get("que"), x.get("valor"), x.get("donde")) for x in lista if x.get("estado") == "pedido"}
+        return any(x.get("estado") != "pedido" and (x.get("que"), x.get("valor"), x.get("donde")) not in bien for x in lista)
+
+    def pc_lineas(self):
+        """Lo que se ha pedido al PC, una frase cada cosa (la de pc, honrada), sin repetir y en el orden en que se hizo."""
+        return list(dict.fromkeys(str(x.get("texto") or "") for x in self.t.get("ordenador") or [] if x.get("texto")))
+
+    def con_pc(self, texto):
+        """El texto con lo del PC detrás, dicho por el programa: sin las frases que den por abierto o visto algo del
+        ordenador (no se ve su pantalla) y con las frases de pc («He pedido a tu ordenador que abra…»)."""
+        lineas = self.pc_lineas()
+        if not lineas:
+            return texto
+        base = sin_afirmar_abierto(texto)
+        return (base.rstrip() + "\n\n" if base.strip() else "") + "\n".join(lineas)
 
     # ---------------------------------------------------------------- buscar en internet en el modo trabajo (ACCION-BUSCAR)
 
@@ -4259,6 +4725,7 @@ class _Hacer(_Turno):
         # respuesta lo dice al final y la tarea queda a medias, con esos pasos pendientes en la tira
         por_modelo = responder or (terminar and estado_modelo == "hecho")
         sin_practica = por_modelo and not self.ctx.ejecuciones and not forzado
+        pc_usado, pc_bien = bool(t.get("ordenador")), self.pc_bien()      # (lo pedido al PC: no es nada visto en una máquina)
         faltan = self.sin_mirar() if sin_practica else []
         mirados = self.solo_mirados() if sin_practica else []      # (HR-9: de HACER y solo mirados)
         # HR-10: pidió captura o documento y se acaba «hecho» con órdenes sueltas, sin práctica: se dice y no es «hecho»
@@ -4266,7 +4733,7 @@ class _Hacer(_Turno):
         if responder:      # (la respuesta primero, poco a poco; la tarjeta después, con esa consulta ya contada)
             def transformar(x):
                 x = self.revisar_respuesta(x)
-                return self.con_lo_no_hecho(x, faltan, mirados, sin_entrega)
+                return self.con_pc(self.con_lo_no_hecho(x, faltan, mirados, sin_entrega))
             sistema = self.sistema("charla", t["peticion"])
             self.responder_charla(self.mensajes_responder(faltan, sistema), sistema, papel="charla", id_respuesta=rid,
                                   transformar=transformar)
@@ -4281,8 +4748,12 @@ class _Hacer(_Turno):
               "repetir_entera": False, "parado_en": None, "negado": False, "doc_id": t.get("doc_id")}
         if ult is None:
             estado = estado_modelo if estado_modelo in ORDEN_ESTADOS else "a_medias"
-            if estado == "hecho" and (not t["pruebas"] or faltan or mirados or sin_entrega):
+            if estado == "hecho" and (not (t["pruebas"] or pc_bien) or faltan or mirados or sin_entrega):
                 estado = "a_medias"
+            if pc_usado and estado == "hecho" and self.pc_pendiente():      # (algo que se pidió al PC no salió)
+                estado = "a_medias"
+            if pc_usado and not pc_bien and not t["pruebas"] and estado_modelo == "hecho":
+                estado = "no_se_pudo"      # (se dijo «hecho» y al PC no se ha podido pedir nada)
         else:
             estado = self.final_practica(ult, ev)
             if estado_modelo in ORDEN_ESTADOS and ORDEN_ESTADOS[estado_modelo] < ORDEN_ESTADOS[estado]:
@@ -4314,6 +4785,8 @@ class _Hacer(_Turno):
                         ev["reintentar_desde"] = n
         ev["estado"] = estado
         ev.update({k: v for k, v in (extra or {}).items() if v is not None})
+        if pc_usado:      # (lo pedido al PC, para el resumen: «He pedido a tu ordenador que abra…»)
+            ev["ordenador"] = self.pc_lineas()
         fuentes = consultado(t)      # (PENSAR-B: lo consultado de verdad, dicho por el programa; si nada, ni una palabra)
         if fuentes:
             ev["consultadas"] = fuentes
@@ -4350,12 +4823,17 @@ class _Hacer(_Turno):
             if estado == "no_se_pudo" and forzado == "no_se_pudo":
                 texto = TEXTO_MALAS
             else:
-                texto = comprobar_respuesta(texto, t["pruebas"])
+                if pc_usado and not t["pruebas"]:      # (solo el PC: el texto lo pone el programa, no afirma lo que no ve)
+                    texto = "\n".join(self.pc_lineas())
+                else:
+                    texto = comprobar_respuesta(texto, t["pruebas"])
                 if faltan or mirados or sin_entrega:      # (H1: lo que no se ha mirado ni hecho se dice, venga el final
                     texto = self.con_lo_no_hecho(texto, faltan, mirados, sin_entrega)      # por «responder» o «terminar»)
-                elif terminar and estado_modelo == "hecho" and not t["pruebas"] and pregunta_estado(t["peticion"]) \
-                        and "(no comprobado)" not in texto:
+                elif terminar and estado_modelo == "hecho" and not t["pruebas"] and not pc_usado \
+                        and pregunta_estado(t["peticion"]) and "(no comprobado)" not in texto:
                     texto = texto.rstrip() + "\n\n" + TEXTO_DE_MEMORIA      # (H5: un dato de una máquina sin mirar)
+                if pc_usado and t["pruebas"]:
+                    texto = self.con_pc(texto)      # (lo visto en las máquinas, y lo pedido al PC dicho por el programa)
                 if t.get("doc_id") and not t.get("codigo_valido") and t.get("ia_integrada"):
                     # (el código de la IA integrada no ha salido válido tras las vueltas: no se ha ejecutado, se dice
                     # y se ofrece otro motor; el texto del modelo no basta, puede no decirlo)
@@ -4626,7 +5104,8 @@ class _Hacer(_Turno):
             return con_consultado(revisar(x), ev.get("consultadas"), lengua or "es")
 
         def revisar(x):
-            if (solo_mirar and afirma_cambios(x)) or datos_sin_respaldo(x, mensaje):
+            if (solo_mirar and afirma_cambios(x)) or datos_sin_respaldo(x, mensaje) \
+                    or (ev.get("ordenador") and afirma_abierto(x)):      # (del PC solo se sabe lo que se ha pedido)
                 return self.resumen_programa(ev)
             limpio = limpiar_resumen(sin_pedir_clave(x), dudas)
             if limpio and resumen_mezcla_idioma(limpio, lengua):      # (mezcla idiomas: el del programa, en el suyo)
@@ -4661,6 +5140,7 @@ class _Hacer(_Turno):
         if ev.get("no_vale"):
             frases.append(ev["no_vale"])
         frases += list(ev.get("positivas") or [])
+        frases += list(ev.get("ordenador") or [])      # (lo pedido al PC, tal cual lo dice pc: no se ve su pantalla)
         if ev.get("word"):
             frases.append(f"El Word está en {ev['word']}.")
         # (lo consultado NO va en estos datos: el modelo lo copiaba detrás de su última frase y salía dos veces; la línea
@@ -4692,6 +5172,7 @@ class _Hacer(_Turno):
         if ev.get("no_vale"):
             lineas.append(ev["no_vale"])
         lineas += ev["positivas"]
+        lineas += list(ev.get("ordenador") or [])
         if ev.get("word"):
             lineas.append(f"El Word está en {ev['word']}.")
         return con_consultado("\n".join(lineas), ev.get("consultadas"), "es")
@@ -4866,6 +5347,7 @@ def resumen_programa_en(ev, lengua):
     if ev.get("no_vale"):
         lineas.append(tabla["no_vale"])
     lineas += [x for x in (_decir_en(p, lengua) for p in ev.get("positivas") or []) if x]
+    lineas += list(ev.get("ordenador") or [])      # (lo pedido al PC, tal cual lo dice pc.py)
     if ev.get("word"):
         lineas.append(tabla["word"].format(w=ev["word"]))
     return con_consultado("\n".join(lineas), ev.get("consultadas"), lengua)
