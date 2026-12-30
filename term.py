@@ -62,9 +62,12 @@ def _runs(flags, gap=1):
 # ---------------------------------------------------------------- el rectángulo de la terminal
 
 
-def _fill(img, seed, tol=8):
+def _fill(img, seed, tol=8, body=False):
     """(rectángulo, máscara) del fondo liso que contiene `seed`: filas y columnas con al menos el 30 % de relleno
-    alrededor del punto. Rectángulo None si sale menor de 200×30."""
+    alrededor del punto. Rectángulo None si sale menor de 200×30.
+    Con `body`, si el punto ha caído en un saliente estrecho del mismo color, vale el cuerpo ancho del relleno: en
+    el Terminal de Windows 11 la pestaña activa es del color del fondo de la terminal y va pegada a él, y la primera
+    semilla de la rejilla cae siempre en ella (visto de verdad: no se reconocía ninguna terminal en Windows 11)."""
     h, w = img.shape[:2]
     mask = np.zeros((h + 2, w + 2), np.uint8)
     cv2.floodFill(img, mask, seed, (0, 0, 0), (tol,) * 3, (tol,) * 3,
@@ -80,9 +83,16 @@ def _fill(img, seed, tol=8):
             b += 1
         return a, b
     okr, okc = rows >= max(8, 0.3 * rows.max()), cols >= max(8, 0.3 * cols.max())
-    if not okr[seed[1]] or not okc[seed[0]]:
-        return None, m
-    (y0, y1), (x0, x1) = run(okr, seed[1]), run(okc, seed[0])
+    sx, sy = seed
+    if not okr[sy] or not okc[sx]:
+        if not body or not rows.max():
+            return None, m
+        sy = int(rows.argmax())                         # la fila más rellena y, de ella, la columna más rellena
+        xs = np.where(m[sy])[0]
+        sx = int(xs[np.argmax(cols[xs])])
+        if not okc[sx]:
+            return None, m
+    (y0, y1), (x0, x1) = run(okr, sy), run(okc, sx)
     if x1 - x0 < 200 or y1 - y0 < 30:
         return None, m
     return (int(x0), int(y0), int(x1) + 1, int(y1) + 1), m
@@ -130,7 +140,7 @@ def area(png, hint=None, os_kind="linux"):
         for x in range(8, w - 8, 16):
             if not flat[y, x] or seen[y, x]:
                 continue
-            box, m = _fill(img, (x, y))
+            box, m = _fill(img, (x, y), body=True)
             seen |= m
             if box and box[3] - box[1] >= MIN_H and _texty(m, box):      # (una fila de una lista no es una terminal)
                 found.append(box)
@@ -176,6 +186,36 @@ def _unbar(ink):
     return ink if out is None else out
 
 
+CORNER = 16        # lado (px) del cuadro de cada esquina donde se buscan las motas de una ventana de esquinas redondas
+
+
+def _uncorner(ink):
+    """La tinta sin las motas de las esquinas. En Windows 11 las ventanas tienen las esquinas redondeadas: en las del
+    rectángulo de la terminal asoman el borde de la ventana y lo que haya detrás. Son manchas que caben en un cuadro
+    de `CORNER` px y tocan a la vez los dos lados del rectángulo que forman esa esquina; una letra no toca los dos.
+    (Leídas como un renglón más, el último, tapaban el indicador: «no he conseguido abrir una terminal».)"""
+    h, w = ink.shape
+    if h < 3 * CORNER or w < 3 * CORNER:
+        return ink
+    out = None
+    for top in (True, False):
+        for left in (True, False):
+            ys = slice(0, CORNER) if top else slice(h - CORNER, h)
+            xs = slice(0, CORNER) if left else slice(w - CORNER, w)
+            patch = ink[ys, xs]
+            if not patch.any():
+                continue
+            n, lab = cv2.connectedComponents(patch.astype(np.uint8), connectivity=8)
+            edge_y, far_y = (0, CORNER - 1) if top else (CORNER - 1, 0)       # la fila pegada al lado y la de dentro
+            edge_x, far_x = (0, CORNER - 1) if left else (CORNER - 1, 0)
+            for k in range(1, n):
+                blob = lab == k
+                if blob[edge_y].any() and blob[:, edge_x].any() and not blob[far_y].any() and not blob[:, far_x].any():
+                    out = ink.copy() if out is None else out
+                    out[ys, xs][blob] = False
+    return ink if out is None else out
+
+
 def _bands(png, box, raw=False, light=False):
     """Los renglones con tinta dentro de `box`, por proyección horizontal: [(y0, y1, x0, x1)] (y1, x1 incluidos).
     Lo que no es texto de la consola no cuenta (salvo con `raw`): la marca de agua de Windows sin activar (`_mark`) y,
@@ -192,7 +232,7 @@ def _bands(png, box, raw=False, light=False):
     else:
         ink = np.abs(g.astype(np.int16) - _bg(g)) > INK
     ink[:, ink.mean(axis=0) > 0.8] = False             # rayas verticales (un borde, la barra de desplazamiento)
-    ink = _unbar(ink)
+    ink = _unbar(_uncorner(ink))
     mark = None if raw else _mark(png)
     if mark:
         ink[max(0, mark[1] - y0):max(0, mark[3] - y0), max(0, mark[0] - x0):max(0, mark[2] - x0)] = False

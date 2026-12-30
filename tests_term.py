@@ -656,6 +656,86 @@ def _cmd(rows, box=(190, 213, 1150, 693), size=(1280, 800), mark=True, extra=Non
     return png(Image.alpha_composite(img.convert("RGBA"), layer).convert("RGB"))
 
 
+def _wt(lines, size=(1024, 768), win=(26, 26, 1010, 700), desk=(0, 0, 0), light=True, cursor=True, admin=False, px=15):
+    """El Terminal de Windows 11 (la app de pestañas que abre cmd y PowerShell): la pestaña activa es del color del
+    fondo de la terminal y va pegada a él, la ventana tiene las esquinas redondeadas y un borde de 1 px, el cursor es
+    una barra y no hay barra de título."""
+    img = Image.new("RGB", size, desk)
+    d, f, sans = ImageDraw.Draw(img), ImageFont.truetype(MONO, px), ImageFont.truetype(SANS, 12)
+    for k, name in enumerate(("Papelera", "Edge")):
+        d.rectangle((14, 20 + 80 * k, 46, 52 + 80 * k), fill=(90, 150, 220))
+        d.text((6, 56 + 80 * k), name, font=sans, fill=(255, 255, 255))
+    x0, y0, x1, y1 = win
+    strip = (232, 232, 232) if light else (32, 32, 32)
+    d.rounded_rectangle(win, 8, fill=(12, 12, 12), outline=(110, 110, 110))
+    d.rounded_rectangle((x0 + 1, y0 + 1, x1 - 1, y0 + 40), 8, fill=strip)
+    d.rectangle((x0 + 1, y0 + 20, x1 - 1, y0 + 40), fill=strip)
+    d.rounded_rectangle((x0 + 8, y0 + 8, x0 + 248, y0 + 48), 6, fill=(12, 12, 12))      # la pestaña activa
+    d.rectangle((x0 + 18, y0 + 17, x0 + 32, y0 + 31), fill=(1, 86, 180))
+    d.text((x0 + 40, y0 + 16), ("Administrador: " if admin else "") + "Windows PowerShell", font=sans,
+           fill=(255, 255, 255))
+    ink = (40, 40, 40) if light else (230, 230, 230)
+    d.text((x0 + 262, y0 + 12), "+   v", font=ImageFont.truetype(SANS, 15), fill=ink)
+    d.text((x1 - 120, y0 + 10), "—      □      ✕", font=sans, fill=ink)
+    step, y = int(px * 1.35), y0 + 52
+    for k, line in enumerate(lines):
+        d.text((x0 + 10, y), line, font=f, fill=(204, 204, 204))
+        if cursor and k == len(lines) - 1:
+            w = d.textlength(line, font=f)
+            d.rectangle((x0 + 10 + w, y + 1, x0 + 11 + w, y + step - 3), fill=(255, 255, 255))
+        y += step
+    d.rectangle((0, size[1] - 48, size[0], size[1]), fill=(28, 32, 40))      # la barra de tareas
+    return png(img)
+
+
+WT_NEW = ["Windows PowerShell", "Copyright (C) Microsoft Corporation. Todos los derechos reservados.", "",
+          "PS C:\\Users\\alumne> "]
+
+
+class TestTerminalDeWindows11(unittest.TestCase):
+    """Visto de verdad (30-12): en un Windows 11 el motor decía «No he conseguido abrir una terminal» con una
+    PowerShell abierta delante. Dos causas: la pestaña activa del Terminal de Windows es del color del fondo y va
+    pegada a él (la primera semilla de la rejilla caía en la pestaña y se tiraba toda la zona), y las esquinas
+    redondeadas de la ventana se leían como un renglón más, el último, que tapaba el indicador."""
+
+    def test_se_ve_la_terminal_aunque_la_semilla_caiga_en_la_pestana(self):
+        for kw in ({}, {"light": False}, {"desk": (0, 99, 177)}, {"admin": True}, {"win": (60, 60, 1160, 700)},
+                   {"size": (1920, 1080), "win": (100, 80, 1500, 900), "px": 18}):
+            with self.subTest(kw):
+                box = term.area(_wt(WT_NEW, **kw), os_kind="windows")
+                self.assertIsNotNone(box)
+                top = kw.get("win", (26, 26, 1010, 700))[1] + 41              # justo debajo de la tira de pestañas
+                self.assertLessEqual(abs(box[1] - top), 8)
+                self.assertGreaterEqual(box[3] - box[1], 500)
+
+    def test_la_semilla_en_un_saliente_solo_vale_con_body(self):
+        img = term._img(_wt(WT_NEW))[0]
+        self.assertIsNone(term._fill(img, (40, 40))[0])                       # (40, 40) cae en la pestaña activa
+        self.assertEqual(term._fill(img, (40, 40), body=True)[0], (27, 67, 1010, 700))
+        self.assertEqual(term._fill(img, (500, 400))[0], (27, 67, 1010, 700))  # desde dentro, lo de siempre
+
+    def test_las_esquinas_redondeadas_no_son_un_renglon(self):
+        for kw in ({}, {"cursor": False}, {"light": False}, {"desk": (0, 99, 177)}, {"px": 12}):
+            with self.subTest(kw):
+                shot = _wt(WT_NEW, **kw)
+                rows = term.tail(shot, term.area(shot, os_kind="windows"), 3)
+                self.assertEqual(term.waiting(rows), "prompt")
+                self.assertTrue(term.powershell(term._text(term.prompt_row(rows) or rows[-1])))
+
+    def test_que_es_una_mota_de_esquina(self):
+        mota = np.zeros((200, 300), bool)
+        mota[192:200, 0:8] = True                # toca el lado izquierdo y el de abajo y cabe en la esquina
+        mota[0:6, 294:300] = True                # y otra arriba a la derecha
+        self.assertFalse(term._uncorner(mota).any())
+        letra = np.zeros((200, 300), bool)
+        letra[184:197, 0:9] = True               # una letra pegada al lado izquierdo, pero no al de abajo
+        raya = np.zeros((200, 300), bool)
+        raya[198:200, 0:120] = True              # un subrayado largo: se sale del cuadro de la esquina
+        for other in (letra, raya):
+            self.assertTrue((term._uncorner(other) == other).all())
+        self.assertIs(term._uncorner(letra), letra)                           # sin motas, la misma tinta
+
+
 class TestMarcaDeAgua(unittest.TestCase):
     """Windows sin activar pinta «Activar Windows / Ve a Configuración…» encima de todo: no es texto de la consola."""
 
