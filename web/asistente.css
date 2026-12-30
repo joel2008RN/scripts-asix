@@ -143,19 +143,12 @@
 @keyframes a-tarjeta { from { opacity: 0; transform: translateY(12px) scale(.97); } }
 @keyframes a-aro { 0% { opacity: 0; transform: scale(1.025); } 30% { opacity: 1; } 100% { opacity: 0; transform: none; } }
 @keyframes a-piloto { 0%, 100% { opacity: 1; transform: none; } 50% { opacity: .35; transform: scale(.75); } }
-@keyframes a-onda { from { opacity: .7; transform: scale(.85); } to { opacity: 0; transform: scale(1.7); } }
 @keyframes a-cursor { 0%, 49% { opacity: 1; } 50%, 100% { opacity: 0; } }
 @keyframes a-gira { to { transform: rotate(360deg); } }
 
-/* pantalla vacía: el icono con dos ondas que salen al llegar, el titular con un cursor de terminal y las sugerencias
+/* pantalla vacía: el maquinista que saluda (personajes.css), el titular con un cursor de terminal y las sugerencias
    que entran una detrás de otra */
-#tab-asistente #a-vacio { text-align: center; padding: 9vh 0 24px; }
-#tab-asistente #a-vacio img { position: relative; display: block; margin: 0 auto 20px; border-radius: 15px;
-                              box-shadow: 0 0 0 1px var(--line), 0 10px 30px -8px var(--brillo), 0 0 40px -10px var(--brillo);
-                              animation: a-tarjeta var(--t3) var(--c-muelle) backwards; }
-#tab-asistente #a-vacio::before { content: ""; display: block; width: 52px; height: 52px; margin: 0 auto -52px; border-radius: 18px;
-                                  border: 1px solid var(--acc); opacity: 0; pointer-events: none;
-                                  animation: a-onda 900ms var(--c-sale) 200ms 2 backwards; }
+#tab-asistente #a-vacio { position: relative; text-align: center; padding: 2vh 0 24px; }
 #tab-asistente #a-vacio h1 { margin: 0 0 8px; font-size: 30px; font-weight: 700; letter-spacing: -.02em;
                              animation: a-sube 380ms var(--c-sale) 80ms backwards; }
 #tab-asistente #a-vacio h1::after { content: ""; display: inline-block; width: .5em; height: .12em; margin-left: .12em; vertical-align: baseline;
@@ -293,19 +286,11 @@
                              white-space: nowrap; }
 #tab-asistente .a-resp.a-entra .a-fuente { animation: a-sube var(--t2) var(--c-sale) 120ms backwards; }
 
-/* «Pensando / buscando / escribiendo…»: tres barras de actividad (como los pilotos de un armario) y el texto del estado */
+/* «Pensando / buscando / escribiendo…»: el maquinista mini pensando (personajes.css) y el texto del estado */
 #tab-asistente .a-pensando { display: inline-flex; align-self: flex-start; align-items: center; gap: 12px; min-height: 34px;
                              padding: 4px 14px 4px 12px; border-radius: 999px; color: var(--soft); font-size: 14.5px;
                              background: color-mix(in srgb, var(--card) 80%, transparent); border: 1px solid var(--line);
                              animation: a-sube var(--t2) var(--c-sale) backwards; }
-#tab-asistente .a-puntos { position: relative; display: inline-block; flex: none; width: 3px; height: 14px; margin: 0 6px;
-                           border-radius: 2px; background: var(--acc); animation: a-barra 900ms var(--c-suave) 150ms infinite; }
-#tab-asistente .a-puntos::before, #tab-asistente .a-puntos::after { content: ""; position: absolute; top: 0; width: 3px; height: 14px;
-                                                                    border-radius: 2px; background: var(--acc);
-                                                                    animation: a-barra 900ms var(--c-suave) infinite; }
-#tab-asistente .a-puntos::before { left: -6px; }
-#tab-asistente .a-puntos::after { left: 6px; animation-delay: 300ms; }
-@keyframes a-barra { 0%, 100% { transform: scaleY(.35); opacity: .45; } 50% { transform: scaleY(1); opacity: 1; } }
 
 /* avisos, cambios de motor, esperas y errores */
 #tab-asistente .a-aviso { display: flex; flex-wrap: wrap; align-items: flex-start; gap: 4px 10px; font-size: 14px;

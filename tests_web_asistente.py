@@ -1,4 +1,5 @@
-"""La página del Asistente (web/index.html, app.css, asistente.js, md.js, asistente.css): ids, reglas de seguridad y Markdown.
+"""La página del Asistente (web/index.html, app.css, asistente.js, md.js, asistente.css, personajes.js y personajes.css): ids,
+reglas de seguridad, Markdown y los personajes.
 
 Sin VirtualBox, sin IA y sin internet. Lo que se prueba con node (md.js, sintaxis, expresiones) se salta si no hay node;
 la prueba de la página entera en un Chrome sin ventana se salta si no hay Chrome.
@@ -168,8 +169,8 @@ class Html(unittest.TestCase):
         tags = etiquetas()
         hojas = [a["href"] for t, a, _ in tags if t == "link" and a.get("rel") == "stylesheet"]
         scripts = [a.get("src") for t, a, _ in tags if t == "script"]
-        self.assertEqual(hojas, ["/app.css", "/asistente.css"])
-        self.assertEqual(scripts, ["/app.js", "/md.js", "/asistente.js"])
+        self.assertEqual(hojas, ["/app.css", "/asistente.css", "/personajes.css"])
+        self.assertEqual(scripts, ["/app.js", "/md.js", "/personajes.js", "/asistente.js"])
         self.assertIn(("link", {"rel": "icon", "href": "/icono.svg"}), [(t, a) for t, a, _ in tags if t == "link"])
         html = leer("index.html")
         self.assertGreater(html.index('src="/app.js"'), html.index('id="ajustes"'))        # al final del body
@@ -283,7 +284,7 @@ class Css(unittest.TestCase):
             if cab.startswith("@"):
                 i = j + 1
                 continue
-            out += [s.strip() for s in cab.split(",") if s.strip()]
+            out += [s.strip() for s in re.split(r",(?![^()]*\))", cab) if s.strip()]      # (las comas de :is(…) no separan)
             i = css.find("}", j) + 1
             while i < len(css) and css[i:i + 1].isspace():
                 i += 1
@@ -296,6 +297,17 @@ class Css(unittest.TestCase):
         self.assertGreater(len(sels), 100)
         for s in sels:
             self.assertRegex(s, r"^#(top|tab-asistente|ajustes)\b", s)
+
+    def test_personajes_css_solo_bajo_tab_asistente_y_con_pausa(self):
+        css = leer("personajes.css")
+        sels = self.selectores(css)
+        self.assertGreater(len(sels), 50)
+        for s in sels:
+            self.assertRegex(s, r"^(html\.sa-oculta )?#tab-asistente\b", s)
+        self.assertIn("html.sa-oculta #tab-asistente *,", css)
+        self.assertIn("animation-play-state: paused !important;", css)
+        # las piezas del SVG giran desde su propia caja (transform-box) y no hay ningún «style» ni recurso de fuera
+        self.assertIn("transform-box: fill-box;", css)
 
     def test_paleta_de_contratos_en_claro_y_oscuro(self):
         css = leer("app.css")
@@ -341,7 +353,7 @@ class Css(unittest.TestCase):
     def test_movimiento_ligero_y_que_se_puede_apagar(self):
         # las animaciones solo mueven transform y opacity (no hacen trabajar al ordenador), nada de desenfoques ni de
         # cosas experimentales, y con «reducir movimiento» se apagan en las dos hojas
-        for nombre in ("app.css", "asistente.css"):
+        for nombre in ("app.css", "asistente.css", "personajes.css"):
             css = re.sub(r"/\*.*?\*/", "", leer(nombre), flags=re.S)
             for m in re.finditer(r"@keyframes ([\w-]+) \{", css):
                 nivel, k = 1, m.end()
@@ -365,7 +377,7 @@ class Css(unittest.TestCase):
         self.assertIn("body.view .step", css)                   # las reglas de la pantalla de siempre siguen
 
     def test_letra_del_sistema_y_nada_externo(self):
-        for nombre in ("app.css", "asistente.css"):
+        for nombre in ("app.css", "asistente.css", "personajes.css"):
             css = leer(nombre)
             self.assertNotRegex(css, r"@import|@font-face|url\(\s*['\"]?(https?:)?//", nombre)
         self.assertIn('system-ui, "Ubuntu", "Cantarell", "Noto Sans", "DejaVu Sans", sans-serif', leer("app.css"))
@@ -374,8 +386,8 @@ class Css(unittest.TestCase):
 class Js(unittest.TestCase):
 
     def test_sin_html_desde_texto(self):
-        for nombre in ("asistente.js", "md.js"):
-            js = leer(nombre)
+        for nombre in ("asistente.js", "md.js", "personajes.js"):
+            js = leer(nombre).replace('"http://www.w3.org/2000/svg"', '"(espacio de nombres del SVG)"')
             for mal in PROHIBIDO_JS:
                 self.assertNotIn(mal, js, f"{nombre}: {mal}")
             self.assertNotRegex(js, r"https?://", nombre)        # nada externo (las direcciones las abre el servidor)
@@ -393,6 +405,24 @@ class Js(unittest.TestCase):
         sueltas = [l for l in leer("md.js").splitlines() if l and not l[0].isspace() and not l.startswith("//")]
         self.assertEqual(sueltas, ['"use strict";', "const MD = (() => {", "})();",
                                    'if (typeof module !== "undefined" && module.exports) module.exports = MD;'])
+
+    def test_personajes_js_declara_solo_Personaje_y_sin_bucles(self):
+        js = leer("personajes.js")
+        sueltas = [l for l in js.splitlines() if l and not l[0].isspace() and not l.startswith("//")]
+        self.assertEqual(sueltas, ['"use strict";', "const Personaje = (() => {", "})();"])
+        # nada de bucles de JS para animar: un solo requestAnimationFrame (las pupilas), ni setInterval; y sin atributos
+        # style en lo que dibuja (solo el.style para las pupilas)
+        self.assertEqual(js.count("requestAnimationFrame("), 1)
+        self.assertNotIn("setInterval", js)
+        self.assertNotRegex(js, r"""setAttribute\(\s*["']style""")
+        self.assertNotRegex(js, r"""\bstyle:""")
+        self.assertEqual(re.findall(r"\w+\.style\.\w+", js), ["mirada.style.transform"] * 3)
+        for estado in ("reposo", "saluda", "piensa", "teclea", "busca", "mira", "espera", "nomira", "hecho", "amedias",
+                       "parado", "duerme"):
+            self.assertIn(f'"{estado}"', js)
+            self.assertIn(f".bot--{estado}", leer("personajes.css"))
+        for cara in ("duerme", "despereza", "despierta", "atenta", "candado"):
+            self.assertIn(f".cara--{cara}", leer("personajes.css"))
 
     def test_no_cambia_el_titulo_de_la_ventana(self):
         self.assertNotRegex(leer("asistente.js"), r"document\.title\s*=")      # lo cambia solo app.js
@@ -486,7 +516,7 @@ class Js(unittest.TestCase):
 class ConNode(unittest.TestCase):
 
     def test_sintaxis(self):
-        for nombre in ("asistente.js", "md.js"):
+        for nombre in ("asistente.js", "md.js", "personajes.js"):
             p = subprocess.run([NODE, "--check", str(WEB / nombre)], capture_output=True, text=True, timeout=60)
             self.assertEqual(p.returncode, 0, p.stderr)
 
@@ -815,7 +845,8 @@ class PaginaFalsa(BaseHTTPRequestHandler):
         q = {k: v[0] for k, v in parse_qs(u.query).items()}
         PaginaFalsa.vistos.append((u.path, self.headers.get("X-Token")))
         estaticos = {"/app.js": "text/javascript", "/md.js": "text/javascript", "/asistente.js": "text/javascript",
-                     "/app.css": "text/css", "/asistente.css": "text/css"}
+                     "/personajes.js": "text/javascript", "/app.css": "text/css", "/asistente.css": "text/css",
+                     "/personajes.css": "text/css"}
         if u.path == "/":
             return self.manda(200, leer("index.html").replace("__TOKEN__", "testigo-de-prueba").encode(), "text/html; charset=utf-8")
         if u.path in estaticos:
@@ -1070,7 +1101,8 @@ class ServidorGuion(BaseHTTPRequestHandler):
             if g.get("borrada") and u.path in ("/api/asistente/eventos", "/api/asistente/conversacion"):
                 return self.manda(404, {"error": "no existe"})
         estaticos = {"/app.js": "text/javascript", "/md.js": "text/javascript", "/asistente.js": "text/javascript",
-                     "/app.css": "text/css", "/asistente.css": "text/css", "/icono.svg": "image/svg+xml"}
+                     "/personajes.js": "text/javascript", "/app.css": "text/css", "/asistente.css": "text/css",
+                     "/personajes.css": "text/css", "/icono.svg": "image/svg+xml"}
         if u.path == "/":
             return self.manda(200, leer("index.html").replace("__TOKEN__", "testigo-de-prueba").encode(), "text/html; charset=utf-8")
         if u.path in estaticos:
@@ -1260,6 +1292,145 @@ class PaginaConGuion(unittest.TestCase):
     def boton_aviso(self, texto):
         return ("(() => { const b = [...document.querySelectorAll('#a-composer .a-aviso-envio:not([hidden]) button')]"
                 f".find((x) => x.textContent === {json.dumps(texto)}); if (b) b.click(); return !!b; }})()")
+
+    # -- UI2: los personajes (personajes.js y personajes.css)
+    COMP = "(() => { const b = document.querySelector('#a-composer .a-companero svg.bot'); return b && b.dataset.estado; })()"
+
+    def test_ui2_bienvenida_con_el_maquinista_decorativo_y_sin_style(self):
+        self.abrir({})
+        # nada de lo que se ha pintado lleva atributo style (la norma de seguridad: style-src 'self'). Solo el alto del cuadro
+        # de escribir, que ajustarAlto() cambia con el.style (eso sí está permitido)
+        self.assertEqual(self.ch.js("document.querySelectorAll('[style]:not(#a-texto)').length"), 0)
+        b = self.ch.js("""(() => { const s = document.querySelector('#a-vacio .a-bot-hola svg.bot');
+          return s && {oculto: s.getAttribute('aria-hidden'), foco: s.getAttribute('focusable'), tab: s.tabIndex,
+                       saluda: s.classList.contains('bot--saluda'), ancho: s.getBoundingClientRect().width,
+                       padre: s.parentElement.getAttribute('aria-hidden'),
+                       cosillas: document.querySelectorAll('#a-vacio .a-cosillas[aria-hidden=true] svg.cosilla').length}; })()""")
+        self.assertEqual((b["oculto"], b["foco"], b["padre"]), ("true", "false", "true"))
+        self.assertLess(b["tab"], 0)
+        self.assertTrue(b["saluda"])                       # saluda al entrar…
+        self.assertGreaterEqual(b["ancho"], 112)
+        self.assertGreaterEqual(b["cosillas"], 6)
+        self.assertEqual(self.ch.js("document.querySelectorAll('svg.bot[tabindex], svg.cara[tabindex], svg.bot a, svg.bot button').length"), 0)
+        self.ch.esperar("document.querySelector('#a-vacio svg.bot').classList.contains('bot--reposo')", 4)      # …y a los 2 s, reposo
+        # la lista vacía, con el maquinista dormido; el compañero no sale con la bienvenida
+        self.assertTrue(self.ch.js("!!document.querySelector('#a-lista .a-lista-vacia svg.bot.bot--duerme')"))
+        self.assertTrue(self.ch.js("getComputedStyle(document.querySelector('#a-composer .a-companero')).display === 'none'"))
+        # como mucho ~12 animaciones que no acaban a la vez
+        self.assertLessEqual(self.ch.js("document.getAnimations().filter((a) => a.effect.getTiming().iterations === Infinity).length"), 12)
+        # la mirada sigue al puntero (2 px como mucho) y solo entonces hay un style, en la mirada
+        self.ch.llamar("Input.dispatchMouseEvent", type="mouseMoved", x=1200, y=700)
+        mov = self.ch.esperar("(() => { const m = document.querySelector('#a-vacio .b-mirada'); return m.style.transform; })()", 3)
+        dx, dy = (float(v) for v in re.findall(r"(-?[\d.]+)px", mov))
+        self.assertTrue(0 < dx <= 2 and 0 < dy <= 2, mov)
+        self.assertEqual(self.ch.js("[...document.querySelectorAll('[style]:not(#a-texto)')].map((e) => e.getAttribute('class'))"),
+                         ["b-mirada"])
+
+    def test_ui2_el_companero_cambia_con_los_sucesos(self):
+        guion = {"conv": {"mensajes": [{"seq": 1, "tipo": "alumno", "id": "m-000000000001", "texto": "Mira la IP", "modo": "hacer",
+                                        "adjuntos": []}], "tarea": {"id": T1, "estado": "abierta"}}, "ocupada": True,
+                 "vivos": [{"seq": 2, "tipo": "pensando", "texto": "Pensando…"}]}
+        self.abrir(guion)
+        self.assertEqual(self.ch.esperar(self.COMP + " === 'piensa' && " + self.COMP), "piensa")
+        self.assertTrue(self.ch.esperar("!!document.querySelector('.a-pensando svg.bot.bot--piensa.bot--mini')"))
+        self.assertTrue(self.ch.js("getComputedStyle(document.querySelector('#a-composer .a-companero')).display !== 'none'"))
+        self.assertTrue(self.ch.js("document.getElementById('a-composer').classList.contains('ocupado')"))      # la luz del borde
+        # una orden en una máquina: teclea (el compañero y la fila)
+        g = ServidorGuion.guion
+        g["vivos"] = g["vivos"] + [{"seq": 3, "tipo": "herramienta", "id": "h-000000000003", "tarea": T1,
+                                    "texto": "▸ Ejecutando «ip a» en Ubuntu Server…", "estado": "en_marcha"}]
+        self.ch.esperar(self.COMP + " === 'teclea'")
+        self.assertTrue(self.ch.js("!!document.querySelector('.a-herr.e-en_marcha svg.bot.bot--teclea')"))
+        # el motor pide iniciar sesión: el compañero se tapa los ojos, y la tarjeta lleva el suyo
+        g["run"] = {"status": "waiting", "pid": 4, "i": 0, "done": [], "failed": [], "log": [], "vm": "Ubuntu Server",
+                    "prompt": {"kind": "espera", "text": "Inicia sesión en «Ubuntu Server». Sigo sola en cuanto acabes.",
+                               "machines": [{"id": "u", "name": "Ubuntu Server", "estado": "esperando a que inicies sesión"}]},
+                    "machines": [{"id": "u", "name": "Ubuntu Server", "estado": "esperando a que inicies sesión"}]}
+        self.ch.esperar(self.COMP + " === 'nomira'", 10)
+        self.assertTrue(self.ch.esperar("!!document.querySelector('#a-mensajes .a-totoca svg.bot.bot--nomira')"))
+        # final hecho: celebra, con confeti que luego se va del documento
+        g["run"] = {"status": "idle"}
+        g["vivos"] = g["vivos"] + [final(T1, hechos=1, total=1, seq=4)]
+        self.ch.esperar(self.COMP + " === 'hecho'", 10)
+        self.assertTrue(self.ch.esperar("!!document.querySelector('#a-mensajes .a-final svg.bot.bot--hecho')"))
+        self.assertEqual(self.ch.esperar("document.querySelectorAll('.a-final .a-confeti i').length"), 16)
+        self.ch.esperar("!document.querySelector('.a-confeti')", 4)
+        self.assertEqual(self.ch.js(self.COMP), "hecho")          # (la tarjeta de sesión, al irse, no le quita la pose)
+
+    def test_ui2_si_el_turno_acaba_sin_fin_turno_el_companero_deja_de_pensar(self):
+        guion = {"conv": {"mensajes": [{"seq": 1, "tipo": "alumno", "id": "m-000000000001", "texto": "Mira la IP", "modo": "hacer",
+                                        "adjuntos": []}], "tarea": {"id": T1, "estado": "abierta"}}, "ocupada": True,
+                 "vivos": [{"seq": 2, "tipo": "pensando", "texto": "Pensando…"}]}
+        self.abrir(guion)
+        self.ch.esperar(self.COMP + " === 'piensa'")
+        # la conversación deja de trabajar sin que llegue ningún fin_turno: vuelve «Enviar» y el compañero, a reposo
+        ServidorGuion.guion["ocupada"] = False
+        self.assertTrue(self.ch.esperar("!document.getElementById('a-enviar').hidden", 10))
+        self.assertEqual(self.ch.esperar(self.COMP + " === 'reposo' && " + self.COMP, 3), "reposo")
+
+    def test_ui2_al_volver_a_abrir_la_conversacion_la_tarjeta_del_motor_vuelve(self):
+        sesion = [{"id": "u", "name": "Ubuntu Server", "estado": "esperando a que inicies sesión"}]
+        guion = {"conv": {"mensajes": [{"seq": 1, "tipo": "alumno", "id": "m-000000000001", "texto": "Mira la IP", "modo": "hacer",
+                                        "adjuntos": []}], "tarea": {"id": T1, "estado": "abierta"}}, "ocupada": True,
+                 "vivos": [{"seq": 2, "tipo": "pensando", "texto": "Pensando…"}]}
+        self.abrir(guion)
+        self.ch.esperar(self.COMP + " === 'piensa'")
+        ServidorGuion.guion["run"] = {"status": "waiting", "pid": 4, "i": 0, "done": [], "failed": [], "log": [], "vm": "Ubuntu Server",
+                                      "prompt": {"kind": "espera", "text": "Inicia sesión en «Ubuntu Server». Sigo sola en cuanto acabes.",
+                                                 "machines": sesion}, "machines": sesion}
+        self.ch.esperar(self.COMP + " === 'nomira'", 10)
+        # el servidor pide volver a abrir la conversación (limpia el hilo): la tarjeta, que sigue en pie, se vuelve a pintar
+        # en el chat y el compañero sigue sin mirar. (El seq 3 ya va en la conversación guardada: no se vuelve a recargar)
+        g = ServidorGuion.guion
+        g["conv"]["mensajes"] = g["conv"]["mensajes"] + [{"seq": 3, "tipo": "pensando", "texto": "Pensando…"}]
+        n = len([1 for _, r in ServidorGuion.gets if r == "/api/asistente/conversacion"])
+        g["vivos"] = g["vivos"] + [{"seq": 3, "tipo": "recargar"}]
+        import time
+        fin = time.monotonic() + 8
+        while time.monotonic() < fin and len([1 for _, r in ServidorGuion.gets if r == "/api/asistente/conversacion"]) <= n:
+            time.sleep(0.1)
+        self.assertTrue(self.ch.esperar("document.querySelectorAll('#a-mensajes .a-totoca svg.bot.bot--nomira').length === 1", 10))
+        time.sleep(1)
+        self.assertEqual(self.ch.js("document.querySelectorAll('#a-mensajes .a-totoca').length"), 1)
+        self.assertEqual(self.ch.js(self.COMP), "nomira")
+
+    def test_ui2_las_maquinas_llevan_cara_segun_su_estado(self):
+        maquinas = [{"id": "a", "name": "Servidor", "estado": "lista"}, {"id": "b", "name": "Cliente", "estado": "lista"},
+                    {"id": "c", "name": "Router", "estado": "arrancando"},
+                    {"id": "d", "name": "Kali", "estado": "apagada: no cabe en la memoria"},
+                    {"id": "e", "name": "Windows", "estado": "esperando a que inicies sesión"}]
+        practica = {"seq": 3, "tipo": "practica", "id": "practica-" + T1, "tarea": T1, "doc_id": "d0c0d0c0d0c0", "total": 4,
+                    "desde": 1, "ronda": 0, "apartados": [{"titulo": "Red", "desde": 1, "hasta": 4}], "estado": "en_marcha"}
+        run = {"status": "running", "doc": "d0c0d0c0d0c0", "i": 1, "done": [0], "failed": [], "log": [], "vm": "Servidor",
+               "machines": maquinas}
+        self.abrir({"conv": {"mensajes": [practica], "tarea": {"id": T1, "estado": "abierta"}}, "run": run})
+        caras = self.ch.esperar("""(() => { const c = [...document.querySelectorAll('#a-maquinas .a-chip')].map((x) =>
+          [x.querySelector('b').textContent, (x.querySelector('svg.cara') || {}).getAttribute
+            ? [...x.querySelector('svg.cara').classList].find((k) => k.startsWith('cara--')) : null,
+           x.querySelector('svg.cara') && x.querySelector('svg.cara').getAttribute('aria-hidden')]); return c.length === 5 && c; })()""")
+        self.assertEqual(caras, [["Servidor", "cara--atenta", "true"], ["Cliente", "cara--despierta", "true"],
+                                 ["Router", "cara--despereza", "true"], ["Kali", "cara--duerme", "true"],
+                                 ["Windows", "cara--candado", "true"]])
+
+    def test_ui2_con_reducir_movimiento_nada_se_mueve(self):
+        self.ch.llamar("Emulation.setEmulatedMedia", features=[{"name": "prefers-reduced-motion", "value": "reduce"}])
+        try:
+            self.abrir({"conv": {"mensajes": [{"seq": 1, "tipo": "alumno", "id": "m-000000000001", "texto": "Hola", "modo": "hacer",
+                                               "adjuntos": []}], "tarea": {"id": T1, "estado": "abierta"}}, "ocupada": True,
+                        "vivos": [{"seq": 2, "tipo": "herramienta", "id": "h-000000000002", "tarea": T1,
+                                   "texto": "▸ Mirando la pantalla de Ubuntu Server…", "estado": "en_marcha"},
+                                  final(T1, hechos=1, total=1, seq=3)]})
+            self.ch.esperar(self.COMP + " === 'hecho'")
+            self.assertTrue(self.ch.js("!!document.querySelector('.a-herr svg.bot.bot--mira')"))      # el personaje sigue ahí
+            self.assertFalse(self.ch.js("!!document.querySelector('.a-confeti')"))                     # sin confeti
+            self.assertEqual(self.ch.js("document.getAnimations().map((a) => a.animationName || a.constructor.name)"), [])
+            # y en la bienvenida, tampoco (ni el maquinista ni las cosillas)
+            self.abrir({})
+            self.ch.js("new Promise((r) => setTimeout(r, 300))")
+            self.assertEqual(self.ch.js("document.getAnimations().map((a) => a.animationName || a.constructor.name)"), [])
+            self.assertTrue(self.ch.js("!!document.querySelector('#a-vacio svg.bot.bot--saluda, #a-vacio svg.bot.bot--reposo')"))
+        finally:
+            self.ch.llamar("Emulation.setEmulatedMedia", features=[])
 
     # -- PAG-2: pestaña Código, «Tus datos y teclado» abierto: la rueda del ratón llega a «Guardar datos»
     def test_pag2_guardar_datos_se_alcanza_con_la_rueda(self):

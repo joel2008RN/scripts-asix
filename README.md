@@ -439,7 +439,7 @@ Si no está instalado, la aplicación funciona igual: salta esas capas. Para apa
 | `review.py`, `ai.py` | La IA de la pestaña «Código»: revisar y ayudar |
 | `host.py` | La ventana de Packet Tracer de este ordenador, con límites estrictos |
 | `report.py` | El documento Word |
-| `web/` | La página: `index.html`, `app.js` (pestaña «Código»), `asistente.js` y `md.js` (pestaña Asistente), los estilos y `icono.svg` |
+| `web/` | La página: `index.html`, `app.js` (pestaña «Código»), `asistente.js`, `md.js` y `personajes.js` (pestaña Asistente y su robot animado), los estilos y `icono.svg` |
 | `skill/` | La skill de Claude que escribe el código de cada práctica (opcional) |
 | `skill/empaqueta.py` | Rehace `skill/codi-practica-asix.skill` después de cambiar la skill (`python skill/empaqueta.py`) |
 | `tests.py`, `tests_*.py`, `testkit.py`, `testkit_asistente.py` | Pruebas automáticas y sus piezas de mentira |

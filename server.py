@@ -53,7 +53,8 @@ TOKEN = secrets.token_urlsafe(24)
 # los archivos de la página que se sirven (lista cerrada: lo que no está aquí no sale, aunque exista en web/)
 STATIC = {"/app.js": "text/javascript; charset=utf-8", "/app.css": "text/css; charset=utf-8",
           "/asistente.js": "text/javascript; charset=utf-8", "/md.js": "text/javascript; charset=utf-8",
-          "/asistente.css": "text/css; charset=utf-8", "/icono.svg": "image/svg+xml"}
+          "/asistente.css": "text/css; charset=utf-8", "/icono.svg": "image/svg+xml",
+          "/personajes.js": "text/javascript; charset=utf-8", "/personajes.css": "text/css; charset=utf-8"}
 # las únicas webs de fuera que la app abre: donde se saca la clave gratuita de cada motor
 SITIOS = {"gemini": "https://aistudio.google.com/apikey", "nvidia": "https://build.nvidia.com",
           "buscador": "https://dashboard.exa.ai/mcp-key"}

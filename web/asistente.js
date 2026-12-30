@@ -280,6 +280,7 @@
     S.ocupada = true;
     S.esperando = null;
     botones();
+    companero("piensa");
     escuchar();
     vigilar();
   }
@@ -508,8 +509,12 @@
     // una conversación sin ningún mensaje no se enseña: se crea al adjuntar un archivo, y si el alumno no llega a enviar
     // nada quedaba en la lista como «Conversación nueva» vacía (una más por cada intento)
     const convs = listaConvs.filter((c) => c.n !== 0 || c.id === trabaja);
-    if (!convs.length) { box.append(nodo("div", "a-lista-vacia",
-      "Aún no hay conversaciones. Lo que hables aquí se guarda solo en este PC.")); return; }
+    if (!convs.length) {
+      const v = nodo("div", "a-lista-vacia", "Aún no hay conversaciones. Lo que hables aquí se guarda solo en este PC.");
+      v.prepend(dormido);
+      box.append(v);
+      return;
+    }
     for (const c of convs) {
       const item = nodo("div", "a-conv" + (c.id === S.conv ? " on" : ""));
       const abrir = boton("", "a-conv-abrir", () => { abrirConv(c.id); $("tab-asistente").classList.remove("cajon-abierto"); });
@@ -610,6 +615,10 @@
     hilo().replaceChildren();
     quitarPensando();
     pintarTrabajo();
+    // la tarjeta del motor se quita (su copia del chat ya se ha ido con el hilo): si sigue en pie, el próximo sondeo de
+    // /api/run la vuelve a pintar entera, con la pose que toca
+    pintarTarjetaMotor(null);
+    companero("reposo");
   }
   const hilo = () => document.querySelector("#a-mensajes .a-hilo");
 
@@ -772,6 +781,68 @@
     pintarEvento(ev, true);
   }
 
+  // ------------------------------------------------------------------ personajes (solo para el aspecto: personajes.js)
+  // El maquinista grande de la bienvenida (saluda al salir y al pasarle el ratón; su mirada sigue al puntero), el
+  // compañero junto al cuadro de escribir (con su pose dice qué hace la conversación abierta: piensa, teclea, busca,
+  // espera, no mira mientras escribes tu contraseña, celebra…; tras 2 minutos sin nada, se duerme) y el dormido de la
+  // lista vacía. Cada uno se crea una sola vez; todo es aria-hidden y sin foco: lo que pasa ya lo dice el texto.
+  const hola = Personaje.crear(112, "saluda");
+  const dormido = Personaje.crear(48, "duerme");
+  const comp = Personaje.crear(44, "reposo");
+  let holaReloj = null, compBase = "reposo", compReloj = null, compAntesTarjeta = null;
+  function saludar() {
+    Personaje.poner(hola, "saluda");
+    clearTimeout(holaReloj);
+    holaReloj = setTimeout(() => Personaje.poner(hola, "reposo"), 2000);
+  }
+  function companero(pose, luego) {
+    compBase = pose;
+    Personaje.poner(comp, pose);
+    clearTimeout(compReloj);
+    if (luego) compReloj = setTimeout(() => companero("reposo"), luego);
+    else if (pose === "reposo") compReloj = setTimeout(() => companero("duerme"), 120000);
+  }
+  // al acabar el turno: la pose del final se queda un rato y luego vuelve a reposo
+  function companeroFin() {
+    if (["hecho", "amedias", "parado"].includes(compBase)) companero(compBase, 6000); else companero("reposo");
+  }
+  const poseFinal = (estado) => estado === "hecho" ? "hecho" : ["parado", "tope"].includes(estado) ? "parado" : "amedias";
+  // la pose del compañero que va con un evento en directo (null: se queda como está)
+  function poseDe(ev) {
+    switch (ev.tipo) {
+      case "herramienta": return (ev.estado || "en_marcha") === "en_marcha" ? Personaje.estadoHerramienta(ev.texto)
+        : S.ocupada ? "piensa" : "reposo";
+      case "confirmar": return (ev.estado || "esperando") === "esperando" ? "espera" : "piensa";
+      case "cuenta": return (ev.estado || "contando") === "contando" ? "espera" : "piensa";
+      case "pregunta": return ev.estado === "esperando_respuesta" ? "espera" : null;
+      case "final": return poseFinal(ev.estado || "hecho");
+      case "error": return "parado";
+      case "respuesta": return ["hecho", "amedias", "parado"].includes(compBase) ? null : "reposo";
+      default: return null;
+    }
+  }
+  // la tarjeta del motor pide iniciar sesión o la contraseña (lo escribe el alumno: el personaje se tapa los ojos)
+  const esSesion = (p) => p.kind === "espera" && ((p.machines || []).some((x) => /inicies sesión|tu contraseña/.test(x.estado || ""))
+    || /inicia(r)? sesión|contraseña/i.test(p.text || ""));
+  function botTarjeta(m, pose) {
+    m.classList.add("con-bot");
+    const b = Personaje.crear(40, pose);
+    b.classList.add("a-tc-bot");
+    return b;
+  }
+  (() => {
+    document.querySelector("#a-vacio .a-bot-hola").append(hola);
+    $("a-vacio").prepend(Personaje.cosillas());
+    document.querySelector("#a-composer .a-companero").append(comp);
+    hola.addEventListener("mouseenter", () => { clearTimeout(holaReloj); Personaje.poner(hola, "saluda"); });
+    hola.addEventListener("mouseleave", () => { clearTimeout(holaReloj); holaReloj = setTimeout(() => Personaje.poner(hola, "reposo"), 300); });
+    comp.addEventListener("mouseenter", () => { if (compBase === "reposo" || compBase === "duerme") Personaje.poner(comp, "saluda"); });
+    comp.addEventListener("mouseleave", () => Personaje.poner(comp, compBase));
+    $("a-texto").addEventListener("input", () => { if (compBase === "reposo" || compBase === "duerme") companero("reposo"); });
+    Personaje.seguirPuntero(hola, () => !$("a-vacio").hidden && !$("tab-asistente").hidden);
+    saludar();
+  })();
+
   // ------------------------------------------------------------------ pintar eventos
 
   let pensando = null, pensandoReloj = null;
@@ -780,7 +851,8 @@
     pensando = nodo("div", "a-pensando");
     pensando.setAttribute("role", "status");
     const t = nodo("span", "", texto || "Pensando…");
-    pensando.append(nodo("span", "a-puntos"), t);
+    pensando.append(Personaje.crear(22, "piensa"), t);
+    companero("piensa");
     hilo().append(pensando);
     pensandoReloj = setTimeout(() => { t.textContent = "Pensando… (los motores gratuitos a veces tardan)"; }, 8000);
     irAlFinal();
@@ -810,8 +882,8 @@
     if (!vivo && typeof ev.seq === "number") S.seq = Math.max(S.seq, ev.seq);
     switch (ev.tipo) {
       case "pensando": if (vivo) ponerPensando(ev.texto); return;
-      case "trozo": quitarPensando(); trozo(ev); return;
-      case "fin_turno": quitarPensando(); finTurno(ev); return;
+      case "trozo": quitarPensando(); trozo(ev); if (vivo && compBase === "piensa") companero("reposo"); return;
+      case "fin_turno": quitarPensando(); finTurno(ev); companeroFin(); return;
       case "recargar": if (S.conv) abrirConv(S.conv); return;
       default: break;
     }
@@ -823,13 +895,17 @@
     if (otraTarea) S.ultimaTarea = ev.tarea;
     const el = pintor(ev, vivo);
     if (el) colocar(ev, el, vivo);
+    if (vivo) { const pose = poseDe(ev); if (pose) companero(pose); }
     if (otraTarea) marcarReintentos();
     actualizarVacio();
   }
 
   function actualizarVacio() {
     const hayMensajes = hilo().childElementCount > 0;
+    const antes = $("a-vacio").hidden;
     $("a-vacio").hidden = hayMensajes || !$("a-sinclaves").hidden;
+    $("a-chat").classList.toggle("con-bienvenida", !$("a-vacio").hidden);
+    if (antes && !$("a-vacio").hidden) saludar();
   }
 
   // -- alumno
@@ -1071,7 +1147,7 @@
       return m;
     }
     const titulo = nodo("div", "a-tc-titulo");
-    m.append(titulo);
+    m.append(titulo, botTarjeta(m, "espera"));
     const sub = [];
     if (ev.modo === "clic") {
       titulo.textContent = "Listo para empezar";
@@ -1145,6 +1221,7 @@
       m.append(nodo("div", "a-tc-sub", dicho));
       return m;
     }
+    m.append(botTarjeta(m, "espera"));
     const fila = nodo("div", "a-tc-botones");
     const resp = (si) => async () => {
       fila.querySelectorAll("button").forEach((b) => { b.disabled = true; });
@@ -1161,7 +1238,12 @@
     const estado = ev.estado || "en_marcha";
     const m = nodo("div", "a-herr e-" + estado);
     m.append(nodo("span", "a-sym", SIMBOLO[estado] || "◐"), nodo("span", "a-herr-t", String(ev.texto || "").replace(/^▸\s*/, "")));
-    if (estado === "en_marcha") m.setAttribute("aria-busy", "true");
+    if (estado === "en_marcha") {
+      m.setAttribute("aria-busy", "true");
+      const mini = Personaje.crear(22, Personaje.estadoHerramienta(ev.texto));
+      if (!S.ocupada) mini.classList.add("bot--quieto");      // (una tarea cortada: sus filas ya no se mueven)
+      m.prepend(mini);
+    }
     return m;
   }
   function pintaSalida(ev) {
@@ -1287,12 +1369,17 @@
       b.title = vieja ? SOLO_ULTIMA : "";
     }
   }
-  function pintaFinal(ev) {
+  function pintaFinal(ev, vivo) {
     S.final = ev;
     const estado = ev.estado || "hecho";
-    const m = nodo("div", "a-final f-" + estado);
+    const m = nodo("div", "a-final f-" + estado + " con-bot");
     m.setAttribute("role", "status");
     m.append(nodo("div", "a-final-titulo", tituloFinal(ev, estado)));
+    const bot = Personaje.crear(56, poseFinal(estado));
+    bot.classList.add("a-final-bot");
+    if (!vivo) bot.classList.add("bot--quieto");         // los finales de antes, quietos
+    m.append(bot);
+    if (vivo && estado === "hecho") Personaje.confeti(m);
     if (estado === "tope") m.append(nodo("div", "a-final-sub", "He usado las consultas de esta tarea sin acabarla."));
     const dudosos = estado === "parado" ? [] : (ev.dudosos || []).filter((d) => d && d.paso);
     if (estado !== "parado") {      // un Parar o un «No» no tienen fallos que contar
@@ -1660,6 +1747,9 @@
     $("a-enviar").hidden = S.ocupada;
     $("a-parar").hidden = !S.ocupada;
     $("a-composer").classList.toggle("ocupado", S.ocupada);
+    // si el turno se da por acabado sin fin_turno (ya no trabaja, la conversación no se sabe o la app no contesta), el
+    // compañero deja de pensar o teclear
+    if (!S.ocupada && ["piensa", "teclea", "busca", "mira"].includes(compBase)) companero("reposo");
     pintarSigues();
   }
 
@@ -1964,14 +2054,15 @@
     const maq = $("a-maquinas");
     const lista = vale && r.machines ? r.machines : [];
     maq.hidden = !lista.length;
-    const claveMaq = JSON.stringify(lista);
+    const enEsa = vale && r.status === "running" ? r.vm : null;      // la máquina en la que se trabaja ahora (su cara, atenta)
+    const claveMaq = JSON.stringify([lista, enEsa]);
     if (claveMaq !== maq.dataset.clave) {
       maq.dataset.clave = claveMaq;
       maq.replaceChildren();
       if (lista.length) {
         maq.append(nodo("div", "a-rotulo", "Máquinas"));
         const fila = nodo("div", "a-chips");
-        lista.forEach((m) => fila.append(chipMaquina(m)));
+        lista.forEach((m) => fila.append(chipMaquina(m, !!enEsa && m.name === enEsa)));
         maq.append(fila);
       }
     }
@@ -2125,12 +2216,13 @@
     if (act) act.scrollIntoView({ block: "nearest" });
   }
 
-  function chipMaquina(m) {
+  function chipMaquina(m, trabaja) {
     const st = m.estado || "";
     const tono = st === "lista" ? ["ok", "✓"] : /inicies sesión|tu contraseña/.test(st) ? ["tu",
       "!"] : /^(no |apagada)/.test(st) ? ["mal", "✕"] : ["espera", "…"];
-    const e = nodo("span", "a-chip " + tono[0]);
-    e.append(nodo("span", "a-sym", tono[1]), nodo("b", "", m.name || ""), nodo("span", "", st ? " · " + st : ""));
+    const e = nodo("span", "a-chip con-cara " + tono[0]);
+    e.append(Personaje.maquina(Personaje.caraMaquina(st, trabaja)), nodo("span", "a-sym", tono[1]), nodo("b", "", m.name || ""),
+      nodo("span", "", st ? " · " + st : ""));
     return e;
   }
 
@@ -2145,7 +2237,14 @@
     caja.replaceChildren();
     caja.hidden = !p;
     if (tarjetaChat) { tarjetaChat.remove(); tarjetaChat = null; }
-    if (!p) return;
+    // (al irse la tarjeta, el compañero vuelve a lo de antes, salvo que otro evento ya le haya cambiado la pose)
+    if (!p) {
+      if (compAntesTarjeta && (compBase === "nomira" || compBase === "espera")) companero(compAntesTarjeta);
+      compAntesTarjeta = null;
+      return;
+    }
+    if (!compAntesTarjeta) compAntesTarjeta = compBase;
+    companero(esSesion(p) ? "nomira" : "espera");
     caja.append(tarjeta(p, r.pid));
     tarjetaChat = tarjeta(p, r.pid);
     tarjetaChat.classList.add("en-chat");
@@ -2166,7 +2265,7 @@
   function tarjeta(p, pid) {
     const m = nodo("div", "a-totoca" + (p.kind === "error" ? " error" : ""));
     m.setAttribute("role", "alert");
-    m.append(nodo("div", "a-totoca-rotulo", "Te toca a ti"));
+    m.append(nodo("div", "a-totoca-rotulo", "Te toca a ti"), botTarjeta(m, esSesion(p) ? "nomira" : "espera"));
     m.append(nodo("div", "a-totoca-t", p.text || ""));
     const fila = nodo("div", "a-tc-botones");
     const b = (txt, valor, cls) => fila.append(boton(txt, cls || "", () => responderMotor(valor, pid)));
@@ -2307,7 +2406,8 @@
 
   const resultado = (serv) => document.querySelector(`#ajustes [data-servicio="${serv}"] .aj-res`);
   function ponerRes(serv, t, tono) { const r = resultado(serv); r.textContent = t; r.className = "aj-res " + (tono || ""); }
-  function nuevoEstado(r) { if (r && r.estado) { S.estado = { ...(S.estado || {}),
+  // (un /estado que se pidió antes y llega después ya no pisa este: ultimoEstado avanza y leerEstado lo descarta)
+  function nuevoEstado(r) { if (r && r.estado) { ultimoEstado++; S.estado = { ...(S.estado || {}),
     ...r.estado }; pintarEstado(); rellenarAjustes(false); } }
 
   for (const serv of SERVICIOS) {

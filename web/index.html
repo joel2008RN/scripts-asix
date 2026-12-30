@@ -8,6 +8,7 @@
 <link rel="icon" href="/icono.svg">
 <link rel="stylesheet" href="/app.css">
 <link rel="stylesheet" href="/asistente.css">
+<link rel="stylesheet" href="/personajes.css">
 </head>
 <body>
 <header id="top">
@@ -38,7 +39,7 @@
     </div>
     <div id="a-mensajes">
       <div id="a-vacio">
-        <img src="/icono.svg" alt="" width="52" height="52">
+        <div class="a-bot-hola" aria-hidden="true"></div>
         <h1>¿En qué te ayudo?</h1>
         <p>Pregúntame dudas de ASIX o pídeme que haga algo en tus máquinas virtuales.</p>
         <div class="a-ejemplos"></div>
@@ -48,6 +49,8 @@
     </div>
     <button id="a-irfinal" type="button" hidden>↓ Ir al final</button>
     <form id="a-composer" autocomplete="off">
+      <div class="a-companero" aria-hidden="true"></div>
+      <span class="a-senal" aria-hidden="true"></span>
       <div class="a-sigues" hidden aria-live="polite"></div>
       <div class="a-aviso-envio" hidden aria-live="polite"></div>
       <div id="a-adjuntos" aria-live="polite"></div>
@@ -253,6 +256,7 @@
 </dialog>
 <script src="/app.js"></script>
 <script src="/md.js"></script>
+<script src="/personajes.js"></script>
 <script src="/asistente.js"></script>
 </body>
 </html>
