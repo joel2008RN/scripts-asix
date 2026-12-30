@@ -34,7 +34,8 @@ _BUTTONS = ("Aceptar", "OK", "Cancelar", "Cancel", "Aplicar", "Apply", "Guardar"
 _BOOT = re.compile(r"press f12|boot device|booting|iniciando|starting|loading|cargando|arrancando|preparando|preparing|"
                    r"please wait|espere|un momento|windows is starting|aplicando|instalando|installing|actualizaciones|"
                    r"updates|reiniciando|restarting|apagando|shutting down|bienvenido|welcome|cerrando sesion|signing out|"
-                   r"grub|enter to boot")
+                   r"grub|enter to boot|"
+                   r"virtualbox|\boracle\b")      # el logotipo de VirtualBox solo (al fundirse aún no se lee «Press F12»)
 _CTRL_ALT = re.compile(r"ctrl\s*\+\s*alt\s*\+\s*(supr|del)")
 
 _UAC_TITLE = "Control de cuentas de usuario|User Account Control|Control de comptes d'usuari"

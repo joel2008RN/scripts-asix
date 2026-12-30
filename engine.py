@@ -67,6 +67,7 @@ NOT_ACTIONS = QUIET + ("manual", "vm", "final")       # lo que no cuenta como «
 UAC_SECS = 90             # el aviso de administrador solo se acepta si la app ha mandado algo a esa máquina hace menos
 QUICK = 0.12              # parte de la miniatura que puede cambiar sin volver a leer la pantalla entera
 BOOT_SECS, READY_SECS = 180, 300      # cuánto se espera a que deje de arrancar (en un paso) y a que esté lista (al empezar)
+FRESH_SECS = 12      # una máquina que acaba de encender la app no se da por lista antes (desde apagada no se llega antes)
 BUSY_CLICK, BUSY_SECS = 15, 45       # un programa que no responde: a los 15 s, un clic en «Esperar»; a los 45 s, el alumno
 # (sin alumno) con `hazlo_tu` False (el Asistente) nada que no sea una contraseña espera al alumno: el motor espera como
 # mucho esto, mirando si la pantalla se arregla sola, y luego el paso falla con una frase llana (`core.Stuck`). Es una
@@ -901,7 +902,16 @@ class Run(TermSteps, GuiSteps, PcSteps, Recovery, Review, Rectify):
                 self.cur = vid
                 st, d, m = self.look(fresh=True)["state"], info[vid], self.vms[vid]
                 kind, now = st["kind"], time.time()
-                if kind in ("desktop", "busy"):      # (un programa que no responde lo espera `guard` antes de tocar nada)
+                if kind not in ("desktop", "busy"):
+                    d.pop("desk", None)
+                if kind in ("desktop", "busy") and fresh[vid] and not d["student"] and (
+                        now - t0 < FRESH_SECS or now - d.setdefault("desk", now) < 2):
+                    # recién encendida por la app: UNA mirada no basta. El logotipo de VirtualBox se funde al aparecer y un
+                    # fotograma a medias («ORACLE» sin «Press F12») se lee como escritorio: hace falta otra mirada igual al
+                    # menos 2 s después, y nunca en los primeros segundos (desde apagada no se llega tan pronto)
+                    d.setdefault("desk", now)
+                    self._mstate[vid] = "arrancando"
+                elif kind in ("desktop", "busy"):      # (un programa que no responde lo espera `guard` antes de tocar nada)
                     if d["student"] or fresh[vid]:
                         self.settle(8)      # tras iniciar sesión (sobre todo en Windows) el escritorio tarda en asentarse
                     pending.discard(vid)

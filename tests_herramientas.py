@@ -2918,6 +2918,14 @@ class A2Enunciado(Base):
         self.assertEqual(datos("crea l'usuari prova7 amb el text «hola»"), [("usuario", "prova7"), ("texto", "hola")])
         self.assertEqual(datos("comprueba el usuario prova6"), [("usuario", "prova6")])
 
+    def test_un_trozo_de_palabra_con_acento_no_es_un_servicio(self):
+        datos = lambda t: [(d["tipo"], d["dato"]) for d in H.datos_pedidos(t)]      # noqa: E731
+        for frase in ("Comprova que el servei està actiu.", "Comprueba que el servicio está activo",
+                      "comprova que el servei activà", "el usuario añadido"):
+            self.assertEqual(datos(frase), [], frase)
+        self.assertEqual(datos("Comprova que el servei ssh està actiu."), [("servicio", "ssh")])
+        self.assertEqual(datos("reinicia el servei apache2."), [("servicio", "apache2")])
+
     def test_e2_sin_aviso_falso_con_el_codigo_real(self):
         self.assertEqual(H.sin_aplicar(CODIGO_5, H.datos_pedidos(ENUNCIADO_5)), [])
 
@@ -3871,6 +3879,12 @@ class RunEncender:
     def _main(self):
         import fleet
         nombre = self.doc["steps"][0]["a"][1]
+        if any(m["name"] == nombre and m["state"] == "running" for m in self.prueba.inv):
+            # otra vez, ya encendida (el motor ni la enciende): su wait_ready espera y saca la tarjeta si hace falta
+            if self.prueba.al_repetir:
+                self.prueba.al_repetir(self)
+            self.estado, self.status = "lista", "done"
+            return
         cabe, msg = fleet.ram_ok([nombre], fleet.inventory())
         if not cabe:
             if self.plan == "parar":      # (el alumno contesta «Parar» en la tarjeta)
@@ -3912,7 +3926,84 @@ class XEncender(Pantalla):
         p = mock.patch.object(H, "nuevo_run", fn)
         p.start()
         self.addCleanup(p.stop)
+        # lo que se ve en su pantalla tras cada mini-práctica, una mirada cada vez (la última se repite)
+        self.pantallas, self.al_repetir, self.miradas = ["desktop"], None, 0
+
+        def estado(png, items=None, os_kind="linux", size=None):
+            self.miradas += 1
+            k = self.pantallas.pop(0) if len(self.pantallas) > 1 else self.pantallas[0]
+            return H.screen._out(k() if callable(k) else k)
+        p = mock.patch("screen.state", estado)
+        p.start()
+        self.addCleanup(p.stop)
         H.olvidar_inventario()
+
+    def herramienta(self):
+        """Los estados del evento «▸ Enciendo…» (en_marcha y cómo acaba)."""
+        txt = H.TEXTO_ENCENDIENDO.format(maquina="Windows 10")
+        return [e["estado"] for e in self.eventos if e["tipo"] == "herramienta" and e.get("texto") == txt]
+
+    def test_figura_encendida_pero_aun_arranca_se_espera(self):
+        # (prueba de verdad: el motor la dio por lista a los 2 s, con el logotipo de VirtualBox delante)
+        self.ctx.reloj = testkit.Clock()
+        self.pantallas = ["boot", "boot", "boot", "desktop"]
+        r = H.mirar_pantalla(self.ctx, "Windows 10")
+        self.assertTrue(r["ok"], r)
+        self.assertEqual(len(self.runs), 2)      # otra vez la mini-práctica (la espera del motor) y luego solo mirando
+        self.assertEqual(self.miradas, 4)
+        self.assertNotIn(H.TEXTO_AUN_ARRANCA.strip(), r["texto"])
+        self.assertEqual(self.herramienta(), ["en_marcha", "ok"])
+        self.assertEqual(self.cerradas, ["Windows 10"] * 4)      # (mirar_pantalla usa la última captura: ni una más)
+        self.start.assert_called_once_with("Windows 10")
+
+    def test_secuencia_hasta_el_escritorio_con_una_sola_tarjeta(self):
+        # apagada → (el motor la da por lista) → arranque → inicio de sesión → tarjeta del motor → escritorio
+        self.ctx.reloj = testkit.Clock()
+        tarjetas = []
+
+        def repetir(run):      # lo que hace engine.Run.wait_ready con una ya encendida: espera, tarjeta y el alumno entra
+            if self.pantallas[0] == "login":
+                tarjetas.append("Inicia sesión en: «Windows 10». Sigo sola cuando estén dentro.")
+                self.pantallas = ["desktop"]
+        self.al_repetir = repetir
+        self.pantallas = ["boot", "boot", "login", "login"]
+        r = H.mirar_pantalla(self.ctx, "Windows 10")
+        self.assertTrue(r["ok"], r)
+        self.assertEqual(len(tarjetas), 1)
+        self.assertEqual(len(self.runs), 3)
+        for frase in (H.TEXTO_AUN_ARRANCA, H.TEXTO_SIGUE_SESION):
+            self.assertNotIn(frase.strip(), r["texto"])
+
+    def test_se_agota_el_tiempo_y_lo_dice(self):
+        self.ctx.reloj = testkit.Clock()
+        t0 = self.ctx.reloj.now
+        self.pantallas = ["boot"]
+        r = H.mirar_pantalla(self.ctx, "Windows 10")
+        self.assertEqual((r["ok"], r["estado"]), (True, "hecha"))
+        self.assertIn(H.TEXTO_AUN_ARRANCA.strip(), r["texto"])
+        self.assertGreaterEqual(self.ctx.reloj.now - t0, H.ESPERA_ARRANQUE)
+        self.assertLess(self.ctx.reloj.now - t0, H.ESPERA_ARRANQUE + 10)
+        self.assertEqual(len(self.runs), 2)
+
+    def test_sigue_en_el_inicio_de_sesion_y_lo_dice(self):
+        self.ctx.reloj = testkit.Clock()
+        self.pantallas = ["login"]      # (el alumno no entra: tras dos tarjetas del motor se dice tal cual)
+        r = H.mirar_pantalla(self.ctx, "Windows 10")
+        self.assertTrue(r["ok"])
+        self.assertIn(H.TEXTO_SIGUE_SESION.strip(), r["texto"])
+        self.assertEqual(len(self.runs), 1 + H.REPETIR_ENCENDER)
+
+    def test_parar_mientras_espera_el_arranque(self):
+        self.ctx.reloj = testkit.Clock()
+
+        def parar():
+            self.ctx.parar.set()
+            return "boot"
+        self.pantallas = ["boot", "boot", parar, "boot"]
+        r = H.mirar_pantalla(self.ctx, "Windows 10")
+        self.assertEqual((r["ok"], r["parado"]), (False, True))
+        self.assertEqual(r["texto"], H.TEXTO_ENCENDER_PARADO.format(maquina="Windows 10"))
+        self.assertEqual(self.herramienta(), ["en_marcha", "fallo"])
 
     def test_apagada_la_enciende_el_programa_y_mira(self):
         r = H.mirar_pantalla(self.ctx, "Windows 10")
@@ -4148,6 +4239,35 @@ class XAnadir(Base):
         self.assertEqual(H.sesiones_abiertas('executa "ssh srv ls /tmp"\nexecuta "scp a b:/tmp"\n'), [])
         self.assertIn("línea 4", H.TEXTO_SESION_ABIERTA.format(lineas="4"))
 
+    def ronda_del_2(self, por_ejercicio):
+        """Ejercicio a ejercicio con ENUNCIADO_X: escrito el 1 y el 2, una ronda de arreglo del 2.b (corregir)."""
+        self.ctx.peticion = ENUNCIADO_X
+        self.assertTrue(self.escribir([bloque(X_EJ1)], solo_primero=True)[0]["ok"])
+        self.assertTrue(self.escribir([bloque(X_EJ2)], anadir="2")[0]["ok"])
+        if por_ejercicio:
+            self.tarea["por_ejercicio"] = True
+        codigo = dsl.build_doc(self.guardado())[2]
+        n = next(k for k, st in enumerate(self.guardado()["steps"], 1) if "curl" in str((st.get("a") or [""])[0]))
+        arreglo = codigo.replace("curl -sI http://localhost:80", "curl -sI http://127.0.0.1:80")
+        return self.escribir([bloque(arreglo), bloque(arreglo), bloque(arreglo)], corregir="El paso de curl, de otra forma.",
+                             no_tocar_antes_de=n)
+
+    def test_ronda_del_ejercicio_2_no_pide_lo_del_3(self):
+        # (lo dejó apuntado quien hizo el bucle: durante la ronda del 2.b se pedía el «/srv/web» del ejercicio 3 y
+        # cada ronda gastaba una consulta de más)
+        e, ms = self.ronda_del_2(True)
+        self.assertTrue(e["ok"], e)
+        self.assertEqual(len(ms), 1)      # sin la vuelta del validador de más
+        self.assertNotIn("/srv/web", "\n".join(e["avisos"]))
+        self.assertFalse([f for f in e["apartados_falta"] if f["id"].startswith("3")], e["apartados_falta"])
+        self.assertNotIn("3.a", ms[0].split("CÓDIGO ACTUAL", 1)[0])      # (ni se le piden sus apartados)
+        self.assertEqual(H.ejercicios_escritos(self.guardado(), ["1", "2", "3"], H.unidades_de(self.ctx)), ["1", "2"])
+
+    def test_ronda_de_una_practica_entera_sigue_igual(self):
+        e, ms = self.ronda_del_2(False)      # (sin ejercicio a ejercicio: todo el enunciado, como siempre)
+        self.assertIn("3.a", ms[0].split("CÓDIGO ACTUAL", 1)[0])
+        self.assertTrue([f for f in e["apartados_falta"] if f["id"].startswith("3")])
+
 
 class XActa(Base):
     """acta_de y acta_texto: solo hechos de las salidas reales, variables por su nombre, sin datos del alumno."""
@@ -4229,6 +4349,49 @@ class XActa(Base):
         run._main()
         a = H.acta_de(doc, H.resumen_ejecucion(run, 1), 1, len(doc["steps"]), "1", self.us)
         self.assertEqual(a["maquinas"]["srv"]["puertos"], ["22 cerrado (nmap)", "2222 abierto (nmap)"])
+
+    def test_r1_3_ni_executa_error_ni_dudosos_cuentan_como_instalado(self):
+        c = ('PRACTICA="P"\nTITOL="T"\nvm cli "Ubuntu Client" ubuntu\nterminal\ntitol "1.a" "Instal·lar"\n'
+             'executa_error "apt install nmap"\nexecuta "sudo apt install -y apache2"\n'
+             'executa "sudo sed -i s/80/8080/ /etc/apache2/ports.conf"\nexecuta "sudo apt install -y curl"\nfinal\n')
+        doc = dsl.import_script(c)[0]
+        paso = {str(st["a"][0]): k for k, st in enumerate(doc["steps"], 1) if st["fn"].startswith("executa")}
+        dud = [paso["sudo apt install -y apache2"], paso["sudo sed -i s/80/8080/ /etc/apache2/ports.conf"]]
+        r = {"estado": "terminada", "fallidos": [], "salidas": [], "dudosos": [{"paso": p, "texto": "la IA lo da por bueno"}
+                                                                               for p in dud]}
+        a = H.acta_de(doc, r, 1, len(doc["steps"]), "1", self.us)
+        cli = a["maquinas"]["cli"]
+        self.assertEqual((cli["paquetes"], cli["cambiados"]), (["curl"], []))
+        por_paso = {o["paso"]: o for o in a["ordenes"]}
+        for p in dud:
+            self.assertEqual((por_paso[p]["ok"], por_paso[p].get("dudoso")), (False, True))
+        self.assertTrue(por_paso[paso["sudo apt install -y curl"]]["ok"])
+        t = H.acta_texto([a])
+        self.assertIn(f"paso {dud[0]} sin comprobar", t)
+        self.assertNotIn(f"paso {dud[0]} bien", t)
+        self.assertNotIn("nmap, ", t)
+        self.assertNotIn("apache2,", t.split("paquetes instalados", 1)[-1].split("\n")[0])
+
+    def test_r1_4_los_puertos_de_nmap_son_de_la_maquina_escaneada(self):
+        c = ('PRACTICA="P"\nTITOL="T"\nvm cli "Kali" kali\nterminal\ntitol "1.a" "Ports"\n'
+             'executa "nmap $IP_SRV"\nexecuta "sudo nmap -sV -p 21,22 192.168.56.20"\nexecuta "nmap -p 22 localhost"\n'
+             'final\n')
+        doc = dsl.import_script(c)[0]
+        paso = {str(st["a"][0]): k for k, st in enumerate(doc["steps"], 1) if st["fn"] == "executa"}
+        r = {"estado": "terminada", "fallidos": [], "dudosos": [], "salidas": [
+            {"paso": paso["nmap $IP_SRV"], "texto": "PORT   STATE SERVICE\n22/tcp open  ssh\n80/tcp open  http"},
+            {"paso": paso["sudo nmap -sV -p 21,22 192.168.56.20"], "texto": "21/tcp closed ftp\n22/tcp open ssh"},
+            {"paso": paso["nmap -p 22 localhost"], "texto": "22/tcp open ssh"}]}
+        a = H.acta_de(doc, r, 1, len(doc["steps"]), "1", self.us)
+        cli = a["maquinas"]["cli"]
+        self.assertEqual(cli["puertos"], ["22 abierto (nmap)"])      # (solo lo de «localhost»: es suyo)
+        self.assertEqual(cli["nmap"], ["nmap desde cli a $IP_SRV: 22 abierto, 80 abierto",
+                                       "nmap desde cli a 192.168.56.20: 21 cerrado, 22 abierto"])
+        t = H.acta_texto([a])
+        self.assertIn("nmap desde cli a $IP_SRV: 22 abierto, 80 abierto", t)
+        self.assertNotIn("80 abierto (nmap)", t)
+        self.assertEqual(H._destino_nmap("sudo nmap -p 22 -oN salida.txt $IP_SRV && echo fet"), "$IP_SRV")
+        self.assertEqual(H._destino_nmap("ls -l"), "")
 
     def test_acta_texto_con_tope(self):
         actas = [self.acta(ej) for ej in ("1", "2", "3")]
@@ -4378,7 +4541,17 @@ class XConsultarMan(PensarA):
         self.assertTrue(e["ok"], e)
         self.assertEqual(self.tarea.get("ayudas_pedidas"), {"2.a": ["apache2.conf", "Listen"]})
         self.assertEqual(self.teoria.call_count, 1)
-        self.assertEqual(self.como.call_count, 0)
+        # R1-8: el apartado que solo trae «man» no se pierde: ADEMÁS se busca en los foros con esas palabras
+        self.assertEqual(self.como.call_count, 1)
+        self.assertEqual(self.como.call_args[0][0], "apache2.conf Listen")
+
+    def test_man_pasa_por_limpiar_antes_de_buscar(self):
+        consultas = json.dumps({"2.a": {"man": "apache2.conf Listen"}})
+        with mock.patch("buscar.limpiar", side_effect=lambda t, quitar=(): str(t).replace("Listen", "").strip()) as lim:
+            e, ms, llamadas = self.escribir([consultas, bloque(X_EJ1), bloque(X_EJ2), bloque(X_EJ3)])
+        self.assertTrue(e["ok"], e)
+        self.assertIn("apache2.conf Listen", [c[0][0] for c in lim.call_args_list])
+        self.assertEqual(self.como.call_args[0][0], "apache2.conf")
 
 
 class XInstrucciones(unittest.TestCase):
@@ -4392,6 +4565,7 @@ class XInstrucciones(unittest.TestCase):
                       'se cierra con `executa "exit"` en el mismo ejercicio', "`dpkg -l` o `systemctl status`"):
             self.assertIn(trozo, esc)
         self.assertIn('`man`: "programa palabra" si dudas de una opción o un archivo de configuración.', con)
+        self.assertIn("Va ADEMÁS de `como` o `wiki`, nunca en su lugar.", con)      # (R1-8)
 
 
 if __name__ == "__main__":

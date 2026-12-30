@@ -44,6 +44,7 @@ import fleet
 import motores
 import ocr
 import peligro
+import screen      # (screen.state: si una máquina recién encendida ya está lista o aún arranca)
 import term      # (term.changes_session: una orden que deja la terminal en otra sesión)
 import vm
 
@@ -144,6 +145,10 @@ TEXTO_APAGADA = "La máquina «{maquina}» está {estado}: no puedo ver su panta
 TEXTO_ENCENDIENDO = "▸ Enciendo «{maquina}» para ver su pantalla…"
 TEXTO_ENCENDIDA_PROGRAMA = "«{maquina}» estaba {estado}: la ha encendido el programa."
 TEXTO_AUN_ARRANCA = " Aún no ha terminado de arrancar."
+TEXTO_SIGUE_SESION = " Sigue en la pantalla de inicio de sesión: inicia sesión tú en la máquina."
+TEXTO_SIGUE_ALUMNO = " En su pantalla hay algo esperando tu contraseña o tu permiso: escríbela tú en la máquina."
+ESPERA_ARRANQUE = engine.READY_SECS      # lo que se espera a que arranque una que enciende el programa (5 min)
+REPETIR_ENCENDER = 2      # cuántas veces más se pasa la mini-práctica si su pantalla aún no está lista
 TEXTO_NO_CABE = ("La máquina «{maquina}» está {estado} y no la he encendido: no cabe en la memoria del ordenador. "
                  "Hay que apagar otra máquina antes.")
 TEXTO_NO_CABE_PARAR = ("La máquina «{maquina}» está {estado} y no la he encendido: no cabía en la memoria del ordenador "
@@ -1392,12 +1397,37 @@ def _estado_en_run(run) -> str:
     return str((ms[0] if ms else {}).get("estado") or "")
 
 
+def _falta_arranque(ctx, nombre: str, sistema: str):
+    """(png, falta) de la pantalla de una máquina, mirada como en `mirar_pantalla` y clasificada con screen.state: falta
+    "arranca" (en negro o arrancando), "sesion" (inicio de sesión o bloqueo), "alumno" (otra cosa que espera su
+    contraseña o su permiso) o "" (lista, o no se ha podido ver: entonces png None)."""
+    try:
+        m = vm.VM(nombre, ctx.puesto.conf["layout"])
+        try:
+            png = m.screenshot()
+        finally:
+            m.close()
+        st = screen.state(png, None, sistema)
+    except Exception:  # noqa: BLE001  (sin poder mirar no se espera: mirar_pantalla dirá lo que pase)
+        return None, ""
+    kind = st.get("kind")
+    if kind in ("off", "boot"):
+        return png, "arranca"
+    if kind in ("login", "lock", "tty_login"):
+        return png, "sesion"
+    if screen.needs_student(st) or kind == "uac_consent":
+        return png, "alumno"
+    return png, ""
+
+
 def _encender(ctx, nombre: str, estado: str) -> dict:
     """Enciende una máquina apagada con el MISMO mecanismo que una práctica: una mini-práctica sin pasos (solo su `vm`)
     con la que engine.Run.prepare hace la cuenta de memoria (fleet.ram_ok, y si no cabe pregunta al alumno), la enciende
-    (fleet.start), espera a que arranque (wait_ready) y saca la tarjeta «Inicia sesión» si hace falta. Respeta Parar y
-    el puesto ocupado. Devuelve {"ok", "estado", "texto", "parado"}; con ok, el texto dice que la ha encendido el
-    programa. Nunca lanza."""
+    (fleet.start), espera a que arranque (wait_ready) y saca la tarjeta «Inicia sesión» si hace falta. Al acabar mira su
+    pantalla (_falta_arranque): si aún arranca o pide al alumno, vuelve a pasar la mini-práctica (hasta
+    REPETIR_ENCENDER veces y ESPERA_ARRANQUE segundos en total). Respeta Parar y el puesto ocupado. Devuelve {"ok",
+    "estado", "texto", "parado"} y, con ok, "png" (la última captura, o None); el texto dice que la ha encendido el
+    programa y, si no ha llegado a estar lista, cómo se ha quedado. Nunca lanza."""
     def mal(est, texto, parado=False):
         return {"ok": False, "estado": est, "texto": texto, "parado": parado}
     if ctx.parar.is_set():
@@ -1419,6 +1449,7 @@ def _encender(ctx, nombre: str, estado: str) -> dict:
         r = nuevo_run(doc, conf["layout"], 0, tmp, "auto", False, conf.get("settings"))
         r.vars.setdefault("ALUMNE", "alumne")
         return r
+    t0 = ctx.reloj.time()
     try:
         run = ctx.puesto.ocupar(f)
     except Exception as e:  # noqa: BLE001
@@ -1443,11 +1474,41 @@ def _encender(ctx, nombre: str, estado: str) -> dict:
         como = _estado_en_run(run)
         ahora = next((m for m in inventario(forzar=True) if str(m.get("name", "")).lower() == nombre.lower()), None)
         if ahora is not None and ahora.get("state") in ("running", "paused"):
+            # que figure «running» no basta (prueba de verdad: se dio por lista con el logotipo de VirtualBox delante):
+            # se mira su pantalla y, si aún arranca o pide al alumno, se vuelve a pasar la mini-práctica (con la máquina
+            # ya encendida, su wait_ready espera el arranque y saca la tarjeta «Inicia sesión»: la de siempre)
+            sistema = "windows" if "windows" in str(ahora.get("ostype") or "").lower() else "linux"
+            png, falta = _falta_arranque(ctx, nombre, sistema)
+            veces = 0
+            while falta and como != "no ha terminado de arrancar" and ctx.reloj.time() - t0 < ESPERA_ARRANQUE:
+                if ctx.parar.is_set():
+                    return mal("parada", TEXTO_ENCENDER_PARADO.format(maquina=nombre), True)
+                if falta == "arranca" and veces:
+                    ctx.reloj.sleep(2)      # (ya se ha pasado otra vez: ahora solo se espera mirando)
+                elif veces >= REPETIR_ENCENDER:
+                    break      # (ni con la tarjeta del motor: se dice tal cual cómo está)
+                else:
+                    veces += 1
+                    try:
+                        run = ctx.puesto.ocupar(f)
+                        arrancar(run)
+                        parado = _esperar_run(ctx, run)
+                    except Exception:  # noqa: BLE001  (ocupado u otro fallo: se queda con lo que hay)
+                        break
+                    ctx.secretos |= set(_secretos(run))
+                    if parado or ctx.parar.is_set():
+                        return mal("parada", TEXTO_ENCENDER_PARADO.format(maquina=nombre), True)
+                    como = _estado_en_run(run)
+                png, falta = _falta_arranque(ctx, nombre, sistema)
             ok = True
             texto = TEXTO_ENCENDIDA_PROGRAMA.format(maquina=nombre, estado=estado)
-            if como == "no ha terminado de arrancar":
+            if falta == "arranca" or (como == "no ha terminado de arrancar" and not png):
                 texto += TEXTO_AUN_ARRANCA
-            return {"ok": True, "estado": "encendida", "texto": texto, "parado": False}
+            elif falta == "sesion":
+                texto += TEXTO_SIGUE_SESION
+            elif falta == "alumno":
+                texto += TEXTO_SIGUE_ALUMNO
+            return {"ok": True, "estado": "encendida", "texto": texto, "parado": False, "png": png}
         if getattr(run, "status", "") == "stopped":      # (no cabía y el alumno ha dicho «Parar» en la tarjeta)
             return mal("apagada", TEXTO_NO_CABE_PARAR.format(maquina=nombre, estado=estado))
         if como == engine.NO_ROOM:
@@ -1495,16 +1556,17 @@ def mirar_pantalla(ctx, maquina: str, encender: bool = True) -> dict:
                 if not enc["ok"]:
                     res.update(estado=enc["estado"], texto=enc["texto"], parado=enc["parado"])
                     return res
-                encendida = enc["texto"]
-            try:
-                m = vm.VM(maquina, ctx.puesto.conf["layout"])
+                encendida, png = enc["texto"], enc.get("png")      # (la captura con la que _encender la ha dado por vista)
+            if png is None:
                 try:
-                    png = m.screenshot()
-                finally:
-                    m.close()
-            except Exception as e:  # noqa: BLE001  (vm.VMError o sin VirtualBox: se le dice al agente)
-                res.update(estado="error", texto=f"No he podido ver la pantalla de «{maquina}»: {ctx.limpiar(str(e))}")
-                return res
+                    m = vm.VM(maquina, ctx.puesto.conf["layout"])
+                    try:
+                        png = m.screenshot()
+                    finally:
+                        m.close()
+                except Exception as e:  # noqa: BLE001  (vm.VMError o sin VirtualBox: se le dice al agente)
+                    res.update(estado="error", texto=f"No he podido ver la pantalla de «{maquina}»: {ctx.limpiar(str(e))}")
+                    return res
         renglones = ctx.limpiar(_renglones(png, MAX_PANTALLA), run_png)
         img = ctx.guardar_imagen(png, "pantalla.png") if png else None
         ctx.ev("pantalla", maquina=maquina, img=img, texto=renglones)
@@ -4075,6 +4137,19 @@ def ejercicios_de(unidades: list[dict]) -> list[str]:
     return list(dict.fromkeys(str(u.get("ejercicio") or "") for u in unidades or [] if u.get("ejercicio")))
 
 
+def ejercicios_escritos(doc: dict, ejercicios: list[str], unidades: list[dict]) -> list[str]:
+    """Los ejercicios que ya tiene escritos el código (ejercicio a ejercicio): de `ejercicios`, hasta el último con algún
+    `titol` suyo (un apartado suyo o su padre), en orden. [] si no tiene ninguno."""
+    de = {_id_apartado(u["id"]): str(u.get("ejercicio") or "") for u in unidades or []}
+    hay = set()
+    for st in (doc or {}).get("steps") or []:
+        if st.get("fn") == "titol" and st.get("a"):
+            i = _id_apartado(str(st["a"][0]))
+            hay.add(de.get(i) or i)
+    k = max([n for n, e in enumerate(ejercicios) if e in hay or _id_apartado(e) in hay] + [-1])
+    return list(ejercicios[:k + 1])
+
+
 def texto_del_enunciado(ctx, num: str = "") -> str:
     """El texto de donde salen los apartados (lo pegado o el adjunto) que tiene el encabezado del ejercicio `num` (sin
     `num`, el primero con encabezados de ejercicio). "" si no hay ninguno."""
@@ -4243,7 +4318,8 @@ _CALIFICA_NOMBRE = (r"propietari[oa]?|owner|primari[oa]?|principal|secundari[oa]
 _RE_NOMBRE = re.compile(r"(?i:\b(" + "|".join(f"(?P<{k}>{v})" for k, v in _CLAVES_NOMBRE) + r"))\s+"
                         r"(?i:(?:" + _CALIFICA_NOMBRE + r")\s+)*"
                         r"(?i:(?:llamad[oa]|anomenad[oa]|anomenat|named|called|sea|sigui|siga|is|es|és|be)\s+)?"
-                        r"(?P<comilla>[«\"'“])?(?P<nombre>[a-z0-9][a-z0-9_.-]*)")
+                        r"(?P<comilla>[«\"'“])?(?P<nombre>[a-z0-9][a-z0-9_.-]*)(?!\w)")
+# (el `(?!\w)`: el nombre es la palabra entera; «el servei està actiu» no da el servicio «est» ni «es»)
 # un nombre entre comillas («projecte», "prova7"): cuando la frase los trae, esos son los nombres (E2)
 _RE_NOMBRE_COMILLAS = re.compile(r"[«\"“]([a-z0-9][a-z0-9_.-]*)[»\"”]|(?<!\w)'([a-z0-9][a-z0-9_.-]*)'")
 _RE_TEXTO_PEDIDO = re.compile(r"(?i:\b(?:con\s+el\s+texto|con\s+texto|amb\s+el\s+text|amb\s+text|with\s+the\s+text|"
@@ -5065,15 +5141,42 @@ def _archivos_sed(orden: str) -> list[str]:
     return out
 
 
+_NMAP_CON_VALOR = {"-p", "-e", "-S", "-D", "-g", "-iL", "-iR", "-oN", "-oX", "-oG", "-oA", "-oS", "--top-ports",
+                   "--script", "--script-args", "--exclude", "--excludefile", "--source-port", "--max-retries",
+                   "--host-timeout", "--min-rate", "--max-rate", "--port-ratio", "--data-length", "--ttl"}
+_NMAP_SI_MISMA = {"localhost", "127.0.0.1", "::1"}
+
+
+def _destino_nmap(orden: str) -> str:
+    """A qué escanea un `nmap` de la orden, tal como está escrito (el último argumento que no es una opción ni su valor:
+    «$IP_SRV», «192.168.56.0/24»); "" si no hay nmap o no se ve."""
+    for trozo in _trozos_orden(orden):
+        t = _sin_delante(trozo)
+        if not t or t[0].rsplit("/", 1)[-1].lower() != "nmap":
+            continue
+        sueltos, k = [], 1
+        while k < len(t):
+            w = t[k]
+            if w in _NMAP_CON_VALOR:
+                k += 1
+            elif not w.startswith("-"):
+                sueltos.append(w)
+            k += 1
+        return sueltos[-1] if sueltos else ""
+    return ""
+
+
 def acta_de(doc: dict, r: dict, desde: int, hasta: int, ej: str, unidades: list) -> dict:
     """El acta de un ejercicio (pasos `desde`..`hasta`, de 1) con lo que DE VERDAD pasó en la ejecución `r` (el
     resultado de ejecutar_practica: fallidos, salidas de cada orden, dudosos): {"ej", "titulo", "desde", "hasta",
     "estado" (ESTADOS_ACTA), "apartados" {id: hecho|fallo|sin_hacer|dudoso|a_mano|no_escrito}, "ordenes" [{"paso",
     "orden", "ok", "salida"}] (primero las fallidas y las que comprueban), "fallos" [{"paso", "apartado", "orden",
     "error", "arreglado"}], "pendiente" ["3.g a mano"], "maquinas" {alias: {"puertos", "servicios", "paquetes",
-    "cambiados", "sesion"}}, "ayuda" []}. Pura: solo hechos del programa, nunca lo que dice el modelo. Paquete = paso
-    apt hecho sin fallo; puerto = salida real de `nmap`/`ss`/`netstat`; servicio = salida real de `systemctl status`;
-    archivo cambiado = `fitxer` o `sed -i` hecho. Las órdenes van como están en el código (variables por su nombre); lo
+    "cambiados", "sesion"} y, si escanea otra, "nmap" ["nmap desde cli a $IP_SRV: 22 abierto"]}, "ayuda" []}. Pura:
+    solo hechos del programa, nunca lo que dice el modelo. Paquete = paso apt (executa, executa_tot o repeteix_fins)
+    hecho sin fallo y no dudoso; puerto = salida real de `ss`/`netstat` o de `nmap localhost`; servicio = salida real de
+    `systemctl status`; archivo cambiado = `fitxer` o `sed -i` hecho y no dudoso. Una orden dudosa va con ok False y
+    "dudoso" True («sin comprobar»). Las órdenes van como están en el código (variables por su nombre); lo
     leído de pantalla, sin contraseñas, sin datos del alumno y sin IP (limpio, _sin_ip), y sin marcas."""
     steps = list((doc or {}).get("steps") or [])
     r = r if isinstance(r, dict) else {}
@@ -5171,11 +5274,13 @@ def acta_de(doc: dict, r: dict, desde: int, hasta: int, ej: str, unidades: list)
         sig = steps[p]["fn"] if p < len(steps) else ""
         mira = fn != "neteja" and (sig in _PASOS_MIRAN_SALIDA or peligro.solo_lectura(orden_p) or bool(
             _servicio_mirado(orden_p)) or bool(set(_programas_de(orden_p)) & _PROGRAMAS_COMPRUEBAN))
-        ok = hecho(p)
+        ok = hecho(p) and p not in dudosos      # (un paso dudoso no está comprobado: no cuenta como bien)
         prio = 0 if not ok else 1 if mira else 3 if fn == "neteja" else 2
         salida = L((salidas.get(p) or {}).get("texto"))
-        cands.append((prio, p, {"paso": p, "orden": L(orden_p, False)[:200], "ok": ok,
-                                "salida": salida[-MAX_ACTA_SALIDA:]}))
+        o = {"paso": p, "orden": L(orden_p, False)[:200], "ok": ok, "salida": salida[-MAX_ACTA_SALIDA:]}
+        if hecho(p) and p in dudosos:
+            o["dudoso"] = True
+        cands.append((prio, p, o))
     acta["ordenes"] = [x for _, _, x in sorted(cands, key=lambda c: (c[0], c[1]))[:MAX_ACTA_ORDENES]]
     # los fallos, con su error real
     for p in sorted(x for x in fallidos if desde <= x <= hasta)[:MAX_ACTA_FALLOS]:
@@ -5191,7 +5296,7 @@ def acta_de(doc: dict, r: dict, desde: int, hasta: int, ej: str, unidades: list)
         acta["fallos"].append({"paso": p, "apartado": apart_de.get(p, ""), "orden": L(orden_p, False)[:200],
                                "error": error[:MAX_ACTA_ERROR], "arreglado": False})
     # las máquinas: lo que se ha visto de verdad en ellas
-    maquinas, puertos, servicios, sesiones = {}, {}, {}, {}
+    maquinas, puertos, servicios, sesiones, escaneos = {}, {}, {}, {}, {}
 
     def M(al):
         return maquinas.setdefault(al or "vm", {"puertos": [], "servicios": [], "paquetes": [], "cambiados": [],
@@ -5212,15 +5317,18 @@ def acta_de(doc: dict, r: dict, desde: int, hasta: int, ej: str, unidades: list)
         if p < desde or fn not in PASOS_SALIDA + ("fitxer",):
             continue
         m = M(al)
+        # (lo que se apunta como hecho en la máquina, solo de pasos que de verdad han salido bien: ni un
+        # `executa_error`, que falla a propósito, ni un paso dudoso, que nadie ha comprobado)
+        bien_p = hecho_p and p not in dudosos
         if fn == "fitxer":
-            if hecho_p and L(a[0], False) not in m["cambiados"]:
+            if bien_p and L(a[0], False) not in m["cambiados"]:
                 m["cambiados"].append(L(a[0], False))
             continue
         if p > alcanzado:
             continue
         orden_p, progs = str(a[0]), set(_programas_de(str(a[0])))
         bruto = limpio(None, str((salidas.get(p) or {}).get("texto") or ""), ocultar)
-        if hecho_p and fn != "neteja":
+        if bien_p and fn in ("executa", "executa_tot", "repeteix_fins"):
             for x in _paquetes_instalados(orden_p):
                 if "$" not in x and x not in m["paquetes"]:
                     m["paquetes"].append(L(x, False))
@@ -5228,8 +5336,16 @@ def acta_de(doc: dict, r: dict, desde: int, hasta: int, ej: str, unidades: list)
                 if L(x, False) not in m["cambiados"]:
                     m["cambiados"].append(L(x, False))
         if "nmap" in progs:
+            # los puertos que ve nmap son de la máquina ESCANEADA: aparte, con su destino como está en la orden (los
+            # de la propia máquina, «localhost», sí son suyos)
+            destino = _destino_nmap(orden_p)
             for mm in _RE_NMAP_PUERTO.finditer(bruto):
-                puertos.setdefault(al, {})[mm.group(1)] = f"{mm.group(1)} {_NMAP_TXT[mm.group(2).lower()]} (nmap)"
+                txt = _NMAP_TXT[mm.group(2).lower()]
+                if destino.lower() in _NMAP_SI_MISMA:
+                    puertos.setdefault(al, {})[mm.group(1)] = f"{mm.group(1)} {txt} (nmap)"
+                else:
+                    a_ = L(destino, False) or "un destino que no se ve en la orden"
+                    escaneos.setdefault(al, {}).setdefault(a_, {})[mm.group(1)] = f"{mm.group(1)} {txt}"
         for prog, rx in (("ss", _RE_SS_PUERTO), ("netstat", _RE_NETSTAT_PUERTO)):
             if prog in progs:
                 for mm in rx.finditer(bruto):
@@ -5241,6 +5357,8 @@ def acta_de(doc: dict, r: dict, desde: int, hasta: int, ej: str, unidades: list)
         M(al)["puertos"] = list(ps.values())
     for al, ss_ in servicios.items():
         M(al)["servicios"] = list(ss_.values())
+    for al, destinos in escaneos.items():      # («nmap desde cli a $IP_SRV: 22 abierto», no puertos de cli)
+        M(al)["nmap"] = [f"nmap desde {al or 'vm'} a {d}: " + ", ".join(ps.values()) for d, ps in destinos.items()]
     for al, abiertas in sesiones.items():
         if abiertas:
             p, o = abiertas[-1]
@@ -5261,6 +5379,7 @@ def _acta_maquinas(a: dict, corto: bool = False) -> list[str]:
         trozos = []
         if m.get("puertos"):
             trozos.append("puertos " + ", ".join(map(str, m["puertos"])))
+        trozos += [str(x) for x in m.get("nmap") or []]      # (lo que ve desde ella en OTRA máquina)
         if m.get("servicios"):
             trozos.append("servicios " + ", ".join(map(str, m["servicios"])))
         if not corto and m.get("paquetes"):
@@ -5299,7 +5418,8 @@ def _acta_detalle(a: dict, nivel: int) -> list[str]:
     if nivel <= 1 and a.get("ordenes"):
         p.append("Órdenes:")
         for o in a["ordenes"]:
-            s = f"- paso {o.get('paso')} {'bien' if o.get('ok') else 'MAL'}: {o.get('orden', '')}"
+            como = "sin comprobar" if o.get("dudoso") else "bien" if o.get("ok") else "MAL"
+            s = f"- paso {o.get('paso')} {como}: {o.get('orden', '')}"
             if nivel == 0 and o.get("salida"):
                 s += f" → {o['salida']}"
             p.append(s)
@@ -5653,6 +5773,9 @@ def preparar_apuntes(ctx, unidades: list[dict], maquinas, idioma: str, local: bo
         pedidas = {uid: list(p["man"]) for uid, p in propuestas.items() if p.get("man")}
         if pedidas:      # (la ayuda de la máquina que pide: se apunta para antes de escribir su ejercicio; no se ejecuta)
             tarea["ayudas_pedidas"] = pedidas
+        for p in propuestas.values():      # R1-8: un «man» sin «como» se busca ADEMÁS en los foros con sus palabras
+            if p.get("man") and not p.get("como"):
+                p["como"] = " ".join(w for w in p["man"] if w) or None
         propuestas = {uid: p for uid, p in propuestas.items() if p.get("wiki") or p.get("como")}
         if propuestas:
             quitar = _quitar_al_buscar(maquinas)
@@ -6017,6 +6140,15 @@ def escribir_codigo(ctx, encargo: str, temas: list[str], maquinas=(), *, corregi
     titulos_ej = titulos_ejercicios(ctx, unidades) if not correccion else {}      # (X2b: el padre de cada ejercicio)
     # (X1: al primer ejercicio solo se le piden sus datos y los que el alumno dice fuera de los ejercicios)
     pedidos_1 = _pedidos_ejercicio(ctx, pedidos, ejercicios, ejercicios[0]) if por_ej else pedidos
+    acotado = solo_primero      # (los «falta» y «sin aplicar» finales, solo de unidades_1 y pedidos_1)
+    if correccion and viejo is not None and len(ejercicios) >= 2 and tarea.get("por_ejercicio"):
+        # ejercicio a ejercicio, la ronda de arreglo del ejercicio k solo pide lo de los ya escritos (≤ k): ni los
+        # apartados ni los datos de un ejercicio que aún no se ha escrito (gastaba una vuelta del validador de más)
+        escritos = ejercicios_escritos(viejo, ejercicios, unidades)
+        if escritos and escritos != ejercicios:
+            unidades_1 = [u for u in unidades if u["ejercicio"] in escritos]
+            pedidos_1 = [d for d in pedidos if any(d in _pedidos_ejercicio(ctx, pedidos, ejercicios, x) for x in escritos)]
+            acotado = True
     # (PENSAR-A: solo en la primera escritura, la IA dice qué consultar y el programa lo busca antes de escribir)
     apuntes, ids_apuntes = {}, [u["id"] for u in unidades_1]
     if not correccion:      # (Z0: sin apartados, toda la petición es UN apartado; lo trivial no consulta)
@@ -6264,15 +6396,15 @@ def escribir_codigo(ctx, encargo: str, temas: list[str], maquinas=(), *, corregi
                 ctx, viejo, fallo or n, modelo, codigo, errores, avisos, leer, lambda t: consultar(t, t, sistema_v),
                 codigo_viejo, pedidos, versiones)
             modelo, codigo = pegar(modelo, codigo, errores)      # (si ha vuelto a consultar, otra vez)
-        quedan = sin_aplicar(codigo, pedidos_1 if solo_primero else pedidos)      # (HR-7: se recalcula en cada escritura)
+        quedan = sin_aplicar(codigo, pedidos_1 if acotado else pedidos)      # (HR-7: se recalcula en cada escritura)
         avisos = [a for a in avisos if not a.startswith(INICIO_SIN_APLICAR)] + [texto_sin_aplicar(d, pedidos)
                                                                               for d in quedan]
         errores = [e for e in errores if not e.startswith(INICIO_SIN_APLICAR)]
         # (E1: también se recalcula; nunca impide ejecutar. Con solo_primero, lo que falta de los demás ejercicios no es
         # un aviso ni «falta»: se escriben después, con anadir)
-        sin_hacer = apartados_sin_hacer(codigo, unidades_1 if solo_primero else unidades)
+        sin_hacer = apartados_sin_hacer(codigo, unidades_1 if acotado else unidades)
         avisos = [a for a in avisos if not a.startswith(INICIO_ENUNCIADO)] + errores_enunciado(
-            codigo, unidades_1 if solo_primero else unidades)
+            codigo, unidades_1 if acotado else unidades)
         errores = [e for e in errores if not e.startswith(INICIO_ENUNCIADO)]
         mal = idioma_mal(modelo, idioma)      # (HR-3/HR-21: tras su vuelta, sigue en otro idioma → aviso y dudoso)
         avisos = [a for a in avisos if not a.startswith(TEXTO_IDIOMA_MAL[:20])]

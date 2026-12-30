@@ -78,6 +78,16 @@ class Arranque(unittest.TestCase):
         items = [box("VVirtualBox", 30, 137, 591, 87), box("ORACLE", 252, 317, 142, 33), box("Press F12 to select boot device", 303, 459, 282)]
         self.assertEqual(kind(items, image=png(lambda d: d.rectangle((255, 325, 588, 471), fill=(200, 200, 200)), bg=(0, 0, 0))), "boot")
 
+    def test_logotipo_de_virtualbox_sin_el_renglon_f12(self):
+        # (prueba de verdad: recién encendida, el logotipo se funde y en un fotograma aún no se lee «Press F12…»)
+        bios = png(lambda d: d.rectangle((255, 325, 588, 471), fill=(200, 200, 200)), bg=(0, 0, 0))
+        for items in ([box("CVirtualBox", 30, 137, 591, 87), box("ORACLE", 252, 317, 142, 33)],
+                      [box("ORACLE", 252, 317, 142, 33)], [box("VirtualBox", 30, 137, 591, 87)]):
+            self.assertEqual(kind(items, image=bios), "boot", items)
+        # con la barra del sistema o un indicador delante, no es arrancar (una ventana que habla de VirtualBox)
+        self.assertEqual(kind([box("Oracle VirtualBox", 300, 300, 200), box("12:30", 600, 2, 40)], image=bios), "desktop")
+        self.assertEqual(kind([box("alumne@cli:~$ virtualbox", 0, 0, 220)], image=bios), "desktop")
+
     def test_listado_de_arranque_de_linux(self):
         items = term("[  OK  ] Started Network Manager.", "[  OK  ] Reached target Network.", "         Starting Login Service...",
                      "[    1.234567] usb 1-1: new device", x=0, y=0)
