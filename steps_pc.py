@@ -194,7 +194,7 @@ class PcSteps:
                              "sola en cuanto lo vea" if title == MAIN
                         else f"{e} Ábrela (en Packet Tracer, haz clic en ese aparato), déjala a la vista. Sigo sola en "
                              "cuanto la vea")
-                if not getattr(self, "hazlo_tu", True):      # (sin alumno) espera acotada y, si no, el paso falla en llano
+                if self.automatico():      # (sin tarjeta: «auto», «ia» o el Asistente) espera acotada y, si no, el paso falla
                     if not self.wait_solo(f"pc {title}", lambda: self.pc_window_ready(title), SOLO_PC_SECS):
                         raise core.con_motivo(core.Stuck(f"No encuentro lista la ventana «{title}» de Packet Tracer en este ordenador: "
                                          f"he esperado {SOLO_PC_SECS} s y sigue igual"

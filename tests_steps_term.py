@@ -19,6 +19,7 @@ import numpy as np
 from PIL import Image, ImageDraw, ImageFilter, ImageFont
 
 import core
+import desatasco
 import engine
 import glyphs
 import recover
@@ -941,13 +942,17 @@ class Despues(unittest.TestCase):
         self.assertEqual([d[-1] for d in typed], ["Nueva contraseña:", "Vuelva a escribir la nueva contraseña:"])
         self.assertFalse(any(r.startswith("Nombre") and "Secreta-99" in r for r in cons.rows()))
 
-    def test_pregunta_sin_respuesta_en_el_guion_falla_sin_pulsar_nada(self):
-        cons = Consola(answers={"apt remove tree": ([], "¿Desea continuar? [S/n]")})
-        with ready('executa "apt remove tree"', cons) as (run, go):
-            errors = go()
-            self.assertEqual(len(errors), 1)
-            self.assertIn("pregunta", str(errors[0]))
-            self.assertEqual(cons.keys, [])
+    def test_pregunta_sin_respuesta_en_el_guion_falla_sin_contestarla(self):
+        # (1 bis) con «auto» o «ia» se cancela con Ctrl+C (borraría, y aún no ha hecho nada); con «ask», como siempre
+        for onfail, keys in (("auto", ["ctrl+c"]), ("ask", [])):
+            cons = Consola(answers={"apt remove tree": ([], "¿Desea continuar? [S/n]")})
+            with ready('executa "apt remove tree"', cons) as (run, go):
+                run.onfail = onfail
+                errors = go()
+                self.assertEqual(len(errors), 1)
+                self.assertIn("pregunta", str(errors[0]))
+                self.assertEqual(cons.keys, keys, onfail)
+                self.assertEqual(cons.ran, ["apt remove tree"], onfail)
 
     def test_comillas_sin_cerrar_se_cancela(self):
         cons = Consola(answers={"echo 'hola": ([], ">")})
@@ -3217,3 +3222,314 @@ class Windows11PlanB(unittest.TestCase):
             self.assertIsNone(ts.get("abc_at"))
             self.assertEqual(ts.get("abc_try"), (ts["box"], 0))
         self.assertEqual([d for d in cons.log if d[0] == "type"], [])
+
+
+# ---------------------------------------------------------------- (unión) motivos, lo ya tecleado y las preguntas sin contestar
+
+def srv(answers=None, **kw):
+    """Una consola de mentira de un servidor de la práctica, con el indicador de root."""
+    return Consola(prompt="root@srv01:~#", answers=answers or {}, name="Srv", **kw)
+
+
+def practica(cons, code, onfail="auto", setup=None):
+    """La práctica ENTERA delante de la consola (`_main`: la escalera de rescate, el desatasco, dejar para el final y la
+    segunda vuelta), con la consola como máquina «Srv». `setup(run)` cambia lo que haga falta antes de empezar."""
+    with loop('vm s "Srv" "linux"\ntitol "1" "Uno"\n' + code, {"Srv": cons}, answers=("Alumne Prova",), onfail=onfail) as run:
+        if setup:
+            setup(run)
+        run._main()
+    return run
+
+
+def typed(cons, text):
+    """Cuántas veces se ha tecleado `text` en la consola."""
+    return sum(1 for d in cons.log if d[0] == "type" and d[1] == text)
+
+
+def en_negro_tras(cons, run, text):
+    """Justo después del Intro de `text` (lo último tecleado), la espera a la pantalla falla como en el Asistente con la
+    pantalla en negro (`core.Stuck`, motivo «negra»): lo de después del tecleo no sale."""
+    real = run.after_input
+
+    def after_input(*a, **k):
+        last = [d for d in cons.log if d[0] == "type"][-1:]
+        if last and last[0][1] == text and cons.log[-1][0] == "enter":
+            raise core.con_motivo(core.Stuck("La pantalla de la máquina sigue en negro."), "negra")
+        return real(*a, **k)
+    run.after_input = after_input
+
+
+class MotivoDeCadaFallo(unittest.TestCase):
+    """Tarea 1: cada fallo de la terminal trae su motivo apuntado y el desatasco lo lee tal cual, sin mirar la frase."""
+
+    def test_todos_los_fallos_del_archivo_llevan_un_motivo_de_la_lista(self):
+        import ast
+        import inspect
+        src = inspect.getsource(steps_term)
+        tree = ast.parse(src)
+        wrapped, bad = set(), []
+        for node in ast.walk(tree):
+            if isinstance(node, ast.FunctionDef) and node.name == "_tecleado":
+                wrapped |= {id(n) for n in ast.walk(node)}      # (re-apunta el motivo de un fallo que ya lo traía)
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call) or id(node) in wrapped:
+                continue
+            name = node.func.attr if isinstance(node.func, ast.Attribute) else getattr(node.func, "id", "")
+            line = ast.get_source_segment(src, node)[:70]
+            if name == "fail_step":
+                mot = next((k.value for k in node.keywords if k.arg == "motivo"), None)
+                if not (isinstance(mot, ast.Constant) and mot.value in core.MOTIVOS):
+                    bad.append(line)
+            elif name == "con_motivo":
+                mot = node.args[1] if len(node.args) > 1 else None
+                ok = isinstance(mot, ast.Constant) and mot.value in core.MOTIVOS
+                again = ast.unparse(mot) == "core.motivo_de(e)" if mot is not None else False
+                if not (ok or again):
+                    bad.append(line)
+            elif name in ("NoRetry", "VMError", "Stuck"):      # (un error suelto, sin su motivo)
+                bad.append(line)
+        for node in ast.walk(tree):      # los que van dentro de un con_motivo no cuentan como sueltos
+            if isinstance(node, ast.Call) and getattr(node.func, "attr", "") == "con_motivo" and node.args:
+                inner = ast.get_source_segment(src, node.args[0])[:70]
+                if inner in bad:
+                    bad.remove(inner)
+        self.assertEqual(bad, [])
+
+    def check(self, code, cons, want, setup=None):
+        with ready(code, cons) as (run, go):
+            if setup:
+                setup(run)
+            errors = go()
+            self.assertTrue(errors, code)
+            e = errors[0]
+            self.assertEqual(core.motivo_de(e), want, str(e))
+            with mock.patch.object(desatasco, "FRASES", ()):      # sin poder deducirlo de la frase
+                self.assertEqual(desatasco.motivo(run, e), want, str(e))
+
+    def test_cada_fallo_dice_por_que(self):
+        busy = Consola()
+        busy.lines, busy.prompt = ["anna@pc:~$ ping 10.0.0.1", "64 bytes from 10.0.0.1: icmp_seq=1 ttl=64"], ""
+        self.check('executa "ls"', busy, "terminal_ocupada")                      # «sigue ocupada»
+        lost = Consola()
+        lost.drop = 9                                                             # nada de lo tecleado llega
+        self.check('executa "ls"', lost, "sin_foco")                              # «el teclado no llega»
+        self.check('executa "echo \'hola"', Consola(answers={"echo 'hola": ([], ">")}), "orden_fallida")      # a medias
+
+        def windows(run):
+            run.vm_os["vm"] = "windows"
+        self.check('fitxer "/tmp/a.txt"\nlinia "x"\nfi_fitxer', Consola(), "sin_terminal", windows)
+        self.check('executa "id"\nha_de_sortir "uid=999"', Consola(answers={"id": (["uid=0(root)"], "anna@pc:~$")}),
+                   "no_encuentro")
+
+
+class LoYaTecleadoNoSeVuelveATeclear(unittest.TestCase):
+    """Tarea 1 (repaso de lo que hace el desatasco con cada motivo): lo que un paso ya ha tecleado no se vuelve a
+    teclear, ni con la escalera, ni con el desatasco, ni en la segunda vuelta; lo que se puede repetir, sí."""
+
+    def test_una_respuesta_tecleada_no_se_repite_aunque_luego_la_pantalla_se_quede_en_negro(self):
+        # Antes: la pantalla en negro (motivo «negra», de los de «no se llegó a teclear») hacía repetir el escriu, y la
+        # contraseña acababa tecleada en lo que hubiera entonces en la pantalla.
+        cons = srv({"passwd alumne1": lambda c, line: [([], "Nueva contraseña:"), (["Cambiando..."], "")]})
+        run = practica(cons, 'executa "passwd alumne1"\nescriu "Secreta-99"\ntitol "2" "Dos"\nexecuta "ls"',
+                       setup=lambda run: en_negro_tras(cons, run, "Secreta-99"))
+        self.assertEqual(typed(cons, "Secreta-99"), 1)
+        f = next(f for f in run.failed if f["i"] == 3)
+        self.assertNotIn(f["motivo"], desatasco.NADA_ENVIADO)
+        self.assertFalse(f.get("otra_vez"))      # (ni se ha dejado para el final)
+        self.assertFalse(any("Lo dejo para el final" in str(x.get("msg")) and x.get("i") == 3 for x in run.log))
+
+    def test_una_orden_que_no_se_puede_repetir_se_teclea_una_sola_vez_en_cada_paso_de_ordenes(self):
+        # (REV-UNION 8) también executa_error, executa_tot y repeteix_fins (`_una_vez`)
+        for paso in ('executa_error "useradd bob" "error"', 'executa_tot "useradd bob" "hecho"',
+                     'repeteix_fins "useradd bob" "hecho"'):
+            cons = srv({"useradd bob": (["hecho"], "root@srv01:~#")})
+            practica(cons, f'{paso}\ntitol "2" "Dos"\nexecuta "id"',
+                     setup=lambda run, cons=cons: en_negro_tras(cons, run, "useradd bob"))
+            self.assertEqual(cons.ran.count("useradd bob"), 1, paso)
+
+    def test_una_orden_que_no_se_puede_repetir_se_teclea_una_sola_vez(self):
+        for cmd, veces in (("useradd bob", 1), ("ls -l", None)):
+            cons = srv({cmd: (["hecho"], "root@srv01:~#")})
+            run = practica(cons, f'executa "{cmd}"\ntitol "2" "Dos"\nexecuta "id"',
+                           setup=lambda run, cons=cons, cmd=cmd: en_negro_tras(cons, run, cmd))
+            if veces:
+                self.assertEqual(cons.ran.count(cmd), veces, cmd)
+                f = next(f for f in run.failed if f["i"] == 2)
+                self.assertIn("No lo repito al final", f["msg"])
+            else:      # (lo que se puede repetir sin miedo, se sigue reintentando como siempre)
+                self.assertGreater(cons.ran.count(cmd), 1, cmd)
+
+    def test_un_archivo_que_se_anade_no_se_vuelve_a_escribir_entero(self):
+        code = 'fitxer "/tmp/prova.txt" "afegeix"\nlinia "  version: 2"\nfi_fitxer\ntitol "2" "Dos"\nexecuta "id"'
+        cons = srv()
+        cons.mangle = True                     # no cuadra nunca: se escribe dos veces (como siempre) y se deja
+        practica(cons, code)
+        self.assertEqual(cons.ran.count("tee -a /tmp/prova.txt >/dev/null <<'PRACTEXT'"), 2)
+        cons = srv()                           # escrito entero, repetirlo lo deja igual: la escalera lo repite
+        cons.mangle = True
+        practica(cons, code.replace(' "afegeix"', ""))
+        self.assertGreater(cons.ran.count("tee /tmp/prova.txt >/dev/null <<'PRACTEXT'"), 2)
+
+    def test_lo_que_falla_antes_de_teclear_no_cuenta_como_tecleado(self):
+        # tecleja mira la pantalla ANTES de teclear: si eso falla, no se ha tecleado nada y el paso se puede repetir
+        cons = Consola()
+        with ready('tecleja "hola"', cons) as (run, go):
+            def guard(*a, **k):
+                raise core.con_motivo(core.Stuck("La pantalla de la máquina sigue en negro."), "negra")
+            run.guard = guard
+            with self.assertRaises(vm.VMError) as got:
+                run.do_tecleja(["hola"], run.steps[0])
+        self.assertEqual(typed(cons, "hola"), 0)
+        self.assertEqual((core.motivo_de(got.exception), core.detalle_de(got.exception).get("tecleado")), ("negra", None))
+
+    def test_el_paso_que_manda_la_orden_queda_apuntado(self):
+        # (tarea 2) el desatasco solo corta con Ctrl+C la orden que ha mandado ESTE paso
+        cons = Consola(answers={"ls": (["a"], "anna@pc:~$"), "man ls": (["LS(1)"], ":")})
+        code = 'executa "id"\nexecuta "ls"\nexecuta_tot "man ls" "manual"\nfitxer "/tmp/a.txt"\nlinia "x"\nfi_fitxer'
+        seen = []
+        with ready(code, cons) as (run, go):
+            real = run.after_command
+
+            def after(cmd, *a, **k):
+                seen.append((cmd.split()[0], run.ts().get("sent_i"), run.i))
+                return real(cmd, *a, **k)
+            run.after_command = after
+            go()
+        self.assertTrue(seen)
+        self.assertEqual([s for s in seen if s[1] != s[2]], [])
+        self.assertEqual({s[0] for s in seen} >= {"id", "ls", "man", "tee", "md5sum"}, True)
+
+
+class PreguntaSinRespuestaEnElGuion(unittest.TestCase):
+    """Tarea 1 bis: una orden pregunta algo y el guion no trae la respuesta."""
+
+    ADDUSER = [(["Añadiendo el usuario `bob' ..."], "Nombre completo []:"), ([], "Número de habitación []:"),
+               ([], "¿Es correcta la información? [S/n]"), (["Hecho."], "root@srv01:~#")]
+
+    def test_sin_ia_intro_en_lo_que_propone_la_pregunta(self):
+        cons = srv({"adduser bob": lambda c, line: list(self.ADDUSER)})
+        run = practica(cons, 'executa "adduser bob"\nexecuta "id bob"')
+        self.assertEqual(cons.ran, ["adduser bob", "", "", "", "id bob"])
+        self.assertEqual(run.failed, [])
+        self.assertEqual(sum("he pulsado Intro" in n["msg"] for n in run.notes), 3)      # (y se dice)
+        cons = srv({"apt install tree": [(["Se instalarán los siguientes paquetes NUEVOS:", "  tree"],
+                                          "¿Desea continuar? [S/n]"), (["Configurando tree ..."], "root@srv01:~#")]})
+        run = practica(cons, 'executa "apt install tree"')
+        self.assertEqual((cons.ran, run.failed), (["apt install tree", ""], []))
+
+    def test_la_ya_contestada_no_se_vuelve_a_contestar(self):
+        # tras el Intro la orden se queda trabajando y su pregunta sigue en el último renglón: no es otra pregunta
+        for ask in ("¿Es correcta la información? [S/n]", "Nombre completo []:"):
+            cons = srv({"adduser bob": [([], ask), ([], "")]})
+            practica(cons, 'executa "adduser bob"')
+            self.assertEqual(cons.ran, ["adduser bob", ""], ask)
+
+    def test_nunca_sola_lo_que_borra_ni_lo_que_no_propone_si(self):
+        for cmd, ask in (("apt remove tree", "¿Desea continuar? [S/n]"), ("cp -i a.txt b.txt", "cp: ¿sobrescribir 'b.txt'?"),
+                         ("apt install tree", "¿Desea continuar? [s/N]"), ("adduser bob", "¿Qué grupo quieres?")):
+            cons = srv({cmd: [([], ask), (["hecho"], "root@srv01:~#")]})
+            run = practica(cons, f'executa "{cmd}"')
+            self.assertEqual(cons.ran, [cmd], cmd)      # ni Intro ni nada tecleado
+            self.assertEqual([f["i"] for f in run.failed], [2], cmd)
+
+    def test_sin_contestar_se_cancela_si_no_ha_hecho_nada_o_se_puede_repetir(self):
+        # la confirmación de antes de empezar (aún no ha hecho nada) y una orden de solo mirar: Ctrl+C, y lo de detrás
+        # se hace; lo que ya ha hecho cosas y no se repite se deja esperando, y lo de detrás no lo corta
+        for cmd, ask, cancel in (("apt remove tree", "¿Desea continuar? [S/n]", True),
+                                 ("ls /srv", "¿Mostrar también los ocultos?", True),
+                                 ("adduser bob", "¿Qué grupo quieres?", False)):
+            cons = srv({cmd: [([], ask), (["hecho"], "root@srv01:~#")], "id": (["uid=0(root)"], "root@srv01:~#")})
+            run = practica(cons, f'executa "{cmd}"\nexecuta "id"')
+            self.assertEqual(cons.keys, ["ctrl+c"] if cancel else [], cmd)
+            self.assertEqual(cons.ran, [cmd, "id"] if cancel else [cmd], cmd)
+            self.assertEqual(cons.ran.count(cmd), 1, cmd)      # (ni la escalera ni la segunda vuelta la repiten)
+            first = next(f for f in run.failed if f["i"] == 2)
+            self.assertIn("cancelado con Ctrl+C" if cancel else "No la cancelo", first["msg"], cmd)
+            if not cancel:
+                self.assertIn("sigue esperando la respuesta", next(f for f in run.failed if f["i"] == 3)["msg"])
+
+    def test_si_el_alumno_la_contesta_a_mano_no_se_vuelve_a_teclear(self):
+        # (REV-UNION 1) la orden que no se repite se queda esperando su respuesta; el alumno la contesta a mano mientras
+        # el desatasco espera, la pantalla cambia y la terminal vuelve: aun así la orden NO se teclea otra vez (ni en la
+        # escalera ni en la segunda vuelta), y lo de detrás sí se hace
+        cons = srv({"adduser bob": [([], "¿Qué grupo quieres?"),
+                                    ([f"Hecho. renglón {k} de lo que escribe adduser" for k in range(20)], "root@srv01:~#")],
+                    "id bob": (["uid=1001(bob)"], "root@srv01:~#")})
+        hecho = []
+
+        def alumno(run):
+            real = run._mira_otra_vez
+
+            def mira(mirar, secs=30):
+                if not hecho:      # (contesta a mano en cuanto la app se pone a esperar)
+                    hecho.append(1)
+                    cons.student()
+                return real(mirar, secs)
+            run._mira_otra_vez = mira
+        run = practica(cons, 'executa "adduser bob"\nexecuta "id bob"', setup=alumno)
+        self.assertTrue(hecho)
+        self.assertEqual(cons.ran.count("adduser bob"), 1, cons.ran)
+        self.assertIn("id bob", cons.ran)
+        self.assertFalse(next(f for f in run.failed if f["i"] == 2).get("otra_vez"))
+
+    def test_lo_que_contesta_el_guion_no_lleva_un_intro_de_mas(self):
+        # (REV-UNION 7) el escriu «s» contesta; la orden calla un rato y su pregunta sigue a la vista con la «s» detrás:
+        # no es otra pregunta (antes se pulsaba Intro encima)
+        cons = srv({"apt install tree": [(["Se instalarán: tree"], "¿Desea continuar? [S/n]"), ([], ""),
+                                         (["Configurando tree"], "root@srv01:~#")]})
+        with ready('executa "apt install tree"\nescriu "s"\nexecuta "id"', cons) as (run, go):
+            run.onfail = "auto"
+            go()
+        self.assertEqual(cons.ran[:2], ["apt install tree", "s"])
+        self.assertNotIn("", cons.ran)
+
+    def test_una_orden_que_pide_permiso_no_se_contesta_sola(self):
+        # (REV-UNION 8) la pregunta no dice nada de borrar, pero la orden abre el cortafuegos (`peligro.peligrosa`)
+        cons = srv({"ufw disable": [([], "¿Continuar? [S/n]"), (["hecho"], "root@srv01:~#")]})
+        practica(cons, 'executa "ufw disable"')
+        self.assertEqual(cons.ran, ["ufw disable"])
+
+    def test_como_mucho_ASK_MAX_respuestas_solas_a_una_orden(self):
+        # (REV-UNION 8) una orden que no para de preguntar: no se le contesta para siempre
+        etapas = [([], f"Campo {k} []:") for k in range(steps_term.ASK_MAX + 4)] + [(["hecho"], "root@srv01:~#")]
+        cons = srv({"adduser bob": lambda c, line: list(etapas)})
+        practica(cons, 'executa "adduser bob"')
+        self.assertEqual(cons.ran.count(""), steps_term.ASK_MAX)
+
+    def test_con_ask_igual_que_antes(self):
+        cons = srv({"adduser bob": lambda c, line: list(self.ADDUSER)})
+        run = practica(cons, 'executa "adduser bob"', onfail="ask")
+        self.assertEqual((cons.ran, cons.keys), (["adduser bob"], []))
+        self.assertTrue(any(a[0] == "error" and "falta un escriu" in a[1] for a in run.asked))
+
+    def ia(self, ask, got, cmd="adduser bob"):
+        """Con «ia»: la IA (de mentira) elige `got` de la lista cerrada. Devuelve (consola, errores, preguntas a la IA)."""
+        calls = []
+
+        def answer(q, c, choices=(), **k):
+            calls.append((q, c, tuple(choices)))
+            return got, "Mía"
+        cons = srv({cmd: [([], ask), (["hecho"], "root@srv01:~#")]})
+        with mock.patch.object(steps_term.ai, "ready", lambda: [{"name": "Mía"}]), \
+                mock.patch.object(steps_term.ai, "answer_question", answer):
+            with ready(f'executa "{cmd}"', cons) as (run, go):
+                run.onfail = "ia"
+                errors = go()
+        return cons, errors, calls
+
+    def test_con_ia_elige_de_una_lista_cerrada(self):
+        cons, errors, calls = self.ia("¿Añadir al grupo «alumnes»? [s/n]", "si")
+        self.assertEqual((cons.ran, errors), (["adduser bob", "s"], []))
+        self.assertEqual(calls[0][2], ("intro", "si", "no"))
+        cons, errors, calls = self.ia("¿Añadir al grupo «alumnes»? [s/n]", "no")
+        self.assertEqual(cons.ran, ["adduser bob", "n"])
+        cons, errors, calls = self.ia("¿Qué grupo quieres?", "intro")
+        self.assertEqual((cons.ran, calls[0][2]), (["adduser bob", ""], ("intro",)))      # (sin opciones: ni sí ni no)
+        for got in ("dejar", None, "rm -rf /"):      # dejarla, ninguna o algo que no es de la lista: nada tecleado
+            cons, errors, calls = self.ia("¿Añadir al grupo «alumnes»? [s/n]", got)
+            self.assertEqual((cons.ran, len(errors)), (["adduser bob"], 1), got)
+
+    def test_con_ia_lo_de_riesgo_ni_se_le_pregunta(self):
+        for cmd, ask in (("adduser bob", "¿Borrar su carpeta? [s/n]"), ("apt purge tree", "¿Desea seguir? [s/n]")):
+            cons, errors, calls = self.ia(ask, "si", cmd)
+            self.assertEqual((cons.ran, calls), ([cmd], []), cmd)

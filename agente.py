@@ -292,6 +292,34 @@ TEXTO_ADJ_CORTADO = ("Los adjuntos, entre todos, pasan de {n} letras: solo leo l
 IDIOMA_DUDOSO = "castellano o catalán, sin saber cuál: fíjate en sus palabras"                               # (AGE-7)
 TEXTO_RONDA = "▸ El paso {n} no ha salido; lo intento por otro camino (ronda {r} de {de})…"
 TEXTO_NO_SALIO = "No ha salido: {titulo}"
+# por qué no ha salido (el motivo del desatasco, en llano) y si se volvió a intentar al final: en catalán y en inglés,
+# por motivo (en castellano, el `porque` que trae la ejecución); el de castellano es herramientas.TEXTO_OTRA_VEZ
+PORQUE_EN = {
+    "ca": {"sin_terminal": "no he aconseguit una terminal a punt a la màquina",
+           "terminal_ocupada": "la terminal s'ha quedat ocupada amb una altra ordre",
+           "tapado": "alguna cosa tapava a la pantalla el que calia",
+           "sin_foco": "la finestra del pas no era al davant",
+           "no_responde": "un programa de la màquina no responia",
+           "colgada": "la màquina semblava penjada",
+           "negra": "la pantalla de la màquina estava en negre",
+           "vbox": "cal canviar alguna cosa a VirtualBox",
+           "no_encuentro": "no sortia a la pantalla el que buscava el pas",
+           "orden_fallida": "l'ordre ha donat error",
+           "de_alumno": "calia que ho fessis tu (una contrasenya, la sessió o un permís)"},
+    "en": {"sin_terminal": "I could not get a terminal ready on the machine",
+           "terminal_ocupada": "the terminal was still busy with another command",
+           "tapado": "something on the screen was covering what was needed",
+           "sin_foco": "the window for the step was not in front",
+           "no_responde": "a program on the machine was not responding",
+           "colgada": "the machine seemed to be frozen",
+           "negra": "the machine's screen was black",
+           "vbox": "something needs changing in VirtualBox",
+           "no_encuentro": "what the step was looking for did not appear on the screen",
+           "orden_fallida": "the command gave an error",
+           "de_alumno": "you needed to do it yourself (a password, the session or a permission)"},
+}
+OTRA_VEZ_EN = {"ca": "Ho he tornat a provar al final i tampoc ha sortit.",
+               "en": "I tried it again at the end and it did not work either."}
 # (PENSAR-B) cada ronda por un paso que FALLÓ busca antes en los foros el error y «cómo se hace» (con lo que haya
 # encontrado, el escritor corrige mejor); como mucho estas búsquedas y estos segundos por ronda
 TEXTO_BUSCANDO_FALLO = "▸ Buscando en los foros cómo arreglar el paso {n}…"
@@ -5926,7 +5954,7 @@ class _Hacer(_Turno):
             titulo = f.get("titulo") or f"el paso {f['paso']}"
             detalle = " → ".join(x for x in (str(f.get("linea") or ""), str(f.get("msg") or "")) if x)
             fallos.append({"paso": f["paso"], "titulo": titulo, "texto": TEXTO_NO_SALIO.format(titulo=titulo),
-                           "dependientes": deps, "detalle": detalle})
+                           "dependientes": deps, "detalle": detalle, **_porque_de(f)})
         desde_ult = _entero(ult.get("desde")) or 1
         for d in t.get("fallos_dejados") or []:      # (X4: dejado tras 2 rondas; la última ejecución empezó después)
             n = _entero((d or {}).get("paso")) if isinstance(d, dict) else None
@@ -6184,7 +6212,7 @@ class _Hacer(_Turno):
             d = f.get("dependientes") or []
             dep = "" if not d else (f" y por eso tampoco el paso {d[0]}" if len(d) == 1 else
                                     " y por eso tampoco los pasos " + _y(map(str, d)))
-            frases.append(f"{f['texto']}{dep}.")
+            frases.append(f"{f['texto']}{_con_porque(f, 'es')}{dep}.{_otra_vez(f, 'es')}")
         if dudosos:      # (lo mismo que dice la tarjeta, en una frase: ACUERDOS A1)
             pasos = [str(d["paso"]) for d in dudosos]
             frases.append(SIN_COMPROBAR[0 if len(pasos) == 1 else 1].format(pasos=_y(pasos), n=len(pasos)))
@@ -6217,7 +6245,7 @@ class _Hacer(_Turno):
                 d = f["dependientes"]
                 dep = (" y por eso tampoco el paso " + str(d[0]) if len(d) == 1 else
                        " y por eso tampoco los pasos " + ", ".join(map(str, d[:-1])) + " y " + str(d[-1]))
-            lineas.append(f"- {f['texto']}{dep}.")
+            lineas.append(f"- {f['texto']}{_con_porque(f, 'es')}{dep}.{_otra_vez(f, 'es')}")
         dudosos = ev.get("dudosos") or []
         if dudosos:      # (lo que solo dio por bueno la IA, dicho llano: ACUERDOS A1)
             pasos = [str(d["paso"]) for d in dudosos]
@@ -6447,7 +6475,7 @@ def resumen_programa_en(ev, lengua):
         d = [str(x) for x in f.get("dependientes") or []]
         dep = "" if not d else (tabla["dep1"] if len(d) == 1 else tabla["depn"]).format(d=unir(d))
         texto = _decir_en(f.get("texto"), lengua) or tabla["TEXTO_NO_SALIO"].format(titulo=f.get("titulo") or "")
-        lineas.append(f"- {texto}{dep}.")
+        lineas.append(f"- {texto}{_con_porque(f, lengua)}{dep}.{_otra_vez(f, lengua)}")
     dudosos = ev.get("dudosos") or []
     if dudosos:
         pasos = [str(d["paso"]) for d in dudosos]
@@ -6575,6 +6603,40 @@ def _juntar_dudosos(dudosos):
     return [por_paso[n] for n in sorted(por_paso)]
 
 
+def _porque_de(f):
+    """De un paso fallado de la ejecución, lo que dice por qué no ha salido: {"porque", "motivo", "otra_vez"} (solo lo
+    que trae; nada si no trae nada, como las ejecuciones de antes)."""
+    out = {}
+    if f.get("porque"):
+        out["porque"] = str(f["porque"])
+        if f.get("motivo"):
+            out["motivo"] = str(f["motivo"])
+    if f.get("otra_vez"):
+        out["otra_vez"] = True
+    return out
+
+
+def _con_porque(f, lengua):
+    """« (por qué no ha salido)», en `lengua`, o "". En catalán e inglés solo el porqué conocido de un motivo (nunca una
+    frase en castellano en medio)."""
+    porque = str(f.get("porque") or "")
+    if not porque:
+        return ""
+    if lengua in PORQUE_EN:
+        mot = str(f.get("motivo") or "")
+        if herramientas.desatasco.en_llano(mot) != porque:      # (un porqué que no es el de su motivo: no se traduce)
+            return ""
+        porque = PORQUE_EN[lengua].get(mot, "")
+    return f" ({porque})" if porque else ""
+
+
+def _otra_vez(f, lengua):
+    """« Lo he vuelto a intentar al final y tampoco ha salido.», en `lengua`, si así ha sido; si no, ""."""
+    if not f.get("otra_vez"):
+        return ""
+    return " " + (OTRA_VEZ_EN.get(lengua) or herramientas.TEXTO_OTRA_VEZ)
+
+
 def _agrupar_por_apartado(fallos):
     """Los fallos de verdad del Final, uno por apartado (P3: lo que no salió se dice UNA vez; AGE-12). Dos pasos sueltos
     del mismo apartado que fallan («executa» y su «ha_de_sortir») darían dos «No ha salido: Comprobar que existe»: se
@@ -6592,6 +6654,12 @@ def _agrupar_por_apartado(fallos):
             continue
         primero["pasos"] += [p for p in f["pasos"] if p not in primero["pasos"]]
         primero["dependientes"] = sorted(set(primero["dependientes"]) | set(f["dependientes"]))
+        if f.get("porque") and not primero.get("porque"):      # (el porqué del primero que lo trae, con su motivo)
+            primero["porque"] = f["porque"]
+            if f.get("motivo"):
+                primero["motivo"] = f["motivo"]
+        if f.get("otra_vez"):
+            primero["otra_vez"] = True
         detalles[id(primero)].append((f["paso"], str(f.get("detalle") or "")))
     for f in out:
         f["dependientes"] = [d for d in f["dependientes"] if d not in f["pasos"]]

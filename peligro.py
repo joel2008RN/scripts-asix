@@ -71,8 +71,14 @@ CUENTA_DUDA = "borra o bloquea una cuenta que puede ser la tuya"
 # del anfitrión (red NAT, solo anfitrión) siguen con RED_VBOX.
 VBOX_CAMBIA = "cambia la configuración de VirtualBox en tu PC"
 VBOX_PIERDE = "borra o pierde datos de una máquina de VirtualBox"
+# Órdenes que nunca van solas (también en la lista NO_SOLA de consulta.py): cerrar o bloquear una sesión, apagar o vaciar
+# el cortafuegos y cambiar una contraseña que no escribe la persona. `exit` y `logout` no: cerrar la propia terminal es
+# normal en las prácticas. `passwd` tampoco: la contraseña nueva la escribe el alumno en la máquina.
+CIERRA_SESION = "cierra o bloquea una sesión abierta en la máquina"
+CORTAFUEGOS = "apaga o vacía el cortafuegos de la máquina"
+CLAVE_AJENA = "cambia, sin que la escribas tú, la contraseña de una cuenta que puede ser la tuya"
 MOTIVOS = (BORRA, FORMATEA, APAGA, SIN_RED, BASE_DATOS, ARRANQUE, ROOT, OPACA, CARPETAS_PC, FUERA, RED_VBOX, SESION,
-           CUENTA_TUYA, CUENTA_SISTEMA, CUENTA_DUDA, VBOX_CAMBIA, VBOX_PIERDE)
+           CUENTA_TUYA, CUENTA_SISTEMA, CUENTA_DUDA, VBOX_CAMBIA, VBOX_PIERDE, CIERRA_SESION, CORTAFUEGOS, CLAVE_AJENA)
 
 # Primera palabra (tras sudo) de las órdenes de solo lectura; además valen las que empiezan por Get- (PowerShell).
 SOLO_LECTURA = ("ip", "ifconfig", "ipconfig", "hostname", "whoami", "id", "groups", "uname", "cat", "head", "tail", "ls",
@@ -1134,6 +1140,231 @@ def cuentas_creadas(orden: str) -> set[str]:
     return out
 
 
+# ---------------------------------------------------------------- órdenes que nunca van solas (encargo de unión, tarea 9)
+# Cortan la sesión, abren el cortafuegos o cambian una contraseña que la persona no escribe. Lo de una cuenta (matar todo
+# lo de un usuario, cambiarle la contraseña) va como HR-1: solo si es la de la sesión, root o no se sabe cuál es; la de
+# un usuario de prueba, no.
+
+_CORTAFUEGOS_SERVICIOS = r"(?:ufw|firewalld|nftables|iptables|ip6tables|netfilter-persistent|mpssvc)"
+_GESTOR_SESION = r"(?:gdm3?|lightdm|sddm|lxdm|xdm|display-manager)"
+_SALIR_SESION = {"gnome-session-quit", "xfce4-session-logout", "lxqt-leave", "cinnamon-session-quit", "xflock4",
+                 "logoff", "tsdiscon", "rwinsta"}
+_BLOQUEA_PANTALLA = re.compile(r"\bxdg-screensaver\s+lock\b|\bgnome-screensaver-command\s+(?:\S+\s+)*(?:-l|--lock|-a|"
+                               r"--activate)\b|\bdm-tool\s+(?:lock|switch-to-greeter)\b|\blight-locker-command\s+-l\b|"
+                               r"\blockworkstation\b|\bksmserver\b.*\blogout\b|\borg\.kde\.shutdown\b.*\blogout\b|"
+                               r"\bsessionmanager\b.*\blogout\b|\breset\s+session\b")
+
+
+# programas que solo leen o enseñan texto: lo que lleva entre comillas («grep "service ufw stop" guia.txt») no se ejecuta
+_SOLO_LEEN = {"grep", "egrep", "fgrep", "zgrep", "rg", "ag", "git", "journalctl", "man", "less", "more", "head", "tail",
+              "cat", "wc", "apropos", "whatis"}
+
+
+def _systemctl_para(prog: str, resto: list[str], verbos: tuple, servicios: str) -> bool:
+    """¿Es «systemctl VERBO … SERVICIO» con uno de esos `verbos` y un servicio que case con `servicios`?"""
+    if prog != "systemctl":
+        return False
+    sueltos = [w.lower() for w in resto if not w.startswith("-")]
+    return bool(sueltos[:1] and sueltos[0] in verbos and
+                any(re.fullmatch(servicios + r"(?:\.service)?", w) for w in sueltos[1:]))
+
+
+def _cortafuegos(prog: str, resto: list[str], low: str) -> bool:
+    """¿Apaga, quita o vacía el cortafuegos? ufw disable/reset, iptables -F (de la tabla filter), nft flush o delete de
+    un ruleset, tabla o cadena, parar o desactivar su servicio, la zona «trusted» de firewalld, y en Windows apagar el
+    Firewall (netsh, Set-NetFirewallProfile, el servicio mpssvc), y dejarlo abierto a todo lo que entra (la política
+    ACCEPT de iptables, «ufw default allow»). Abrir un puerto o mirar las reglas, no. Lo que solo lee texto, no."""
+    if prog in _SOLO_LEEN:
+        return False
+    if re.search(r"\bservice\s+" + _CORTAFUEGOS_SERVICIOS + r"\s+stop\b|init\.d/" + _CORTAFUEGOS_SERVICIOS + r"\s+stop\b", low):
+        return True      # (antes que «ufw» e «iptables»: «/etc/init.d/ufw stop» es el programa ufw… parándose)
+    if prog == "ufw":
+        palabras = [w.lower() for w in resto if not w.startswith("-")]
+        if "--dry-run" in [w.lower() for w in resto]:
+            return False
+        return palabras[:1] in (["disable"], ["reset"]) or (palabras[:2] == ["default", "allow"] and
+                                                            palabras[2:3] in ([], ["incoming"], ["routed"]))
+    if prog in ("iptables", "ip6tables", "iptables-legacy", "iptables-nft", "ip6tables-legacy", "ip6tables-nft"):
+        tabla, vacia, k = "filter", False, 0
+        while k < len(resto):
+            w = resto[k]
+            if w in ("-t", "--table") and k + 1 < len(resto):
+                tabla, k = resto[k + 1].lower(), k + 2
+                continue
+            if w.startswith("--table="):
+                tabla = w.split("=", 1)[1].lower()
+            elif w == "--flush" or re.fullmatch(r"-[A-Za-z]*F[A-Za-z]*", w) and not w.startswith("--"):
+                vacia = True
+            elif w in ("-P", "--policy") and k + 2 < len(resto) and resto[k + 1].upper() in ("INPUT", "FORWARD") \
+                    and resto[k + 2].upper() == "ACCEPT":
+                vacia = True      # (la política de lo que entra, a aceptar todo: abierto como vacío)
+            k += 1
+        return vacia and tabla == "filter"
+    if prog == "nft" and re.search(r"\b(?:flush|delete|destroy)\s+(?:ruleset|table|chain)\b", low):
+        return True
+    if _systemctl_para(prog, resto, ("stop", "disable", "mask", "kill"), _CORTAFUEGOS_SERVICIOS):
+        return True
+    if prog == "firewall-cmd" and re.search(r"--set-default-zone[=\s]+trusted\b", low):
+        return True
+    if re.search(r"\bnetsh\s+advfirewall\s+set\s+\S+\s+state\s+off\b|\bnetsh\s+firewall\s+set\s+opmode\s+(?:mode\s*=\s*)?"
+                 r"disable\b", low):
+        return True
+    if re.search(r"\bset-netfirewallprofile\b.*-enabled[:\s]+[\"']?(?:false|0|\$false)\b", low):
+        return True
+    return bool(re.search(r"\b(?:stop-service|spsv|net(?:\.exe)?\s+stop|sc(?:\.exe)?\s+(?:stop|delete))\b.*\bmpssvc\b|"
+                          r"\bsc(?:\.exe)?\s+config\s+mpssvc\b.*\bstart=\s*disabled", low))
+
+
+def _cierra_sesion(prog: str, resto: list[str], low: str) -> bool:
+    """¿Cierra o bloquea una sesión sin mirar de quién es? Salir de la sesión gráfica (gnome-session-quit…, sin
+    apagar: eso ya es APAGA), bloquear la pantalla, reiniciar el gestor de sesiones (gdm, lightdm…), las órdenes de
+    loginctl que van por número de sesión o de puesto, matar lo de una terminal (pkill -t) y, en Windows, logoff."""
+    if prog in _SALIR_SESION:
+        return not any(w.lower() in ("-h", "--help", "/?") for w in resto)
+    if prog == "mate-session-save" and re.search(r"--(?:force-)?logout\b", low):
+        return True
+    if prog == "loginctl" and any(w.lower() in ("terminate-session", "kill-session", "terminate-seat", "kill-seat",
+                                               "lock-session", "lock-sessions") for w in resto):
+        return True
+    if prog in ("pkill", "skill") and any(w in ("-t", "--terminal") or w.startswith(("--terminal=",)) or
+                                          re.fullmatch(r"-t\S+", w) for w in resto):
+        return True
+    if _systemctl_para(prog, resto, ("stop", "restart", "kill", "try-restart", "reload-or-restart"), _GESTOR_SESION):
+        return True
+    if prog in _SOLO_LEEN:      # («grep "dm-tool lock" ayuda.txt»: el texto no se ejecuta)
+        return False
+    if re.search(r"\bservice\s+" + _GESTOR_SESION + r"\s+(?:stop|restart)\b", low):
+        return True
+    return bool(_BLOQUEA_PANTALLA.search(low))
+
+
+def _usuarios_de(resto: list[str], cortas=("-u", "-U"), largas=("--euid", "--uid", "--user")) -> list[str]:
+    """Las cuentas que nombran `-u X` (o -uX, --euid=X, --user X…) en una orden; varias, separadas por comas."""
+    out, k = [], 0
+    while k < len(resto):
+        w = resto[k]
+        valor = None
+        if w in cortas + largas and k + 1 < len(resto):
+            valor, k = resto[k + 1], k + 1
+        elif any(w.startswith(c) and len(w) > len(c) for c in cortas) and not w.startswith("--"):
+            valor = w[2:]
+        elif any(w.startswith(f"{x}=") for x in largas):
+            valor = w.split("=", 1)[1]
+        if valor is not None:
+            out += [n for n in valor.split(",")] or [""]
+        k += 1
+    return out
+
+
+# las opciones de pkill/skill y de killall que llevan un valor detrás («-u alumne», «-s HUP»): lo que queda suelto es el
+# nombre (o el patrón) del programa que se mata
+_PKILL_VALOR = {"-d", "-u", "-U", "-G", "-g", "-P", "-s", "-t", "-F", "--delimiter", "--euid", "--uid", "--group",
+                "--pgroup", "--parent", "--session", "--terminal", "--pidfile", "--signal", "--ns", "--nslist"}
+_KILLALL_VALOR = {"-u", "-s", "-o", "-y", "-Z", "-n", "--user", "--signal", "--older-than", "--younger-than", "--context",
+                  "--ns"}
+
+
+def _programa_nombrado(resto: list[str], con_valor: set) -> bool:
+    """¿La orden nombra el programa que mata (una palabra suelta que no es el valor de una opción)? Un patrón sin
+    ninguna letra ni cifra («.», «.*») vale por todos: no nombra ninguno."""
+    k = 0
+    while k < len(resto):
+        w = resto[k]
+        if w in con_valor:
+            k += 2
+            continue
+        if not w.startswith("-") and re.search(r"[a-z0-9]", w, re.I):
+            return True
+        k += 1
+    return False
+
+
+def _sesiones_cortadas(prog: str, resto: list[str]) -> list[str]:
+    """Las cuentas a las que esta orden les corta la sesión: matarles TODO (pkill/killall/skill -u X sin nombrar un
+    programa, slay X) o echarlas (loginctl terminate-user/kill-user X). [] si no («pkill -u alumne firefox» cierra un
+    programa, no la sesión)."""
+    resto = _sin_redirecciones(resto)
+    if any(w in ("-h", "--help") for w in resto):
+        return []
+    if prog in ("pkill", "skill", "snice"):
+        return _usuarios_de(resto) if prog != "snice" and not _programa_nombrado(resto, _PKILL_VALOR) else []
+    if prog == "killall":
+        return [] if _programa_nombrado(resto, _KILLALL_VALOR) else _usuarios_de(resto, ("-u",), ("--user",))
+    if prog == "slay":
+        return [w for w in resto if not w.startswith("-")][:1] or [""]
+    if prog == "loginctl":
+        sueltos = [w for w in resto if not w.startswith("-")]
+        if sueltos[:1] and sueltos[0].lower() in ("terminate-user", "kill-user"):
+            return sueltos[1:] or [""]
+    return []
+
+
+def _claves_cambiadas(prog: str, resto: list[str]) -> list[str]:
+    """Las cuentas a las que esta orden les cambia la contraseña sin que la escriba la persona (de un archivo, de una
+    variable o de lo que llega por la tubería): chpasswd (no se sabe de quién), usermod -p, Set-LocalUser -Password,
+    Set-ADAccountPassword. `passwd X` y `net user X *` no: la contraseña nueva la escribe el alumno en la máquina."""
+    resto = _sin_redirecciones(resto)
+    if any(w in ("-h", "--help", "/?", "-?") for w in resto):
+        return []
+    if prog == "chpasswd":
+        return _cuentas_de_chpasswd()
+    if prog == "passwd" and "--stdin" in resto:      # (la clave llega por la tubería: no la escribe la persona)
+        return [w for w in resto if not w.startswith("-")][-1:] or [""]
+    if prog in ("net", "net.exe") and [w.lower() for w in resto[:1]] == ["user"]:
+        sueltos = [w for w in resto[1:] if not w.startswith("/")]
+        alta = any(w.lower().startswith(("/add", "/delete", "/del")) for w in resto)
+        return sueltos[:1] if len(sueltos) >= 2 and sueltos[1] != "*" and not alta else []
+    if prog == "usermod":
+        opciones, sueltos = _separar(resto, "cdefgGlpRPsuvVwWZ", (
+            "comment", "home", "expiredate", "inactive", "gid", "groups", "login", "password", "root", "prefix", "shell",
+            "uid", "add-subuids", "del-subuids", "add-subgids", "del-subgids", "selinux-user"))
+        return (sueltos[-1:] or [""]) if any(n in ("-p", "--password") for n, _ in opciones) else []
+    if prog == "set-localuser":
+        params, sueltos = _parametros_ps(resto)
+        if _param_ps(params, "password") is None:
+            return []
+        if _param_ps(params, "sid", "inputobject") is not None:
+            return [""]
+        nombre = _param_ps(params, "name")
+        return [nombre if nombre is not None else (sueltos[:1] or [""])[0]]
+    if prog == "set-adaccountpassword":
+        params, sueltos = _parametros_ps(resto)
+        nombre = _param_ps(params, "identity")
+        return [nombre if nombre is not None else (sueltos[:1] or [""])[0]]
+    return []
+
+
+def _cuentas_de_chpasswd() -> list[str]:
+    """Las cuentas de «echo 'cuenta:clave' | chpasswd» (o printf, con varias, o un grupo «( echo …; echo … ) |»), de
+    TODOS los chpasswd de la orden entera que mira `peligrosa`; "" por cada uno al que le llegan de un archivo, de una
+    variable o de otro sitio (no se sabe cuáles son)."""
+    entera = str(getattr(_LOCAL, "orden", None) or "").lower()
+    out = []
+    for antes in entera.split("chpasswd")[:-1]:      # (lo de delante de cada chpasswd)
+        m = re.search(r"([^|]*)\|[^|;&]*$", antes)      # lo que le llega por la tubería
+        prod = m.group(1) if m else ""
+        grupo = re.search(r"[({]([^(){}]*)[)}]\s*$", prod)
+        e = None if grupo else re.search(r"\b(?:echo|printf)\b([^;&]*)$", prod)
+        texto = grupo.group(1) if grupo else e.group(1) if e else ""
+        nombres = re.findall(r"(?:^|[\s'\"]|\\n)([a-z_][a-z0-9_.-]{0,31}):(?!:)", texto) if texto else []
+        out += nombres or [""]
+    return out or [""]
+
+
+def _sesion_o_clave_de(prog: str, resto: list[str]) -> str:
+    """El motivo de cortarle la sesión o cambiarle la contraseña a una cuenta, o "": como HR-1, root es ROOT y pide
+    permiso la cuenta de la sesión o la que no se sabe cuál es; un usuario de prueba (o uno del sistema), no."""
+    for cuentas, motivo in ((_sesiones_cortadas(prog, resto), CIERRA_SESION), (_claves_cambiadas(prog, resto), CLAVE_AJENA)):
+        # (un número es un uid: 0 es root; cualquier otro puede ser el de la sesión)
+        de = {(ROOT if int(n.strip()) == 0 else CUENTA_DUDA) if n.strip().isdigit() else _motivo_cuenta(n)
+              for n in cuentas}
+        if ROOT in de:
+            return ROOT
+        if de & {CUENTA_TUYA, CUENTA_DUDA}:
+            return motivo
+    return ""
+
+
 def _opaca(entera: str) -> bool:
     """Lo que no se puede saber qué hace sin ejecutarlo: texto codificado que se ejecuta, lo bajado de internet a sh,
     eval, código en una línea y las sustituciones $( ), ` ` y <( )."""
@@ -1261,13 +1492,17 @@ def _motivo(ws, prog, resto, low, entera, trozo, cuentas: bool = True) -> str:
         return APAGA
     if _sin_red(prog, resto, low):
         return SIN_RED
+    if _cortafuegos(prog, resto, low):
+        return CORTAFUEGOS
+    if _cierra_sesion(prog, resto, low):
+        return CIERRA_SESION
     if _base_datos(low):
         return BASE_DATOS
     if _arranque(low, entera):
         return ARRANQUE
     if _root(prog, resto, low):
         return ROOT
-    motivo = _cuenta(prog, resto) if cuentas else ""
+    motivo = (_cuenta(prog, resto) or _sesion_o_clave_de(prog, resto)) if cuentas else ""
     if motivo:
         return motivo
     if _carpetas_pc(low):
@@ -2372,7 +2607,7 @@ def peligrosa(orden: str, *, interactiva: bool = True, cuenta_sesion: str = "",
         return OPACA
     propio = getattr(_LOCAL, "pasos", None) is None
     if propio:
-        _LOCAL.pasos, _LOCAL.memo, _LOCAL.cwd = 0, {}, None
+        _LOCAL.pasos, _LOCAL.memo, _LOCAL.cwd, _LOCAL.orden = 0, {}, None, orden      # (la orden entera: chpasswd)
     cuentas_antes = getattr(_LOCAL, "cuentas", None)
     _LOCAL.cuentas = (_norm_cuenta(cuenta_sesion), frozenset(_norm_cuenta(c) for c in (cuentas_nuevas or ())))
     try:
@@ -2389,7 +2624,7 @@ def peligrosa(orden: str, *, interactiva: bool = True, cuenta_sesion: str = "",
     finally:
         _LOCAL.cuentas = cuentas_antes
         if propio:
-            _LOCAL.pasos = _LOCAL.memo = _LOCAL.cwd = None
+            _LOCAL.pasos = _LOCAL.memo = _LOCAL.cwd = _LOCAL.orden = None
 
 
 # ---------------------------------------------------------------- la «misma» orden (AGE-9)

@@ -1416,6 +1416,43 @@ class LeerYLocalizar(unittest.TestCase):
         with fake_services():
             self.assertEqual(ai.read_value("x", ["a"]), (None, "no hay ninguna IA configurada"))
 
+    def test_pregunta_de_la_terminal_lista_cerrada(self):
+        # La IA solo elige un número de la lista (Intro, sí, no, dejarla): nunca escribe nada, y lo que no está en la
+        # lista no vale. «dejar» va siempre, el último.
+        fake = plain(['{"n": 2}', '{"n": 4}', '{"n": 9}', '{"n": 0}', "contesta: rm -rf /", '{"n": 1}'])
+        q, cmd = "¿Añadir al usuario al grupo «alumnes»? [s/n]", "adduser bob"
+        try:
+            with fake_services({"name": "Mía", "url": fake.url, "model": "m"}):
+                got = [ai.answer_question(q, cmd, ("intro", "si", "no"), text="Hecho. Clave1234", hide=["Clave1234"])
+                       for _ in range(5)]
+                solo = ai.answer_question("Nombre completo:", cmd, ("intro", "rm -rf /"))
+        finally:
+            fake.close()
+        self.assertEqual(got, [("si", "Mía"), ("dejar", "Mía"), (None, "Mía: ninguna opción encaja"),
+                               (None, "Mía: ninguna opción encaja"), (None, "Mía: ninguna opción encaja")])
+        self.assertEqual(solo, ("intro", "Mía"))      # (lo que no es de la lista ni se ofrece)
+        user = fake.seen[0]["body"]["messages"][1]["content"]
+        for line in ("Orden: adduser bob", "Pregunta: " + q, "1. pulsar Intro", "2. contestar que sí", "3. contestar que no",
+                     "4. dejarla sin contestar", "Hecho. •••"):
+            self.assertIn(line, user)
+        self.assertNotIn("Clave1234", json.dumps(fake.seen))
+        self.assertIn("2. dejarla sin contestar", fake.seen[-1]["body"]["messages"][1]["content"])
+        with fake_services():
+            self.assertEqual(ai.answer_question(q, cmd), (None, "no hay ninguna IA configurada"))
+
+    def test_pregunta_de_la_terminal_de_riesgo_ni_se_pregunta(self):
+        # Su cerrojo: lo que pide un secreto o habla de borrar, sobrescribir o reiniciar no llega a la IA.
+        fake = plain(['{"n": 2}'] * 8)
+        try:
+            with fake_services({"name": "Mía", "url": fake.url, "model": "m"}):
+                for q in ("cp: ¿sobrescribir «notas.txt»? (s/n)", "¿Eliminar el usuario bob? [s/n]", "Contraseña de root []:",
+                          "Enter passphrase (empty for no passphrase):", "¿Reiniciar el equipo ahora? [s/n]", ""):
+                    k, why = ai.answer_question(q, "x")
+                    self.assertIsNone(k, q)
+        finally:
+            fake.close()
+        self.assertEqual(fake.seen, [])
+
     def test_locate_devuelve_un_numero_de_la_lista(self):
         fake = plain(['{"n": 3}', '{"n": 7}', "no lo veo"])
         try:

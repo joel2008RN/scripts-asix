@@ -523,12 +523,16 @@ class RunFalso:
     `en` (por defecto el primero) abre esa tarjeta y espera a `answer()` o a `stop()`. `motor_consultas`: cuántas veces se
     suma «modelo-falso» al contador de `ai.py` (para que el agente lo vea en `ai.usage()`). `segundos`: lo que tarda cada
     paso. `dudosos` = {i: "mensaje"}: esos pasos se dan por hechos, pero solo porque «la IA lo dice» (como `Run.doubt`,
-    ACUERDOS A1): van a `state()["dudosos"]` y no a `ayudados`. No arranca solo (como el `RunAsistente` del agente): hay
-    que llamar a `_main()`, en un hilo o no."""
+    ACUERDOS A1): van a `state()["dudosos"]` y no a `ayudados`. Un valor de `pasos_mal` puede ser un dict con lo que
+    apunta el desatasco del motor ({"msg", "motivo", "porque", "otra_vez"}). `aparcados` = {i: {"msg", "motivo", "sale"}}:
+    como el desatasco, esos pasos se dejan para el final (`pendientes()`), y al acabar la primera pasada hay una segunda
+    vuelta (`vuelta()` 2 y luego 3) en la que salen (`sale`) o quedan fallados con su porqué y `otra_vez`. No arranca
+    solo (como el `RunAsistente` del agente): hay que llamar a `_main()`, en un hilo o no."""
     autostart = False
 
     def __init__(self, doc, pasos_mal=None, segundos=0.05, secretos=(), salidas=None, tarjeta=None, motor_consultas=0,
-                 layout="es", start=0, out_root=None, onfail="ask", verify=False, settings=None, dudosos=None):
+                 layout="es", start=0, out_root=None, onfail="ask", verify=False, settings=None, dudosos=None,
+                 aparcados=None):
         self.doc = doc
         self.steps = list(doc.get("steps") or [])
         self.pasos_mal, self.segundos, self.secretos = dict(pasos_mal or {}), segundos, list(secretos)
@@ -540,6 +544,7 @@ class RunFalso:
         self.outdir = Path(out_root or Path(TMP) / "out") / (doc.get("practica") or "practica")
         self.respuestas, self.ayudados = [], []
         self._guion_dudosos, self.dudosos = dict(dudosos or {}), []
+        self._guion_aparcados, self._aparcados, self._vuelta = dict(aparcados or {}), [], 0
         self._event, self._stop = threading.Event(), False
 
     # lo que el agente usa
@@ -591,7 +596,19 @@ class RunFalso:
         return {"status": self.status, "i": self.i, "log": self.log[-200:], "prompt": self.prompt, "result": self.result,
                 "done": self.done_steps, "failed": self.failed, "notes": self.notes[-40:], "doc": self.doc.get("id"),
                 "ai": {}, "ai_summary": "", "vm": None, "machines": [], "ia": {"hoy": u.get("total", 0), "tope": u.get("limite")},
-                "ayudados": self.ayudados, "dudosos": list(self.dudosos)}
+                "ayudados": self.ayudados, "dudosos": list(self.dudosos), "pendientes": self.pendientes(),
+                "vuelta": self.vuelta()}
+
+    def vuelta(self):
+        """Como `desatasco.Desatasco.vuelta`: 0 en la primera pasada, 2 en la segunda vuelta, 3 cuando ya se ha dado."""
+        return self._vuelta
+
+    def pendientes(self):
+        """Como `desatasco.Desatasco.pendientes`: lo dejado para el final que aún no está ni hecho ni fallado."""
+        if self._vuelta >= 3:
+            return []
+        hechos = set(self.done_steps) | {f["i"] for f in self.failed}
+        return [{"i": i, "msg": self._guion_aparcados[i].get("msg", "")} for i in self._aparcados if i not in hechos]
 
     def step(self, st):
         """Un paso «hecho»: deja `last_out` en los que teclean, la captura en `entries` y el título."""
@@ -606,6 +623,26 @@ class RunFalso:
             self.entries.append((i, "img", str(ruta)))
         elif fn == "titol":
             self.entries.append((i, "h", 1, a[0]))
+
+    def _segunda_vuelta(self):
+        """La segunda vuelta de mentira: deja ver `vuelta()` 2 con sus pendientes un rato y luego los hace o los deja."""
+        import desatasco
+        self._vuelta = 2
+        self.say(f"Segunda vuelta: vuelvo a {len(self._aparcados)} paso(s) que había dejado para el final.", "warn")
+        self._event.wait(max(self.segundos, 0.08))
+        for i in self._aparcados:
+            if self._stop:
+                break
+            g = self._guion_aparcados[i]
+            self.i = i
+            if g.get("sale"):
+                self.step(self.steps[i])
+                self.done_steps.append(i)
+            else:
+                mot = g.get("motivo", "")
+                self.failed.append({"i": i, "msg": g.get("msg", ""), "motivo": mot, "porque": desatasco.en_llano(mot),
+                                    "otra_vez": True})
+        self._vuelta = 3
 
     def _esperar_tarjeta(self):
         p = {k: v for k, v in self.tarjeta.items() if k != "en"}
@@ -631,15 +668,22 @@ class RunFalso:
             if self.segundos and self._event.wait(self.segundos) and self._stop:
                 break
             st = self.steps[i]
+            if i in self._guion_aparcados:      # (como el desatasco: se deja para el final)
+                self._aparcados.append(i)
+                self.say(f"Paso {i + 1}: lo dejo para el final.", "warn", i)
+                continue
             self.step(st)
             if i in self.pasos_mal:
-                self.failed.append({"i": i, "msg": self.pasos_mal[i]})
-                self.say(self.pasos_mal[i], "error", i)
+                mal = self.pasos_mal[i]
+                self.failed.append({"i": i, **mal} if isinstance(mal, dict) else {"i": i, "msg": mal})
+                self.say(mal["msg"] if isinstance(mal, dict) else mal, "error", i)
             else:
                 self.done_steps.append(i)
                 self.say(f"Paso {i + 1}: {self.line(st)}", "ok", i)
                 if i in self._guion_dudosos:
                     self.doubt(self._guion_dudosos[i], i)
+        if self._aparcados and not self._stop:
+            self._segunda_vuelta()
         if self._stop:
             self.say("Parado.", "warn")
             self.status = "stopped"

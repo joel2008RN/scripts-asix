@@ -218,6 +218,8 @@ VBoxManage showvminfo "NOMBRE DE LA MÁQUINA" --machinereadable | grep hidpointi
 
 Tiene que responder `hidpointing="usbtablet"`. También se puede hacer con el ratón, en VirtualBox: Configuración → Sistema → Dispositivo apuntador → «Tableta USB».
 
+Cuando ya tengas el Asistente en marcha, también se lo puedes pedir a él («pon el ratón en Tableta USB en el servidor»): con la máquina apagada, te enseña lo que va a cambiar y lo cambia si le dices que sí.
+
 ## Paso 7 · Dale una IA al Asistente
 
 Esto ya se hace dentro de la aplicación, en «Ajustes». Elige una de las dos salidas; las dos son gratuitas:

@@ -26,6 +26,7 @@ import agente
 import ai
 import conversaciones
 import dsl
+import desatasco
 import herramientas as H
 import motores
 import peligro
@@ -1032,6 +1033,48 @@ class HacerPractica(Base):
         # el resumen del programa (si no hubiera IA) también va en llano
         texto = agente._Hacer.resumen_programa(None, f)
         self.assertIn("- No ha salido: Comprobar que existe y por eso tampoco el paso 9.", texto)
+
+    def test_lo_que_no_sale_dice_por_que_y_si_lo_volvio_a_intentar(self):
+        """Tarea 8 del encargo de unión: el fallo lleva el porqué del desatasco (en llano) y si se volvió a intentar al
+        final; el Final, el resumen sin IA (en los tres idiomas) y los datos del resumen con IA lo dicen, sin «Hecho»."""
+        llano = desatasco.en_llano("terminal_ocupada")
+        con_porque = json.loads(json.dumps(FALLO_7))
+        con_porque["fallidos"][0].update(motivo="terminal_ocupada", porque=llano, otra_vez=True)
+        m, guion = self.escribir_y(con_porque, con_porque, con_porque, escrituras=[{}, {}, {}])
+        guion += ["(arreglo 1)", "(arreglo 2)", "No ha salido la comprobación."]
+        with tka.conversar_por_guion(guion) as ll:
+            evs = self.enviar("Haz la práctica de prova1")
+        f = self.final(evs)
+        self.assertEqual(f["estado"], "a_medias")
+        self.assertEqual((f["fallos"][0]["porque"], f["fallos"][0]["motivo"], f["fallos"][0]["otra_vez"]),
+                         (llano, "terminal_ocupada", True))
+        es = agente._Hacer.resumen_programa(None, f)
+        self.assertIn(f"- No ha salido: Comprobar que existe ({llano}) y por eso tampoco el paso 9. {H.TEXTO_OTRA_VEZ}",
+                      es)
+        self.assertFalse(es.startswith("Hecho"), es)
+        datos = agente._Hacer.datos_resumen(f)
+        self.assertIn(f"({llano})", datos)
+        self.assertIn(H.TEXTO_OTRA_VEZ, datos)
+        self.assertEqual(ll[-1]["papel"], "resumen")
+        self.assertIn(llano, json.dumps(ll[-1], ensure_ascii=False))      # (lo que le llega al modelo del resumen)
+        md = (Path(agente.__file__).parent / "instrucciones" / "resumen.md").read_text(encoding="utf-8")
+        self.assertIn("Nunca digas «hecho» ni «todo listo» de algo que no ha salido.", md)
+        ca, en = agente.resumen_programa_en(f, "ca"), agente.resumen_programa_en(f, "en")
+        self.assertIn("(la terminal s'ha quedat ocupada amb una altra ordre)", ca)
+        self.assertIn(agente.OTRA_VEZ_EN["ca"], ca)
+        self.assertIn("(the terminal was still busy with another command)", en)
+        self.assertIn(agente.OTRA_VEZ_EN["en"], en)
+        for texto, lengua in ((ca, "ca"), (en, "en")):
+            self.assertNotIn(llano, texto)
+            self.assertFalse(agente.resumen_mezcla_idioma(texto.replace("Comprobar que existe", ""), lengua), texto)
+
+    def test_un_porque_que_no_es_el_de_su_motivo_no_se_traduce(self):
+        f = {"porque": "algo que solo se sabe en castellano", "motivo": "negra"}
+        self.assertEqual(agente._con_porque(f, "es"), " (algo que solo se sabe en castellano)")
+        self.assertEqual((agente._con_porque(f, "ca"), agente._con_porque(f, "en")), ("", ""))
+        self.assertEqual(agente._con_porque({}, "es"), "")
+        self.assertEqual(set(agente.PORQUE_EN["ca"]), set(agente.PORQUE_EN["en"]))
+        self.assertLessEqual(set(agente.PORQUE_EN["ca"]), set(desatasco.EN_LLANO))
 
     def test_ronda_con_codigo_peor_no_se_ejecuta(self):
         m, guion = self.escribir_y(FALLO_7, escrituras=[{}, {"ok": False}, {"ok": False}])
@@ -2134,6 +2177,16 @@ class FalloDichoUnaVez(Base):
         fallos = [{"paso": 3, "titulo": "el paso 3", "texto": "No ha salido: el paso 3", "dependientes": []},
                   {"paso": 5, "titulo": "el paso 5", "texto": "No ha salido: el paso 5", "dependientes": []}]
         self.assertEqual(len(agente._agrupar_por_apartado(fallos)), 2)
+
+    def test_agrupar_se_queda_con_el_porque_del_que_lo_trae(self):
+        # (REV-UNION, Asistente 11) el primero no trae porqué y el segundo sí: el Final lo dice igual
+        fallos = [{"paso": 7, "titulo": "Comprobar", "texto": "No ha salido: Comprobar", "dependientes": []},
+                  {"paso": 8, "titulo": "Comprobar", "texto": "No ha salido: Comprobar", "dependientes": [],
+                   "porque": "la terminal se ha quedado ocupada con otra orden", "motivo": "terminal_ocupada",
+                   "otra_vez": True}]
+        (f,) = agente._agrupar_por_apartado(fallos)
+        self.assertEqual((f["porque"], f["motivo"], f.get("otra_vez")),
+                         ("la terminal se ha quedado ocupada con otra orden", "terminal_ocupada", True))
 
 
 

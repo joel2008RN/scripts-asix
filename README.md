@@ -37,6 +37,7 @@ Además:
 - **Elige y enciende la máquina.** El Asistente escoge la máquina que necesita y, si está apagada, la **enciende**. Si la máquina pide usuario y contraseña, sale la tarjeta «Inicia sesión»: tú solo escribes la contraseña y él sigue solo. Al acabar no apaga nada.
 - **Maneja tu ordenador (primera etapa).** Puede abrir una web, una búsqueda (Google, noticias, YouTube, imágenes, mapas o Wikipedia), un programa instalado o una carpeta o documento tuyos. Es una lista cerrada: no ejecuta órdenes en tu ordenador y no ve tu pantalla, así que no puede comprobar que se abrió. Antes de abrir una dirección que tú no has escrito, te pide permiso con una tarjeta.
 - **Una práctica, ejercicio a ejercicio.** Con NVIDIA o Gemini, una práctica de varios ejercicios se escribe y se ejecuta de uno en uno, y cada ejercicio se escribe sabiendo lo que ha pasado de verdad en el anterior. Sale un solo Word.
+- **Crea y cambia máquinas de VirtualBox.** Le puedes pedir que cree, clone o borre una máquina, o que le cambie la memoria, la red, los discos o las instantáneas: elige de una lista cerrada, te enseña antes una tarjeta con lo que va a cambiar (y una roja aparte para lo que borra datos) y, con una práctica en marcha, no cambia nada.
 - **La ayuda de la propia máquina.** Antes de una orden dudosa, o tras un error de uso, mira el manual que está instalado en esa máquina (solo lectura).
 - **Interfaz nueva.** La pantalla de bienvenida trae seis ejemplos para empezar con un clic.
 
@@ -45,6 +46,7 @@ El botón **Parar** (o la tecla Esc) corta lo que esté haciendo en cualquier mo
 Cómo te cuenta el final:
 
 - **«Hecho, con N pasos sin comprobar»** (en ámbar): son pasos que la IA dio por buenos y la aplicación no ha podido comprobar por su cuenta. Los lista («Paso 11: …»): míralos tú en la máquina. En la pestaña «Código» sale igual: «Terminada, con N pasos sin comprobar».
+- **Lo que no ha salido** lo dice con su porqué en llano y, si lo volvió a intentar al final, también; mientras da esa vuelta lo avisa en el chat («Estoy volviendo a intentar 2 pasos que dejé para el final»), y si una tarjeta te toca a ti, dice qué espera y sigue en cuanto contestas.
 - **«No lo he hecho (dijiste que no)»**: le dijiste que no en un aviso de algo peligroso. No vuelve a pedírtelo para lo mismo.
 - **«Se cortó a medias porque la app se cerró»**: la aplicación se cerró con una tarea en marcha. Puedes seguir desde donde iba.
 - Si una tarea se queda esperando que le contestes algo, encima del cuadro de escribir sale «Sigues con: … · Olvidar esta tarea». Pulsa «Olvidar esta tarea» si ya no la quieres. Lo que preguntes en modo «Preguntar» mientras tanto nunca toca las máquinas.
@@ -122,11 +124,13 @@ Dicho con honradez:
 - **Todo el Asistente se ha probado con servicios de IA y máquinas de mentira**, en las pruebas automáticas (`.venv/bin/python -m unittest tests`). Eso comprueba que el programa hace lo que debe, pero no lo bien que contesta cada IA.
 - **NVIDIA está sin probar con una clave real.** Está hecho según su documentación y probado con un servicio de mentira. Si falla, la aplicación lo dice con un mensaje claro y sigue con Gemini si tienes clave.
 - **Qué modelo va mejor: sin medir.** No hay ninguna cifra publicada de ningún modelo de clave (ni de Gemini ni de NVIDIA): ni de cuántas veces contesta bien a la primera ni de qué tal escribe el código. Esas medidas se hacen con `bench_asistente.py` (gasta consultas de tu cupo) y todavía no se han hecho. Lo que sí se ha visto usándola: los modelos pequeños se equivocan más. Cuando el código lo escribe uno pequeño, la aplicación te avisa y espera a que lo revises y pulses «Empezar».
+- **Los cambios de VirtualBox, a medio probar de verdad.** Crear, clonar, borrar y cambiar la memoria o el ratón se han probado con máquinas apagadas; cambiar la red a «puente» o a «solo anfitrión», y lo que pasa con una máquina encendida, no.
+- **Windows 11 sin probar en uno de verdad.** Abrir la terminal de Windows 11, reconocerla y escribir en ella se ha probado solo con pantallas dibujadas, no en un Windows 11 real.
 - **La ventana propia** usa GTK y WebKit, que traen Ubuntu 22.04 y 24.04. Si en tu PC no se puede abrir, la aplicación se abre en Google Chrome o en tu navegador, y funciona igual.
 
 ### Lo que no hace
 
-- En tu ordenador solo hace lo de la lista cerrada de arriba (abrir una web, una búsqueda, un programa, una carpeta o un documento). Lo demás lo hace **dentro de las máquinas virtuales** (y en las ventanas de Packet Tracer, como la pestaña «Código»).
+- En tu ordenador solo hace lo de las listas cerradas de arriba (abrir una web, una búsqueda, un programa, una carpeta o un documento, y los cambios de VirtualBox). Lo demás lo hace **dentro de las máquinas virtuales** (y en las ventanas de Packet Tracer, como la pestaña «Código»).
 - No escribe tus contraseñas ni te las pide.
 - No hace dos tareas a la vez.
 - No lo resuelve todo. Si algo no sale, lo dice y te cuenta qué ha intentado. No da por hecho lo que no ha visto.
@@ -258,7 +262,13 @@ El ajuste «Si un paso falla» tiene tres modos:
 - **No parar: reintentar y seguir**: lo reintenta y sigue; lo dejado a medias queda en los avisos del informe.
 - **No preguntar: que lo resuelva la IA gratuita**: antes de dar el paso por perdido prueba lo que sabe hacer sola y, si hay IA, le pide ayuda.
 
-En cualquier modo, si fallan tres pasos de acción seguidos (o seis en el mismo apartado), la práctica se para y te pregunta si seguir o parar.
+La práctica ya no se para porque fallen tres pasos seguidos: con «No parar» o con la IA, un paso que no sale (y lo que depende de él) se deja para el final y se vuelve a intentar una vez al acabar, y solo se para a preguntarte, en la pestaña «Código», si lo que falla es algo que te toca a ti (una contraseña, la sesión, un permiso).
+
+Con «No parar» o con la IA (y siempre en el Asistente), las únicas tarjetas que te salen son las de lo que solo puedes hacer o decidir tú: escribir una contraseña, iniciar sesión, dar un permiso o decir un dato tuyo (tu nombre, cuál de tus máquinas es la de la práctica). Lo demás (una pantalla en negro, un programa que no responde, una ventana que no encuentra) lo intenta arreglar sola y, si no sale, lo deja para el final.
+
+Si una orden pregunta algo que el código no contesta y la pregunta ya trae su respuesta propuesta («¿Desea continuar? [S/n]», «Nombre completo []:»), pulsa Intro sola y lo apunta en el registro. Nunca si pide una contraseña o una clave, ni si habla de borrar, sobrescribir o perder algo.
+
+**Si una máquina se queda colgada** (ajuste nuevo): la aplicación puede reiniciarla desde VirtualBox, como mucho una vez por práctica. Reiniciar pierde lo que no esté guardado dentro de la máquina, así que la primera vez te pregunta («Sí, y hazlo siempre que pase · Solo esta vez · No») y lo recuerda; se cambia en Ajustes. Con «Parar y preguntarme» no la reinicia nunca: te dice que la reinicies tú. Nada de esto se ha probado con una máquina colgada de verdad.
 
 Antes de rendirse, la aplicación mira otra vez a los 2 segundos, prueba el plan B del código si lo hay, usa lo que recordaba de otras veces y el rescate (más abajo) y reintenta. Todo queda anotado en el informe.
 
@@ -434,6 +444,9 @@ Si no está instalado, la aplicación funciona igual: salta esas capas. Para apa
 | `ocr.py`, `glyphs.py`, `screen.py`, `term.py`, `gui.py` | Lectura de la pantalla, de la terminal y de las ventanas |
 | `icons.py`, `eyes.py` | Encontrar iconos sin texto; modelo local (opcional) |
 | `rescue.py`, `recover.py` | Qué probar cuando un paso falla |
+| `desatasco.py`, `consulta.py` | Desatascar un paso sin IA, dejarlo para el final y darle la segunda vuelta; y, con IA, investigarlo y reescribirlo |
+| `ayuda_orden.py` | La ayuda de una orden (su manual en la máquina, de solo lectura) y saber si un error es de uso: una sola copia para el Asistente y el motor |
+| `vbox.py` | Crear y cambiar máquinas de VirtualBox con una lista cerrada de operaciones |
 | `rectify.py`, `undo.py` | Darse cuenta de que pulsó en el sitio equivocado, cerrar lo que abrió sin aceptar nada y volver a hacer el paso |
 | `~/.local/share/scripts-asix/memoria/evitar.json` | Los sitios donde se equivocó en cada paso, para no volver a pulsarlos (fuera de esta carpeta) |
 | `review.py`, `ai.py` | La IA de la pestaña «Código»: revisar y ayudar |
@@ -442,7 +455,7 @@ Si no está instalado, la aplicación funciona igual: salta esas capas. Para apa
 | `web/` | La página: `index.html`, `app.js` (pestaña «Código»), `asistente.js`, `md.js` y `personajes.js` (pestaña Asistente y su robot animado), los estilos y `icono.svg` |
 | `skill/` | La skill de Claude que escribe el código de cada práctica (opcional) |
 | `skill/empaqueta.py` | Rehace `skill/codi-practica-asix.skill` después de cambiar la skill (`python skill/empaqueta.py`) |
-| `tests.py`, `tests_*.py`, `testkit.py`, `testkit_asistente.py` | Pruebas automáticas y sus piezas de mentira |
+| `tests.py`, `tests_*.py`, `testkit.py`, `testkit_asistente.py`, `testkit_vbox.py` | Pruebas automáticas y sus piezas de mentira (también un VirtualBox de mentira) |
 
 ## Seguridad
 

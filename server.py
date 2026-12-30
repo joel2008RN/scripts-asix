@@ -29,12 +29,14 @@ from urllib.parse import parse_qs, urlparse
 import agente
 import ai
 import conversaciones
+import desatasco
 import engine
 import eyes
 import ia_local
 import motores
 import peligro
 import report
+import vbox
 import ventana      # (solo biblioteca estándar: importarlo no abre nada; para la huella del código, APP-7)
 import vm as vmlib
 from conversaciones import CANAL, Ocupado
@@ -227,14 +229,19 @@ def pick_file():
     return {"path": p.stdout.strip() if p.returncode == 0 else ""}
 
 
+SHOT_SECS = 15      # lo más que se espera a VirtualBox para la captura de antes de ejecutar
+
+
 def idle_screen():
-    """Pantalla de la primera VM encendida, para verla antes de ejecutar."""
+    """Pantalla de la primera VM encendida, para verla antes de ejecutar. Pasa por la puerta de `vbox.py`
+    (`vbox.captura`, que va por la única que llama a VBoxManage): con tope de tiempo, sin las variables de Qt de la app y,
+    bajo las pruebas, sin llegar nunca al VirtualBox de verdad."""
     names = vmlib.running_vms()
     if not names:
         return None
     tmp = DATA / "pantalla.png"
-    p = subprocess.run(["VBoxManage", "controlvm", names[0], "screenshotpng", str(tmp)], capture_output=True)
-    return tmp.read_bytes() if p.returncode == 0 and tmp.exists() else None
+    ok = vbox.captura(names[0], tmp, timeout=SHOT_SECS)
+    return tmp.read_bytes() if ok and tmp.exists() else None
 
 
 # ---------------------------------------------------------------- el puesto de ejecución, compartido con el Asistente
@@ -604,7 +611,7 @@ class Handler(BaseHTTPRequestHandler):
                                        "onfail": load_settings().get("onfail", "ask"),
                                        "verify": bool(load_settings().get("verify")),
                                        **run_settings(), "plantilla_ok": template_state(run_settings()["plantilla"]),
-                                       "ia_uso": ia_today(),
+                                       "ia_uso": ia_today(), "reiniciar": desatasco.permiso_reiniciar() or "preguntar",
                                        "ia": ai.status() if load_settings().get("onfail") == "ia" or load_settings().get("verify") else None,
                                        "eye": eyes.installed()})
             if u.path == "/api/run":
@@ -669,6 +676,8 @@ class Handler(BaseHTTPRequestHandler):
                 onfail = pick("onfail", ("ask", "auto", "ia"), "ask")
                 verify = bool(d["verify"] if "verify" in d else old.get("verify"))
                 new = run_settings({**old, **{k: d[k] for k in ("uac_auto", "latido", "plantilla") if k in d}})
+                if d.get("reiniciar") in ("preguntar",) + desatasco.REINICIAR:      # (el permiso, en la memoria de la app)
+                    desatasco.poner_permiso_reiniciar(d["reiniciar"])
                 new["plantilla"] = os.path.expanduser(new["plantilla"])[:500]
                 (DATA / "settings.json").write_text(
                     json.dumps({"layout": layout, "onfail": onfail, "verify": verify, **new}), encoding="utf-8")

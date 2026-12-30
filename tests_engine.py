@@ -25,17 +25,55 @@ class Flujo(unittest.TestCase):
         code = 'ip_de IP_META meta "Metasploitable 2"\nexecuta "ping -c 1 $IP_META"'
         old = vm.guest_ip
         try:
-            for ip, want, asked in (("10.0.10.14", "ping -c 1 10.0.10.14", []),
-                                    (None, "ping -c 1 10.0.10.99", ["pregunta"])):      # VirtualBox no lo sabe: se pregunta
+            for ip, want, asked, onfail in (("10.0.10.14", "ping -c 1 10.0.10.14", [], "auto"),
+                                            # VirtualBox no lo sabe (ni la terminal): con «ask», se pregunta
+                                            (None, "ping -c 1 10.0.10.99", ["pregunta"], "ask")):
                 vm.guest_ip = lambda name, ip=ip: {"Metasploitable2": ip}.get(name)
                 cons, seen = Consola(), []
                 with ready(code, cons) as (run, go):
+                    run.onfail = onfail
                     run.vms["meta"] = type("V", (), {"name": "Metasploitable2"})()
                     run.ask = lambda kind, text, **extra: seen.append(kind) or "10.0.10.99"
                     self.assertEqual(go(), [])
                 self.assertEqual((cons.ran, seen), ([want], asked))
+            # (tarea 7) con «auto» o «ia», o en el Asistente: ni pregunta ni orden con la IP vacía; los dos pasos fallan
+            vm.guest_ip = lambda name: None
+            for onfail, codigo in (("auto", True), ("ia", True), ("auto", False)):
+                cons, seen = Consola(), []
+                with ready(code, cons) as (run, go):
+                    run.onfail, run.hazlo_tu = onfail, codigo
+                    run.vms["meta"] = type("V", (), {"name": "Metasploitable2"})()
+                    run.ask = lambda kind, text, **extra: seen.append(kind) or "10.0.10.99"
+                    errs = [str(e) for e in go()]
+                self.assertEqual((cons.ran, seen), ([], []), (onfail, codigo))
+                self.assertIn("No he podido saber la IP de Metasploitable 2", errs[0])
+                self.assertIn("el paso que la buscaba no ha salido", errs[1])
         finally:
             vm.guest_ip = old
+
+    def test_un_dato_que_lee_la_practica_y_no_sale_no_se_le_pide_al_alumno(self):
+        # (REV-UNION 6, tarea 7) `llegeix` no encuentra el dato: con «auto» o «ia», y en el Asistente, lo que lo usa falla
+        # también, sin la tarjeta «Hace falta el dato»; con «ask», como antes: se pregunta. Un dato que ningún paso busca
+        # (de la persona) se sigue preguntando.
+        from tests_steps_term import Consola, ready
+        code = 'executa "echo hola"\nllegeix "IPX" "ip"\nexecuta "ping -c 1 $IPX"'
+        for onfail, codigo, asked in (("auto", True, []), ("ia", True, []), ("auto", False, []),
+                                      ("ask", True, ["pregunta"])):
+            cons, seen = Consola(answers={"echo hola": (["hola"], "anna@pc:~$")}), []
+            with ready(code, cons) as (run, go):
+                run.onfail, run.hazlo_tu = onfail, codigo
+                run.ask = lambda kind, text, **extra: seen.append(kind) or "10.0.0.5"
+                errs = [str(e) for e in go()]
+            self.assertEqual(seen, asked, (onfail, codigo))
+            if not asked:
+                self.assertEqual(cons.ran, ["echo hola"], onfail)
+                self.assertIn("el paso que lo buscaba no ha salido", errs[-1])
+        cons, seen, said = Consola(), [], ["", "10.0.0.7"]
+        with ready('pregunta "SERVIDOR" "¿Qué IP tiene el servidor?"\nexecuta "ping -c 1 $SERVIDOR"', cons) as (run, go):
+            run.onfail = "auto"
+            run.ask = lambda kind, text, **extra: seen.append(kind) or said.pop(0)
+            go()
+        self.assertEqual((seen, cons.ran), (["pregunta", "pregunta"], ["ping -c 1 10.0.0.7"]))
 
     def test_ip_de_sin_guest_additions_la_lee_en_su_terminal(self):
         from tests_steps_term import Consola, ready
@@ -142,7 +180,8 @@ class Mirar(unittest.TestCase):
         fleet.wake = self.old_wake
 
     def run_(self, screens, *states):
-        run, m = fake_run('tecla "Return"', screens, {("a", "alumno"): "b"})
+        # (con «ask», el de siempre: con «auto» o «ia», lo que no es de la persona ya no tiene tarjeta, ver `SinAlumno`)
+        run, m = fake_run('tecla "Return"', screens, {("a", "alumno"): "b"}, onfail="ask")
         return run, m
 
     def test_escritorio_no_hace_nada(self):
@@ -1413,11 +1452,12 @@ class SinAlumno(unittest.TestCase):
     def tearDown(self):
         fleet.wake = self.old_wake
 
-    def guard(self, flow, *states, screens=None, setup=None):
-        """guard() con `screen.state` contestando `states`. `flow` True = «Código»; False = Asistente. Devuelve (ejecutor,
-        máquina, lo que da guard o la excepción, segundos de mentira que ha tardado)."""
+    def guard(self, flow, *states, screens=None, setup=None, onfail="ask"):
+        """guard() con `screen.state` contestando `states`. `flow` True = «Código» (con `onfail`: «ask», el de siempre;
+        con «auto» o «ia», sin tarjeta, como el Asistente); False = Asistente. Devuelve (ejecutor, máquina, lo que da
+        guard o la excepción, segundos de mentira que ha tardado)."""
         screens = screens or {"a": DESK, "b": DESK}
-        run, m = fake_run('tecla "Return"', screens, {("a", "alumno"): "b"})
+        run, m = fake_run('tecla "Return"', screens, {("a", "alumno"): "b"}, onfail=onfail if flow else "auto")
         if not flow:
             run.__class__ = SinAlumnoRun
         with testkit.clock() as c, fake_screen(screens), fixed_state(*states):
@@ -1447,8 +1487,12 @@ class SinAlumno(unittest.TestCase):
         self.assertEqual((got["state"]["kind"], run.asked), ("desktop", []))
         run, m, got, secs = self.guard(True, "off", "off", "off", "off", "desktop")      # «Código»: la despierta el desatasco
         self.assertEqual((got["state"]["kind"], run.asked), ("desktop", []))
-        run, m, got, secs = self.guard(True, *("off",) * 9, "desktop")      # y si no, la tarjeta de siempre
+        run, m, got, secs = self.guard(True, *("off",) * 9, "desktop")      # y si no, con «ask», la tarjeta de siempre
         self.assertEqual(run.asked, ["espera"])
+        for onfail in ("auto", "ia"):      # (tarea 7) en «Código» con «auto» o «ia», como en el Asistente: sin tarjeta
+            run, m, got, secs = self.guard(True, "off", onfail=onfail)
+            self.plain(got, "sigue en negro")
+            self.assertEqual(run.asked, [], onfail)
 
     def test_al_repetir_el_paso_no_se_vuelve_a_esperar(self):
         run, m = fake_run('tecla "Return"', {"a": DESK}, {})
@@ -1466,6 +1510,10 @@ class SinAlumno(unittest.TestCase):
         self.assertEqual((m.did, run.asked), (["clic nada"], []))
         run, m, got, secs = self.guard(True, "curtain", "curtain", "desktop")
         self.assertEqual(run.asked, ["espera"])
+        for onfail in ("auto", "ia"):      # (tarea 7) en «Código» con «auto» o «ia»: sin tarjeta
+            run, m, got, secs = self.guard(True, "curtain", onfail=onfail)
+            self.plain(got, "cortina")
+            self.assertEqual(run.asked, [], onfail)
 
     def test_aviso_de_administrador_que_no_se_acepta_solo(self):
         off = lambda run, m: run.settings.update(uac_auto=False)  # noqa: E731
@@ -1493,6 +1541,10 @@ class SinAlumno(unittest.TestCase):
         self.assertTrue(engine.BUSY_SECS + engine.SOLO_BUSY_SECS <= secs < engine.BUSY_SECS + engine.SOLO_BUSY_SECS + 15)
         run, m, got, secs = self.guard(True, *(busy,) * 40, "desktop", screens={"a": Mirar.HUNG})
         self.assertEqual(run.asked, ["espera"])
+        for onfail in ("auto", "ia"):      # (tarea 7) en «Código» con «auto» o «ia»: sin tarjeta
+            run, m, got, secs = self.guard(True, busy, screens={"a": Mirar.HUNG}, onfail=onfail)
+            self.plain(got, "no responde")
+            self.assertEqual(run.asked, [], onfail)
 
     def test_terminal_colgada(self):
         for flow, onfail in ((False, "auto"), (True, "ask"), (True, "auto"), (True, "ia")):

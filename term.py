@@ -763,6 +763,87 @@ def dirty(rows):
     return False
 
 
+# ---------------------------------------------------------------- una pregunta que el guion no contesta
+# Intro contesta con lo que propone la propia pregunta: «[S/n]», «[Y/n]», «(S/n)» (la letra en mayúscula es lo que vale
+# Intro: sí, seguir con lo que la práctica ya quería hacer) o un campo con su valor entre corchetes al final («Nombre
+# completo []:», «Country Name (2 letter code) [AU]:»). Se mira el texto tal cual: la mayúscula cuenta.
+_DEFAULT_YES = re.compile(r"[\[(]\s*[SYO]\s*/\s*n\s*[\])]")
+# (un corchete con forma de elección, «[s/N]:», «[y/n]:», «[yes/no]:», «[1/2]:», no es un campo con su valor: Intro diría «no» o
+# nada; ese solo vale si la mayúscula es el «sí», `_DEFAULT_YES`)
+_DEFAULT_FIELD = re.compile(r"\[(?!\s*\w{1,4}\s*/)[^\[\]]{0,40}\]\s*:$")
+# nunca se contesta sola: una pregunta que pide un secreto…
+_SECRET_ASK = re.compile(r"contrase|password|passwd|passphrase|pass phrase|clave|\bclau|frase de pas|\bpin\b|secret|token|"
+                         r"\bkey\b|\bllave")
+# …ni una que habla de borrar, sobrescribir, reemplazar o perder algo, o de reiniciar o apagar (en la pregunta o en la
+# orden que pregunta: `apt remove`, `cp -i` con su «¿sobrescribir…?»)
+_ERASE_ASK = re.compile(r"\b(sobre?e?scri|overwrit|replac|reemplaz|substitu|sustitu|remov|autoremov|borr|esborr|elimin|"
+                        r"delet|suprim|purg|desinstal|uninstal|format|wipe|erase|destru|destroy|perd|pierd|lose|lost|"
+                        r"truncat|reset|reinici|restart|reboot|shutdown|poweroff|apag|reformat)")
+_ERASE_CMD = re.compile(r"(^|[\s;&|(/])(rm|rmdir|del|erase|rd|dd|shred|mkfs[\w.]*|fdisk|gdisk|parted|wipefs|truncate|userdel|"
+                        r"deluser|delgroup|groupdel|format)(\s|$)")
+# …ni una debajo de un aviso de la orden de que algo se va a perder («Los siguientes paquetes se ELIMINARÁN:», «The
+# following packages will be REMOVED:», «… will be overwritten»)
+_ERASE_SOON = re.compile(r"\b(removed|deleted|overwritten|replaced|erased|destroyed|lost)\b|eliminaran|borraran|"
+                         r"desinstalaran|sobrescribiran|sobreescribiran|reemplazaran|perderan|esborraran|perdran|"
+                         r"suprimiran|\b[1-9]\d* (?:to remove|para eliminar|per eliminar|a eliminar)\b")
+# las opciones que enseña: «[S/n]», «(yes/no)», «(yes/no/[fingerprint])», «[y/N]»
+_CHOICES = re.compile(r"[\[(]\s*([^\W\d_]{1,4})\s*/\s*([^\W\d_]{1,4})\s*(?:/[^\])]*)?[\])]")
+# la confirmación de antes de empezar: mientras no se contesta, la orden no ha hecho nada todavía
+_BEFORE = re.compile(r"desea continuar|do you want to continue|voleu continuar|vols continuar|continue connecting|"
+                     r"want to proceed|desea proceder")
+
+
+def _ask_text(text):
+    return ocr.norm(_bare(str(text.get("text", "") if isinstance(text, dict) else text or "")))
+
+
+def ask_risk(question, cmd="", rows=()):
+    """Por qué NO se puede contestar sin el alumno esa pregunta de la terminal (en llano), o "" si nada lo impide: no se
+    lee, pide un secreto (contraseña, clave, PIN), habla de borrar, sobrescribir, reemplazar, perder, reiniciar o apagar
+    algo, la orden que pregunta borra (`rm`, `apt remove`…) o lo que ha escrito encima (`rows`, renglones o textos) avisa
+    de que algo se va a perder. No mira si se entiende: eso lo dice `default_enter` (o la IA)."""
+    q = _ask_text(question)
+    if not q:
+        return "no se lee la pregunta"
+    if _SECRET_ASK.search(q):
+        return "pide una contraseña o una clave"
+    if _ERASE_ASK.search(q):
+        return "la pregunta habla de borrar, sobrescribir o perder algo"
+    c = ocr.norm(str(cmd or ""))
+    if _ERASE_CMD.search(c) or _ERASE_ASK.search(c):
+        return "la orden borra o cambia algo que no tiene vuelta atrás"
+    if any(_ERASE_SOON.search(_ask_text(r)) for r in rows or ()):      # (todo lo que se ve: la lista puede ser larga)
+        return "la orden avisa de que se va a borrar o perder algo"
+    return ""
+
+
+def default_enter(question):
+    """¿Intro contesta la pregunta con lo que ella misma propone y a la vista? «¿Desea continuar? [S/n]» (sí, en
+    mayúscula), «Nombre completo []:», «Country Name (2 letter code) [AU]:». «[s/N]» no (Intro diría que no a lo que la
+    práctica quería hacer), ni «(S/N)», ni lo que no enseña ninguna propuesta. Sin mirar el riesgo (`ask_risk`)."""
+    t = _bare(str(question or "")).strip()
+    return bool(_DEFAULT_YES.search(t) or _DEFAULT_FIELD.search(t))
+
+
+def answer_keys(question):
+    """(lo que se teclea para «sí», lo que se teclea para «no») según las opciones que enseña la pregunta: «[S/n]» →
+    ("s", "n"), «(yes/no/[fingerprint])» → ("yes", "no"), «[y/N]» → ("y", "n"). ("", "") si no enseña unas que se
+    entiendan: entonces no se teclea ni sí ni no."""
+    m = _CHOICES.search(_ask_text(question))
+    if not m:
+        return "", ""
+    yes, no = m.group(1), m.group(2)
+    if yes[0] not in "syo" or no[0] != "n":
+        return "", ""
+    return yes, no
+
+
+def asks_first(question):
+    """¿Es la confirmación de antes de empezar («¿Desea continuar? [S/n]», «Do you want to continue?», el «(yes/no)» de
+    ssh)? Mientras no se contesta, la orden no ha hecho nada todavía: cancelarla con Ctrl+C no deja nada a medias."""
+    return bool(_BEFORE.search(_ask_text(question)))
+
+
 # ---------------------------------------------------------------- la foto del indicador
 
 

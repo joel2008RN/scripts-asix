@@ -181,7 +181,7 @@ class PantallaDelPC(unittest.TestCase):
         host.Window = window
         try:
             with pt_abierto():
-                run, _ = fake_run('pc "R1"', {"a": []}, {})
+                run, _ = fake_run('pc "R1"', {"a": []}, {}, onfail="ask")      # (con «ask»: las tarjetas de espera)
                 with self.assertRaises(engine.NoRetry):       # no se puede ver la pantalla: ni una pregunta, se deja al alumno
                     run.open_pc("R1")
                 self.assertEqual((calls, run.asked), (["R1"], ["manual"]))      # (la única pregunta es el permiso)
@@ -200,7 +200,7 @@ class PantallaDelPC(unittest.TestCase):
             raise vm.VMError("No encuentro la ventana")
         host.Window = window
         try:
-            run, _ = fake_run('pc "PC0"', {"a": []}, {})
+            run, _ = fake_run('pc "PC0"', {"a": []}, {}, onfail="ask")      # (con «ask»; sin tarjeta: la de abajo)
             run._pc_ok = True
             run.wait_student = lambda msg, check=None, extra=None: (tarjetas.append((msg, check)), run.asked.append("espera"))[0]
             with pt_abierto(), self.assertRaises(engine.NoRetry):
@@ -220,7 +220,8 @@ class PantallaDelPC(unittest.TestCase):
             host.Window, host.windows = old_window, old_windows
 
     def test_sin_alumno_la_ventana_que_falta_se_espera_acotado_y_falla_en_llano(self):
-        # (sin alumno) con `hazlo_tu` False no hay tarjeta: se espera como mucho SOLO_PC_SECS y el paso falla en llano
+        # (sin alumno) en el Asistente (`hazlo_tu` False) y, en «Código», con «auto» o «ia» (tarea 7 de la unión) no hay
+        # tarjeta: se espera como mucho SOLO_PC_SECS y el paso falla en llano (y se deja para el final)
         import host
         import testkit
         old_window = host.Window
@@ -229,20 +230,22 @@ class PantallaDelPC(unittest.TestCase):
             raise vm.VMError("No encuentro la ventana")
         host.Window = window
         try:
-            run, _ = fake_run('pc "PC0"', {"a": []}, {})
-            run.__class__ = type("Asistente", (type(run),), {"hazlo_tu": False})
-            run._pc_ok = True
-            with pt_abierto(), testkit.clock() as c, self.assertRaises(core.Stuck) as e:
-                run.sleep = c.sleep
-                t0 = c.now
-                try:
-                    run.open_pc("PC0")
-                finally:
-                    secs = c.now - t0
-            self.assertEqual(run.asked, [])      # ni tarjeta de espera ni manual
-            self.assertIn("«PC0»", str(e.exception))
-            self.assertIn(f"{steps_pc.SOLO_PC_SECS} s", str(e.exception))
-            self.assertTrue(steps_pc.SOLO_PC_SECS <= secs < steps_pc.SOLO_PC_SECS + 5, secs)
+            for onfail, codigo in (("ask", False), ("auto", True), ("ia", True)):
+                run, _ = fake_run('pc "PC0"', {"a": []}, {}, onfail=onfail)
+                if not codigo:
+                    run.__class__ = type("Asistente", (type(run),), {"hazlo_tu": False})
+                run._pc_ok = True
+                with pt_abierto(), testkit.clock() as c, self.assertRaises(core.Stuck) as e:
+                    run.sleep = c.sleep
+                    t0 = c.now
+                    try:
+                        run.open_pc("PC0")
+                    finally:
+                        secs = c.now - t0
+                self.assertEqual(run.asked, [], onfail)      # ni tarjeta de espera ni manual
+                self.assertIn("«PC0»", str(e.exception))
+                self.assertIn(f"{steps_pc.SOLO_PC_SECS} s", str(e.exception))
+                self.assertTrue(steps_pc.SOLO_PC_SECS <= secs < steps_pc.SOLO_PC_SECS + 5, secs)
         finally:
             host.Window = old_window      # (con `hazlo_tu` True: la prueba de arriba, «se espera sin pedir continuar»)
 
@@ -793,7 +796,8 @@ class PasosDePacketTracer(unittest.TestCase):
         w = MundoPT(RED)
         w.titles = lambda: []                                        # no hay ninguna ventana de Packet Tracer
         # (la app ya lo abrió una vez en esta práctica y el alumno lo ha cerrado: no se vuelve a abrir, se espera)
-        run, err = hace(w, 'pc_obre "R1" "CLI"', lambda run: setattr(run, "_pt_launched", True))
+        # (con «ask»: con «auto» o «ia» no hay tarjeta, `test_sin_alumno_la_ventana_que_falta_se_espera_acotado…`)
+        run, err = hace(w, 'pc_obre "R1" "CLI"', lambda run: (setattr(run, "_pt_launched", True), setattr(run, "onfail", "ask")))
         self.assertIsInstance(err, core.NoRetry)
         self.assertEqual(run.asked, ["espera"] * 3)      # espera sola a ver la ventana (ni una tarjeta de «pulsa Continuar»)
         self.assertIn("Haz tú este apartado", str(err))
@@ -802,7 +806,7 @@ class PasosDePacketTracer(unittest.TestCase):
         w = MundoPT(RED)
         w.state["R1"] = {"tab": "CLI", "util": None, "lines": []}
         w.titles = lambda: [{"id": 1, "title": w.MAIN}, {"id": 2, "title": "R1"}, {"id": 3, "title": "R1"}]
-        run, err = hace(w, 'pc_obre "R1" "CLI"')
+        run, err = hace(w, 'pc_obre "R1" "CLI"', lambda run: setattr(run, "onfail", "ask"))
         self.assertIn("2 ventanas", str(err))
         run, err = hace(MundoPT(RED), 'pc_obre "R1" "Consola"')
         self.assertIn("No conozco la pestaña", str(err))
@@ -839,6 +843,7 @@ class PasosDePacketTracer(unittest.TestCase):
 
         def espera(run):
             run._pt_launched = True      # (ya lo abrió la app y el alumno lo ha cerrado: no se vuelve a abrir, se espera)
+            run.onfail = "ask"      # (con «auto» o «ia», sin tarjeta)
             run.wait_student = lambda msg, check=None, extra=None: (msgs.append(msg), run.asked.append("espera"))[0]
         run, err = hace(w, 'pc "Cisco Packet Tracer"', espera)
         self.assertIsInstance(err, core.NoRetry)
@@ -855,6 +860,7 @@ class PasosDePacketTracer(unittest.TestCase):
         msgs = []
 
         def espera(run):
+            run.onfail = "ask"      # (con «auto» o «ia», sin tarjeta)
             run.wait_student = lambda msg, check=None, extra=None: (msgs.append(msg), run.asked.append("espera"))[0]
         run, err = hace(w, 'pc "Cisco Packet Tracer"', espera)
         self.assertIsInstance(err, core.NoRetry)

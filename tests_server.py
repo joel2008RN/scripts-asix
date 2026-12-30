@@ -1,5 +1,6 @@
 import testkit  # noqa: F401
 import json
+import re
 import shutil
 import subprocess
 import tempfile
@@ -249,6 +250,27 @@ class Servidor(unittest.TestCase):
         s = self.call("/api/state")[1]
         self.assertEqual((s["layout"], s["onfail"], s["verify"]), ("us", "ask", False))
 
+    def test_el_permiso_de_reiniciar_se_ve_y_se_cambia_en_ajustes(self):
+        import desatasco
+        self.addCleanup(desatasco.poner_permiso_reiniciar, "")
+        desatasco.poner_permiso_reiniciar("")
+        self.assertEqual(self.call("/api/state")[1]["reiniciar"], "preguntar")
+        for valor, guardado in (("siempre", "siempre"), ("nunca", "nunca"), ("cualquier cosa", "nunca"),
+                                ("preguntar", "")):
+            self.call("/api/settings", {"reiniciar": valor})
+            self.assertEqual(desatasco.permiso_reiniciar(), guardado, valor)
+            self.assertEqual(self.call("/api/state")[1]["reiniciar"], guardado or "preguntar")
+        desatasco.poner_permiso_reiniciar("siempre")      # (lo que contestó en la tarjeta de la práctica, también se ve)
+        self.call("/api/settings", {"latido": False})      # (un ajuste suelto no lo cambia)
+        self.assertEqual(self.call("/api/state")[1]["reiniciar"], "siempre")
+        html = (APP / "web" / "index.html").read_text(encoding="utf-8")
+        sel = html[html.index('<select id="s_reiniciar">'):]
+        sel = sel[:sel.index("</select>")]
+        self.assertEqual(re.findall(r'value="(\w+)"', sel), ["preguntar", "siempre", "nunca"])
+        js = (APP / "web" / "app.js").read_text(encoding="utf-8")
+        self.assertIn('$("s_reiniciar").value = s.reiniciar || "preguntar";', js)
+        self.assertIn('reiniciar: $("s_reiniciar").value', js)
+
     def test_plantilla_buena_y_la_tilde_se_expande(self):
         import docx
         home = Path(self.tmp) / "casa"
@@ -404,6 +426,51 @@ def build_two(did):
     doc = json.loads((server.DOCS / f"{did}.json").read_text(encoding="utf-8"))
     errors, warnings, _, _ = dsl.build_doc(doc)
     return errors, warnings
+
+
+class CapturaDeAntes(unittest.TestCase):
+    """La pantalla de la máquina antes de ejecutar (`idle_screen`) va por la puerta de vbox.py: con tope de tiempo, sin
+    las variables de Qt de la app y, con las pruebas en marcha, sin llegar nunca a un VBoxManage de verdad."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.data = mock.patch.object(server, "DATA", Path(self.tmp))
+        self.vms = mock.patch.object(server.vmlib, "running_vms", lambda: ["Kali Prueba"])
+        self.data.start(), self.vms.start()
+        self.addCleanup(self.data.stop)
+        self.addCleanup(self.vms.stop)
+
+    def test_con_las_pruebas_no_llega_al_virtualbox_de_verdad(self):
+        self.assertIs(subprocess.run.__module__, "subprocess")      # (la de verdad: el cerrojo tiene que saltar)
+        with self.assertRaises(AssertionError) as got:
+            server.idle_screen()
+        self.assertIn("VirtualBox de verdad", str(got.exception))
+
+    def test_solo_por_lo_publico_de_vbox(self):
+        # (REV-UNION 11) nada de `vbox._vbox` desde fuera: la captura tiene su puerta (`vbox.captura`)
+        import inspect
+        self.assertNotRegex(inspect.getsource(server), r"vbox\._\w")
+        calls = []
+        with mock.patch.object(server.vbox, "captura", lambda m, ruta, timeout=15: calls.append((m, timeout)) or False):
+            self.assertIsNone(server.idle_screen())
+        self.assertEqual(calls, [("Kali Prueba", server.SHOT_SECS)])
+
+    def test_con_tope_de_tiempo_y_entorno_limpio(self):
+        calls = []
+
+        def run(cmd, **kw):
+            calls.append((cmd, kw))
+            Path(cmd[-1]).write_bytes(b"png")
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+        with mock.patch.dict("os.environ", {"QT_QPA_PLATFORM_PLUGIN_PATH": "/opencv/qt"}), \
+                mock.patch("subprocess.run", run):
+            self.assertEqual(server.idle_screen(), b"png")
+        cmd, kw = calls[0]
+        self.assertEqual(cmd[:4], ["VBoxManage", "controlvm", "Kali Prueba", "screenshotpng"])
+        self.assertEqual(kw["timeout"], server.SHOT_SECS)
+        self.assertLessEqual(server.SHOT_SECS, 15)
+        self.assertNotIn("QT_QPA_PLATFORM_PLUGIN_PATH", kw["env"])
 
 
 if __name__ == "__main__":

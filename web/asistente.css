@@ -538,6 +538,7 @@
 #tab-asistente .a-final-sub { margin-top: 4px; color: var(--soft); font-size: 14px; }
 #tab-asistente .a-final-fallo { margin-top: 7px; font-size: 14.5px; padding-left: 24px; position: relative; }
 #tab-asistente .a-final-fallo::before { content: "✕"; position: absolute; left: 2px; color: var(--err); font-weight: 700; }
+#tab-asistente .a-final-porque { margin-top: 2px; color: var(--soft); font-size: 14px; }
 /* pasos que solo la IA ha dado por buenos (A1): ámbar, sin ✓ */
 #tab-asistente .a-final-duda { margin-top: 7px; font-size: 14.5px; padding-left: 24px; position: relative; }
 #tab-asistente .a-final-duda::before { content: "?"; position: absolute; left: 4px; color: var(--warn-ink); font-weight: 800; }

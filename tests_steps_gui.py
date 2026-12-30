@@ -1602,14 +1602,15 @@ class SinPrueba(unittest.TestCase):
         self.assertEqual(m.sent("type"), [])
 
     def test_captura_sin_preguntas_o_con_la_imagen_del_alumno(self):
-        m = Maquina({"a": dialogo()}, "a")
-        with correr('captura "La configuración" "Configuración"', m, onfail="ia") as run:
-            paso(run)
-        self.assertEqual((run.n, run.asked), (1, []))
-        self.assertIn("sin preguntarte", run.notes[-1]["msg"])
+        for onfail in ("ia", "auto"):      # (encargo de unión, tarea 7: con «auto» tampoco hay tarjeta)
+            m = Maquina({"a": dialogo()}, "a")
+            with correr('captura "La configuración" "Configuración"', m, onfail=onfail) as run:
+                paso(run)
+            self.assertEqual((run.n, run.asked), (1, []), onfail)
+            self.assertIn("sin preguntarte", run.notes[-1]["msg"])
         mine = Escena(size=(300, 200)).text("Mía", (20, 20)).png
         m = Maquina({"a": dialogo()}, "a")
-        with correr('captura "La configuración" "Configuración"', m) as run:
+        with correr('captura "La configuración" "Configuración"', m, onfail="ask") as run:
             run.ask = lambda kind, text, **extra: (run.asked.append(kind), {"image": base64.b64encode(mine).decode()})[1]
             paso(run)
         self.assertEqual(run.asked, ["captura"])
@@ -1635,6 +1636,9 @@ class SinPrueba(unittest.TestCase):
         m = Maquina({"a": Escena()}, "a")
         with correr('espera_calma "1"', m) as run:
             run.i = 0
+            # (la pantalla de mentira no tiene ningún texto: `guard` la vería en negro y, con «auto», el paso fallaría sin
+            # tarjeta, tarea 7 del encargo de unión; aquí solo se prueba cómo se busca el icono)
+            run.guard = lambda *a, **k: None
             boxes = self.icono(["Equipo", "Papelera de reciclaje", "Documentos"], run)
             x, y = run.find_icon("Papelera")
             self.assertEqual((x, y), (boxes[1]["x"] + 16, boxes[1]["y"] + 16))
@@ -1772,6 +1776,26 @@ class CapturaDeConsola(unittest.TestCase):
         run, got, _ = self.capturar('captura_vm "El servicio" "Estado del servicio"', ["Estado: parado"], consola=False)
         self.assertEqual(rojos(got), 0)
         self.assertEqual([n["msg"] for n in run.notes], [])
+
+
+class TituloDeTerminal(unittest.TestCase):
+    """El título de la ventana de delante dice si es una terminal, también cuando el lector lo lee mal o cortado."""
+
+    def delante(self, title):
+        run, _ = fake_run('tecla "a"', {"a": []}, {})
+        run._front = lambda lk: {"title": title, "box": (0, 0, 800, 600)}
+        run.ts = lambda: {}
+        return run._term_front({"png": b""})
+
+    def test_cmd_y_la_de_administrador_aunque_se_lean_mal(self):
+        for title in ("C:\\Windowslsystem32)..x", "Administrador: Windo… x", "Administrator: Windo… x",
+                      "Símbolo del sistema", "alumne@srv01: ~"):
+            self.assertTrue(self.delante(title), title)
+
+    def test_lo_que_no_es_una_terminal_no_cuela(self):
+        for title in ("Administrador de tareas", "Administrador de dispositivos", "System32", "Bloc de notas",
+                      "C:\\Windows\\System32\\drivers", "Administrador: Windows Update"):      # (REV-UNION 10)
+            self.assertFalse(self.delante(title), title)
 
 
 if __name__ == "__main__":

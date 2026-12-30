@@ -1524,6 +1524,20 @@ class PaginaConGuion(unittest.TestCase):
         b = self.ch.esperar("(() => { const f = " + LEE_FINALES + "; return f.length === 1 && f[0].botones[0][1] && f[0].botones; })()")
         self.assertEqual(b, [["Seguir desde el paso 10", True, "Solo se puede con la última tarea"]])
 
+    # -- tarea 8 del encargo de unión: lo que no ha salido, con su porqué en llano y si se volvió a intentar al final
+    def test_fallo_con_su_porque_y_otra_vez(self):
+        fallos = [{"paso": 10, "titulo": "Comprobar", "texto": "No ha salido: Comprobar", "dependientes": [],
+                   "porque": "la terminal se ha quedado ocupada con otra orden", "otra_vez": True},
+                  {"paso": 12, "titulo": "Otra", "texto": "No ha salido: Otra", "dependientes": []}]
+        self.abrir({"conv": {"mensajes": [final(T1, seq=2, estado="a_medias", hechos=10, total=12, fallos=fallos)],
+                             "tarea": {"id": T1, "estado": "terminada"}}})
+        f = self.ch.esperar("(() => { const f = " + LEE_FINALES + "; return f.length && f[0]; })()")
+        self.assertNotIn("Hecho", f["titulo"])
+        self.assertEqual(f["fallos"], ["No ha salido: ComprobarPor qué: la terminal se ha quedado ocupada con otra orden. "
+                                       "Lo he vuelto a intentar al final y tampoco ha salido.", "No ha salido: Otra"])
+        porque = self.ch.js("[...document.querySelectorAll('#a-mensajes .a-final-fallo .a-final-porque')].map((x) => x.textContent)")
+        self.assertEqual(len(porque), 1)
+
     # -- A1 / R12: «con_dudas» en ámbar, con los pasos sin comprobar
     def test_r12_con_dudas_ambar_con_la_lista(self):
         d = [{"paso": 11, "texto": "No he podido comprobar «pkill»: la IA dice que ya está."},

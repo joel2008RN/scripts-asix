@@ -75,6 +75,7 @@ async function refreshList(fillSettings) {
     $("s_verify").checked = !!s.verify;
     $("s_uac").checked = s.uac_auto !== false;
     $("s_latido").checked = s.latido !== false;
+    $("s_reiniciar").value = s.reiniciar || "preguntar";
     $("s_plantilla").value = s.plantilla || "";
     tplNote(s.plantilla_ok);
     renderIa(s.ia);
@@ -91,7 +92,8 @@ $("s_save").onclick = async () => {
   const student = {};
   for (const k of BASEVARS) student[k] = $("s_" + k).value;
   const r = await api("/api/settings", { student, layout: $("s_layout").value, onfail: $("s_onfail").value, verify: $("s_verify").checked,
-    uac_auto: $("s_uac").checked, latido: $("s_latido").checked, plantilla: $("s_plantilla").value.trim() });
+    uac_auto: $("s_uac").checked, latido: $("s_latido").checked, reiniciar: $("s_reiniciar").value,
+    plantilla: $("s_plantilla").value.trim() });
   await refreshList(true);
   tplNote(r.plantilla_ok);
   $("s_save").textContent = "Guardado ✓";

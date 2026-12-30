@@ -1728,7 +1728,7 @@ class Recovery:
             self.note(f"La IA pide que el alumno haga el paso {i + 1}, pero en la pantalla no hay nada suyo: le pido otro "
                       "camino.", i, interno=True)
             return None
-        return self.ai_last(i, tried, lk)
+        return self.ai_last(i, tried)
 
     def retype_target(self, i):
         """(M2) La orden que la IA puede proponer corregida para el paso `i`: (paso de la orden, orden tal como se tecleó)
@@ -1787,41 +1787,34 @@ class Recovery:
         self.sleep(1)
         return True
 
-    def ai_last(self, i, tried, lk=None):
+    def ai_last(self, i, tried):
         """(HR-15, reglas 1 y 2) Se acaba la IA en este paso (insiste en `pide_alumno`, o no quedan consultas o tiempo) y
-        antes pidió al alumno algo que no estaba en la pantalla. Lo decide el flujo, una sola vez por paso: la pestaña
-        «Código» (`hazlo_tu` True, lo de siempre) enseña la tarjeta de «esto hazlo tú»; el Asistente (`hazlo_tu` False)
-        repara por su cuenta: el paso queda fallado, con su motivo, y la práctica sigue. True: repetir el paso."""
+        antes pidió al alumno algo que no estaba en la pantalla: eso no es de la persona (lo suyo, contraseñas y demás, ya
+        lo acepta al momento `_ai_asks`). Una sola vez por paso: en «Código», antes de darlo por fallado, la receta del
+        motivo del fallo (desatasco, sin IA) y otro camino escrito por la IA (consulta.py); si no sale, ni en «Código» ni
+        en el Asistente hay tarjeta de «esto hazlo tú»: el paso queda fallado (y se deja para el final) con su motivo, y
+        la práctica sigue. True: repetir el paso."""
         if _ASKED not in tried or _ASKED_END in tried:
             return False
         tried.append(_ASKED_END)
-        if not getattr(self, "hazlo_tu", True):
-            self.note(f"La IA no ha encontrado otro camino para el paso {i + 1}: lo dejo fallado para replantearlo.", i,
-                      interno=True)
-            return False
-        if self.steps[i]["fn"] in LOOK_STEPS:      # (un paso que solo mira no se le pide al alumno: con la orden corregida
-            return False                           # que se le pudo proponer a la IA, tampoco)
-        try:
-            lk = lk or self.look(fresh=True)
-        except core.Stopped:
-            raise
-        except Exception:  # noqa: BLE001  (sin mirada no se puede saber cuándo lo ha hecho el alumno)
-            return False
-        # (desatasco) antes de «esto tienes que hacerlo tú»: la receta del motivo del fallo, sin IA (si en este paso ya se
-        # aplicó, no se repite); y si no, otro camino escrito por la IA (consulta.py). Lo que deja el paso hecho se apunta
-        # para que la escalera no lo repita (`engine.after_ai`)
-        # (solo con el fallo de ESTE paso; tras una duda del revisor sobre una acción ya hecha, nada: no se repite)
-        err = None if "(acción ya hecha: no se repite)" in tried else self._err_de(i)
-        if err is not None and hasattr(self, "desatascar"):
-            got = self.desatascar(i, err, tried)
-            if got in ("retry", "hecho"):
-                if got == "hecho":
+        # (un paso que solo mira no se le pide a nadie: con la orden corregida que se le pudo proponer a la IA, tampoco)
+        if getattr(self, "hazlo_tu", True) and self.steps[i]["fn"] not in LOOK_STEPS:
+            # (desatasco) la receta del motivo del fallo (si en este paso ya se aplicó, no se repite) y, si no, otro camino.
+            # Lo que deja el paso hecho se apunta para que la escalera no lo repita (`engine.after_ai`). Solo con el fallo
+            # de ESTE paso; tras una duda del revisor sobre una acción ya hecha, nada: no se repite
+            err = None if "(acción ya hecha: no se repite)" in tried else self._err_de(i)
+            if err is not None and hasattr(self, "desatascar"):
+                got = self.desatascar(i, err, tried)
+                if got in ("retry", "hecho"):
+                    if got == "hecho":
+                        self.__dict__["_hecho_ya"] = i
+                    return True
+                if hasattr(self, "reescribir") and self.reescribir(i, err, tried):
                     self.__dict__["_hecho_ya"] = i
-                return True
-            if hasattr(self, "reescribir") and self.reescribir(i, err, tried):
-                self.__dict__["_hecho_ya"] = i
-                return True
-        return self._ai_student(i, self.__dict__.get("_ai_said", {}).get(i, ""), lk)
+                    return True
+        self.note(f"La IA no ha encontrado otro camino para el paso {i + 1}: lo dejo fallado para replantearlo.", i,
+                  interno=True)
+        return False
 
     def fail_msg(self, i, e):
         """(HR-15, punto 3) El motivo de un paso fallado (`failed[].msg`, lo que lee el Asistente para replantearlo): el error

@@ -2912,3 +2912,10 @@ def raton_tableta(maquina, idioma="es"):
 
 def guardar_estado(maquina, idioma="es"):
     return hacer("guardar_estado", {"maquina": maquina}, idioma)
+
+
+def captura(maquina, ruta, timeout=15):
+    """La pantalla de una máquina encendida, guardada en `ruta` (PNG), para verla en la página antes de ejecutar. Solo
+    mira: no cambia nada de la máquina. True si VirtualBox la ha dado."""
+    ok, _, _ = _vbox(["controlvm", str(maquina), "screenshotpng", str(ruta)], timeout=timeout)
+    return bool(ok)

@@ -2,8 +2,13 @@
 arreglados, las recetas, dejar un paso para el final con su segunda vuelta, la página, los modos y la prueba guardián.
 Con máquinas de mentira: ni red, ni VirtualBox, ni ventanas."""
 import testkit  # noqa: F401  (lo primero: aísla los datos del alumno)
+import ast
+import importlib
 import inspect
+import re
+import tempfile
 import unittest
+from pathlib import Path
 from unittest import mock
 
 import core
@@ -13,6 +18,7 @@ import recover
 import tests_engine
 import vm as vmlib
 from testkit import FakeVM, box, fake_run, fake_screen, fixed_state, loop
+from testkit_vbox import VirtualBoxFalsa
 
 DESK = [box("Papelera", 10, 10)]
 LOCK = [box("alumne", 400, 300), box("Contraseña", 400, 340)]
@@ -175,9 +181,9 @@ class Recetas(unittest.TestCase):
             self.assertLessEqual(c.now - t0, desatasco.ESPERA_SECS + 2)
         self.assertEqual(m.did, [])      # ni «Forzar la salida» ni nada: solo esperar
 
-    def ocupada(self, line, sent, last="alumne@srv01:~$ "):
+    def ocupada(self, line, sent, last="alumne@srv01:~$ ", **ts):
         run, m = self.run_(line)
-        run.terms = {"vm": {"box": (0, 0, 800, 600), "sent": sent}}
+        run.terms = {"vm": {"box": (0, 0, 800, 600), "sent": sent, **ts}}
         run._scan = lambda png: ((0, 0, 800, 600), [{"text": last}], None)
         run.after_input = lambda *a, **k: None
         with testkit.clock() as c, fake_screen({"a": DESK}):
@@ -192,6 +198,46 @@ class Recetas(unittest.TestCase):
         got, did = self.ocupada('executa "rm -r carpeta"', "rm -r carpeta")      # repetirla no es seguro: no se corta
         self.assertNotIn("tecla ctrl+c", did)
         self.assertEqual(self.ocupada('executa "man ls"', "man ls", last="(END)"), ("retry", ["tecla q"]))      # paginador
+
+    def test_terminal_ocupada_dice_bien_por_que_no_corta_la_orden_de_este_paso(self):
+        # (para_otros de la terminal) la orden SÍ es de este paso, pero no se puede repetir: no decir «no la ha lanzado»
+        run, m = self.run_('executa "rm -r carpeta"')
+        run.terms = {"vm": {"box": (0, 0, 800, 600), "sent": "rm -r carpeta", "sent_i": 0}}
+        run._scan = lambda png: ((0, 0, 800, 600), [{"text": "x"}], None)
+        run.after_input = lambda *a, **k: None
+        with testkit.clock() as c, fake_screen({"a": DESK}):
+            run.sleep = c.sleep
+            run.desatascar(0, None, [], "terminal_ocupada")
+        said = " ".join(e["msg"] for e in run.log)
+        self.assertIn("que ha lanzado este paso: no la corto", said)
+        self.assertNotIn("no ha lanzado este paso", said)
+
+    def test_una_orden_ya_tecleada_que_no_se_repite_nunca_sale_con_retry(self):
+        # (REV-UNION 1) aunque la pantalla cambie (el alumno la contesta a mano), «retry» la volvería a teclear
+        run, m = self.run_('executa "rm -r carpeta"', screens={"a": DESK})
+        run.terms = {"vm": {"box": (0, 0, 800, 600), "sent": "rm -r carpeta", "sent_i": 0}}
+        run._scan = lambda png: ((0, 0, 800, 600), [{"text": "x"}], None)
+        run.after_input = lambda *a, **k: None
+        run._mira_otra_vez = lambda *a, **k: True      # (la pantalla ha cambiado)
+        e = core.con_motivo(core.NoRetry("pregunta algo"), "terminal_ocupada", tecleado=True)
+        with fake_screen({"a": DESK}):
+            self.assertEqual(run.desatascar(0, e, [], "terminal_ocupada"), "")
+        run, m = self.run_('executa "ls -l"', screens={"a": DESK})      # (la que se repite sin miedo, sí)
+        run.terms = {"vm": {"box": (0, 0, 800, 600), "sent": "top", "sent_i": 0}}
+        run._scan = lambda png: ((0, 0, 800, 600), [{"text": "x"}], None)
+        run.after_input = lambda *a, **k: None
+        run._mira_otra_vez = lambda *a, **k: True
+        e = core.con_motivo(core.NoRetry("pregunta algo"), "terminal_ocupada", tecleado=True)
+        with fake_screen({"a": DESK}):
+            self.assertEqual(run.desatascar(0, e, [], "terminal_ocupada"), "retry")
+
+    def test_terminal_ocupada_no_corta_la_misma_orden_de_otro_paso(self):
+        # (L9) la orden que corre es igual que la de este paso, pero la tecleó otro paso (el 4): este aún no ha tecleado
+        # nada, así que no se corta
+        got, did = self.ocupada('executa "ping -c 4 10.0.2.2"', "ping -c 4 10.0.2.2", sent_i=3)
+        self.assertNotIn("tecla ctrl+c", did)
+        self.assertEqual(self.ocupada('executa "ping -c 4 10.0.2.2"', "ping -c 4 10.0.2.2", sent_i=0),
+                         ("retry", ["tecla ctrl+c"]))      # la tecleó este paso (el 1): sí
 
     def test_sin_terminal_exit_ya_hecho_y_bloqueo_es_de_la_persona(self):
         run, m = self.run_('executa "exit"')
@@ -272,12 +318,13 @@ class Recetas(unittest.TestCase):
         run._receta_no_responde = lambda i, e, mirar: "retry"
         self.assertEqual(run.desatascar(0, None, [], "no_responde"), "retry")
 
-    def test_virtualbox_es_un_enganche_que_no_hace_nada(self):
-        run, m = self.run_()
-        self.assertEqual(run.desatascar(0, None, [], "colgada"), "")
-        self.assertEqual(run.desatascar(0, None, [], "vbox"), "")
-        self.assertEqual(m.did, [])
-        self.assertNotIn("vboxmanage", inspect.getsource(desatasco).lower())
+    def test_virtualbox_solo_por_la_lista_cerrada_de_vbox(self):
+        src = inspect.getsource(desatasco)
+        self.assertNotIn("vboxmanage", src.lower())      # ni VBoxManage, ni subprocess: solo las operaciones de vbox.py
+        self.assertNotIn("subprocess", src)
+        self.assertEqual(sorted(set(re.findall(r"\bvbox\.(\w+)\(", src))),
+                         ["consultar", "estado", "hacer", "reanudar", "reiniciar"])
+        self.assertEqual(re.findall(r'vbox\.hacer\("(\w+)"', src), ["apagar_forzado"])
 
     def test_en_la_escalera_va_tras_la_segunda_mirada_y_antes_de_lo_recordado(self):
         run, m = self.run_()
@@ -292,6 +339,7 @@ class Recetas(unittest.TestCase):
 
     def test_antes_de_las_tarjetas_que_piden_trabajo_manual(self):
         run, m = self.run_()
+        run.onfail = "ask"      # (con «ask», en «Código»: la tarjeta de siempre, después de desatascar)
         calls = []
         run.desatascar_aqui = lambda mot, mirar=None: calls.append(mot) or True
         self.assertLess(run._wait_card("Cierra tú la ventana.", lambda: False, solo=True), 1)      # rectificar
@@ -376,6 +424,61 @@ class Aparcar(unittest.TestCase):
             run._main()
         self.assertEqual(sorted(set(runs)), [0])
         self.assertIn("No lo repito al final", run.failed[0]["msg"])
+
+    def test_otra_vez_solo_si_de_verdad_se_ha_vuelto_a_intentar(self):
+        # (REV-UNION, Asistente 2) lo que no se repite al final, y lo de detrás, que en la segunda vuelta se hace por
+        # primera vez, no llevan «lo he vuelto a intentar al final»; el que se dejó y se ha repetido, sí
+        code = 'titol "Uno"\nexecuta "rm -r carpeta"\ntext "fin"'
+        with fake_screen({"a": DESK}), loop(code, {"Kali": kali()}, ["Ana Pi"]) as run:
+            def executa(a, st):
+                raise core.con_motivo(vmlib.VMError("La terminal sigue ocupada."), "terminal_ocupada")
+            run.do_executa = executa
+            run._main()
+        self.assertIn("No lo repito al final", run.failed[0]["msg"])
+        self.assertFalse(run.failed[0].get("otra_vez"))
+
+        def tecla(run, k):
+            if (k == "a" and not run.vuelta()) or k == "b":
+                raise core.con_motivo(vmlib.VMError("No veo la ventana."), "sin_foco")
+        run = self.practice(tecla)
+        self.assertEqual([(f["i"], bool(f.get("otra_vez"))) for f in run.failed], [(2, False)])
+
+        def tecla(run, k):
+            if k == "a":
+                raise core.con_motivo(vmlib.VMError("No veo la ventana."), "sin_foco")
+            if k == "c":
+                raise core.Stopped()
+        run = self.practice(tecla)      # (se para antes de la segunda vuelta: «no he llegado», no «otra vez»)
+        self.assertEqual([bool(f.get("otra_vez")) for f in run.failed], [False, False])
+
+    def test_el_primer_pendiente_que_no_se_repite_no_se_desatasca_en_la_segunda_vuelta(self):
+        # (REV-UNION 1) su receta podría acabar en «repite el paso» (lo volvería a teclear) o en «ya está hecho»
+        code = 'titol "Uno"\nexecuta "useradd bob"\nexecuta "id bob"\ntext "fin"'
+        seen = []
+        with fake_screen({"a": DESK}), loop(code, {"Kali": kali()}, ["Ana Pi"]) as run:
+            def executa(a, st):
+                raise core.con_motivo(vmlib.VMError("La terminal sigue ocupada."), "terminal_ocupada")
+            run.do_executa = executa
+            real = run.desatascar
+
+            def desatascar(i, *a, **k):
+                seen.append((i, run.vuelta()))
+                return "hecho" if run.vuelta() == 2 else real(i, *a, **k)
+            run.desatascar = desatascar
+            run.ai_help = lambda *a: False
+            run.ai_last = lambda *a: False
+            run._main()
+        self.assertNotIn((1, 2), seen)
+        self.assertNotIn(1, run.done_steps)
+        self.assertIn("No lo repito al final", next(f for f in run.failed if f["i"] == 1)["msg"])
+
+    def test_una_pregunta_cancelada_se_explica_como_pregunta(self):
+        with fake_screen({"a": DESK}), loop('tecla "a"', {"Kali": kali()}, ["Ana Pi"]) as run:
+            f = run.no_hecho(0, "«ls» pregunta «¿Seguir?» y el guion no contesta (falta un escriu): la he cancelado.",
+                             "orden_fallida")
+            g = run.no_hecho(0, "«ls» ha fallado.", "orden_fallida")
+        self.assertEqual(f["porque"], desatasco.PREGUNTA_SIN_RESPUESTA)
+        self.assertEqual(g["porque"], "la orden ha dado error")
 
     def test_en_la_segunda_vuelta_lo_de_detras_espera_al_que_sigue_sin_salir(self):
         calls = []
@@ -564,11 +667,15 @@ class Guardian(unittest.TestCase):
     def tearDown(self):
         fleet.wake = self.old_wake
 
-    def go(self, mot, onfail, flow):
+    def go(self, mot, onfail, flow, sitios=None):
+        """Una práctica de mentira en la que fallan cuatro teclas con el motivo `mot`. `sitios`: una lista donde apuntar,
+        por cada tarjeta, de qué sitio del motor sale y su entrada de `TARJETAS`."""
         code = 'titol "Uno"\ntecla "a"\ntecla "b"\ntecla "c"\ntecla "d"\ntext "fin"'
         with fake_screen({"a": DESK}), loop(code, {"Kali": kali()}, ["Ana Pi"], onfail=onfail) as run:
             if not flow:
                 run.hazlo_tu = False
+            if sitios is not None:
+                apuntar(run, sitios)
             run.do_tecla = lambda a, st: (_ for _ in ()).throw(core.con_motivo(vmlib.VMError("pues no"), mot))
             run.ai_help = lambda *a: False
             run._main()
@@ -609,6 +716,323 @@ class Guardian(unittest.TestCase):
         self.assertIn("Han fallado 3 pasos seguidos", cards(run, ERRORS)[0][1])
         run = self.go("de_alumno", "auto", False)      # en el Asistente, ni esa: no hay nadie a quien preguntar
         self.assertEqual((run.status, cards(run, ERRORS)), ("done", []))
+
+
+# (encargo de unión, tarea 7) TODAS las tarjetas del motor, una por sitio del código: (módulo, función, principio del
+# texto) → de quién es. «persona»: solo la puede contestar la persona (contraseña o inicio de sesión, un permiso que pide
+# credenciales o que han pedido los encargos —reiniciar, perder datos—, algo físico, un dato suyo o lo que el autor de la
+# práctica le pide a mano). «ask»: solo con «preguntar siempre» (el código mira `onfail`). «automatico»: con «auto», «ia»
+# o en el Asistente no sale (el código mira `self.automatico()`: espera acotada, desatasco y, si no, el paso se aparca).
+# El segundo dato es, para «ask» y «automatico», lo que tiene que estar en el código de la función (u otra: «función:…»).
+# Un sitio nuevo que no esté aquí hace fallar la prueba: hay que decidir de quién es.
+TARJETAS = {
+    ("engine", "value", ""): ("persona", "un dato del alumno (nombre, usuario…) o el que pide la práctica (los que lee "
+                                         "la propia práctica, con «auto» o «ia», fallan sin tarjeta: `_buscado`)"),
+    ("engine", "prepare", ""): ("persona", "no caben todas las máquinas en la memoria: con cuáles sigue lo decide él"),
+    ("engine", "choose", ""): ("persona", "cuál de sus máquinas es la de la práctica: solo lo sabe él"),
+    ("engine", "wait_ready", ""): ("persona", "su contraseña o su permiso al arrancar"),
+    ("engine", "guard", "Windows pide permiso de administrador"): ("persona", "el permiso de administrador de Windows"),
+    ("engine", "guard", ""): ("persona", "contraseña, bloqueo o inicio de sesión (`who` == student)"),
+    ("engine", "guard", "La pantalla de la máquina sigue en negro"): ("automatico", "self.automatico()"),
+    ("engine", "wait_busy", "{} no responde"): ("automatico", "self.automatico()"),
+    ("engine", "accept_uac", "Windows sigue preguntando"): ("persona", "el permiso de administrador de Windows"),
+    ("engine", "hung", "Lo que tecleo en la terminal"): ("automatico", "self.automatico()"),
+    ("engine", "do_manual", ""): ("persona", "lo que el autor de la práctica pide hacer a mano (algo físico, por ejemplo)"),
+    ("engine", "do_pregunta", ""): ("persona", "el dato que el autor de la práctica le pregunta"),
+    ("engine", "do_ip_de", "No he podido saber sola la IP"): ("automatico", "self.automatico()"),
+    ("engine", "give_up", "Han fallado {} en {}"): ("persona", "solo con fallos de la persona (`de_alumno`) en «Código»"),
+    ("engine", "pasos", ""): ("ask", 'rescue_order:return "ask" if self.onfail == "ask" else "fail"'),
+    ("recover", "unstick", ""): ("persona", "un bloqueo o un permiso de administrador en mitad del rescate"),
+    ("recover", "unstick", "La máquina está pidiendo una contraseña"): ("persona", "su contraseña"),
+    ("recover", "try_unstick", ""): ("persona", "algo suyo (contraseña o permiso) ha salido en mitad del rescate"),
+    ("recover", "_ai_help", ""): ("persona", "la pantalla necesita al alumno (`screen.needs_student`)"),
+    ("recover", "ai_do", ""): ("persona", "la pantalla necesita al alumno (`screen.needs_student`)"),
+    ("recover", "_ai_student", ""): ("persona", "solo con algo suyo en pantalla o un aviso de riesgo que decide él"),
+    ("rectify", "_wait_card", ""): ("automatico", "self.automatico()"),
+    ("rectify", "_back_out", ""): ("automatico", "_sin_tarjeta_rect"),      # (C1 o «guardar o no»: `_wait_card`)
+    ("review", "review_pause", "{}\nMíralo en la máquina"): ("ask", 'self.onfail != "ask"'),
+    ("steps_gui", "find_icon", "Creo que el icono"): ("ask", 'self.onfail == "ask"'),
+    ("steps_gui", "find_icon", "No encuentro solo el icono"): ("ask", 'self.onfail == "ask"'),
+    ("steps_gui", "do_sessio_alumne", "Escribe tu contraseña"): ("persona", "su contraseña"),
+    ("steps_gui", "do_sessio_alumne", "Elige tu usuario y escribe"): ("persona", "su usuario y su contraseña"),
+    ("steps_gui", "do_captura", ""): ("automatico", "self.automatico()"),
+    ("steps_pc", "pc_permit", "Esta práctica va a manejar"): ("persona", "el permiso para manejar este ordenador"),
+    ("steps_pc", "pc_launch", "He abierto Packet Tracer"): ("persona", "iniciar sesión en Packet Tracer"),
+    # (pendiente: en «Código» con «auto» o «ia» sigue saliendo; cambiarlo rompe pruebas de tests_host.py, que no es de
+    # este encargo. En el Asistente ya no sale: `hazlo_tu`)
+    ("steps_pc", "open_pc", "{}."): ("automatico", "self.automatico()"),
+    ("steps_term", "term_ready", "«{}» pide una contraseña"): ("persona", "su contraseña"),
+    ("steps_term", "after_command", "«{}» pide {} en la terminal"): ("persona", "su contraseña"),
+    ("desatasco", "_permiso_reiniciar", "La máquina «{}» no responde"): ("persona", "el permiso de reiniciar (encargos)"),
+}
+PENDIENTES = set()      # (las que quedan por convertir, con nombre: ya ninguna)
+MOTOR = ("engine", "recover", "rectify", "review", "steps_gui", "steps_pc", "steps_term", "desatasco", "consulta", "screen")
+_TARJETA = ("ask", "wait_student", "_wait_card", "_student_wait")
+
+
+def _texto(node):
+    """El principio fijo del texto de una tarjeta ("" si no es un texto escrito ahí)."""
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return node.value
+    if isinstance(node, ast.JoinedStr):
+        return "".join(v.value if isinstance(v, ast.Constant) else "{}" for v in node.values)
+    if isinstance(node, ast.BinOp):
+        return _texto(node.left)
+    if isinstance(node, ast.IfExp):      # (`a if … else b`: el primero)
+        return _texto(node.body)
+    return ""
+
+
+def sitios_de_tarjeta():
+    """[(módulo, función, texto, línea)]: cada llamada a una tarjeta en el código del motor (`self.ask`,
+    `self.wait_student`, `self._wait_card`, `self._student_wait`)."""
+    out = []
+    for mod in MOTOR:
+        tree = ast.parse(Path(f"{mod}.py").read_text(encoding="utf-8"))
+        for fn in ast.walk(tree):
+            if not isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                continue
+            for n in ast.walk(fn):
+                if not (isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.func.attr in _TARJETA
+                        and isinstance(n.func.value, ast.Name) and n.func.value.id == "self"):
+                    continue
+                k = 1 if n.func.attr in ("ask", "_student_wait") else 0      # (`ask`: tipo y texto; `_student_wait`: la espera)
+                out.append((mod, fn.name, _texto(n.args[k]) if len(n.args) > k else "", n.lineno))
+    return out
+
+
+def clase_de(mod, fn, texto):
+    """La entrada de `TARJETAS` de un sitio: la de su texto (la más larga que encaja) o, si no, la de la función sin texto."""
+    hits = [k for k in TARJETAS if k[:2] == (mod, fn) and k[2] and texto.startswith(k[2])]
+    key = max(hits, key=lambda k: len(k[2])) if hits else (mod, fn, "")
+    return key, TARJETAS.get(key)
+
+
+class GuardianDeTodas(unittest.TestCase):
+    """Tarea 7 del encargo de unión: con «auto», con «ia» y en el Asistente solo quedan las tarjetas que solo puede
+    contestar la persona. Se recorren TODAS las del motor: cada una tiene que estar en `TARJETAS` y, si no es de la
+    persona, su código tiene que mirar el modo. Y en las prácticas de mentira, una tarjeta que salga en modo automático
+    tiene que venir de un sitio «persona»."""
+
+    def test_cada_tarjeta_del_motor_tiene_dueno(self):
+        sitios = sitios_de_tarjeta()
+        self.assertGreater(len(sitios), 30)
+        sin_dueno = [s for s in sitios if clase_de(*s[:3])[1] is None]
+        self.assertEqual(sin_dueno, [], "tarjetas nuevas: di en TARJETAS si son de la persona")
+        usadas = {clase_de(*s[:3])[0] for s in sitios}
+        self.assertEqual(sorted(set(TARJETAS) - usadas), [], "entradas de TARJETAS que ya no existen")
+
+    def test_las_que_no_son_de_la_persona_miran_el_modo(self):
+        for mod, fn, texto, line in sitios_de_tarjeta():
+            clase, guarda = clase_de(mod, fn, texto)[1] or ("", "")
+            if clase == "persona":
+                continue
+            with self.subTest(sitio=f"{mod}.{fn}:{line}"):
+                self.assertIn(clase, ("ask", "automatico", "pendiente"))
+                if clase == "pendiente":      # (las que quedan por convertir, con nombre: ni una más)
+                    self.assertIn((mod, fn), PENDIENTES)
+                donde, _, guarda = guarda.partition(":") if ":" in guarda.split(" ")[0] else ("", "", guarda)
+                self.assertIn(guarda, inspect.getsource(getattr(_clase_con(mod, donde or fn), donde or fn)))
+
+    def test_en_modo_automatico_solo_sale_la_de_la_persona(self):
+        for onfail, codigo, mot in [(o, c, m) for o in ("auto", "ia") for c in (True, False)
+                                    for m in NO_ES_DE_LA_PERSONA + ("de_alumno",)]:
+            with self.subTest(onfail=onfail, codigo=codigo, mot=mot):
+                seen = []
+                run = Guardian.go(self, mot, onfail, codigo, sitios=seen)
+                malas = [x for x in seen if x[1] is None or x[1][0] not in ("persona", "pendiente")]
+                self.assertEqual(malas, [])
+                self.assertTrue(seen)      # (al menos la del nombre del alumno: la envoltura apunta de verdad)
+
+
+def _clase_con(mod, fn):
+    """La clase del módulo `mod` que define `fn`."""
+    m = importlib.import_module(mod)
+    for v in vars(m).values():
+        if isinstance(v, type) and v.__module__ == mod and fn in vars(v):
+            return v
+    raise LookupError(f"{mod}.{fn}")
+
+
+def apuntar(run, sitios):
+    """Envuelve las tarjetas de `run` para apuntar en `sitios`, por cada una, (sitio del motor, entrada de `TARJETAS`)."""
+    todos = sitios_de_tarjeta()
+
+    def sello():
+        donde = sitio_que_llama()
+        if not donde:
+            return (None, None)
+        mod, fn, line = donde
+        antes = [s for s in todos if s[:2] == (mod, fn) and s[3] <= line]
+        s = max(antes, key=lambda s: s[3]) if antes else None
+        return (donde, clase_de(*s[:3])[1] if s else None)
+    for name in ("ask", "wait_student"):
+        old = getattr(run, name)
+        setattr(run, name, lambda *a, _old=old, **k: (sitios.append(sello()), _old(*a, **k))[1])
+
+
+def sitio_que_llama():
+    """(módulo, función, línea) del motor desde donde se ha pedido la tarjeta de ahora (saltando los envoltorios)."""
+    for f in inspect.stack()[2:]:
+        mod = Path(f.filename).stem
+        if mod in MOTOR and f.function not in _TARJETA + ("<lambda>",):
+            return mod, f.function, f.lineno
+    return None
+
+
+class VirtualBox(unittest.TestCase):
+    """Pieza 6: el desatasco usa VirtualBox (con la VirtualBox de mentira: jamás la de verdad). En pausa, se reanuda; apagada
+    o guardada, se enciende por el camino de siempre; colgada del todo, se reinicia con permiso (una vez por ordenador y
+    recordado) y nunca más de una vez por máquina y práctica."""
+
+    def setUp(self):
+        self.falsa = VirtualBoxFalsa(tempfile.mkdtemp()).instalar(self)
+        self.addCleanup(desatasco.poner_permiso_reiniciar, "")      # (el permiso no pasa a otras pruebas)
+        desatasco.poner_permiso_reiniciar("")
+
+    def run_(self, estado="running", line='executa "ls -l"', onfail="auto", answers=(), **kw):
+        self.falsa.maquina("Kali", estado=estado, **kw)
+        run, m = fake_run(line, {"a": DESK}, {}, onfail=onfail)
+        m.name = "Kali"
+        run.frozen = lambda: False
+        run.after_input = lambda *a, **k: m.screenshot()
+        run.guard = lambda *a, **k: run.asked.append("arranque")
+        script = list(answers)
+        run.ask = lambda kind, text, **extra: (run.asked.append((kind, text, extra)), script.pop(0) if script else None)[1]
+        return run, m
+
+    def resets(self):
+        """Los reinicios de la «Kali» de ahora en la VirtualBox de mentira."""
+        return self.falsa.por_nombre("Kali").get("reinicios", 0)
+
+    def test_en_pausa_se_reanuda_sin_preguntar(self):
+        run, m = self.run_("paused")
+        self.assertEqual(run.desatascar(0, None, [], "colgada"), "retry")
+        self.assertEqual([c[2] for c in self.falsa.ordenes("controlvm")], ["resume"])
+        self.assertEqual(self.falsa.por_nombre("Kali")["estado"], "running")
+        self.assertEqual(run.asked, [])      # (no se pierde nada: ni tarjeta)
+
+    def test_apagada_o_guardada_se_enciende_por_el_camino_de_siempre(self):
+        for estado in ("poweroff", "aborted", "saved"):
+            with self.subTest(estado=estado):
+                self.falsa.maquinas.clear()
+                run, m = self.run_(estado)
+                prepared = []
+                run.prepare = lambda ids, run=run, m=m: (prepared.append(ids), run.vms.update({run.cur: m}))
+                self.assertEqual(run.desatascar(0, None, [], "negra"), "retry")
+                self.assertEqual(prepared, [["vm"]])      # (la puesta a punto: encender, el arranque, la sesión)
+                self.assertEqual(run.asked, [])
+                self.assertNotIn("tecla shift", m.did)      # (antes que despertar una pantalla que no está)
+
+    def test_colgada_pide_permiso_y_lo_recuerda(self):
+        run, m = self.run_(answers=[desatasco.SI_SIEMPRE])
+        self.assertEqual(run.desatascar(0, None, [], "colgada"), "retry")
+        card = run.asked[0]
+        self.assertEqual((card[0], card[2]["options"]),
+                         ("vm", [desatasco.SI_SIEMPRE, desatasco.SOLO_ESTA, desatasco.NO_REINICIES]))
+        self.assertIn("«Kali» no responde. ¿La reinicio? Se pierde lo que no esté guardado", card[1])
+        self.assertEqual(self.resets(), 1)
+        self.assertIn("arranque", run.asked)      # (y espera a que arranque, con lo de siempre)
+        self.assertEqual(desatasco.permiso_reiniciar(), "siempre")
+        self.assertTrue(any("He reiniciado «Kali»" in n["msg"] for n in run.notes))      # (lo dice el resumen final)
+        self.falsa.maquinas.clear()
+        run, m = self.run_()      # otra práctica en este ordenador: ya no pregunta
+        self.assertEqual(run.desatascar(0, None, [], "colgada"), "retry")
+        self.assertEqual([a for a in run.asked if a != "arranque"], [])
+        self.assertEqual(self.resets(), 1)
+
+    def test_solo_esta_vez_y_no(self):
+        run, m = self.run_(answers=[desatasco.SOLO_ESTA])
+        self.assertEqual(run.desatascar(0, None, [], "colgada"), "retry")
+        self.assertEqual((self.resets(), desatasco.permiso_reiniciar()), (1, ""))
+        self.falsa.maquinas.clear()
+        run, m = self.run_(answers=[desatasco.NO_REINICIES])
+        self.assertEqual(run.desatascar(0, None, [], "colgada"), "")      # sin permiso: el paso se deja para el final
+        self.assertEqual((self.resets(), desatasco.permiso_reiniciar()), (0, "nunca"))
+        self.falsa.maquinas.clear()
+        run, m = self.run_()
+        self.assertEqual(run.desatascar(0, None, [], "colgada"), "")      # «No» también se recuerda: ni tarjeta
+        self.assertEqual((run.asked, self.resets()), ([], 0))
+
+    def test_nunca_mas_de_un_reinicio_por_maquina_y_practica(self):
+        run, m = self.run_(line='executa "ls -l"\nexecuta "ls -a"', answers=[desatasco.SOLO_ESTA, desatasco.SOLO_ESTA])
+        self.assertEqual(run.desatascar(0, None, [], "colgada"), "retry")
+        run.i = 1
+        self.assertEqual(run.desatascar(1, None, [], "colgada"), "")
+        self.assertEqual(self.resets(), 1)
+        self.assertEqual(len([a for a in run.asked if isinstance(a, tuple)]), 1)
+
+    def test_con_ask_ni_tarjeta_nueva_ni_reinicio_aunque_dijera_siempre(self):
+        # (REV-UNION 5) con «ask» todo sigue como antes: la tarjeta de siempre («reiníciala tú»), también con «siempre»
+        run, m = self.run_(onfail="ask")
+        self.assertEqual(run.desatascar(0, None, [], "colgada"), "")
+        self.assertEqual((run.asked, self.resets()), ([], 0))
+        desatasco.poner_permiso_reiniciar("siempre")
+        run, m = self.run_(onfail="ask")
+        self.assertEqual(run.desatascar(0, None, [], "colgada"), "")
+        self.assertEqual((run.asked, self.resets()), ([], 0))
+        run, m = self.run_(onfail="auto")      # (con «auto», lo guardado sí vale)
+        self.assertEqual(run.desatascar(0, None, [], "colgada"), "retry")
+        self.assertEqual(self.resets(), 1)
+
+    def test_en_el_asistente_tambien_pide_el_permiso(self):
+        run, m = self.run_(onfail="ask", answers=[desatasco.SOLO_ESTA])
+        run.hazlo_tu = False
+        self.assertEqual(run.desatascar(0, None, [], "colgada"), "retry")
+        self.assertEqual(run.asked[0][0], "vm")
+
+    def test_tras_reiniciar_no_repite_lo_que_no_se_puede_repetir(self):
+        for line in ('executa "useradd bob"', 'escriu "Secreta-99"', 'tecla "Return"'):
+            with self.subTest(line=line):
+                self.falsa.maquinas.clear()
+                desatasco.poner_permiso_reiniciar("siempre")
+                run, m = self.run_(line=line)
+                with self.assertRaises(desatasco.Reiniciada) as got:
+                    run.desatascar(0, None, [], "colgada")
+                self.assertEqual(core.motivo_de(got.exception), "colgada")
+                self.assertIn("No repito este paso", str(got.exception))
+                self.assertEqual(self.resets(), 1)
+
+    def test_si_virtualbox_ya_la_da_por_perdida_se_apaga_y_se_enciende(self):
+        desatasco.poner_permiso_reiniciar("siempre")
+        run, m = self.run_("gurumeditation")
+        run.prepare = lambda ids: run.vms.update({run.cur: m})
+        self.assertEqual(run.desatascar(0, None, [], "colgada"), "retry")
+        self.assertEqual([c[2] for c in self.falsa.ordenes("controlvm")], ["poweroff"])
+
+    def test_la_configuracion_no_se_toca_y_sale_como_consejo(self):
+        run, m = self.run_(ostype="Windows11_64", memoria=2048, raton="ps2mouse")
+        run.ask = lambda *a, **k: desatasco.NO_REINICIES
+        self.assertEqual(run.desatascar(0, None, [], "colgada"), "")
+        self.assertEqual(self.falsa.cambios(), [])      # (ni ratón, ni memoria: nada cambiado en mitad de la práctica)
+        tips = [n["msg"] for n in run.notes if n["msg"].startswith("Consejo")]
+        self.assertEqual(len(tips), 2)
+        self.assertIn("ratón «Tableta USB»", tips[0])
+        self.assertIn("tiene 2048 MB de memoria y Windows 11 va mejor con 4096 MB", tips[1])
+        run.desatascar(0, None, [], "vbox")      # (una vez por máquina)
+        self.assertEqual(len([n for n in run.notes if n["msg"].startswith("Consejo")]), 2)
+        self.falsa.maquinas.clear()
+        run, m = self.run_(raton="usbtablet")      # (un Linux con «Tableta USB»: nada que aconsejar)
+        run.desatascar(0, None, [], "vbox")
+        self.assertEqual([n for n in run.notes if n["msg"].startswith("Consejo")], [])
+
+    def test_de_punta_a_punta_la_terminal_colgada_se_reinicia_y_sigue(self):
+        self.falsa.maquina("Kali", estado="running")
+        tries = []
+        code = 'titol "Uno"\nexecuta "ls -l"\ntext "fin"'
+        with fake_screen({"a": DESK}), loop(code, {"Kali": kali()}, ["Ana Pi", desatasco.SOLO_ESTA]) as run:
+            def executa(a, st):
+                tries.append(1)
+                if len(tries) == 1:
+                    run._felt_at = {"i": run.i, "vid": "vm", "typed": 2, "live": False, "png": None}
+                    raise vmlib.VMError("pues no")
+            run.do_executa = executa
+            run.ai_help = lambda *a: False
+            run._main()
+        self.assertEqual((run.status, run.failed), ("done", []))
+        self.assertEqual(self.resets(), 1)
+        self.assertEqual([a[0] for a in run.asked], ["pregunta", "vm"])      # (el nombre del alumno y el permiso)
+        self.assertEqual(len(tries), 2)
 
 
 @unittest.skipUnless(tests_engine.NODE, "sin node no se puede probar la página")

@@ -82,6 +82,10 @@ def go(code, screens, moves, fronts=None, toggles=None, now="sistema", onfail="a
         assert testkit.inside(run.outdir), run.outdir
         for old in run.outdir.glob("captura-*.png"):      # (la carpeta de salida es la misma en todas las pruebas)
             old.unlink()
+        # (encargo de unión, tarea 7) con «auto» o «ia», las tarjetas de rectificar que no son de la persona (C2, C4-C6) ya
+        # no se enseñan: lo que habrían dicho queda en `run.rect_msgs`, para comprobar el texto igual
+        run.rect_msgs, wait_card = [], run._wait_card
+        run._wait_card = lambda msg, *a, **k: (run.rect_msgs.append(msg), wait_card(msg, *a, **k))[1]
         if setup:
             setup(run, fake)
         run._main()
@@ -189,8 +193,8 @@ class Dialogo(unittest.TestCase):
         screens = {"sistema": BASE, "ssh": dialog("Aceptar", "Eliminar")}
         moves = {("sistema", "clic Red de SSH"): "ssh"}
         run, fake, cards = go(CHECK, screens, moves, {"sistema": {"box": WIN}, "ssh": {"box": DLG}}, student=back_to("sistema"))
-        self.assertEqual(fake.did, ["clic Red de SSH", "tecla escape", "tecla escape"] + R1)
-        self.assertEqual(cards, ["He pulsado «Red de SSH» y se ha abierto el diálogo «Shell segura», que no tocaba. No consigo "
+        self.assertEqual((fake.did, cards), (["clic Red de SSH", "tecla escape", "tecla escape"], []))      # (tarea 7: con «auto», sin tarjeta ni más teclas)
+        self.assertEqual(run.rect_msgs, ["He pulsado «Red de SSH» y se ha abierto el diálogo «Shell segura», que no tocaba. No consigo "
                                  "cerrarlo sin aceptar nada. Ciérralo tú (con «Cancelar» o la X, sin guardar ni aceptar) y sigo "
                                  "sola en cuanto la pantalla vuelva a estar como antes."])
         self.assertEqual(run.status, "done")
@@ -230,9 +234,9 @@ class Ventana(unittest.TestCase):
         moves = {("sistema", "clic Red de SSH"): "editor"}
         run, fake, cards = go(CHECK, {"sistema": LEFT, "editor": NOTES}, moves, {"editor": {"box": EDIT}},
                               student=back_to("sistema"))
-        self.assertEqual(fake.did, ["clic Red de SSH", "tecla escape"] + R1)
-        self.assertEqual(len(cards), 1)
-        self.assertTrue(cards[0].startswith("He pulsado «Red de SSH» y se ha abierto la ventana «notas.txt - Editor»"))
+        self.assertEqual((fake.did, cards), (["clic Red de SSH", "tecla escape"], []))      # (tarea 7: con «auto», sin tarjeta ni más teclas)
+        self.assertEqual(len(run.rect_msgs), 1)
+        self.assertTrue(run.rect_msgs[0].startswith("He pulsado «Red de SSH» y se ha abierto la ventana «notas.txt - Editor»"))
 
     def test_nunca_alt_f4_con_la_terminal_de_la_app_delante(self):
         moves = {("sistema", "clic Red de SSH"): "editor", ("editor", "tecla alt+f4"): "sistema"}
@@ -241,8 +245,8 @@ class Ventana(unittest.TestCase):
             run.terms["vm"] = {"box": (500, 400, 960, 740)}      # la terminal de la app cae dentro de lo abierto
         run, fake, cards = go(CHECK, {"sistema": LEFT, "editor": NOTES}, moves, EDIT_FRONTS, student=back_to("sistema"),
                               setup=setup)
-        self.assertEqual(fake.did, ["clic Red de SSH", "tecla escape"] + R1)
-        self.assertTrue(cards and cards[0].startswith("He pulsado «Red de SSH»"))
+        self.assertEqual((fake.did, cards), (["clic Red de SSH", "tecla escape"], []))      # (tarea 7: con «auto», sin tarjeta ni más teclas)
+        self.assertTrue(run.rect_msgs and run.rect_msgs[0].startswith("He pulsado «Red de SSH»"))
 
     def test_una_ventana_ya_vista_que_pasa_delante_es_un_alt_tab(self):
         a, b = (50, 50, 600, 700), (400, 40, 950, 700)
@@ -337,8 +341,8 @@ class Interruptor(unittest.TestCase):
     def test_sigue_cambiado_tarjeta_sin_segundo_clic(self):
         moves = {("sistema", "clic Red de SSH"): "cambiado"}
         run, fake, cards = go(CHECK, {"sistema": BASE, "cambiado": BASE}, moves, toggles=self.toggles, student=back_to("sistema"))
-        self.assertEqual(fake.did, ["clic Red de SSH", "clic Red de SSH"] + R1)
-        self.assertEqual(cards, ["Al pulsar «Red de SSH» he cambiado sin querer «Red de SSH» y no he podido dejarlo como estaba. "
+        self.assertEqual((fake.did, cards), (["clic Red de SSH", "clic Red de SSH"], []))      # (tarea 7: con «auto», sin tarjeta ni más teclas)
+        self.assertEqual(run.rect_msgs, ["Al pulsar «Red de SSH» he cambiado sin querer «Red de SSH» y no he podido dejarlo como estaba. "
                                  "Déjalo tú apagado y sigo sola."])
 
     def test_un_marca_que_cambia_su_casilla_no_se_culpa(self):
@@ -546,8 +550,8 @@ class Campo(unittest.TestCase):
         screens = {"form2": FORM + [box("casa", 320, 300, 60)], "escrita": FORM + [box("wifi1", 300, 300, 80)]}
         run, fake, cards = self.run_form('omple "Nombre" "wifi1"\nespera_text "Cableado" 3\nsi_falla espera "1"', screens,
                                          {("form2", "escribe wifi1"): "escrita"}, "form2")
-        self.assertEqual(fake.did, ["clic nada", "tecla ctrl+a", "escribe wifi1"] + R1[:2])
-        self.assertEqual(cards, ["He escrito por error en el campo «Nombre» y no puedo dejarlo como estaba sin riesgo. Antes "
+        self.assertEqual((fake.did, cards), (["clic nada", "tecla ctrl+a", "escribe wifi1"], []))      # (tarea 7: con «auto», sin tarjeta ni más teclas)
+        self.assertEqual(run.rect_msgs, ["He escrito por error en el campo «Nombre» y no puedo dejarlo como estaba sin riesgo. Antes "
                                  "ponía «casa»: déjalo así y pulsa «Continuar»."])
 
     def test_de_contrasena_sin_lo_de_antes(self):
@@ -555,9 +559,9 @@ class Campo(unittest.TestCase):
         screens = {"formp": form, "puntos": form + [box("••••••••", 330, 300, 80)]}
         run, fake, cards = self.run_form('omple "Contraseña" "clave1234"\nespera_text "Cableado" 3\nsi_falla espera "1"', screens,
                                          {("formp", "escribe clave1234"): "puntos"}, "formp")
-        self.assertEqual(fake.did, ["clic nada", "tecla ctrl+a", "escribe clave1234"] + R1[:2])
-        self.assertEqual(cards, [C5_SECRET.format(campo="Contraseña")])
-        self.assertFalse(any("clave1234" in m for m in said(run) + cards))
+        self.assertEqual((fake.did, cards), (["clic nada", "tecla ctrl+a", "escribe clave1234"], []))      # (tarea 7: con «auto», sin tarjeta ni más teclas)
+        self.assertEqual(run.rect_msgs, [C5_SECRET.format(campo="Contraseña")])
+        self.assertFalse(any("clave1234" in m for m in said(run) + run.rect_msgs))
 
 
 class Parar(unittest.TestCase):
@@ -962,8 +966,8 @@ class VolverAtrasSinDanos(unittest.TestCase):
             run, fake, cards = go(CHECK, {"props": PROPS, "sub": SUB, "props2": PROPS},
                                   {("props", "clic Red de SSH"): "sub", ("sub", "tecla escape"): "props2"}, fronts, now="props",
                                   os="windows", student=back_to("props"))
-            self.assertEqual(fake.did, ["clic Red de SSH", "tecla escape"] + R1_WIN, after)
-            self.assertEqual([c[:26] for c in cards], ["He pulsado «Red de SSH» y "], after)
+            self.assertEqual((fake.did, cards), (["clic Red de SSH", "tecla escape"], []), after)      # (tarea 7: con «auto», sin tarjeta ni más teclas)
+            self.assertEqual([c[:26] for c in run.rect_msgs], ["He pulsado «Red de SSH» y "], after)
 
     def test_el_dialogo_sin_cancelar_propio_no_pulsa_el_cancelar_de_la_hoja_de_debajo(self):
         # revisión 3: un diálogo sin «Cancelar» propio encima de una hoja con «Aceptar»/«Cancelar» abajo; la caja de
@@ -979,8 +983,8 @@ class VolverAtrasSinDanos(unittest.TestCase):
                               fronts, student=back_to("sistema"))
         self.assertEqual(fake.did[:3], ["clic Red de SSH", "tecla escape", "tecla escape"])
         self.assertNotIn("clic Cancelar", fake.did)
-        self.assertEqual([c[:26] for c in cards], ["He pulsado «Red de SSH» y "])
-        self.assertEqual(fake.now, "sistema")
+        self.assertEqual(([c[:26] for c in run.rect_msgs], cards), (["He pulsado «Red de SSH» y "], []))      # (tarea 7: con «auto», sin tarjeta ni más teclas)
+        self.assertEqual(fake.now, "dlg")      # (nadie lo ha cerrado: se queda, y el paso se da por perdido)
 
     def test_si_ya_ha_vuelto_antes_del_primer_movimiento_no_se_pulsa_nada(self):
         def setup(run, fake):
@@ -1007,8 +1011,9 @@ class VolverAtrasSinDanos(unittest.TestCase):
         run, fake, cards = go(CHECK, {"sistema": BASE, "cambiado": BASE, "auth": auth},
                               {("sistema", "clic Red de SSH"): "cambiado", ("cambiado", "clic Red de SSH"): "auth"},
                               toggles=Interruptor.toggles, student=student)
-        self.assertEqual(fake.did, ["clic Red de SSH", "clic Red de SSH"] + R1)
-        self.assertEqual([c[:30] for c in cards], [C1[:30], "Al pulsar «Red de SSH» he camb"])
+        self.assertEqual(fake.did, ["clic Red de SSH", "clic Red de SSH"])      # (tarea 7: con «auto», sin tarjeta ni más teclas)
+        self.assertEqual([c[:30] for c in cards], [C1[:30]])      # (la contraseña sí es suya: su tarjeta)
+        self.assertEqual([c[:30] for c in run.rect_msgs], [C1[:30], "Al pulsar «Red de SSH» he camb"])
 
     def test_la_confirmacion_al_devolver_un_interruptor_es_segunda_capa(self):
         ask = BASE + [box("¿Desactivar el acceso?", 600, 150, 200), box("Desactivar", 600, 200, 90),
@@ -1035,8 +1040,8 @@ class VolverAtrasSinDanos(unittest.TestCase):
             run, fake, cards = go('omple "Nombre" "wifi1"\nespera_text "Cableado" 3\nsi_falla espera "1"', screens,
                                   {("form", "escribe wifi1"): "escrita"}, now="form", student=back_to("form"), setup=setup)
         # (ni ctrl+a ni BackSpace después del clic de vuelta)
-        self.assertEqual(fake.did, ["clic nada", "tecla ctrl+a", "escribe wifi1", "clic wifi1"] + R1[:2])
-        self.assertEqual(len(cards), 1)
+        self.assertEqual((fake.did, cards), (["clic nada", "tecla ctrl+a", "escribe wifi1", "clic wifi1"], []))      # (tarea 7: con «auto», sin tarjeta ni más teclas)
+        self.assertEqual(len(run.rect_msgs), 1)
 
     def test_pasados_20_s_no_hay_mas_movimientos(self):
         def setup(run, fake):
@@ -1045,8 +1050,8 @@ class VolverAtrasSinDanos(unittest.TestCase):
         run, fake, cards = go(CHECK, {"sistema": BASE, "ssh": dialog("Aceptar", "Cancelar")},
                               {("sistema", "clic Red de SSH"): "ssh"},
                               {"sistema": {"box": WIN}, "ssh": {"box": DLG}}, student=back_to("sistema"), setup=setup)
-        self.assertEqual(fake.did, ["clic Red de SSH", "tecla escape"] + R1)      # sin su «Cancelar»: la tarjeta
-        self.assertEqual([c[:26] for c in cards], ["He pulsado «Red de SSH» y "])
+        self.assertEqual((fake.did, cards), (["clic Red de SSH", "tecla escape"], []))      # sin su «Cancelar» (y sin tarjeta)
+        self.assertEqual([c[:26] for c in run.rect_msgs], ["He pulsado «Red de SSH» y "])
 
     def test_el_obre_repetido_al_volver_atras_no_lo_revisa_ni_lo_toca_la_ia(self):
         bloc = [box("Sin título - Bloc de notas", 110, 105, 250), box("Formato", 200, 140, 70), box("Red de SSH", 300, 330, 150),
@@ -1401,20 +1406,25 @@ class LaIAyLaMemoria(unittest.TestCase):
     def test_sin_alumno_la_tarjeta_que_no_es_contrasena_es_una_espera_acotada(self):
         # (sin alumno) con `hazlo_tu` False, lo que no se ha podido cerrar sin riesgo (C2-C6) no enseña tarjeta: se espera
         # como mucho SOLO_RECT_SECS a que se cierre solo; la de la contraseña (C1) sigue siendo del alumno
-        for flow in (False, True):
-            run, fake = fake_run('clic_text "Red"', {"a": BASE}, {})
+        # (encargo de unión, tarea 7) en «Código» con «auto» o «ia», igual; con «ask», la tarjeta de siempre. Guardar o no
+        # unos cambios (C3, `decide`) es una decisión del alumno: en «Código», tarjeta con cualquier modo
+        for flow, onfail in ((False, "auto"), (True, "ask"), (True, "auto"), (True, "ia")):
+            run, fake = fake_run('clic_text "Red"', {"a": BASE}, {}, onfail=onfail)
             if not flow:
                 run.__class__ = type("Asistente", (type(run),), {"hazlo_tu": False})
             cards = []
             run.wait_student = lambda msg, check=None, extra=None: cards.append(msg)
+            card = flow and onfail == "ask"
             with testkit.clock() as c:
                 run.sleep = c.sleep
                 waited = run._wait_card("Ciérralo tú", lambda: False, solo=True)
-                self.assertEqual(cards, [] if not flow else ["Ciérralo tú"], flow)
-                if not flow:
+                self.assertEqual(cards, ["Ciérralo tú"] if card else [], (flow, onfail))
+                if not card:
                     self.assertTrue(rectify.SOLO_RECT_SECS <= waited < rectify.SOLO_RECT_SECS + 5, waited)
                 run._wait_card(C1, lambda: False)      # (la contraseña: tarjeta en los dos flujos)
                 self.assertEqual(cards[-1], C1, flow)
+                run._wait_card("¿Guardo los cambios?", lambda: False, solo=True, decide=True)
+                self.assertEqual(cards[-1] == "¿Guardo los cambios?", flow, (flow, onfail))
 
     def test_lo_que_se_espera_en_una_tarjeta_al_rectificar_no_cuenta_para_el_tope_de_tiempo(self):
         # (MPR-9, hueco Q_MPR9rect del revisor) lo que tarda el alumno en una tarjeta de rectificar (`_wait_card`) se suma a
@@ -1648,14 +1658,15 @@ class VentanaConBarraPropia(unittest.TestCase):
 
     def test_si_alt_f4_no_la_cierra_no_se_manda_nada_mas_y_tarjeta(self):
         run, fake, cards, mark = self.run_it(None)
-        self.assertEqual(fake.did[:mark["n"]], ["clic lmhosts.sam", "tecla escape", "tecla alt+f4"])
-        self.assertTrue(cards[0].startswith("He pulsado «lmhosts.sam» y se ha abierto el diálogo «File Association Helper», "
-                                            "que no tocaba. No consigo cerrarlo sin aceptar nada."), cards)
+        # (tarea 7: con «ia», sin tarjeta y sin nada más mandado; el texto que habría dicho, en `rect_msgs`)
+        self.assertEqual((fake.did, cards), (["clic lmhosts.sam", "tecla escape", "tecla alt+f4"], []))
+        self.assertTrue(run.rect_msgs[0].startswith("He pulsado «lmhosts.sam» y se ha abierto el diálogo «File Association Helper», "
+                                            "que no tocaba. No consigo cerrarlo sin aceptar nada."), run.rect_msgs)
 
     def test_si_alt_f4_cierra_tambien_la_de_antes_no_se_manda_nada_mas_y_tarjeta_c6(self):
         run, fake, cards, mark = self.run_it("escritorio")
-        self.assertEqual(fake.did[:mark["n"]], ["clic lmhosts.sam", "tecla escape", "tecla alt+f4"])
-        self.assertEqual(cards[0], rectify.C6.format(donde="lmhosts.sam", ventana="etc"))
+        self.assertEqual((fake.did, cards), (["clic lmhosts.sam", "tecla escape", "tecla alt+f4"], []))      # (tarea 7)
+        self.assertEqual(run.rect_msgs[0], rectify.C6.format(donde="lmhosts.sam", ventana="etc"))
 
     ATRAS = 'doble_clic_text "lmhosts.sam"\nespera_text "Text-que-no-surt" 3'
 

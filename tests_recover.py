@@ -673,7 +673,13 @@ class Consejero(unittest.TestCase):
         self.assertIn('tecla "Escape"', tried)
 
     def test_pide_alumno_no_se_y_ya_esta(self):
+        # (encargo de unión, tarea 7) sin nada del alumno en pantalla, lo que pide la IA no es de la persona: ni en «Código»
+        # sale la tarjeta de «esto hazlo tú»; el paso queda fallado (y se deja para el final)
         ok, vmx, run, _, _ = self.ask(['{"accion": "pide_alumno", "arg": "Escribir el PIN"}'], moves={("a", "alumno"): "a"})
+        self.assertEqual((ok, run.asked, vmx.did), (False, [], []))
+        run, vmx = ai_run('clic_text "Hola"', {"a": self.DIALOG}, {("a", "alumno"): "a"})
+        run.students_screen = lambda items, state: True      # (con el PIN pedido a la vista: suyo, su tarjeta)
+        ok, vmx, run, _, _ = self.ask(['{"accion": "pide_alumno", "arg": "Escribir el PIN"}'], run_=(run, vmx))
         self.assertEqual((ok, run.asked, vmx.did), (True, ["espera"], ["alumno"]))
         ok, vmx, run, _, _ = self.ask(['{"accion": "no_se"}'])
         self.assertEqual((ok, vmx.did, run.asked), (False, [], []))
@@ -692,6 +698,7 @@ class Consejero(unittest.TestCase):
                       '{"accion": "pide_alumno", "arg": "Crear la carpeta •••8_asix"}',
                       '{"accion": "pide_alumno", "arg": "La terminal no responde: ciérrala y ábrela de nuevo"}'):
             run, vmx = ai_run(f'executa "{cmd}"', {"a": [box("alumne@client01:~$", 40, 100)]})
+            run.students_screen = lambda items, state: True      # (tarea 7: la tarjeta solo con algo suyo a la vista)
             run.vm_names["vm"] = "Kali Linux"
             run.wait_student = lambda msg, check=None, extra=None: cards.append((msg, extra or {}))
             ok, *_ = self.ask([reply], run_=(run, vmx))
@@ -704,6 +711,7 @@ class Consejero(unittest.TestCase):
         self.assertIn("La IA dice: La terminal no responde", cards[2][0])      # lo que no es una orden, como comentario
         # un paso que no es una orden: la frase del paso, y lo de la IA como comentario
         run, vmx = ai_run('clic_text "Hola"', {"a": self.DIALOG})
+        run.students_screen = lambda items, state: True
         run.wait_student = lambda msg, check=None, extra=None: cards.append((msg, extra or {}))
         self.ask(['{"accion": "pide_alumno", "arg": "Cerrar el aviso de actualizaciones"}'], run_=(run, vmx))
         msg, extra = cards[-1]
@@ -746,6 +754,7 @@ class Consejero(unittest.TestCase):
         # la pantalla no «necesita al alumno» para el programa (si no, no se habría preguntado a la IA): la espera tiene
         # que acabar cuando el alumno haga algo, no a los 3 s porque «ya no necesita al alumno»
         run, vmx = ai_run('clic_text "Hola"', {"a": self.DIALOG, "b": [box("Escritorio", 100, 100)]})
+        run.students_screen = lambda items, state: True      # (tarea 7: la tarjeta solo con algo suyo a la vista)
         checks = []
         run.wait_student = lambda msg, check=None, extra=None: checks.append(check)
         ok, *_ = self.ask(['{"accion": "pide_alumno", "arg": "Pulsar Reiniciar ahora"}'], run_=(run, vmx))

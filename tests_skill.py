@@ -1,5 +1,6 @@
 import testkit  # noqa: F401
 import hashlib
+import inspect
 import re
 import subprocess
 import unittest
@@ -325,6 +326,54 @@ class Instalador(unittest.TestCase):
         readme = (RAIZ / "README.md").read_text(encoding="utf-8")
         self.assertNotIn("Python 3.10 o más nuevo", readme)
         self.assertIn("3.12", readme)
+
+
+class Novedades(unittest.TestCase):
+    """Encargo de unión, tarea 10: README e INSTALAR dicen, en una frase llana, lo nuevo que nota el alumno, y no prometen
+    lo que no se ha probado."""
+
+    def setUp(self):
+        self.readme = (RAIZ / "README.md").read_text(encoding="utf-8")
+        self.instalar = (RAIZ / "INSTALAR.md").read_text(encoding="utf-8")
+
+    def test_ya_no_se_para_a_los_tres_fallos(self):
+        self.assertNotIn("la práctica se para y te pregunta si seguir o parar", self.readme)
+        self.assertIn("La práctica ya no se para porque fallen tres pasos seguidos", self.readme)
+        # (lo que dice es lo que hace el motor: el freno solo con lo que es de la persona, y en el Asistente nunca)
+        import desatasco
+        import engine
+        self.assertIn("mot != desatasco.DE_ALUMNO", inspect.getsource(engine.Run.give_up))
+        self.assertIn("segunda_vuelta", dir(desatasco.Desatasco))
+
+    def test_crea_y_cambia_maquinas_de_virtualbox(self):
+        self.assertIn("**Crea y cambia máquinas de VirtualBox.**", self.readme)
+        self.assertIn("también se lo puedes pedir a él («pon el ratón en Tableta USB en el servidor»)", self.instalar)
+        import vbox
+        for op in ("crear", "clonar", "borrar", "memoria", "red", "disco_nuevo", "instantanea", "raton"):
+            self.assertIn(op, vbox.OPS, op)
+        self.assertEqual(vbox.OPS["raton"].__class__.__name__, "Op")
+
+    def test_el_ajuste_de_reiniciar_una_maquina_colgada_se_dice_como_es(self):
+        # (REV-UNION, Asistente 10) lo que puede perder datos se cuenta, con las mismas palabras que la tarjeta y Ajustes
+        import desatasco
+        web = (RAIZ / "web" / "index.html").read_text(encoding="utf-8")
+        self.assertIn("Si una máquina se queda colgada", web)
+        self.assertIn("**Si una máquina se queda colgada**", self.readme)
+        frase = f"«{desatasco.SI_SIEMPRE} · {desatasco.SOLO_ESTA} · {desatasco.NO_REINICIES}»"
+        self.assertIn(frase, self.readme)
+        self.assertIn("pierde lo que no esté guardado dentro de la máquina", self.readme)
+        self.assertIn("Con «Parar y preguntarme» no la reinicia nunca", self.readme)
+        self.assertIn("puente", self.readme)      # (lo de VirtualBox que no se ha probado de verdad)
+
+    def test_windows_11_dice_que_no_se_ha_probado_en_uno_real(self):
+        self.assertIn("no en un Windows 11 real", self.readme)
+        for t in (self.readme, self.instalar):
+            self.assertNotRegex(t, r"(?i)probad[oa] en (un )?Windows 11 (real|de verdad)")
+
+    def test_la_tabla_de_archivos_lista_los_modulos_nuevos(self):
+        for f in ("`ayuda_orden.py`", "`desatasco.py`", "`consulta.py`", "`vbox.py`", "`testkit_vbox.py`"):
+            self.assertIn(f, self.readme, f)
+            self.assertTrue((RAIZ / f.strip("`")).is_file(), f)
 
 
 class Promesas(unittest.TestCase):

@@ -721,15 +721,23 @@ class Rectify:
             # (desatasco) en «Código», antes de una tarjeta que no es de contraseña ni de una decisión del alumno (C3,
             # guardar o no): otra mirada con paciencia, sin tocar nada; si ya se ha arreglado, ni tarjeta ni espera (en el
             # Asistente no hay tarjeta: esa mirada ya es la espera acotada de abajo)
-            if solo and not decide and getattr(self, "hazlo_tu", True) and self.desatascar_aqui("tapado", check):
+            # (con «auto» o «ia» en «Código», como en el Asistente: lo que no es una decisión del alumno no tiene tarjeta;
+            # guardar o no unos cambios, sí, salvo en el Asistente, que no tiene a nadie delante y no lo cierra)
+            sin_tarjeta = solo and (not getattr(self, "hazlo_tu", True) or (self.automatico() and not decide))
+            if solo and not decide and not sin_tarjeta and self.desatascar_aqui("tapado", check):
                 return time.time() - t
-            if solo and not getattr(self, "hazlo_tu", True):
+            if sin_tarjeta:
                 self.wait_solo("rect", check, SOLO_RECT_SECS)
                 return time.time() - t
             self.wait_student(msg, check)
         finally:
             self.__dict__[recover.PAUSED] = self.__dict__.get(recover.PAUSED, 0.0) + max(0.0, time.time() - t)
         return time.time() - t
+
+    def _sin_tarjeta_rect(self, layer):
+        """¿La tarjeta de rectificar de ahora se ha esperado sin enseñarla? (la misma regla que `_wait_card`: `layer` es el
+        diálogo de guardar o no, que es una decisión del alumno)."""
+        return not getattr(self, "hazlo_tu", True) or (self.automatico() and layer is None)
 
     def _where(self, s):
         """Dónde se pulsó, para los mensajes: el renglón (sin secretos), la tecla o el punto."""
@@ -1061,8 +1069,8 @@ class Rectify:
                     waited += self._wait_card(msg, lambda: self.back(s, eff), solo=True, decide=layer is not None)
                     ok = self.back(s, eff)
                     if ok:
-                        how.append("a mano (lo has hecho tú)" if getattr(self, "hazlo_tu", True) else ALREADY)
-                    elif not getattr(self, "hazlo_tu", True):      # (sin alumno) nadie lo ha cerrado: se dice y sigue la escalera
+                        how.append("a mano (lo has hecho tú)" if not self._sin_tarjeta_rect(layer) else ALREADY)
+                    elif self._sin_tarjeta_rect(layer):      # (sin tarjeta) nadie lo ha cerrado: se dice y sigue la escalera
                         self.note(f"No he podido volver atrás del paso {s['i'] + 1}: {undo.what(eff)} sigue abierto "
                                   "y no lo cierro sin aceptar nada.", i=s["i"], interno=True)
                         return "left"

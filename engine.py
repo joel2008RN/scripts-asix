@@ -504,6 +504,12 @@ class Run(TermSteps, GuiSteps, PcSteps, Recovery, Review, Rectify, Desatasco, Co
             raise Stopped()
         self.say("Sigo.")
 
+    def automatico(self):
+        """¿Nadie espera a nadie? Con «auto» o «ia» en «Código», y siempre en el Asistente (`hazlo_tu` False): solo salen
+        las tarjetas de lo que únicamente puede hacer la persona (contraseña, sesión, un permiso…); lo demás se espera
+        acotado y, si no sale, el paso se deja para el final. Con «ask» en «Código», no: las tarjetas de siempre."""
+        return not getattr(self, "hazlo_tu", True) or getattr(self, "onfail", "ask") in ("auto", "ia")
+
     def solo_done(self, key):
         """(sin alumno) ¿Ya se esperó en este paso, en esta máquina, por `key` (y no se arregló)?"""
         return (self.i, self.cur, key) in self.__dict__.get("_solo", ())
@@ -573,11 +579,22 @@ class Run(TermSteps, GuiSteps, PcSteps, Recovery, Review, Rectify, Desatasco, Co
                 self.fail_step("Todavía no sé cómo se llama el equipo de esta máquina ($HOST_VM): lo aprendo al ver el "
                                "indicador de su terminal. Pon antes un paso que abra la terminal o ejecute una orden.")
             return self.ts()["host"]
+        if not self.vars.get(name) and name in self.__dict__.get("_sin_ip", ()):
+            self.fail_step(f"Este paso usa la IP de ${name}, y el paso que la buscaba no ha salido.", "no_encuentro")
+        if not self.vars.get(name) and self.automatico() and self._buscado(name):
+            # (sin tarjeta) un dato que lee la propia práctica (`llegeix`, `ip_de`) y no se ha podido leer: no es del
+            # alumno; el paso falla y se deja para el final, como el que lo buscaba
+            self.fail_step(f"Este paso usa el dato ${name}, y el paso que lo buscaba no ha salido.", "no_encuentro")
         if not self.vars.get(name):
             self.vars[name] = str(self.ask("pregunta", STUDENT_ASK.get(name, f"Hace falta el dato {name}"), var=name) or "").strip()
             if name in STUDENT_VARS:
                 core.save_student({**core.load_student(), **{k: self.vars.get(k, "") for k in STUDENT_VARS if self.vars.get(k)}})
         return self.vars[name]
+
+    def _buscado(self, name):
+        """¿El dato `name` lo busca un paso de la práctica (`llegeix`, `ip_de`) en vez de darlo el alumno?"""
+        return any(st["fn"] in dsl.VAR_FIRST - {"pregunta"} and str((st.get("a") or [""])[0]).strip() == name
+                   for st in self.steps)
 
     def subst(self, s):
         known = self.known[min(self.i, len(self.known) - 1)]
@@ -1101,7 +1118,7 @@ class Run(TermSteps, GuiSteps, PcSteps, Recovery, Review, Rectify, Desatasco, Co
                     woke += 1
                     if self.desatascar_aqui("negra", lambda: self.look(fresh=True)["state"]["kind"] != "off"):
                         continue      # (desatasco: Mayúsculas, que no escribe nada, y otra mirada)
-                    if not getattr(self, "hazlo_tu", True):      # (sin alumno) el Asistente espera acotado y, si no, falla
+                    if self.automatico():      # (sin tarjeta: «auto», «ia» y el Asistente) espera acotada y, si no, falla
                         if not self.wait_solo("off", lambda: self.look(fresh=True)["state"]["kind"] != "off", SOLO_OFF_SECS):
                             raise core.con_motivo(core.Stuck(
                                 "La pantalla de la máquina sigue en negro: le he movido el ratón tres veces y he esperado "
@@ -1137,8 +1154,8 @@ class Run(TermSteps, GuiSteps, PcSteps, Recovery, Review, Rectify, Desatasco, Co
                 self.wait_student("Windows pide permiso de administrador: contesta tú en la máquina.",
                                   lambda: self.look(fresh=True)["state"]["kind"] != "uac_consent")
                 continue
-            if kind == "curtain" and not getattr(self, "hazlo_tu", True):
-                # (sin alumno) la cortina no es contraseña: si el clic no la ha quitado, se espera acotado y, si no, falla
+            if kind == "curtain" and self.automatico():
+                # (sin tarjeta) la cortina no es contraseña: si el clic no la ha quitado, se espera acotado y, si no, falla
                 if not self.wait_solo("curtain", lambda: self.look(fresh=True)["state"]["kind"] != "curtain",
                                       SOLO_CURTAIN_SECS):
                     raise core.con_motivo(core.Stuck(
@@ -1170,8 +1187,8 @@ class Run(TermSteps, GuiSteps, PcSteps, Recovery, Review, Rectify, Desatasco, Co
         salida» ni «Cerrar el programa»); si a los 45 s sigue, una tarjeta que sigue sola cuando el aviso se va. True si ha
         hecho falta la tarjeta."""
         program = str((st.get("detail") or {}).get("program") or "").strip()
-        solo = not getattr(self, "hazlo_tu", True)
-        if solo and self.solo_done("busy"):      # (sin alumno) ya se esperó en este paso: no se repite la espera entera
+        solo = self.automatico()      # (sin tarjeta: «auto», «ia» y el Asistente; con «ask», la de siempre)
+        if solo and self.solo_done("busy"):      # (sin tarjeta) ya se esperó en este paso: no se repite la espera entera
             raise core.con_motivo(core.Stuck(self._busy_msg(program, False)), "no_responde")
         self.say(st.get("why") or (f"«{program}» no responde" if program else "Un programa no responde") + ": espero a que vuelva.")
         start, clicked = time.time(), False
@@ -1188,11 +1205,11 @@ class Run(TermSteps, GuiSteps, PcSteps, Recovery, Review, Rectify, Desatasco, Co
                 m.click(int(wait[0]), int(wait[1]))
                 self.snap_keep(sent)      # (M85) «Esperar» no abre nada: lo que salga después sigue siendo de la última acción
                 self.after_input(limit=2.0)
-        # (desatasco) en «Código», antes de la tarjeta: un poco más de espera y otra mirada, nunca «Forzar la salida» (en el
-        # Asistente esa espera ya es la de `wait_solo`, acotada)
+        # (desatasco) con «ask», antes de la tarjeta: un poco más de espera y otra mirada, nunca «Forzar la salida» (sin
+        # tarjeta, esa espera ya es la de `wait_solo`, acotada)
         if not solo and self.desatascar_aqui("no_responde", lambda: self.look(fresh=True)["state"].get("kind") != "busy"):
             return False
-        if solo:      # (sin alumno) un rato más sin tarjeta (unos 2 min en total) y, si sigue, el paso falla
+        if solo:      # (sin tarjeta) un rato más (unos 2 min en total) y, si sigue, el paso falla y se deja para el final
             if self.wait_solo("busy", lambda: self.look(fresh=True)["state"].get("kind") != "busy", SOLO_BUSY_SECS):
                 return False
             raise core.con_motivo(core.Stuck(self._busy_msg(program, clicked)), "no_responde")
@@ -1308,7 +1325,8 @@ class Run(TermSteps, GuiSteps, PcSteps, Recovery, Review, Rectify, Desatasco, Co
 
     def hung(self):
         """Lo tecleado en la terminal no sale y nada cambia la pantalla: la IA no puede arreglarlo y seguir con otros pasos
-        solo suma fallos. Primero el desatasco (el enganche con VirtualBox). Con «ask» en «Código», se le dice al alumno lo
+        solo suma fallos. Primero VirtualBox (`vbox_sin_perder`: reanudar la que está en pausa, encender la apagada) y el
+        desatasco, que con permiso la reinicia una vez (`desatasco.arreglo_vbox`). Con «ask» en «Código», se le dice al alumno lo
         que se ha visto (sin afirmar más) y que, si de verdad no responde, la reinicie; se sigue sola cuando la pantalla
         cambie (con «Continuar», también). Con «auto» o «ia», y en el Asistente, nadie espera a nadie: la espera acotada
         (`wait_solo`) y, si no vuelve, el paso falla con una frase llana (`core.Stuck`) y se deja para el final."""
@@ -1321,13 +1339,20 @@ class Run(TermSteps, GuiSteps, PcSteps, Recovery, Review, Rectify, Desatasco, Co
                 return _moved(f["png"], m.screenshot())
             except Exception:  # noqa: BLE001  (mientras se reinicia, la captura puede fallar)
                 return False
-        fixed = self.desatascar_aqui("colgada", back)      # (desatasco: el enganche con VirtualBox; hoy no hace nada)
-        ask = getattr(self, "hazlo_tu", True) and getattr(self, "onfail", "ask") not in ("auto", "ia")
-        if not fixed and not ask and not self.wait_solo("hung", back, SOLO_HUNG_SECS):
-            # (sin tarjeta) nadie la va a reiniciar: el paso falla con lo que se ve (lo recoge el bucle de `run`)
+        # (desatasco) primero lo de VirtualBox que no pierde nada: en pausa se reanuda; apagada o guardada, se enciende
+        fixed = self.vbox_sin_perder()
+        ask = not self.automatico()
+        if not fixed and not ask:      # (sin tarjeta) una espera acotada, por si vuelve sola
+            fixed = self.wait_solo("hung", back, SOLO_HUNG_SECS)
+        if not fixed:      # lo último: reiniciarla desde VirtualBox, con el permiso del alumno (desatasco.arreglo_vbox)
+            fixed = self.desatascar_aqui("colgada", back)
+        if not fixed and not ask:
+            # (sin tarjeta) no ha vuelto ni se ha podido reiniciar: el paso falla con lo que se ve (lo recoge el bucle)
+            why = (" No la reinicio: no tengo tu permiso (se cambia en Ajustes)."
+                   if self.__dict__.pop("_sin_reiniciar", None) == name else "")
             raise core.con_motivo(core.Stuck(f"La máquina «{name}» parece colgada: lo que tecleo en su terminal no sale y "
                                              f"nada de lo que le mando cambia su pantalla; he esperado {SOLO_HUNG_SECS} s "
-                                             "y sigue igual."), "colgada")
+                                             f"y sigue igual.{why}"), "colgada")
         if not fixed and ask:
             self.wait_student(f"Lo que tecleo en la terminal de «{name}» no sale y nada de lo que le mando cambia su pantalla: "
                               "parece colgada. Mírala: si de verdad no responde, reiníciala desde VirtualBox (Máquina → "
@@ -1456,9 +1481,15 @@ class Run(TermSteps, GuiSteps, PcSteps, Recovery, Review, Rectify, Desatasco, Co
             ip, cmd = self.ip_by_terminal(a[1] or "vm")
             if ip:
                 self.say(f"La IP de {label} es {ip} (la he leído en su terminal con «{cmd}»).")
-            else:      # lo último: preguntar
+            elif self.automatico():      # (sin tarjeta: buscarla no es cosa del alumno) el paso falla y se deja para el
+                # final; lo que use luego esa variable falla también, sin preguntar por ella (`value`)
+                self.__dict__.setdefault("_sin_ip", set()).add(var)
+                self.fail_step(f"No he podido saber la IP de {label}: VirtualBox no la da y en su terminal no la he "
+                               "leído.", "no_encuentro")
+            else:      # lo último, con «ask»: preguntar
                 ip = str(self.ask("pregunta", f"No he podido saber sola la IP de {label}. Míralo en esa máquina (ip a, "
                                               "ipconfig) y escríbela aquí.", var=var) or "").strip()
+        self.__dict__.get("_sin_ip", set()).discard(var)
         self.vars[var] = ip
 
     def ip_by_terminal(self, vid):

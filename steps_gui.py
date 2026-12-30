@@ -41,7 +41,11 @@ COMMANDS = ("gnome-", "xfce4-", "nautilus", "firefox", "wireshark", "xterm", "co
 PANEL = "Modo de energía|Cableado|No molestar|Power Mode|Wired|Do Not Disturb|Mode d'energia|No molesteu"
 # programas que SON una terminal, y títulos de ventana de una terminal («usuario@equipo: ~», «Símbolo del sistema»…)
 TERM_PROG = re.compile(r"term|konsole|\bcmd\b|powershell|tilix|alacritty|kitty|console", re.I)
-TERM_TITLE = re.compile(r"\w@[\w.-]+:|terminal|powershell|s[ií]mbolo del sistema|command prompt|cmd\.exe", re.I)
+# (el lector de pantalla lee a veces mal o cortado el título de cmd, «C:\Windowslsystem32)..x», y el de la terminal de
+# administrador, «Administrador: Windo… x»: también valen; la carpeta «System32» del explorador (ni una de dentro,
+# «C:\Windows\System32\drivers»), el «Administrador de tareas» o «Administrador: Windows Update», no)
+TERM_TITLE = re.compile(r"\w@[\w.-]+:|terminal|powershell|s[ií]mbolo del sistema|command prompt|cmd\.exe|"
+                        r"windows.?system32(?![\\/]\w)|administra[dt]or:\s*windo(?!ws\s+\w)", re.I)
 # teclas de moverse entre ventanas o abrir el lanzador: van siempre, también con la terminal delante
 MOVE_KEYS = re.compile(r"(super|win|meta)(\+.*)?|esc(ape)?|alt\+(shift\+)?tab|shift\+alt\+tab|ctrl\+alt\+.+|alt\+f[12]|print")
 # los pasos que mandan el teclado a una ventana (`obre`, y los clics y campos), y los que no lo mueven de donde está
@@ -1763,7 +1767,7 @@ class GuiSteps:
 
     def do_captura(self, a, st):
         self.machine()
-        if self.onfail == "ia":      # sin preguntas: se captura lo que hay y se deja apuntado para repasarlo
+        if self.automatico():      # («auto», «ia», el Asistente) sin preguntas: se captura lo que hay y se deja apuntado
             self.settle(6)
             ans = None
             self.note(f"Captura hecha sin preguntarte («{a[0][:80]}»): comprueba en el documento que enseña lo que toca.")

@@ -16,9 +16,12 @@ permiso, guardar o no unos cambios). Así que, antes de cualquier tarjeta que no
    con su motivo en llano; y si la práctica se para antes de esa vuelta, lo dejado para el final, también
    (`cerrar_pendientes`).
 
-Nada de aquí gasta consultas de IA, escribe contraseñas, acepta un aviso de permiso o de riesgo, cierra lo que la app no
-abrió ni toca VirtualBox: lo de VirtualBox (una máquina colgada del todo, el ratón que no es «Tableta USB», la red NAT con
-otra dirección) tiene su punto de enganche (`arreglo_vbox`), que hoy no hace nada.
+Nada de aquí gasta consultas de IA, escribe contraseñas, acepta un aviso de permiso o de riesgo ni cierra lo que la app
+no abrió. VirtualBox solo se toca por la lista cerrada de `vbox.py` (`arreglo_vbox`): una máquina en pausa se reanuda; una
+apagada o con el estado guardado se enciende por el camino de siempre (la puesta a punto del motor); una colgada del todo
+se reinicia SOLO con el permiso del alumno (una vez por ordenador, recordado en `permiso_reiniciar`, y se cambia en
+Ajustes), y nunca más de una vez por máquina y práctica. La configuración de sus máquinas (memoria, ratón, red) no se
+cambia en mitad de una práctica: si ayudaría, sale como consejo en el resumen final.
 
 Se mezcla en `engine.Run`, como `recover.Recovery`.
 """
@@ -29,6 +32,7 @@ import core
 import fleet
 import recover
 import screen
+import vbox
 import vm as vmlib
 
 PASADA_SECS = 90          # lo más que dura una pasada de desatasco
@@ -50,6 +54,13 @@ SIEMPRE = ("titol", "text", "context", "final", "vm", "pc")
 NO_REPITO = "No lo repito al final: la orden ya se tecleó y repetirla podría hacer daño."
 NO_LLEGUE = "No he llegado a volver a este paso: la práctica se ha parado antes."
 PAGINADOR = re.compile(r"\(END\)|--More--|^:\s*$|\blines \d+-\d+", re.I)
+# reiniciar una máquina colgada: el permiso del alumno, una vez por ordenador (archivo de la memoria de la app, como el de
+# Packet Tracer): "siempre", "nunca" o, sin archivo, preguntar
+PERMISO_REINICIAR = "permiso-reiniciar"
+REINICIAR = ("siempre", "nunca")
+SI_SIEMPRE, SOLO_ESTA, NO_REINICIES = "Sí, y hazlo siempre que pase", "Solo esta vez", "No"
+# memoria con la que un Windows suele ir holgado (para el consejo del resumen final; en Linux no se aconseja nada)
+MEMORIA_WINDOWS = ((re.compile(r"windows\s*11", re.I), 4096), (re.compile(r"windows", re.I), 2048))
 
 # por qué no ha salido un paso, en llano (lo que se lee en la lista final, en la página y en el Word)
 EN_LLANO = {
@@ -65,6 +76,10 @@ EN_LLANO = {
     "orden_fallida": "la orden ha dado error",
     DE_ALUMNO: "hacía falta que lo hicieras tú (una contraseña, la sesión o un permiso)",
 }
+
+# (una orden que preguntaba algo y se canceló porque el guion no traía la respuesta: su motivo es «orden_fallida», pero
+# dicho así se entiende mejor)
+PREGUNTA_SIN_RESPUESTA = "la orden preguntaba algo que el guion no contesta"
 
 # lo que se deduce de la frase de un fallo que no trae su motivo apuntado (en orden: gana la primera que encaja)
 FRASES = (
@@ -113,6 +128,33 @@ def motivo(run, e):
     return ""
 
 
+def permiso_reiniciar():
+    """Lo que dijo el alumno de reiniciar una máquina colgada: "siempre", "nunca" o "" (preguntar)."""
+    try:
+        got = (core.MEM / PERMISO_REINICIAR).read_text(encoding="utf-8").strip()
+    except OSError:
+        return ""
+    return got if got in REINICIAR else ""
+
+
+def poner_permiso_reiniciar(valor):
+    """Guarda "siempre" o "nunca"; cualquier otra cosa lo borra (vuelve a preguntar). True si se ha podido."""
+    f = core.MEM / PERMISO_REINICIAR
+    try:
+        if valor in REINICIAR:
+            core.MEM.mkdir(parents=True, exist_ok=True)
+            f.write_text(valor + "\n", encoding="utf-8")
+        else:
+            f.unlink(missing_ok=True)
+        return True
+    except OSError:
+        return False
+
+
+class Reiniciada(core.Stuck):
+    """La máquina se ha reiniciado (estaba colgada) y el paso no se puede repetir sin miedo: falla con esta frase."""
+
+
 def en_llano(mot):
     """El motivo dicho en llano ("" si no se sabe)."""
     return EN_LLANO.get(mot or "", "")
@@ -158,9 +200,16 @@ class Desatasco:
         done.add(key)
         d["_desatascando"], d["_desatasco_fin"] = True, time.time() + PASADA_SECS
         got = ""
+        # (un paso que ya tecleó su orden, y esa orden no se puede repetir sin miedo: la receta puede arreglar la máquina
+        # o la terminal, pero nunca acabar en «repite el paso», que la volvería a teclear)
+        ya = e is not None and core.detalle_de(e).get("tecleado") and not _repetible(self._paso(i))
         try:
             got = receta(i, e, mirar) or ""
-        except core.Stopped:
+            if ya and got == "retry":
+                self.note(f"Paso {i + 1}: la terminal ya está libre, pero no repito la orden: ya se tecleó y repetirla "
+                          "podría hacer daño.", i, interno=True)
+                got = ""
+        except (core.Stopped, Reiniciada):
             raise
         except Exception as x:  # noqa: BLE001  (desatascar es un extra: si algo falla, sigue lo de siempre)
             self.say("No he podido desatascarlo: sigo con lo de siempre.", "ia")
@@ -183,7 +232,7 @@ class Desatasco:
         en el paso de ahora. True si se ha arreglado."""
         try:
             return self.desatascar(self.i, None, None, mot, mirar) in ("retry", "hecho")
-        except core.Stopped:
+        except (core.Stopped, Reiniciada):
             raise
         except Exception:  # noqa: BLE001
             return False
@@ -220,8 +269,11 @@ class Desatasco:
             return ""
 
     def _receta_negra(self, i, e, mirar):
-        """Pantalla en negro: UNA pulsación de Mayúsculas (no escribe nada, ni en un campo de contraseña) y un barrido
-        del ratón; luego se mira otra vez."""
+        """Pantalla en negro: si VirtualBox dice que la máquina está en pausa, apagada o con el estado guardado, se
+        reanuda o se enciende (`arreglo_vbox`, sin perder nada); si no, UNA pulsación de Mayúsculas (no escribe nada, ni en
+        un campo de contraseña) y un barrido del ratón; luego se mira otra vez."""
+        if self._vbox_suave(i, e, "negra") == "retry":
+            return "retry"
         m = self.machine()
         self.say("La pantalla sigue en negro: pruebo a despertarla con la tecla Mayúsculas (no escribe nada).", "ia")
         m.key("shift")
@@ -317,14 +369,21 @@ class Desatasco:
             self.after_input(box)
             return "retry"
         cmd, sent = self._orden(i), str(ts.get("sent") or "").strip()
-        if cmd and " ".join(sent.split()) == " ".join(cmd.split()) and _repetible(self._paso(i)):
+        # (la tecleó ESTE paso: una orden igual de un paso anterior que sigue corriendo no se corta; `sent_i` lo apunta
+        # la terminal al teclear, y si falta, como antes)
+        mine = ts.get("sent_i", i) == i
+        if cmd and mine and " ".join(sent.split()) == " ".join(cmd.split()) and _repetible(self._paso(i)):
             self.say(f"La terminal sigue con «{cmd[:50]}», que ha lanzado este paso: la corto con Ctrl+C y la repito (se "
                      "puede repetir sin miedo).", "warn")
             m.key("ctrl+c")
             self.after_input(box)
             return "retry"
-        self.say("La terminal sigue ocupada con algo que no ha lanzado este paso: no lo corto; espero un poco por si termina.",
-                 "ia")
+        if cmd and mine and " ".join(sent.split()) == " ".join(cmd.split()):
+            self.say(f"La terminal sigue con «{cmd[:50]}», que ha lanzado este paso: no la corto, porque no se puede "
+                     "repetir sin perder lo hecho; espero un poco por si termina.", "ia")
+        else:
+            self.say("La terminal sigue ocupada con algo que no ha lanzado este paso: no lo corto; espero un poco por si "
+                     "termina.", "ia")
         before = lk["png"]
         return "retry" if self._mira_otra_vez(lambda: vmlib.changed_share(before, m.screenshot()) > 0.003, 12) else ""
 
@@ -360,11 +419,154 @@ class Desatasco:
     def _receta_vbox(self, i, e, mirar):
         return self.arreglo_vbox(i, e, "vbox")
 
-    def arreglo_vbox(self, i, e, mot):
-        """El punto de enganche con VirtualBox: reiniciar una máquina de la práctica colgada del todo, ponerle el ratón
-        «Tableta USB», arreglar la red NAT… Lo escribe otro equipo (`vbox.py`, con su permiso una vez por ordenador y su
-        lista cerrada de cambios) y se conectará aquí. Hasta entonces no hace nada: devuelve ""."""
-        return ""
+    # ---------------------------------------------------------------- VirtualBox (solo por la lista cerrada de vbox.py)
+
+    def _nombre_vbox(self):
+        """El nombre en VirtualBox de la máquina del paso ("" en este ordenador o si no se sabe)."""
+        if self.on_pc():
+            return ""
+        real = self.__dict__.get("vm_real") or {}
+        return str(getattr(self.vms.get(self.cur), "name", "") or real.get(self.cur) or "")
+
+    def vbox_sin_perder(self):
+        """Desde fuera de una pasada (la terminal que no responde, `engine.hung`): lo de VirtualBox que no pierde nada
+        (reanudar la que está en pausa, encender la apagada). True si ha hecho algo."""
+        if self.on_pc() or self.__dict__.get("_desatascando"):
+            return False
+        return self._vbox_suave(self.i, None, "colgada") == "retry"
+
+    def _vbox_suave(self, i, e, mot):
+        """`arreglo_vbox` sin reiniciar; si VirtualBox no contesta (o no está), "" sin más."""
+        try:
+            return self.arreglo_vbox(i, e, mot, reiniciar=False)
+        except (core.Stopped, Reiniciada):
+            raise
+        except Exception as x:  # noqa: BLE001  (VirtualBox es un extra: si no se puede mirar, lo de siempre)
+            self.note(f"VirtualBox, paso {i + 1}: {type(x).__name__}: {x}", i, interno=True)
+            return ""
+
+    def arreglo_vbox(self, i, e, mot, reiniciar=True):
+        """Lo que se arregla desde VirtualBox, de menos a más, y solo con las operaciones de `vbox.py`:
+        - en pausa: se reanuda (no se pierde nada, no se pregunta);
+        - apagada, abortada o con el estado guardado: se enciende por el camino de siempre del motor (la puesta a punto:
+          espera al arranque y, si pide iniciar sesión, la tarjeta de siempre, que es del alumno);
+        - colgada del todo (`mot` «colgada», ya pasadas las esperas): se reinicia con el permiso del alumno
+          (`_permiso_reiniciar`), una sola vez por máquina y práctica, y se espera al arranque (`guard`). Si después
+          repetir el paso no es seguro (una orden que no se repite sin miedo, algo tecleado a ciegas), el paso falla con su
+          frase (`Reiniciada`) en vez de repetirse.
+        Con «colgada» o «vbox», además, el consejo para el resumen final si la máquina mejoraría con otro ajuste (nada se
+        cambia en mitad de la práctica). Devuelve "retry" si ha cambiado algo, o ""."""
+        name = self._nombre_vbox()
+        if not name:
+            return ""
+        est = vbox.estado(name)
+        if not est.get("ok"):
+            return ""
+        clase = (est.get("datos") or {}).get("clase") or ""
+        llano = (est.get("datos") or {}).get("llano") or clase
+        if clase == "pausada":
+            if not vbox.reanudar(name).get("ok"):
+                return ""
+            self.say(f"«{name}» estaba en pausa en VirtualBox: la he reanudado (no se pierde nada).", "warn")
+            self._pantalla_nueva()
+            return "retry"
+        if clase in ("apagada", "guardada"):
+            self.say(f"«{name}» está {llano} en VirtualBox: la enciendo y espero a que arranque.", "warn")
+            return "retry" if self._encender_de_nuevo() else ""
+        if mot in ("colgada", "vbox"):
+            self._consejos_vbox(name)
+        if mot != "colgada" or not reiniciar or clase not in ("encendida", "colgada"):
+            return ""
+        return self._reiniciar_colgada(i, name, clase)
+
+    def _pantalla_nueva(self):
+        """Lo que se sabía de la pantalla y la terminal de la máquina de ahora ya no vale."""
+        for d in (self.terms, self._looks, self._good):
+            d.pop(self.cur, None)
+        self.__dict__["_felt_at"] = None
+
+    def _encender_de_nuevo(self):
+        """Suelta la máquina y la vuelve a preparar como al empezar (`engine.prepare`: la enciende, espera al arranque y
+        saca la tarjeta de inicio de sesión si hace falta). True si vuelve a estar lista."""
+        self._pantalla_nueva()
+        self.reconnect()
+        try:
+            self.machine()
+        except core.Stopped:
+            raise
+        except vmlib.VMError:
+            return False
+        return self.cur in self.vms
+
+    def _permiso_reiniciar(self, name):
+        """¿Se puede reiniciar `name`? Con «ask» en «Código», nunca (ni con «siempre» guardado): la tarjeta de siempre le
+        dice al alumno que la reinicie él, como antes. Con «auto», «ia» o en el Asistente, lo recordado («siempre» /
+        «nunca») manda; si no hay nada, UNA tarjeta (es un permiso: reiniciar pierde lo que no esté guardado dentro de la
+        máquina)."""
+        if not self.automatico():
+            return False
+        got = permiso_reiniciar()
+        if got in REINICIAR:
+            return got == "siempre"
+        ans = self.ask("vm", f"La máquina «{name}» no responde. ¿La reinicio? Se pierde lo que no esté guardado dentro de "
+                             "ella.", options=[SI_SIEMPRE, SOLO_ESTA, NO_REINICIES], permiso="reiniciar")
+        if ans == SI_SIEMPRE:
+            poner_permiso_reiniciar("siempre")
+            self.say("Me lo apunto: reiniciaré sola las máquinas que se cuelguen (se cambia en Ajustes).")
+        elif ans == NO_REINICIES:
+            poner_permiso_reiniciar("nunca")
+            self.say("Me lo apunto: no reinicio ninguna máquina (se cambia en Ajustes).")
+        return ans in (SI_SIEMPRE, SOLO_ESTA)
+
+    def _reiniciar_colgada(self, i, name, clase):
+        """Reinicia la máquina colgada (con permiso, una vez por máquina y práctica) y espera a que vuelva."""
+        d = self.__dict__
+        hechas = d.setdefault("_reiniciadas", set())
+        if name in hechas:
+            return ""
+        if not self._permiso_reiniciar(name):
+            d["_sin_reiniciar"] = name
+            return ""
+        hechas.add(name)
+        self.say(f"«{name}» no responde: la reinicio desde VirtualBox y espero a que arranque.", "warn")
+        if clase == "colgada":      # (VirtualBox la ha dado por perdida: se apaga y se vuelve a encender)
+            ok = vbox.hacer("apagar_forzado", {"maquina": name}).get("ok") and self._encender_de_nuevo()
+        else:
+            ok = bool(vbox.reiniciar(name).get("ok"))
+            if ok:
+                self._pantalla_nueva()
+                self.guard()      # (el arranque; si pide iniciar sesión, la tarjeta de siempre: eso es del alumno)
+        if not ok:
+            self.say(f"No he podido reiniciar «{name}» desde VirtualBox.", "warn")
+            return ""
+        self.note(f"He reiniciado «{name}» desde VirtualBox porque no respondía.", i, interno=False)
+        st = self._paso(i)
+        if st["fn"] in A_CIEGAS or (st["fn"] in ORDENES and not _repetible(st)):
+            raise core.con_motivo(Reiniciada(
+                f"He reiniciado «{name}», que no respondía. No repito este paso: ya se había tecleado y repetirlo podría "
+                "hacer daño o escribir donde no toca."), "colgada")
+        return "retry"
+
+    def _consejos_vbox(self, name):
+        """Una vez por máquina: lo que mejoraría en su configuración de VirtualBox, como consejo para el resumen final
+        (con la máquina apagada lo cambia el alumno, o el Asistente si se lo pide). Solo mira."""
+        dichos = self.__dict__.setdefault("_aconsejadas", set())
+        if name in dichos:
+            return
+        dichos.add(name)
+        f = vbox.consultar(name)
+        datos = (f.get("datos") or {}) if f.get("ok") else {}
+        if not datos:
+            return
+        if datos.get("raton") and datos["raton"] != "usbtablet":
+            self.note(f"Consejo para «{name}»: con la máquina apagada, ponle en VirtualBox el ratón «Tableta USB» "
+                      "(Configuración → Sistema → Dispositivo apuntador). Así los clics caen donde toca.", interno=False)
+        mem, sistema = datos.get("memoria") or 0, str(datos.get("sistema") or "")
+        want = next((mb for rx, mb in MEMORIA_WINDOWS if rx.search(sistema)), 0)
+        if mem and want and mem < want:
+            self.note(f"Consejo para «{name}»: tiene {mem} MB de memoria y {sistema.split(' (')[0]} va mejor con {want} MB "
+                      "o más. Si tu ordenador va sobrado, súbesela en VirtualBox con la máquina apagada (Configuración → "
+                      "Sistema).", interno=False)
 
     # ---------------------------------------------------------------- dejar para el final
 
@@ -416,7 +618,7 @@ class Desatasco:
         roots = {p["i"]: p for p in d.get("_aparcados") or ()}
         for p in sorted(roots.values(), key=lambda p: p["i"]):
             if p["i"] not in gone:
-                self.failed.append(self.no_hecho(p["i"], f"{p['msg']} {NO_LLEGUE}", p.get("motivo")))
+                self.failed.append(self.no_hecho(p["i"], f"{p['msg']} {NO_LLEGUE}", p.get("motivo"), otra_vez=False))
                 gone.add(p["i"])
         for x in d.get("_detras") or ():
             if x["i"] not in gone:
@@ -515,7 +717,7 @@ class Desatasco:
         for q in roots:
             if not self._repetir(q):
                 todo.discard(q["i"])
-                self.failed.append(self.no_hecho(q["i"], f"{q['msg']} {NO_REPITO}", q["motivo"]))
+                self.failed.append(self.no_hecho(q["i"], f"{q['msg']} {NO_REPITO}", q["motivo"], otra_vez=False))
         self.failed[:] = [f for f in self.failed if f["i"] not in todo]
         if not todo:
             return
@@ -527,7 +729,10 @@ class Desatasco:
                 self.machine()
                 if not self.on_pc():
                     self.guard()      # que la pantalla sea usable (arranque, pantalla dormida, la sesión: lo de siempre)
-                got = self.desatascar(p["i"], core.con_motivo(vmlib.VMError(p["msg"]), p["motivo"]), None, p["motivo"])
+                # (el primer pendiente que no se repite no se desatasca: su receta podría acabar en «repite el paso» o en
+                # «ya está hecho», y ninguna de las dos vale para él; lo de detrás lo hace cada paso al fallar)
+                got = (self.desatascar(p["i"], core.con_motivo(vmlib.VMError(p["msg"]), p["motivo"]), None, p["motivo"])
+                       if p["i"] in todo else "")
             except core.Stopped:
                 raise
             except Exception as x:  # noqa: BLE001  (la máquina no está: los pasos lo dirán al fallar)
@@ -554,14 +759,20 @@ class Desatasco:
             return False
         return st["fn"] not in ORDENES or q["motivo"] in NADA_ENVIADO or _repetible(st)
 
-    def no_hecho(self, i, msg, mot):
-        """Lo que se apunta en `failed` de un paso que no ha salido: el mensaje y, si se sabe, por qué en llano."""
+    def no_hecho(self, i, msg, mot, otra_vez=None):
+        """Lo que se apunta en `failed` de un paso que no ha salido: el mensaje y, si se sabe, por qué en llano. `otra_vez`
+        (se ha vuelto a intentar al final y tampoco): si no se dice, solo un paso dejado para el final que falla ahora, en
+        la segunda vuelta (no uno que no se repite, ni uno de detrás, que en la segunda vuelta se hace por primera vez)."""
         f = {"i": i, "msg": msg}
         if mot:
             f["motivo"] = mot
             llano = en_llano(mot)
+            if mot == "orden_fallida" and "el guion no contesta" in msg:      # (una pregunta cancelada: no es un error)
+                llano = PREGUNTA_SIN_RESPUESTA
             if llano and llano.lower() not in msg.lower():
                 f["porque"] = llano
-        if self.vuelta() >= 2:
-            f["otra_vez"] = True      # (se ha vuelto a intentar al final y tampoco)
+        if otra_vez is None:
+            otra_vez = self.vuelta() == 2 and any(p["i"] == i for p in self.__dict__.get("_aparcados") or ())
+        if otra_vez:
+            f["otra_vez"] = True
         return f

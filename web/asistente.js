@@ -1414,7 +1414,12 @@
     if (estado !== "parado") {      // un Parar o un «No» no tienen fallos que contar
       for (const f of ev.fallos || []) {
         const dep = (f.dependientes || []).length ? " · y por eso tampoco " + listaPasos(f.dependientes) : "";
-        m.append(nodo("div", "a-final-fallo", (f.texto || `No ha salido: ${f.titulo || "paso " + f.paso}`) + dep));
+        const fallo = nodo("div", "a-final-fallo", (f.texto || `No ha salido: ${f.titulo || "paso " + f.paso}`) + dep);
+        // (por qué no ha salido, en llano, y si se volvió a intentar al final: lo dice el desatasco del motor)
+        const porque = [f.porque ? "Por qué: " + f.porque + "." : "",
+          f.otra_vez ? "Lo he vuelto a intentar al final y tampoco ha salido." : ""].filter(Boolean).join(" ");
+        if (porque) fallo.append(nodo("div", "a-final-porque", porque));
+        m.append(fallo);
       }
     }
     for (const d of dudosos) {

@@ -1331,5 +1331,83 @@ class TestCabeceraDePing(unittest.TestCase):
             self.assertEqual(term.waiting([{"text": text, "x": 0.0, "y": 0.0, "h": 16.0, "w": 300.0}]), "question")
 
 
+class PreguntaSinRespuesta(unittest.TestCase):
+    """Una orden pregunta algo que el guion no contesta: qué se puede contestar con Intro sin el alumno, qué nunca, qué
+    teclearía la IA para sí y para no, y cuándo la orden aún no ha hecho nada."""
+
+    def test_intro_solo_con_lo_que_propone_la_pregunta(self):
+        for q in ("¿Desea continuar? [S/n]", "Do you want to continue? [Y/n]", "¿Es correcta la información? [S/n] ",
+                  "Nombre completo []:", "Country Name (2 letter code) [AU]:", "Room Number []: "):
+            self.assertTrue(term.default_enter(q), q)
+        for q in ("¿Desea continuar? [s/N]", "Do you want to continue? [y/N]", "¿Sobrescribir? (S/N)", "Nombre completo:",
+                  "Are you sure you want to continue connecting (yes/no/[fingerprint])?", "Escriba el valor:", ""):
+            self.assertFalse(term.default_enter(q), q)
+
+    def test_nunca_un_secreto_ni_lo_que_borra_o_pierde_algo(self):
+        self.assertEqual(term.ask_risk("Nombre completo []:", "adduser alumne1"), "")
+        self.assertEqual(term.ask_risk("Do you want to continue? [Y/n]", "sudo apt install -y tree",
+                                       ["0 upgraded, 1 newly installed, 0 to remove and 3 not upgraded."]), "")
+        self.assertEqual(term.ask_risk("Is the information correct? [Y/n]", "adduser bob"), "")      # (in-FORMAT-ion, no)
+        for q, cmd, rows in (("Clave de acceso []:", "x", ()), ("Enter PIN [1234]:", "x", ()), ("Passphrase []:", "x", ()),
+                             ("cp: ¿sobrescribir 'b.txt'? (s/n)", "cp -i a.txt b.txt", ()),
+                             ("rm: remove regular file 'notas.txt'?", "rm -i notas.txt", ()),
+                             ("¿Desea continuar? [S/n]", "sudo apt remove tree", ()),
+                             ("¿Desea continuar? [S/n]", "sudo apt autoremove", ()),
+                             ("¿Desea continuar? [S/n]", "sudo apt install tree", ["Los siguientes paquetes se ELIMINARÁN:"]),
+                             ("Do you want to continue? [Y/n]", "sudo apt upgrade", ["The following packages will be REMOVED:"]),
+                             ("Proceed? [Y/n]", "sudo rm -r /srv/web", ()), ("¿Reiniciar ahora? [S/n]", "x", ()),
+                             ("", "ls", ())):
+            self.assertTrue(term.ask_risk(q, cmd, rows), (q, cmd))
+        # (los renglones pueden venir como los da la lectura de la terminal)
+        self.assertTrue(term.ask_risk("[Y/n]", "x", [{"text": "The following packages will be REMOVED:"}]))
+
+    def test_un_corchete_de_eleccion_con_dos_puntos_no_es_un_campo(self):
+        # (REV-UNION 4) «[s/N]:» con Intro diría «no»; «[yes/no]:» no propone nada: ninguno se contesta con Intro
+        for q in ("¿Desea continuar? [s/N]:", "Continue [y/N]:", "Continue [y/n]:", "Guardar [yes/no]:", "Room [1/2]:",
+                  "¿Seguro? [si/no]: "):
+            self.assertFalse(term.default_enter(q), q)
+        for q in ("¿Desea continuar? [S/n]:", "Home directory [/home/bob]:", "Country Name (2 letter code) [AU]:"):
+            self.assertTrue(term.default_enter(q), q)
+
+    def test_sobreescribir_con_las_dos_grafias_y_en_catalan(self):
+        # (REV-UNION 2) «sobrescribir» y «sobreescribir» (las dos se ven), «sobreescriure» en catalán, «Reformat»
+        for q in ("¿Sobreescribir el archivo existente? [S/n]", "¿Sobrescribir el archivo existente? [S/n]",
+                  "Voleu sobreescriure el fitxer? [S/n]", "Overwrite file? [Y/n]", "Reformat the disk? [Y/n]"):
+            self.assertTrue(term.ask_risk(q, "mytool --go"), q)
+
+    def test_apt_que_elimina_aunque_la_cabecera_quede_lejos_o_solo_se_vea_el_resumen(self):
+        # (REV-UNION 3) la cabecera a más de 15 renglones, o solo el resumen «N to remove» / «N para eliminar»
+        lejos = ["Los siguientes paquetes se ELIMINARÁN:"] + [f"  p{k}" for k in range(20)] + ["0 actualizados, 0 nuevos"]
+        self.assertTrue(term.ask_risk("¿Desea continuar? [S/n]", "sudo apt install nuevo", lejos))
+        for resumen in ("0 upgraded, 1 newly installed, 4 to remove and 0 not upgraded.",
+                        "0 actualizados, 1 nuevos se instalarán, 2 para eliminar y 0 no actualizados.",
+                        "0 actualitzats, 1 nous s'instal·laran, 3 per eliminar i 0 no actualitzats."):
+            self.assertTrue(term.ask_risk("¿Desea continuar? [S/n]", "sudo apt install nuevo", [resumen]), resumen)
+        self.assertEqual(term.ask_risk("Do you want to continue? [Y/n]", "sudo apt install nuevo",
+                                       ["0 upgraded, 1 newly installed, 0 to remove and 3 not upgraded."]), "")
+
+    def test_secretos_en_catalan_y_rm_con_su_ruta(self):
+        # (REV-UNION 9) «clau», «frase de pas»; `/bin/rm`
+        for q in ("Introdueix la clau [ ]:", "Frase de pas []:"):
+            self.assertTrue(term.ask_risk(q, "x"), q)
+        self.assertTrue(term.ask_risk("Proceed? [Y/n]", "/bin/rm -ri /srv/web"))
+
+    def test_lo_que_se_teclea_para_si_y_para_no_sale_de_la_pregunta(self):
+        self.assertEqual(term.answer_keys("¿Añadir al grupo? [s/n]"), ("s", "n"))
+        self.assertEqual(term.answer_keys("Do you want to continue? [Y/n]"), ("y", "n"))
+        self.assertEqual(term.answer_keys("Are you sure you want to continue connecting (yes/no/[fingerprint])?"),
+                         ("yes", "no"))
+        self.assertEqual(term.answer_keys("Voleu continuar? [S/n]"), ("s", "n"))
+        for q in ("Nombre completo []:", "¿Qué grupo?", "Elige (a/b)", "Room [1/2]:"):
+            self.assertEqual(term.answer_keys(q), ("", ""), q)
+
+    def test_la_confirmacion_de_antes_de_empezar(self):
+        for q in ("¿Desea continuar? [S/n]", "Do you want to continue? [Y/n]", "Voleu continuar? [S/n]",
+                  "Are you sure you want to continue connecting (yes/no/[fingerprint])?"):
+            self.assertTrue(term.asks_first(q), q)
+        for q in ("¿Es correcta la información? [S/n]", "Nombre completo []:", "cp: ¿sobrescribir 'b'?"):
+            self.assertFalse(term.asks_first(q), q)
+
+
 if __name__ == "__main__":
     unittest.main()

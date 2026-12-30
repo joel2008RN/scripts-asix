@@ -38,6 +38,7 @@ from typing import Callable
 import ai
 import buscar      # (PENSAR-A: antes de escribir, la teoría en Wikipedia y el «cómo se hace» en los foros)
 import core      # (core.load_student: las variables del alumno para peligros_en_doc)
+import desatasco      # (desatasco.en_llano: por qué no ha salido un paso, en llano)
 import dsl
 import engine
 import fleet
@@ -48,6 +49,11 @@ import screen      # (screen.state: si una máquina recién encendida ya está l
 import term      # (term.changes_session: una orden que deja la terminal en otra sesión)
 import vbox      # (la acción «virtualbox»: crear y cambiar máquinas con una lista cerrada de operaciones)
 import vm
+# la ayuda de una orden (qué programas lanza, la orden de solo lectura de su ayuda y si un error es de uso): una sola copia,
+# la de `ayuda_orden`, que usa también el desatasco del motor (consulta.py); aquí, con los mismos nombres de siempre
+from ayuda_orden import (_CONFIG_AYUDA, _DELANTE, _RE_CONFIG_AYUDA, _RE_CONFIG_MALA, _RE_ERROR_USO,  # noqa: F401
+                         _RE_NO_ENCONTRADO, _RE_OPCION_MALA, _RE_PALABRA_AYUDA, _RE_PROGRAMA_AYUDA, _RUTAS_AYUDA,
+                         MAX_LINEAS_AYUDA, _orden_ayuda_grep, _programas_de, error_de_uso, orden_ayuda)
 
 # ---------------------------------------------------------------- constantes
 
@@ -122,6 +128,9 @@ CONFIRMAR_INF = {
     peligro.CUENTA_DUDA: "borrar o bloquear una cuenta que puede ser la tuya",
     peligro.VBOX_CAMBIA: "cambiar la configuración de VirtualBox en tu PC",
     peligro.VBOX_PIERDE: "borrar o perder datos de una máquina de VirtualBox",
+    peligro.CIERRA_SESION: "cerrar o bloquear una sesión abierta en la máquina",
+    peligro.CORTAFUEGOS: "apagar o vaciar el cortafuegos de la máquina",
+    peligro.CLAVE_AJENA: "cambiar, sin que la escribas tú, la contraseña de una cuenta que puede ser la tuya",
 }
 
 # ---------------------------------------------------------------- textos (los que ve el alumno o el modelo)
@@ -139,6 +148,14 @@ TEXTO_INICIO_CAMBIADO = ("El código ha cambiado antes del paso {n} desde la úl
 TEXTO_CABECERA = "He dejado PRACTICA= y la cabecera como estaban: en una corrección no se cambian."
 TEXTO_IGUAL = "El código corregido es igual al que falló desde el paso {n}."
 TEXTO_CTRL_C = "He cortado con Ctrl+C la orden que iba en {maquina}"
+# mientras va una práctica (o una orden): lo que dice el Asistente en el chat, para no quedarse mudo
+TEXTO_TE_TOCA = "Te toca a ti: {que} En cuanto lo hagas, sigo yo."
+TEXTO_TE_TOCO = "Te tocaba a ti: {que} Ya está: sigo yo."
+TEXTO_TE_TOCA_SIN = "lo que dice la tarjeta."
+TEXTO_VUELTA = ("Estoy volviendo a intentar 1 paso que dejé para el final.",
+                "Estoy volviendo a intentar {n} pasos que dejé para el final.")
+TEXTO_OTRA_VEZ = "Lo he vuelto a intentar al final y tampoco ha salido."
+TEXTO_ESPERE_ALUMNO = "Esperé al alumno (tarjetas suyas, ya contestadas): {lista}"
 TEXTO_SIN_INVENTARIO = "No he podido ver las máquinas de VirtualBox."
 TEXTO_NO_MAQUINA = "No hay ninguna máquina llamada «{nombre}». Máquinas: {lista}."
 TEXTO_VARIAS_ENCENDIDAS = "Hay varias máquinas encendidas: {lista}. Di en cuál."
@@ -1167,10 +1184,14 @@ def _es_ocupado(e: Exception) -> bool:
     return type(e).__name__ == "Ocupado"
 
 
-def _esperar_run(ctx, run, mirar_parar: bool = True) -> bool:
+def _esperar_run(ctx, run, mirar_parar: bool = True, seguir: dict | None = None) -> bool:
     """Espera a que el Run acabe (done, stopped o error). Con Parar: run.stop() y sigue esperando a que se pare. Devuelve
-    si se ha parado por Parar."""
+    si se ha parado por Parar. Mientras espera no se queda mudo (`_seguir_run`): una tarjeta de la persona (contraseña,
+    sesión…) la dice en el chat, y al contestarla dice que sigue; en la segunda vuelta, cuántos pasos vuelve a intentar.
+    En `seguir` (si se da) deja {"esperas": [lo que tocó hacer a la persona], "vuelta": pasos de la segunda vuelta}."""
     parado = False
+    seguir = {} if seguir is None else seguir
+    seguir.setdefault("esperas", [])
     while getattr(run, "status", "done") in ("running", "waiting"):
         if mirar_parar and not parado and ctx.parar.is_set():
             parado = True
@@ -1178,8 +1199,49 @@ def _esperar_run(ctx, run, mirar_parar: bool = True) -> bool:
                 run.stop()
             except Exception:  # noqa: BLE001
                 pass
+        _seguir_run(ctx, run, seguir)
         ctx.reloj.sleep(SONDEO)
+    _seguir_run(ctx, run, seguir)      # (la tarjeta que se ha ido justo al acabar: también se dice que ya está)
     return parado
+
+
+def _que_toca(ctx, run, p: dict) -> str:
+    """Lo que pide la tarjeta `p` del motor, en una frase limpia (sin contraseñas ni marcas) y corta."""
+    que = _corto(ai._nomarks(ctx.limpiar(str(p.get("text") or ""), run)), 220).strip()
+    if not que:
+        return TEXTO_TE_TOCA_SIN
+    return que if que[-1] in ".!?…:»)" else que + "."
+
+
+def _seguir_run(ctx, run, seguir: dict) -> None:
+    """Una mirada al Run en marcha (desde `_esperar_run`): si acaba de abrir una tarjeta de la persona, un aviso
+    TEXTO_TE_TOCA con lo que pide; si la tarjeta se ha ido (contestada) y la práctica sigue, ese mismo aviso pasa a
+    TEXTO_TE_TOCO; si empieza la segunda vuelta del desatasco, TEXTO_VUELTA con los pasos que vuelve a intentar (una
+    vez). Nunca rompe la espera."""
+    try:
+        status = getattr(run, "status", "")
+        p = getattr(run, "prompt", None) if status == "waiting" else None
+        abierta = seguir.get("_tarjeta")      # (la tarjeta que se está diciendo: (objeto, id del aviso, qué pide))
+        if abierta is not None and p is not abierta[0]:
+            seguir["_tarjeta"] = None
+            # (contestada solo si la práctica sigue o ha acabado bien; con Parar, o si ha acabado en error con la tarjeta
+            # abierta, no se ha contestado nada: ni «ya está», ni cuenta como contestada para el modelo)
+            if status in ("running", "waiting", "done") and not ctx.parar.is_set():
+                ctx.ev("aviso", id=abierta[1], texto=TEXTO_TE_TOCO.format(que=abierta[2]), nivel="info")
+                seguir["esperas"].append(abierta[2])
+            abierta = None
+        if isinstance(p, dict) and abierta is None:
+            que = _que_toca(ctx, run, p)
+            e = ctx.ev("aviso", texto=TEXTO_TE_TOCA.format(que=que), nivel="info")
+            seguir["_tarjeta"] = (p, e.get("id"), que)
+        vuelta = getattr(run, "vuelta", None)
+        if callable(vuelta) and not seguir.get("vuelta") and vuelta() == 2:
+            n = len(run.pendientes() or ())
+            if n:
+                seguir["vuelta"] = n
+                ctx.ev("aviso", texto=TEXTO_VUELTA[0 if n == 1 else 1].format(n=n), nivel="info")
+    except Exception:  # noqa: BLE001  (contar lo que pasa nunca para la práctica)
+        pass
 
 
 def _cortar_salida(texto: str) -> str:
@@ -1347,7 +1409,8 @@ def orden(ctx, maquina: str, orden: str, segundos: int = 15, sistema: str = "", 
         ctx.hechas.append((maquina, texto_orden))
     try:
         arrancar(run)
-        parado = _esperar_run(ctx, run)
+        seguido = {}
+        parado = _esperar_run(ctx, run, seguir=seguido)
         if parado:
             ctrl_c(ctx, maquina, sistema)
         ctx.secretos |= set(_secretos(run))
@@ -1382,6 +1445,8 @@ def orden(ctx, maquina: str, orden: str, segundos: int = 15, sistema: str = "", 
             partes.append("Errores del motor: " + ajeno("; ".join(errores_m + fallos[1:])))
         if avisos:
             partes.append("Avisos del motor: " + ajeno("; ".join(avisos[:5])))
+        if seguido.get("esperas"):
+            partes.append(TEXTO_ESPERE_ALUMNO.format(lista=ajeno("; ".join(seguido["esperas"][:4]))))
         img = ctx.guardar_imagen(run.screen, "salida.png") if getattr(run, "screen", None) else None
         ctx.ev("salida", maquina=maquina, orden=ctx.limpiar(texto_orden, run), texto=salida, ok=ok, img=img)
         prueba = {"tipo": "orden", "texto": ctx.limpiar(f"{texto_orden} en {maquina}:\n{_cortar_salida(salida)}", run)}
@@ -2173,8 +2238,9 @@ def ejecutar_practica(ctx, desde: int = 1, *, ronda: int = 0, cuenta: bool = Fal
         campos_p["pasos"] = pasos_txt
     ctx.ev("practica", id=f"practica-{tid}", estado="en_marcha", **campos_p)
     res = None
+    seguido = {}
     try:
-        parado = _esperar_run(ctx, run)
+        parado = _esperar_run(ctx, run, seguir=seguido)
         if parado:
             steps = getattr(run, "steps", []) or []
             i = getattr(run, "i", 0)
@@ -2195,6 +2261,9 @@ def ejecutar_practica(ctx, desde: int = 1, *, ronda: int = 0, cuenta: bool = Fal
         res["ok"] = res["estado"] == "terminada" and not res["fallidos"] and res["hechos"] >= res["total"]
         if editado:
             res["texto"] = "El alumno ha editado el código.\n" + res["texto"]
+        if seguido.get("esperas"):      # (lo que tuvo que hacer la persona mientras iba, también para el modelo)
+            res["esperas"] = list(seguido["esperas"])
+            res["texto"] += "\n" + TEXTO_ESPERE_ALUMNO.format(lista=ajeno("; ".join(seguido["esperas"][:4])))
         ctx.ejecuciones.append(res)
         apuntar_ejecutado(ctx, doc)
         return res
@@ -2204,6 +2273,20 @@ def ejecutar_practica(ctx, desde: int = 1, *, ronda: int = 0, cuenta: bool = Fal
 
 
 _DEPENDE = re.compile(r"depend[íi]a del paso (\d+)", re.I)
+TEXTO_SIN_VOLVER = "No he llegado a volver a este paso."
+
+
+def _porque_fallo(f: dict) -> dict:
+    """De un paso fallado del motor: {"motivo", "porque" (en llano), "otra_vez" (lo volvió a intentar al final)}. El
+    porqué es el que apunta el motor o, si no lo apunta (su mensaje ya lo dice), el de su motivo."""
+    motivo = str(f.get("motivo") or "")
+    porque = str(f.get("porque") or "")
+    if not porque and motivo:
+        try:
+            porque = str(desatasco.en_llano(motivo) or "")
+        except Exception:  # noqa: BLE001
+            porque = ""
+    return {"motivo": motivo, "porque": porque, "otra_vez": bool(f.get("otra_vez"))}
 
 
 def resumen_ejecucion(run, desde: int = 1, extra=()) -> dict:
@@ -2236,7 +2319,23 @@ def resumen_ejecucion(run, desde: int = 1, extra=()) -> dict:
             linea = L(run.line(steps[i])) if 0 <= i < total else ""
         except Exception:  # noqa: BLE001
             linea = ""
-        fallidos.append({"paso": i + 1, "titulo": _titulo_de(aps, i + 1), "linea": linea, "msg": msg, "por": por})
+        fallidos.append({"paso": i + 1, "titulo": _titulo_de(aps, i + 1), "linea": linea, "msg": msg, "por": por,
+                         **_porque_fallo(f)})
+    try:
+        estado_run = run.state() or {}
+    except Exception:  # noqa: BLE001
+        estado_run = {}
+    # lo dejado para el final que, al acabar, no está ni hecho ni dado por no hecho (el motor lo cierra él; por si acaso):
+    # nunca cuenta como hecho
+    for x in list(estado_run.get("pendientes") or []):
+        i = x.get("i") if isinstance(x, dict) else None
+        if isinstance(i, int) and i not in vistos and 0 <= i < total:
+            vistos.add(i)
+            por = x.get("por")
+            fallidos.append({"paso": i + 1, "titulo": _titulo_de(aps, i + 1), "linea": "",
+                             "msg": L(f"{x.get('msg', '')} {TEXTO_SIN_VOLVER}".strip()),
+                             "por": int(por) + 1 if isinstance(por, int) else None, "porque": "", "otra_vez": False,
+                             "motivo": ""})
     fallidos.sort(key=lambda x: x["paso"])
     fallo_set = {x["paso"] - 1 for x in fallidos}
     if status == "done":
@@ -2246,10 +2345,6 @@ def resumen_ejecucion(run, desde: int = 1, extra=()) -> dict:
         pasados |= set(range(min(max(0, desde - 1), total)))
     hechos = len({i for i in pasados if 0 <= i < total} - fallo_set)
     primer = min((x["paso"] for x in fallidos if x["por"] is None), default=None)
-    try:
-        estado_run = run.state() or {}
-    except Exception:  # noqa: BLE001
-        estado_run = {}
     # pasos dados por buenos SOLO porque la IA lo dice (ACUERDOS A1): uno por paso, de 1; no cuentan como «ayudados»
     dudosos, vistos_d = [], set()
     for d in list(estado_run.get("dudosos") or []):
@@ -2285,7 +2380,9 @@ def resumen_ejecucion(run, desde: int = 1, extra=()) -> dict:
                 s = salidas.get(x["paso"] - 1)
                 cola = f" | Salida: {ajeno(L(s.get('texto', ''))[-cap_salida:])}" if s and cap_salida and s.get("texto") else ""
                 # (el mensaje del motor y los avisos pueden llevar texto de la terminal: entre marcas; SEG-9)
-                p.append(f"- Paso {x['paso']} ({x['titulo']}): {x['linea']} → {ajeno(x['msg'])}{cola}")
+                porque = f" · Por qué: {x['porque']}" if x.get("porque") else ""
+                otra = f" · {TEXTO_OTRA_VEZ}" if x.get("otra_vez") else ""
+                p.append(f"- Paso {x['paso']} ({x['titulo']}): {x['linea']} → {ajeno(x['msg'])}{porque}{otra}{cola}")
         if dudosos:
             p.append("Pasos sin comprobar (la IA dice que ya estaban; no está comprobado):")
             p += [f"- Paso {d['paso']}: {ajeno(d['texto'])}" for d in dudosos]
@@ -2648,28 +2745,6 @@ _PROGRAMAS_CONTRASENA = (
     "xfreerdp vncviewer ldapadd ldapmodify ldapsearch openssl keytool zip unzip 7z 7za encfs gocryptfs veracrypt "
     "mount.cifs ecryptfs-setup-private").split()
 _RE_PIDE_SUELTO = re.compile(r"\bread\s+-\w*s|\bread-host\b|\bget-credential\b|-assecurestring\b|\bnet\s+user\b.*\*", re.I)
-_DELANTE = {"env", "nohup", "time", "nice", "ionice", "timeout", "command", "builtin", "exec", "stdbuf", "xargs", "then",
-            "do", "else", "if", "while", "!", "{"}
-
-
-def _programas_de(orden: str) -> list[str]:
-    """Los programas que lanza una orden (el primero de cada trozo entre `;`, `&&`, `||`, `|`, `(`, `$(`, comillas o
-    comillas invertidas), en minúsculas y sin la ruta, saltando lo que va delante sin ser el programa (env, nohup, VAR=x,
-    las opciones de sudo…). Basta para saber qué se ejecuta, no para ejecutarlo."""
-    out = []
-    for trozo in re.split(r"&&|\|\||[;|&()`'\"\n]|\$\(", str(orden or "")):
-        palabras = trozo.split()
-        k = 0
-        while k < len(palabras):
-            w = palabras[k].lower()
-            if w in _DELANTE or re.fullmatch(r"[A-Za-z_]\w*=\S*", palabras[k]) or (k and w.startswith("-")):
-                k += 1
-                continue
-            out.append(w.rsplit("/", 1)[-1].rsplit("\\", 1)[-1])
-            if w.rsplit("/", 1)[-1] not in ("sudo", "doas", "pkexec", "run0"):
-                break
-            k += 1      # (tras sudo, el programa que lanza también cuenta)
-    return out
 _RE_PASO_NEUTRO = re.compile(r'^\s*(?:#.*|espera\b.*|captura\b.*|tecla\b.*|)$')
 _RE_TECLEJA = re.compile(r'^(\s*(?:si_falla\s+|si_(?:veu|no_veu|surt)\s+"(?:[^"\\]|\\.)*"\s+)?(?:dins\s+"(?:[^"\\]|\\.)*"\s+)?'
                          r'tecleja\s+)("(?:[^"\\]|\\.)*"|\'[^\']*\')')
@@ -5901,13 +5976,6 @@ TEXTO_AYUDA_NO_VALE = "No miro la ayuda: «{programa}» no es un nombre de progr
 TEXTO_AYUDA_WINDOWS = "La ayuda de la máquina solo se mira en Linux."
 TEXTO_AYUDA_NADA = ("No sale nada de «{programa}»{de} en {maquina}: o no está instalado, o su ayuda no lo dice.")
 TEXTO_AYUDA_NO_HECHA = "No he podido mirar la ayuda de «{programa}» en {maquina}: {por_que}"
-_RE_PROGRAMA_AYUDA = re.compile(r"[a-z0-9][a-z0-9_.+-]{0,30}")      # (con «_»: «sshd_config»)
-_RE_PALABRA_AYUDA = re.compile(r"[A-Za-z0-9._-]{2,30}")
-_RE_CONFIG_AYUDA = re.compile(r"(?:_config|\.conf|\.cfg|\.ini|\.cnf)$")
-_CONFIG_AYUDA = {"fstab", "sudoers", "hosts", "crontab.d", "interfaces", "exports", "hostname", "passwd", "group",
-                 "shadow", "login.defs"}
-MAX_LINEAS_AYUDA = 14        # renglones de la ayuda de la máquina de UNA consulta (se leen de la pantalla)
-_RUTAS_AYUDA = ("/usr/bin", "/usr/sbin", "/usr/local/bin", "/usr/local/sbin")
 
 
 def _par_ayuda(valor) -> list | None:
@@ -5918,43 +5986,6 @@ def _par_ayuda(valor) -> list | None:
         return None
     palabra = ws[1] if len(ws) > 1 and _RE_PALABRA_AYUDA.fullmatch(ws[1]) else ""
     return [ws[0].lower(), palabra]
-
-
-def orden_ayuda(programa: str, palabra: str = "", sistema: str = "") -> str:
-    """La orden de SOLO LECTURA que enseña la ayuda real de `programa` en la máquina ("" si el programa o la palabra no
-    valen, o si es Windows). Primero el MANUAL de la máquina (`man`, peligro.solo_lectura lo da por bueno solo en su
-    forma inocua: «man [sección] página», sin opciones): con palabra, los renglones del manual que la tienen (con dos de
-    contexto); sin ella, las primeras líneas (NOMBRE y SINOPSIS). Los archivos de configuración («sshd_config», «*.conf»,
-    «fstab»…) se miran en la sección 5. Si el manual no está o no dice nada, `grep` sale con 1 y corre lo de siempre
-    (`_orden_ayuda_grep`: los textos de ayuda que lleva dentro el ejecutable, o los renglones de /etc con la palabra).
-    Corta a propósito: la salida se lee de la pantalla. `--help` no se usa: ejecutar un programa cualquiera no es seguro."""
-    p, w = str(programa or "").strip().lower(), str(palabra or "").strip()
-    if "win" in str(sistema or "").lower() or not _RE_PROGRAMA_AYUDA.fullmatch(p):
-        return ""
-    if w and not _RE_PALABRA_AYUDA.fullmatch(w):
-        return ""
-    config = bool(_RE_CONFIG_AYUDA.search(p) or p in _CONFIG_AYUDA)
-    pagina = f"man 5 {p}" if config else f"man {p}"
-    if w:
-        mayus = "" if w.startswith("-") else "-i "      # (-P y -p son opciones distintas)
-        mira = f"grep {mayus}-m 4 -A 2 -- '{w}'"
-    else:
-        mira = f"grep -m {MAX_LINEAS_AYUDA} -- '[[:alnum:]]'"
-    return f"{pagina} 2>/dev/null | {mira} || {_orden_ayuda_grep(p, w, config)}"
-
-
-def _orden_ayuda_grep(p: str, w: str, config: bool) -> str:
-    """Lo de siempre, ya con `p` y `w` validados: solo `grep` (de un programa, los textos de ayuda de su ejecutable; de un
-    archivo de configuración, sus renglones de /etc)."""
-    if config:
-        if w:
-            return f"grep -r -h -s -i -m 6 --include='{p}*' -- '{w}' /etc | head -n 15"
-        return f"grep -r -h -s -m 15 --include='{p}' -- '[[:alnum:]]' /etc | head -n 15"
-    rutas = " ".join(f"{d}/{p}" for d in _RUTAS_AYUDA)
-    if not w:
-        return f"grep -a -h -s -i -o -m 3 -- '[[:print:]]*usage:[[:print:]]*' {rutas} | head -n 15"
-    mayus = "" if w.startswith("-") else "-i "
-    return f"grep -a -h -s {mayus}-o -m 8 -- '[[:print:]]*{w}[[:print:]]*' {rutas} | head -n 12"
 
 
 def ayuda_maquina(ctx, maquina: str, programa: str, palabra: str = "", sistema: str = "") -> dict:
@@ -6003,47 +6034,6 @@ def ayuda_maquina(ctx, maquina: str, programa: str, palabra: str = "", sistema: 
         # (B: el porqué de una ayuda que no ha salido, en su suceso: antes salía «fallo» a secas)
         ctx.ev("herramienta", id=h.get("id"), texto=h.get("texto"), estado="ok" if ok else "fallo",
                **({} if ok else {"detalle": ai._nomarks(str(res.get("texto") or ""))[:300]}))
-
-
-_RE_ERROR_USO = re.compile(r"(?i)(?:invalid|unrecogni[sz]ed|unknown|illegal)\s+option|\busage:|bad configuration option|"
-                           r"command not found|no such option")
-_RE_OPCION_MALA = re.compile(r"(?i)(?:invalid|unrecogni[sz]ed|unknown|illegal)\s+option\s*(?::\s*)?(?:--\s+)?"
-                             r"[\"'‘`]?(-{0,2}[A-Za-z0-9][\w.-]*)")
-_RE_CONFIG_MALA = re.compile(r"(?i)(?:([\w./-]+):\s*line\s+\d+:\s*)?bad configuration option:?\s*([A-Za-z0-9._-]+)")
-_RE_NO_ENCONTRADO = re.compile(r"(?i)(?:^|[\s:])([a-z0-9][\w.+-]*):\s*(?:command\s+)?not found|command\s+'([^']+)'\s+not found")
-
-
-def error_de_uso(orden: str, error: str) -> tuple[str, str] | None:
-    """(programa, opción) si `error` es un error de USO de la orden (opción que no existe, «usage:», «Bad configuration
-    option», «command not found»): lo que se mira en la ayuda de la máquina. La opción puede ser "" (se mira el
-    «usage:»). Programa y opción, solo si valen para orden_ayuda; si no, None."""
-    e = str(error or "")
-    if not _RE_ERROR_USO.search(e):
-        return None
-    progs = [x for x in _programas_de(orden) if x not in ("sudo", "doas", "pkexec", "run0")]
-    prog, opcion = (progs[0] if progs else ""), ""
-    m = _RE_CONFIG_MALA.search(e)
-    if m:
-        if m.group(1):
-            prog = m.group(1).rsplit("/", 1)[-1].lower()
-        elif prog in ("sshd", "ssh"):
-            prog += "_config"
-        opcion = m.group(2)
-    elif re.search(r"(?i)not found", e) and _RE_NO_ENCONTRADO.search(e):
-        m = _RE_NO_ENCONTRADO.search(e)
-        prog, opcion = (m.group(1) or m.group(2) or prog).lower(), ""
-    else:
-        m = _RE_OPCION_MALA.search(e)
-        if m:
-            opcion = m.group(1)
-            if not opcion.startswith("-"):
-                opcion = ("-" if len(opcion) == 1 else "--") + opcion
-        lider = re.match(r"\s*([a-z0-9][\w.+-]*):\s", e)
-        if lider and lider.group(1).lower() in progs:
-            prog = lider.group(1).lower()
-    if not _RE_PROGRAMA_AYUDA.fullmatch(prog or ""):
-        return None
-    return prog, (opcion if _RE_PALABRA_AYUDA.fullmatch(opcion or "") else "")
 
 
 # ---- antes de escribir: pensar qué hay que consultar y buscarlo (PENSAR-A)

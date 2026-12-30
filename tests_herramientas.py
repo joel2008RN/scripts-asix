@@ -17,6 +17,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+import desatasco
 import dsl
 import engine
 import buscar
@@ -99,7 +100,7 @@ class Base(unittest.TestCase):
             return tka.RunFalso(doc, segundos=kw.get("segundos", 0.005), pasos_mal=kw.get("pasos_mal"),
                                 salidas=kw.get("salidas"), tarjeta=kw.get("tarjeta"), motor_consultas=kw.get("motor", 0),
                                 secretos=kw.get("secretos", ()), layout=layout, start=start, out_root=out, onfail=onfail,
-                                verify=verify, settings=settings, dudosos=kw.get("dudosos"))
+                                verify=verify, settings=settings, dudosos=kw.get("dudosos"), aparcados=kw.get("aparcados"))
         p = mock.patch.object(H, "nuevo_run", fn)
         p.start()
         self.addCleanup(p.stop)
@@ -650,7 +651,8 @@ class Ejecutar(Base):
         self.guardar()
         res = H.ejecutar_practica(self.ctx, desde=7, ronda=1)
         self.assertEqual(res["fallidos"][0], {"paso": 10, "titulo": "Comprobar que existe", "linea": 'executa "id prova1"',
-                                              "msg": "no ha salido «uid=»", "por": None})
+                                              "msg": "no ha salido «uid=»", "por": None, "motivo": "", "porque": "",
+                                              "otra_vez": False})
         self.assertEqual(res["fallidos"][1]["por"], 10)
         self.assertEqual((res["primer_fallo"], res["hechos"], res["ok"], res["desde"], res["ronda"]), (10, 10, False, 7, 1))
         self.assertEqual(self.puesto.creados[0].start, 6)
@@ -5110,6 +5112,132 @@ class XVirtualBox(Base):
         self.assertEqual(c["texto"], "Esto puede apagar o reiniciar la máquina. ¿Lo hago?")
         self.assertNotIn("vbox", c)
         self.assertNotIn("detalle", c["ordenes"][0])
+
+
+class XLoQueNoSale(Base):
+    """Tarea 8 del encargo de unión: el Asistente cuenta bien lo que no ha salido (el porqué en llano, si lo volvió a
+    intentar al final), dice cuándo da la segunda vuelta, no cuenta como hecho lo que no lo está y, ante una tarjeta de
+    la persona, dice qué espera y, al contestarla, que sigue."""
+
+    TEXTO = "Escribe la contraseña de sudo en «Ubuntu Server» y pulsa Intro."
+
+    def contestar_tarjeta(self, visto):
+        """Como el alumno: en cuanto la práctica abre su tarjeta, apunta los avisos que ya se ven y la contesta."""
+        def alumno():
+            for _ in range(2000):
+                run = self.puesto.creados[-1] if self.puesto.creados else None
+                if run is not None and run.prompt:
+                    for _ in range(200):      # (el Asistente lo dice mientras espera, antes de que se conteste)
+                        if any(H.TEXTO_TE_TOCA.format(que=self.TEXTO) == e.get("texto") for e in list(self.eventos)):
+                            break
+                        time.sleep(0.005)
+                    visto.extend(e.get("texto") for e in list(self.eventos) if e["tipo"] == "aviso")
+                    run.answer(True)
+                    return
+                time.sleep(0.005)
+        threading.Thread(target=alumno, daemon=True).start()
+
+    def test_tarjeta_de_la_persona_dice_que_espera_y_al_contestar_sigue(self):
+        self.runs_falsos(tarjeta={"kind": "espera", "text": self.TEXTO, "en": 5})
+        self.guardar()
+        visto = []
+        self.contestar_tarjeta(visto)
+        res = H.ejecutar_practica(self.ctx, cuenta=False)
+        self.assertIn(H.TEXTO_TE_TOCA.format(que=self.TEXTO), visto)      # (lo dijo mientras esperaba)
+        self.assertEqual((res["ok"], res["hechos"], res["total"]), (True, 12, 12))      # (y al contestar ha seguido)
+        avisos = [e for e in self.eventos if e["tipo"] == "aviso" and self.TEXTO in e.get("texto", "")]
+        self.assertEqual([e["texto"] for e in avisos], [H.TEXTO_TE_TOCA.format(que=self.TEXTO),
+                                                        H.TEXTO_TE_TOCO.format(que=self.TEXTO)])
+        self.assertEqual(avisos[0]["id"], avisos[1]["id"])      # (el mismo aviso: uno solo en el chat)
+        self.assertEqual(res["esperas"], [self.TEXTO])
+        self.assertIn(H.TEXTO_ESPERE_ALUMNO.format(lista=H.ajeno(self.TEXTO)), res["texto"])
+
+    def test_con_parar_o_un_error_la_tarjeta_abierta_no_cuenta_como_contestada(self):
+        # (REV-UNION, Asistente 9) ni «Ya está: sigo yo» ni «ya contestadas» de una tarjeta que nadie ha contestado
+        self.runs_falsos(tarjeta={"kind": "espera", "text": self.TEXTO, "en": 5})
+        self.guardar()
+
+        def alumno():
+            for _ in range(2000):
+                run = self.puesto.creados[-1] if self.puesto.creados else None
+                if run is not None and run.prompt:
+                    time.sleep(0.2)
+                    self.ctx.parar.set()      # pulsa Parar sin contestar
+                    return
+                time.sleep(0.005)
+        threading.Thread(target=alumno, daemon=True).start()
+        res = H.ejecutar_practica(self.ctx, cuenta=False)
+        self.assertFalse(res.get("esperas"))
+        self.assertNotIn("ya contestadas", res["texto"])
+        self.assertNotIn(H.TEXTO_TE_TOCO.format(que=self.TEXTO), [a["texto"] for a in self.de_tipo("aviso")])
+
+        class R:
+            status, prompt = "waiting", {"kind": "espera", "text": self.TEXTO}
+        run, seguir = R(), {"esperas": []}
+        self.ctx.parar.clear()
+        H._seguir_run(self.ctx, run, seguir)
+        run.status, run.prompt = "error", None      # (la práctica muere con la tarjeta abierta)
+        H._seguir_run(self.ctx, run, seguir)
+        self.assertEqual(seguir["esperas"], [])
+        self.assertEqual([a["texto"] for a in self.de_tipo("aviso")].count(H.TEXTO_TE_TOCO.format(que=self.TEXTO)), 0)
+
+    def test_tambien_en_una_orden_suelta(self):
+        self.runs_falsos(tarjeta={"kind": "espera", "text": self.TEXTO, "en": 2})
+        visto = []
+        self.contestar_tarjeta(visto)
+        r = H.orden(self.ctx, "Ubuntu Server", "sudo apt update")
+        self.assertIn(H.TEXTO_TE_TOCA.format(que=self.TEXTO), visto)
+        self.assertTrue(r["ok"], r)
+        self.assertIn(H.TEXTO_TE_TOCO.format(que=self.TEXTO), [a["texto"] for a in self.de_tipo("aviso")])
+        self.assertIn(H.TEXTO_ESPERE_ALUMNO.format(lista=H.ajeno(self.TEXTO)), r["texto"])
+
+    def test_sin_contrasenas_en_lo_que_dice(self):
+        self.runs_falsos(tarjeta={"kind": "espera", "text": "Escribe Secreta99 en la máquina.", "en": 5},
+                         secretos=("Secreta99",))
+        self.guardar()
+        threading.Thread(target=lambda: [time.sleep(0.2), self.puesto.creados[-1].answer(True)], daemon=True).start()
+        H.ejecutar_practica(self.ctx, cuenta=False)
+        self.assertNotIn("Secreta99", json.dumps(self.eventos, ensure_ascii=False))
+        self.assertTrue(any(e["tipo"] == "aviso" and e["texto"].startswith("Te toca a ti: Escribe ") for e in self.eventos))
+
+    def test_segunda_vuelta_y_lo_que_no_ha_salido_con_su_porque(self):
+        self.runs_falsos(aparcados={4: {"msg": "No he conseguido una terminal.", "motivo": "sin_terminal", "sale": True},
+                                    9: {"msg": "La terminal sigue ocupada.", "motivo": "terminal_ocupada", "sale": False}})
+        self.guardar()
+        res = H.ejecutar_practica(self.ctx, cuenta=False)
+        vueltas = [a["texto"] for a in self.de_tipo("aviso") if a["texto"].startswith("Estoy volviendo")]
+        self.assertEqual(vueltas, ["Estoy volviendo a intentar 2 pasos que dejé para el final."])
+        self.assertEqual((res["ok"], res["hechos"], res["total"]), (False, 11, 12))
+        f = res["fallidos"][0]
+        llano = desatasco.en_llano("terminal_ocupada")
+        self.assertEqual((f["paso"], f["motivo"], f["porque"], f["otra_vez"]), (10, "terminal_ocupada", llano, True))
+        self.assertIn(f"· Por qué: {llano} · {H.TEXTO_OTRA_VEZ}", res["texto"])
+
+    def test_un_paso_que_vuelve_a_intentar_se_dice_en_singular(self):
+        self.runs_falsos(aparcados={9: {"msg": "No responde.", "motivo": "no_responde", "sale": True}})
+        self.guardar()
+        res = H.ejecutar_practica(self.ctx, cuenta=False)
+        self.assertIn(H.TEXTO_VUELTA[0], [a["texto"] for a in self.de_tipo("aviso")])
+        self.assertTrue(res["ok"], res)
+
+    def test_el_porque_si_el_motor_no_lo_apunta_sale_de_su_motivo(self):
+        run = tka.RunFalso(nuevo_doc(), segundos=0,
+                           pasos_mal={9: {"msg": "«id prova1»: no such user", "motivo": "orden_fallida"},
+                                      10: {"msg": "no sale «uid=»", "motivo": "no_encuentro", "porque": "otra cosa"}})
+        run._main()
+        f = H.resumen_ejecucion(run)["fallidos"]
+        self.assertEqual([(x["porque"], x["otra_vez"]) for x in f],
+                         [(desatasco.en_llano("orden_fallida"), False), ("otra cosa", False)])
+
+    def test_lo_dejado_para_el_final_sin_acabar_no_cuenta_como_hecho(self):
+        run = tka.RunFalso(nuevo_doc(), segundos=0, aparcados={9: {"msg": "La pantalla está en negro.", "motivo": "negra"}})
+        run._segunda_vuelta = lambda: None      # (como si se hubiera cortado antes de volver a él)
+        run._main()
+        self.assertEqual(run.status, "done")
+        r = H.resumen_ejecucion(run)
+        self.assertEqual(r["hechos"], 11)
+        self.assertEqual([x["paso"] for x in r["fallidos"]], [10])
+        self.assertIn(H.TEXTO_SIN_VOLVER, r["fallidos"][0]["msg"])
 
 
 if __name__ == "__main__":

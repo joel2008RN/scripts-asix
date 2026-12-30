@@ -1,14 +1,14 @@
-"""Pruebas de la parte 2 del desatasco (consulta.py y su sitio en el motor): la copia de las piezas del Asistente, los foros
+"""Pruebas de la parte 2 del desatasco (consulta.py y su sitio en el motor): las piezas que comparte con el Asistente, los foros
 también sin renglón de error, el manual de la propia máquina, el cerrojo de lo que escribe la IA, la reescritura del paso
 con sus topes y lo recordado, y la consulta a la IA (`ai.rewrite_step`).
 Con máquinas y una IA de mentira: ni red (la IA de mentira contesta en este mismo ordenador), ni VirtualBox, ni ventanas."""
 import testkit  # noqa: F401  (lo primero: aísla los datos del alumno)
-import inspect
 import json
 import unittest
 from unittest import mock
 
 import ai
+import ayuda_orden
 import buscar
 import consulta
 import core
@@ -73,15 +73,14 @@ def lines(*rows):
 
 
 class CopiaDelAsistente(unittest.TestCase):
-    """Las piezas copiadas de herramientas.py tienen que seguir siendo iguales (se unificarán al juntar los equipos)."""
+    """Las piezas de la ayuda de una orden ya no son una copia: son las mismas de `ayuda_orden` que usa el Asistente."""
 
-    def test_son_iguales_que_las_de_herramientas(self):
-        for name in ("_programas_de", "orden_ayuda", "_orden_ayuda_grep", "error_de_uso"):
-            self.assertEqual(inspect.getsource(getattr(consulta, name)), inspect.getsource(getattr(herramientas, name)), name)
-        for name in ("_DELANTE", "_RE_PROGRAMA_AYUDA", "_RE_PALABRA_AYUDA", "_RE_CONFIG_AYUDA", "_CONFIG_AYUDA",
-                     "MAX_LINEAS_AYUDA", "_RUTAS_AYUDA", "_RE_ERROR_USO", "_RE_OPCION_MALA", "_RE_CONFIG_MALA",
-                     "_RE_NO_ENCONTRADO"):
-            self.assertEqual(getattr(consulta, name), getattr(herramientas, name), name)
+    def test_son_las_mismas_que_las_de_herramientas(self):
+        for name in ("_programas_de", "orden_ayuda", "_orden_ayuda_grep", "error_de_uso", "_DELANTE", "_RE_PROGRAMA_AYUDA",
+                     "_RE_PALABRA_AYUDA", "_RE_CONFIG_AYUDA", "_CONFIG_AYUDA", "MAX_LINEAS_AYUDA", "_RUTAS_AYUDA",
+                     "_RE_ERROR_USO", "_RE_OPCION_MALA", "_RE_CONFIG_MALA", "_RE_NO_ENCONTRADO"):
+            self.assertIs(getattr(consulta, name), getattr(herramientas, name), name)
+            self.assertIs(getattr(consulta, name), getattr(ayuda_orden, name), name)
 
 
 class ForosSinRenglonDeError(unittest.TestCase):
@@ -249,11 +248,14 @@ class Cerrojo(unittest.TestCase):
             self.assertTrue(why, rows)
 
     def test_ni_cerrar_la_sesion_ni_contrasenas_ni_cortar_la_red(self):
-        for cmd in ("logout", "exit", "su -", "sudo su", "passwd", "sudo ufw disable", "sudo iptables -F",
-                    "pkill -u alumne", "loginctl terminate-user alumne", "gnome-session-quit --no-prompt"):
+        # (lo que corta la sesión o abre el cortafuegos ya lo para antes peligro.peligrosa, como en el Asistente; lo que
+        # no pide permiso allí, como exit, su o passwd, lo para NO_SOLA)
+        peligrosas = ("sudo ufw disable", "sudo iptables -F", "pkill -u alumne", "loginctl terminate-user alumne",
+                      "gnome-session-quit --no-prompt")
+        for cmd in ("logout", "exit", "su -", "sudo su", "passwd") + peligrosas:
             steps, why = self.ok('executa "ls /srv"', 0, [f'executa "{cmd}"'])
             self.assertIsNone(steps, cmd)
-            self.assertIn("sesión", why, cmd)
+            self.assertIn("puede estropear algo" if cmd in peligrosas else "sesión", why, cmd)
         # corregir la orden que ha fallado, sí (es su programa)
         self.assertEqual(self.ok('executa "ufw allow 22"', 0, ['executa "sudo ufw allow 22"'])[1], "")
 
@@ -364,9 +366,11 @@ class AntesDeLaTarjetaDeHazloTu(unittest.TestCase):
         self.assertEqual(run.after_ai(0), "hecho")
         self.assertEqual(run.after_ai(0), "retry")      # (una vez)
 
-    def test_si_no_sale_la_tarjeta_de_siempre(self):
+    def test_si_no_sale_ya_no_hay_tarjeta(self):
+        # (encargo de unión: lo que la IA pidió al alumno y no estaba en la pantalla no es de la persona; ni en «Código»
+        # ni en el Asistente sale la tarjeta de «esto hazlo tú»: el paso queda fallado y se deja para el final)
         run, got = self.go(False)
-        self.assertEqual((got, run.asked), (True, ["espera"]))
+        self.assertEqual((got, run.asked, run.seen), (False, [], ["desatascar", "reescribir"]))
         self.assertEqual(run.after_ai(0), "retry")
 
 

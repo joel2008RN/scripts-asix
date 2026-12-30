@@ -379,12 +379,13 @@ class Insistir(unittest.TestCase):
         self.assertEqual([e["kind"] for e in late], ["ia"])      # una vez, en el registro
         self.assertFalse([n for n in run.notes if n["msg"].startswith("Llevo")])
 
-    def stuck(self, room, wait=0, calls_before=None, plan=None, student=0):
+    def stuck(self, room, wait=0, calls_before=None, plan=None, student=0, pw=False):
         """`ai_help` a mano, dos veces, con una IA que contesta algo que no vale (con su motivo) o, con `plan`, eso por
         orden. `room`: lista con lo que dice `ai.holgura()` (la IA puede cambiarlo). `wait`: segundos que tarda en
         contestar; `student`: segundos que tarda el alumno en una tarjeta. Devuelve (ejecutor, máquina, lo que devolvió
-        cada vuelta, consultas)."""
-        run, fake = helper()
+        cada vuelta, consultas). `pw`: mientras la IA piensa la primera vez, la terminal se pone a pedir una contraseña."""
+        screens = {**SCREENS, "pw": BASE + STUDENT["su"]}
+        run, fake = helper(screens)
         if calls_before:
             run._ai_calls = dict(calls_before)
         c, calls, plan = testkit.Clock(), [], list(plan or [])
@@ -394,6 +395,8 @@ class Insistir(unittest.TestCase):
             c.now += wait
             if len(calls) == 1 and len(room) > 1:
                 room.pop(0)      # a partir de la primera consulta contesta otro servicio
+            if len(calls) == 1 and pw:
+                fake.now = "pw"
             if plan:
                 return plan.pop(0)
             ai.refused = "no es JSON"
@@ -401,11 +404,13 @@ class Insistir(unittest.TestCase):
 
         def wait_student(msg, check=None, extra=None):
             c.now += student
+            if fake.now == "pw":      # (el alumno escribe la contraseña: la petición se va)
+                fake.now = "a"
             fake.go("b" if "clic Cinco" in fake.did else "a")
         run.wait_student = wait_student
         with mock.patch.object(recover, "time", c), mock.patch.object(ai, "ready", lambda: [{"name": "Mía"}]), \
                 mock.patch.object(ai, "resting", lambda *a, **k: ""), mock.patch.object(ai, "advise", advise), \
-                mock.patch.object(ai, "refused", ""), mock.patch.object(ai, "holgura", lambda: room[0]), fake_screen(SCREENS):
+                mock.patch.object(ai, "refused", ""), mock.patch.object(ai, "holgura", lambda: room[0]), fake_screen(screens):
             tried = []
             got = [run.ai_help(0, "No veo «Hola».", tried) for _ in range(2)]
         return run, fake, got, calls
@@ -430,17 +435,16 @@ class Insistir(unittest.TestCase):
         self.assertEqual([e["kind"] for e in run.log if e["msg"].startswith("Llevo 4 minutos")], ["ia"])
 
     def test_esperar_al_alumno_no_cuenta_para_el_tope_de_tiempo(self):
-        # (MPR-9) la IA pide al alumno que acepte un permiso y el alumno tarda 5 minutos. Antes, al volver, «Llevo 4 minutos
-        # buscando con la IA…» y no se le preguntaba más (1 consulta de 6); ahora sigue y acierta.
-        # (HR-15) un `pide_alumno` sin nada del alumno en pantalla ya no abre la tarjeta a la primera: la IA insiste (la
-        # segunda vez sí la abre, en la pestaña «Código»)
-        plan = [("pide_alumno", "acepta el permiso de administrador", "Mía")] * 2 + [("clic_text", "Cinco", "Mía")]
-        run, fake, got, calls = self.stuck(["amplio"], wait=5, plan=plan, student=300)
-        self.assertEqual((got, len(calls)), ([True, True], 3))
+        # (MPR-9) la IA pide al alumno que escriba la contraseña que pide la terminal y el alumno tarda 5 minutos. Antes, al
+        # volver, «Llevo 4 minutos buscando con la IA…» y no se le preguntaba más; ahora sigue y acierta.
+        # (HR-15) la tarjeta sale porque en la pantalla hay algo del alumno: un `pide_alumno` sin eso ya no abre ninguna
+        plan = [("pide_alumno", "escribe la contraseña", "Mía"), ("clic_text", "Cinco", "Mía")]
+        run, fake, got, calls = self.stuck(["amplio"], wait=5, plan=plan, student=300, pw=True)
+        self.assertEqual((got, len(calls)), ([True, True], 2))
         self.assertIn("clic Cinco", fake.did)
         self.assertFalse([e for e in run.log if e["msg"].startswith("Llevo")])
         # lo que tarda la IA sí cuenta: 250 s en contestar (y el alumno, 300) → a la 2.ª vuelta lleva 250 s de IA y lo deja
-        run, fake, got, calls = self.stuck(["amplio"], wait=250, plan=list(plan), student=300)
+        run, fake, got, calls = self.stuck(["amplio"], wait=250, plan=list(plan), student=300, pw=True)
         self.assertEqual((got, len(calls)), ([True, False], 1))
 
     def test_la_memoria_solo_guarda_lo_que_sirvio(self):
@@ -820,13 +824,14 @@ class PideAlumnoHR15(unittest.TestCase):
             self.assertTrue(any(recover.NOT_YET in h for h in calls[1]["historia"]), calls[1]["historia"])
             self.assertEqual(sum(run._ai_calls.values()), 2)      # (cuenta como consulta)
 
-    def test_si_insiste_tarjeta_en_codigo_y_fallo_en_el_asistente(self):
+    def test_si_insiste_el_paso_falla_sin_tarjeta_en_los_dos_flujos(self):
+        # (encargo de unión, tarea 7) lo que pide la IA sin nada del alumno en pantalla no es de la persona: ni en «Código»
+        # con «ia» sale la tarjeta de «esto hazlo tú»; el paso queda fallado con lo que dijo la IA y se deja para el final
         plan = [("pide_alumno", "Pulsa tú en Cinco", "Mía")]
-        run, fake, got, calls, tried = ask_ai(CODE, 0, plan, True)
-        self.assertEqual((got, len(calls), run.asked), (True, 2, ["espera"]))
-        run, fake, got, calls, tried = ask_ai(CODE, 0, plan, False)
-        self.assertEqual((got, len(calls), run.asked), (False, 2, []))
-        self.assertIn("La IA dice: Pulsa tú en Cinco", run.fail_msg(0, "No veo «Hola»."))
+        for flow in (True, False):
+            run, fake, got, calls, tried = ask_ai(CODE, 0, plan, flow)
+            self.assertEqual((got, len(calls), run.asked), (False, 2, []), flow)
+            self.assertIn("La IA dice: Pulsa tú en Cinco", run.fail_msg(0, "No veo «Hola»."))
 
     def test_sin_consultas_sin_tiempo_o_con_un_no_se_decide_el_flujo(self):
         cases = [dict(calls_before={0: 5}),      # (amplio: 6 por paso) la del «todavía no» era la última
@@ -834,21 +839,20 @@ class PideAlumnoHR15(unittest.TestCase):
                  dict(plan=[("pide_alumno", "Hazlo tú", "Mía"), ("no_se", "", "Mía")])]
         for case in cases:
             plan = case.pop("plan", [("pide_alumno", "Hazlo tú", "Mía"), ("clic_text", "Cinco", "Mía")])
-            run, fake, got, calls, tried = ask_ai(CODE, 0, plan, True, **case)
-            self.assertEqual((got, run.asked), (True, ["espera"]), case)
-            self.assertNotIn("clic Cinco", fake.did)
-            run, fake, got, calls, tried = ask_ai(CODE, 0, plan, False, **case)
-            self.assertEqual((got, run.asked), (False, []), case)
-            self.assertNotIn("clic Cinco", fake.did)
-            self.assertFalse(run.ai_last(0, tried))      # una sola vez por paso
+            for flow in (True, False):      # (en los dos, sin tarjeta)
+                run, fake, got, calls, tried = ask_ai(CODE, 0, plan, flow, **case)
+                self.assertEqual((got, run.asked), (False, []), (case, flow))
+                self.assertNotIn("clic Cinco", fake.did)
+                self.assertFalse(run.ai_last(0, tried))      # una sola vez por paso
 
     def test_la_decision_aplazada_tambien_cuando_el_motor_ya_no_pregunta(self):
         # (engine.rescue_order) con las consultas del paso gastadas, el motor ya no llama a `ai_help`: `ai_last` decide
         run, fake, got, calls, tried = ask_ai(CODE, 0, [("pide_alumno", "Hazlo tú", "Mía"), ("clic_text", "Cinco", "Mía")])
         self.assertEqual((got, run.asked, tried.count(recover._ASKED)), (True, [], 1))
         with fake_screen(SCREENS):
-            self.assertTrue(run.ai_last(0, tried))
-        self.assertEqual(run.asked, ["espera"])
+            self.assertFalse(run.ai_last(0, tried))      # (lo decide sin tarjeta: el paso queda fallado)
+        self.assertEqual(run.asked, [])
+        self.assertTrue(any("no ha encontrado otro camino" in e["msg"] for e in run.log))
 
     def test_con_algo_del_alumno_en_pantalla_tarjeta_en_los_dos_flujos(self):
         for name in STUDENT:

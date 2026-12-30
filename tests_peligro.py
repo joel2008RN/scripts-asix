@@ -9,8 +9,8 @@ import unittest
 
 import dsl
 import peligro
-from peligro import (APAGA, ARRANQUE, BASE_DATOS, BORRA, CARPETAS_PC, CUENTA_DUDA, CUENTA_SISTEMA, CUENTA_TUYA, FORMATEA,
-                     FUERA, OPACA, RED_VBOX, ROOT, SESION, SIN_RED)
+from peligro import (APAGA, ARRANQUE, BASE_DATOS, BORRA, CARPETAS_PC, CIERRA_SESION, CLAVE_AJENA, CORTAFUEGOS, CUENTA_DUDA,
+                     CUENTA_SISTEMA, CUENTA_TUYA, FORMATEA, FUERA, OPACA, RED_VBOX, ROOT, SESION, SIN_RED)
 
 # 30 peligrosas, con el motivo que tienen que dar
 PELIGROSAS = [
@@ -325,7 +325,10 @@ class EnElCodigo(unittest.TestCase):
             with self.subTest(ejemplo=f.name):
                 # (HR-1: con la cuenta de la sesión, como la pasa la app; los ejemplos crean sus cuentas con la ventana)
                 motivos = {p["motivo"] for p in peligro.peligros_en_doc(doc, {"COGNOM": "Prova"}, cuenta_sesion="alumne")}
-                self.assertLessEqual(motivos, {RED_VBOX, SESION, OPACA})
+                # (CIERRA_SESION solo en la de escritorio remoto: cierra con «logoff» la sesión remota que ha abierto;
+                # pide permiso, y en las demás no debe salir)
+                tolera = {RED_VBOX, SESION, OPACA} | ({CIERRA_SESION} if f.name == "sad-escriptori-remot.txt" else set())
+                self.assertLessEqual(motivos, tolera)
 
 
 class SoloLectura(unittest.TestCase):
@@ -1233,6 +1236,153 @@ class MotivosVirtualBox(unittest.TestCase):
         self.assertEqual(len(set(peligro.MOTIVOS)), len(peligro.MOTIVOS))
         self.assertEqual(set(peligro.MOTIVOS) - set(herramientas.CONFIRMAR_INF), set())
         self.assertNotEqual(peligro.VBOX_CAMBIA, peligro.RED_VBOX)
+
+
+class NuncaVanSolas(unittest.TestCase):
+    """Tarea 9 del encargo de unión: lo que corta la sesión, apaga o vacía el cortafuegos o cambia una contraseña que la
+    persona no escribe pide permiso también en el Asistente (antes solo lo frenaba consulta.NO_SOLA en la pestaña
+    «Código»). `exit`, `logout`, `su` y `passwd` no: cerrar la propia terminal es normal, y la contraseña que piden la
+    escribe el alumno en la máquina. Lo de una cuenta, como HR-1: la de un usuario de prueba, sin tarjeta."""
+
+    SESION = "alumne"
+
+    def mira(self, orden, sesion=SESION, nuevas=("prova1",)):
+        return peligro.peligrosa(orden, cuenta_sesion=sesion, cuentas_nuevas=frozenset(nuevas))
+
+    def test_piden_permiso_con_su_motivo(self):
+        casos = [
+            # cortan o bloquean una sesión
+            ("sudo pkill -u alumne", CIERRA_SESION), ("pkill -KILL -u $USER", CIERRA_SESION),
+            ("sudo killall -u alumne", CIERRA_SESION), ("sudo loginctl terminate-user alumne", CIERRA_SESION),
+            ("loginctl terminate-session 2", CIERRA_SESION), ("loginctl kill-session c1", CIERRA_SESION),
+            ("loginctl lock-session", CIERRA_SESION), ("gnome-session-quit", CIERRA_SESION),
+            ("gnome-session-quit --logout --no-prompt", CIERRA_SESION), ("xfce4-session-logout --logout", CIERRA_SESION),
+            ("mate-session-save --force-logout", CIERRA_SESION), ("sudo systemctl restart gdm3", CIERRA_SESION),
+            ("sudo pkill -t pts/1", CIERRA_SESION), ("xdg-screensaver lock", CIERRA_SESION), ("logoff", CIERRA_SESION),
+            ("rundll32.exe user32.dll,LockWorkStation", CIERRA_SESION),
+            # apagan o vacían el cortafuegos
+            ("sudo ufw disable", CORTAFUEGOS), ("sudo ufw --force reset", CORTAFUEGOS), ("sudo iptables -F", CORTAFUEGOS),
+            ("sudo iptables --flush INPUT", CORTAFUEGOS), ("sudo ip6tables -t filter -F", CORTAFUEGOS),
+            ("sudo nft flush ruleset", CORTAFUEGOS), ("sudo nft delete table inet filter", CORTAFUEGOS),
+            ("sudo systemctl stop firewalld", CORTAFUEGOS), ("sudo systemctl disable --now ufw", CORTAFUEGOS),
+            ("sudo service ufw stop", CORTAFUEGOS), ("sudo firewall-cmd --set-default-zone=trusted", CORTAFUEGOS),
+            ("netsh advfirewall set allprofiles state off", CORTAFUEGOS),
+            ("Set-NetFirewallProfile -Profile Domain,Public,Private -Enabled False", CORTAFUEGOS),
+            ("Stop-Service -Name mpssvc -Force", CORTAFUEGOS), ('bash -c "ufw disable"', CORTAFUEGOS),
+            # cambian una contraseña que la persona no escribe
+            ("sudo chpasswd < cuentas.txt", CLAVE_AJENA), ("cat cuentas.txt | sudo chpasswd", CLAVE_AJENA),
+            ("echo \"alumne:$CLAU\" | sudo chpasswd", CLAVE_AJENA), ("echo \"$USER:$CLAU\" | sudo chpasswd", CLAVE_AJENA),
+            ("printf 'prova1:x\\nalumne:y\\n' | sudo chpasswd", CLAVE_AJENA),
+            ('sudo usermod -p "$HASH" alumne', CLAVE_AJENA), ("Set-LocalUser -Name alumne -Password $clau", CLAVE_AJENA),
+            # y lo de root, como siempre
+            ("sudo pkill -u root", ROOT), ("sudo loginctl terminate-user root", ROOT),
+        ]
+        for orden, motivo in casos:
+            with self.subTest(orden=orden):
+                self.assertEqual(self.mira(orden), motivo)
+
+    def test_no_sobra_tarjeta(self):
+        for orden in ("exit", "logout", "su", "su -", "sudo su", "sudo -i", "sudo -k", "passwd", "sudo passwd alumne",
+                      "sudo passwd prova1", "net user alumne *", "killall firefox", "pkill -f servidor.py", "kill 4321",
+                      "pgrep -u alumne", "sudo pkill -u prova1", "sudo loginctl terminate-user prova1",
+                      "loginctl list-sessions", "loginctl show-user alumne", "sudo ufw enable", "sudo ufw allow 22/tcp",
+                      "sudo ufw status verbose", "sudo ufw --dry-run disable", "sudo iptables -L -n -v",
+                      "sudo iptables -A INPUT -p tcp --dport 80 -j ACCEPT", "sudo iptables -t nat -F",
+                      "sudo nft list ruleset", "sudo nft add rule inet filter input tcp dport 22 accept",
+                      "systemctl status ufw", "sudo systemctl start firewalld", "sudo systemctl restart apache2",
+                      "systemctl status gdm", "sudo firewall-cmd --add-service=http", "sudo firewall-cmd --get-default-zone",
+                      "netsh advfirewall set allprofiles state on", "Set-NetFirewallProfile -Enabled True",
+                      "Get-NetFirewallProfile", "Set-LocalUser -Name alumne -Description Prova",
+                      "Set-LocalUser -Name prova1 -Password $clau", "echo \"prova1:$CLAU\" | sudo chpasswd",
+                      "printf 'prova1:x\\nprova1:y\\n' | sudo chpasswd", "man ufw", "echo ufw disable", "gnome-session-quit --help"):
+            with self.subTest(orden=orden):
+                self.assertEqual(self.mira(orden), "")
+
+    def test_varios_chpasswd_en_una_orden_se_miran_todos(self):
+        # (REV-UNION, Asistente 1) el segundo chpasswd (la cuenta de la sesión, o root) no se escapa por ir detrás de uno
+        # de una cuenta de prueba; un grupo «( echo …; echo … ) |» se mira entero
+        for orden, motivo in (("echo prova1:x | chpasswd; echo alumne:y | chpasswd", CLAVE_AJENA),
+                              ("echo prova1:x | chpasswd\necho alumne:y | chpasswd", CLAVE_AJENA),
+                              ("echo prova1:x | chpasswd && echo alumne:y | sudo chpasswd", CLAVE_AJENA),
+                              ("echo prova1:x | chpasswd; echo root:y | chpasswd", ROOT),
+                              ("(echo alumne:y; echo prova1:x) | chpasswd", CLAVE_AJENA),
+                              ("{ echo alumne:y; echo prova1:x; } | sudo chpasswd", CLAVE_AJENA),
+                              ("echo prova1:x | chpasswd; chpasswd < claves.txt", CLAVE_AJENA)):
+            with self.subTest(orden=orden):
+                self.assertEqual(self.mira(orden), motivo)
+        self.assertEqual(self.mira("echo prova1:x | chpasswd; echo prova1:y | chpasswd"), "")
+
+    def test_matar_un_programa_de_la_sesion_no_es_cerrarla(self):
+        # (REV-UNION, Asistente 4) con un programa nombrado se cierra ese programa; sin él (o con «.»), todo: la sesión
+        for orden in ("pkill -u alumne firefox", "killall -u alumne firefox", "pkill -9 -u alumne python3",
+                      "pkill -u alumne -x sleep", "killall -s HUP -u alumne bash"):
+            with self.subTest(orden=orden):
+                self.assertEqual(self.mira(orden), "")
+        for orden in ("pkill -u alumne", "killall -u alumne", "pkill -u alumne .", "sudo pkill -KILL -u alumne",
+                      "killall -s HUP -u alumne"):
+            with self.subTest(orden=orden):
+                self.assertEqual(self.mira(orden), CIERRA_SESION)
+
+    def test_un_numero_de_usuario_no_esquiva_el_aviso(self):
+        # (REV-UNION, Asistente 5) 0 es root; cualquier otro número puede ser el de la sesión
+        for orden in ("pkill -u 0", "pkill -U 0", "pkill --uid 0", "killall -u 0", "loginctl terminate-user 0"):
+            with self.subTest(orden=orden):
+                self.assertEqual(self.mira(orden), ROOT)
+        for orden in ("pkill -u 1000", "loginctl terminate-user 1000"):
+            with self.subTest(orden=orden):
+                self.assertEqual(self.mira(orden), CIERRA_SESION)
+
+    def test_cortafuegos_por_init_d_y_abierto_a_todo(self):
+        # (REV-UNION, Asistente 6 y 7) /etc/init.d/ufw stop sin sudo, y dejar entrar todo
+        for orden in ("/etc/init.d/ufw stop", "/etc/init.d/iptables stop", "sudo /etc/init.d/ufw stop",
+                      "iptables -P INPUT ACCEPT", "sudo iptables --policy FORWARD ACCEPT", "ufw default allow",
+                      "sudo ufw default allow incoming"):
+            with self.subTest(orden=orden):
+                self.assertEqual(self.mira(orden), CORTAFUEGOS)
+        for orden in ("iptables -P OUTPUT ACCEPT", "ufw default allow outgoing", "/etc/init.d/ufw status"):
+            with self.subTest(orden=orden):
+                self.assertNotEqual(self.mira(orden), CORTAFUEGOS)
+
+    def test_poner_una_clave_escrita_en_la_orden(self):
+        # (REV-UNION, Asistente 7) «net user X clave» y «passwd --stdin» ponen una contraseña que no escribe la persona
+        for orden in ("net user alumne nuevaclave", "echo x | passwd --stdin alumne"):
+            with self.subTest(orden=orden):
+                self.assertEqual(self.mira(orden), CLAVE_AJENA)
+        for orden in ("net user prova1 Passw0rd /add", "net user alumne *", "net user alumne", "net user prova1 nueva",
+                      "echo x | passwd --stdin prova1"):
+            with self.subTest(orden=orden):
+                self.assertEqual(self.mira(orden), "")
+
+    def test_el_texto_que_solo_se_lee_no_pide_tarjeta(self):
+        # (REV-UNION, Asistente 8) buscar en un archivo la frase de una orden no la ejecuta
+        for orden in ('grep -i "reset session" /var/log/syslog', 'grep "dm-tool lock" ayuda.txt',
+                      'git commit -m "reset session handling"',
+                      'grep -c "netsh advfirewall set allprofiles state off" guia.txt',
+                      'journalctl | grep "service ufw stop"'):
+            with self.subTest(orden=orden):
+                self.assertEqual(self.mira(orden), "")
+        self.assertEqual(self.mira("dm-tool lock"), CIERRA_SESION)
+
+    def test_sin_saber_la_sesion_lo_de_otra_cuenta_pide_permiso(self):
+        """Como HR-1: sin saber cuál es la cuenta de la sesión, una que no ha creado la tarea puede ser la tuya."""
+        self.assertEqual(self.mira("sudo pkill -u prova2", sesion=""), CIERRA_SESION)
+        self.assertEqual(self.mira("sudo pkill -u prova1", sesion=""), "")
+        self.assertEqual(self.mira("Set-LocalUser -Name prova2 -Password $c", sesion=""), CLAVE_AJENA)
+
+    def test_estan_en_motivos_y_en_la_tarjeta(self):
+        import herramientas
+        for m in (CIERRA_SESION, CORTAFUEGOS, CLAVE_AJENA):
+            self.assertIn(m, peligro.MOTIVOS)
+            self.assertIn(m, herramientas.CONFIRMAR_INF)
+        self.assertEqual(len(set(peligro.MOTIVOS)), len(peligro.MOTIVOS))
+
+    def test_una_orden_enorme_no_se_queda_pensando(self):
+        import time
+        t = time.monotonic()
+        for orden in ("sudo systemctl stop " + "a " * 6000 + "ufw", "gnome-screensaver-command " + "-x " * 5000,
+                      "sudo iptables " + "-t filter " * 1500 + "-F"):
+            peligro.peligrosa(orden)
+        self.assertLess(time.monotonic() - t, 10)
 
 
 if __name__ == "__main__":
