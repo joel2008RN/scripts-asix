@@ -146,6 +146,40 @@ def _esperar(p):
         pass
 
 
+# Lo que pone opencv en el entorno de la app al importarse: sus carpetas de Qt (plugins y letras) y sus bibliotecas
+# delante en LD_LIBRARY_PATH. Un programa del alumno (o VirtualBox) que las herede puede arrancar con piezas de Qt
+# equivocadas, así que no se le pasan.
+_VARIABLES_QT = ("QT_QPA_PLATFORM_PLUGIN_PATH", "QT_QPA_FONTDIR")
+
+
+def _de_la_app(ruta):
+    """¿Esa carpeta es de las piezas de Python de la app? (dentro de opencv, o dentro del entorno virtual de la app)."""
+    if not ruta:
+        return False
+    if any(p in ("cv2", "opencv", "opencv_python.libs") for p in ruta.replace("\\", "/").split("/")):
+        return True
+    if sys.prefix != sys.base_prefix:      # solo con entorno virtual: sin él, sys.prefix es /usr y no se quita nada
+        real, base = os.path.realpath(ruta), os.path.realpath(sys.prefix)
+        return real == base or real.startswith(base.rstrip(os.sep) + os.sep)
+    return False
+
+
+def entorno_limpio(base=None):
+    """El entorno para lo que arranca la app (programas del alumno y VBoxManage): el de siempre, sin las variables de Qt
+    que dejó opencv ni sus carpetas en LD_LIBRARY_PATH. Lo que haya puesto el alumno por su cuenta se queda."""
+    env = dict(os.environ if base is None else base)
+    for clave in _VARIABLES_QT:
+        if _de_la_app(env.get(clave, "")):
+            env.pop(clave)
+    if "LD_LIBRARY_PATH" in env:
+        quedan = [p for p in env["LD_LIBRARY_PATH"].split(os.pathsep) if p and not _de_la_app(p)]
+        if quedan:
+            env["LD_LIBRARY_PATH"] = os.pathsep.join(quedan)
+        else:
+            env.pop("LD_LIBRARY_PATH")
+    return env
+
+
 def _lanzar(args):
     """ÚNICA función del módulo que arranca algo: una lista de argumentos (nunca un texto para la consola), sin entrada
     ni salida, en su propia sesión y sin esperar a que el programa acabe. True si arrancó. Con la marca `_WEBBROWSER`
@@ -157,7 +191,7 @@ def _lanzar(args):
         if args[0] == _WEBBROWSER:
             return len(args) == 2 and bool(webbrowser.open(args[1]))
         p = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                             start_new_session=True, close_fds=True)
+                             start_new_session=True, close_fds=True, env=entorno_limpio())
     except (OSError, ValueError, TypeError, subprocess.SubprocessError, webbrowser.Error):
         return False
     threading.Thread(target=_esperar, args=(p,), daemon=True).start()      # recoge al hijo cuando acabe (sin zombis)

@@ -1043,6 +1043,17 @@ class Lanzar(unittest.TestCase):
         for canal in ("stdin", "stdout", "stderr"):
             self.assertIs(kw.get(canal), pc.subprocess.DEVNULL)
 
+    def test_lo_que_se_abre_no_hereda_las_variables_de_qt_de_la_app(self):
+        sucio = {"QT_QPA_PLATFORM_PLUGIN_PATH": "/x/site-packages/cv2/qt/plugins", "QT_QPA_FONTDIR": "/x/cv2/qt/fonts",
+                 "LD_LIBRARY_PATH": "/x/site-packages/cv2/../../lib64:/opt/mia/lib", "LANG": "ca_ES.UTF-8"}
+        with mock.patch.dict(os.environ, sucio), mock.patch.object(pc.subprocess, "Popen") as popen:
+            self.assertTrue(LANZAR_REAL(["programa"]))
+        env = popen.call_args.kwargs["env"]
+        self.assertNotIn("QT_QPA_PLATFORM_PLUGIN_PATH", env)
+        self.assertNotIn("QT_QPA_FONTDIR", env)
+        self.assertEqual(env["LD_LIBRARY_PATH"], "/opt/mia/lib")
+        self.assertEqual(env["LANG"], "ca_ES.UTF-8")      # lo demás se queda
+
     def test_no_espera_al_programa(self):
         with mock.patch.object(pc.subprocess, "Popen") as popen:
             popen.return_value.wait.side_effect = lambda *a, **k: time.sleep(10)

@@ -15,6 +15,8 @@ import unicodedata
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+import pc
+
 MEM = Path(os.environ.get("SCRIPTS_ASIX_MEM", Path.home() / ".local" / "share" / "scripts-asix" / "memoria"))
 
 # ---------------------------------------------------------------- lo que dice VBoxManage
@@ -22,8 +24,12 @@ MEM = Path(os.environ.get("SCRIPTS_ASIX_MEM", Path.home() / ".local" / "share" /
 
 def _vbox(*args, timeout=15):
     """Una orden a VBoxManage. Devuelve (ha ido bien, lo que ha escrito, el error)."""
+    if os.environ.get("SCRIPTS_ASIX_PRUEBAS") and getattr(subprocess.run, "__module__", "") == "subprocess":
+        # bajo las pruebas solo se llega a VBoxManage si `subprocess.run` es un doble: la de verdad, nunca (como host.py)
+        raise AssertionError("una prueba ha intentado usar el VirtualBox de verdad")
     try:
-        r = subprocess.run(["VBoxManage", *args], capture_output=True, text=True, errors="replace", timeout=timeout)
+        r = subprocess.run(["VBoxManage", *args], capture_output=True, text=True, errors="replace", timeout=timeout,
+                           env=pc.entorno_limpio())
         return r.returncode == 0, r.stdout, r.stderr.strip()
     except subprocess.TimeoutExpired:
         return False, "", "VirtualBox no ha contestado a tiempo"

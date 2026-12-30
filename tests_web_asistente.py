@@ -477,7 +477,8 @@ class Js(unittest.TestCase):
                   "Solo contesto; no toco las máquinas.", "Puedo usar tus máquinas virtuales. Te enseño el plan antes de empezar.",
                   "Uso de hoy: ", "Sigo sola en cuanto acabes.", "Hecho, continuar", "Abrir en la pestaña Código", "Ver código",
                   "Hecho, con ", " sin comprobar", "Parado por ti en el paso ", "Seguir", "No lo he hecho (dijiste que no)",
-                  "Solo se puede con la última tarea", "Sigues con: ", "Olvidar esta tarea"):
+                  "Solo se puede con la última tarea", "Sigues con: ", "Olvidar esta tarea",
+                  "Sí, hazlo igualmente", "Sí, fes-ho", "Yes, do it", "Se pierde: ", "no he cambiado nada"):
             self.assertIn(t, js, t)
 
     def test_ia_integrada_textos_y_rutas(self):
@@ -1703,6 +1704,64 @@ class PaginaConGuion(unittest.TestCase):
         self.assertIn("Parado antes de contestar: no lo he hecho.", todo)
         for nada in ("Parado por ti", "dijiste que no", "No has dado permiso"):
             self.assertNotIn(nada, todo)
+
+    def test_tarjeta_de_virtualbox_frase_llana_orden_en_pequeno_roja_aparte_y_en_su_idioma(self):
+        """La acción «virtualbox»: cada cambio en llano («Memoria de «UbuntuSrv»: 2048 MB → 4096 MB») y debajo, en pequeño,
+        la orden de VBoxManage; la roja (pierde datos) se ve distinta y dice qué se pierde; textos en el idioma del alumno."""
+        cambio = {"tipo": "confirmar", "id": "c1", "seq": 2, "vbox": True, "rojo": False, "idioma": "es", "estado": "esperando",
+                  "texto": "Voy a cambiar esto en VirtualBox. ¿Lo hago?",
+                  "ordenes": [{"paso": None, "orden": "Memoria de «UbuntuSrv»: 2048 MB → 4096 MB",
+                               "detalle": "VBoxManage modifyvm UbuntuSrv --memory=4096",
+                               "motivo": "cambia la configuración de VirtualBox en tu PC"},
+                              {"paso": None, "orden": "Procesadores de «UbuntuSrv»: 1 → 2",
+                               "detalle": "VBoxManage modifyvm UbuntuSrv --cpus=2",
+                               "motivo": "cambia la configuración de VirtualBox en tu PC"}]}
+        rojo = {"tipo": "confirmar", "id": "c0", "seq": 1, "vbox": True, "rojo": True, "idioma": "ca", "estado": "no",
+                "texto": "Això perd dades i no es pot desfer. Ho faig?",
+                "ordenes": [{"paso": None, "orden": "Esborrar del disc «PC-W11»", "detalle": "VBoxManage unregistervm PC-W11 --delete",
+                             "motivo": "borra o pierde datos de una máquina de VirtualBox",
+                             "pierde": "S'esborren els seus discos (1, 25 GB)."}]}
+        self.abrir({"conv": {"mensajes": [rojo, cambio], "tarea": {"id": T1, "estado": "abierta"}}, "ocupada": True})
+        lee = """(() => { const t = [...document.querySelectorAll('#a-mensajes .a-confirmar')]; return t.length === 2 && t.map((m) => ({
+            clases: m.className, titulo: m.querySelector('.a-tc-titulo').textContent,
+            frases: [...m.querySelectorAll('.a-vbox-frase')].map((x) => x.textContent),
+            ordenes: [...m.querySelectorAll('code.a-vbox-orden')].map((x) => x.textContent),
+            pierde: [...m.querySelectorAll('.a-vbox-pierde')].map((x) => x.textContent),
+            motivos: m.querySelectorAll('.a-motivo').length,
+            sub: (m.querySelector('.a-tc-sub') || {}).textContent || "",
+            botones: [...m.querySelectorAll('.a-tc-botones button')].map((b) => [b.textContent, b.className]),
+            letra: [getComputedStyle(m.querySelector('.a-vbox-frase')).fontSize, getComputedStyle(m.querySelector('code.a-vbox-orden')).fontSize],
+            borde: getComputedStyle(m).borderLeftWidth })); })()"""
+        t = self.ch.esperar(lee)
+        r, c = t
+        self.assertIn("a-vbox-rojo", r["clases"])
+        self.assertNotIn("a-vbox-rojo", c["clases"])
+        self.assertEqual(r["frases"], ["Esborrar del disc «PC-W11»"])
+        self.assertEqual(r["pierde"], ["Es perd: S'esborren els seus discos (1, 25 GB)."])
+        self.assertEqual(r["sub"], "✕ No has donat permís: no he canviat res.")
+        self.assertEqual(c["frases"], ["Memoria de «UbuntuSrv»: 2048 MB → 4096 MB", "Procesadores de «UbuntuSrv»: 1 → 2"])
+        self.assertEqual(c["ordenes"], ["VBoxManage modifyvm UbuntuSrv --memory=4096", "VBoxManage modifyvm UbuntuSrv --cpus=2"])
+        self.assertEqual((c["pierde"], c["motivos"], r["motivos"]), ([], 0, 0))
+        self.assertEqual(c["botones"], [["Sí, hazlo", "primary"], ["No", ""]])
+        self.assertLess(float(c["letra"][1][:-2]), float(c["letra"][0][:-2]))      # (la orden, más pequeña que la frase)
+        self.assertGreater(float(r["borde"][:-2]), float(c["borde"][:-2]))      # (la roja se ve distinta)
+        self.ch.js("document.querySelectorAll('#a-mensajes .a-confirmar')[1].querySelector('.a-tc-botones button').click(); 1")
+        self.assertEqual(self.esperar_post("/api/asistente/confirmar"), [{"conv": CONV, "si": True}])
+
+    def test_tarjeta_de_virtualbox_roja_abierta_en_ingles(self):
+        rojo = {"tipo": "confirmar", "id": "c3", "seq": 2, "vbox": True, "rojo": True, "idioma": "en", "estado": "esperando",
+                "texto": "This loses data and cannot be undone. Shall I?",
+                "ordenes": [{"paso": None, "orden": "Power off «PC-W11» by force", "detalle": "VBoxManage controlvm PC-W11 poweroff",
+                             "motivo": "borra o pierde datos de una máquina de VirtualBox",
+                             "pierde": "It is like pulling the plug."}]}
+        self.abrir({"conv": {"mensajes": [rojo], "tarea": {"id": T1, "estado": "abierta"}}, "ocupada": True})
+        b = self.ch.esperar("(() => { const m = document.querySelector('#a-mensajes .a-vbox-rojo'); return m && "
+                            "[...m.querySelectorAll('.a-tc-botones button')].map((b) => [b.textContent, b.className]); })()")
+        self.assertEqual(b, [["Yes, do it anyway", "peligro"], ["No", ""]])
+        todo = self.ch.js("document.getElementById('a-mensajes').textContent")
+        self.assertIn("You lose: It is like pulling the plug.", todo)
+        self.ch.js("[...document.querySelectorAll('#a-mensajes .a-vbox-rojo button')].pop().click(); 1")
+        self.assertEqual(self.esperar_post("/api/asistente/confirmar"), [{"conv": CONV, "si": False}])
 
     def test_r6_seguir_desde_el_paso_manda_la_tarea(self):
         self.abrir({"conv": {"mensajes": [final(T1, seq=2, estado="parado", hechos=9, total=24, parado_en=10, reintentar_desde=10)],

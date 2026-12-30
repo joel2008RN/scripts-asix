@@ -35,6 +35,7 @@ import dsl
 import herramientas
 import pc
 import peligro
+import vbox      # (la acción «virtualbox»: los nombres de las operaciones y validar sus datos)
 
 try:
     import motores
@@ -48,7 +49,7 @@ except ImportError:
 # ---------------------------------------------------------------- acciones, temas y topes
 
 ACCIONES = ("preguntar", "plan", "mirar_pantalla", "orden", "buscar", "escribir_codigo", "ejecutar_practica", "ordenador",
-            "responder", "terminar")
+            "virtualbox", "responder", "terminar")
 TEMAS = ("linux", "linux_escritorio", "windows", "windows_server", "redes", "packet_tracer", "seguridad")
 MODOS = ("preguntar", "hacer", "olvidar")
 
@@ -60,6 +61,8 @@ TOPE_ESCRIBIR = 3            # escribir_codigo por tarea, contando las rondas de
 TOPE_EJECUCIONES = 3         # ejecuciones de la práctica por tarea (1 + 2 rondas)
 TOPE_PLANES = 3
 TOPE_ORDENADOR = 6           # acciones «ordenador» (abrir cosas en el PC del alumno) por tarea
+TOPE_VBOX = 15               # operaciones de VirtualBox (acción «virtualbox», contando las de mirar) por tarea
+MAX_VBOX_LOTE = 10           # operaciones en una sola acción «virtualbox»
 RONDAS = 2                   # reparaciones automáticas por tarea (P2 del dueño)
 # la práctica ejercicio a ejercicio (DISENO C): la lleva el programa, sin consultar al agente
 TOPE_EJERCICIO = 14          # consultas del Asistente por ejercicio (escritor, repaso, rondas); pasado, se sigue con otro
@@ -134,6 +137,19 @@ M_PC_CLAVE = "Esa dirección lleva algo que parece una clave o una contraseña: 
 M_PC_TOPE = "Ya has usado las {n} acciones «ordenador» de esta tarea. Termina con lo que tienes."
 M_PC_TERMINAL = ("«ordenador» no abre la terminal de una máquina virtual ni ejecuta órdenes: usa «orden» con el nombre de "
                  "la máquina.")
+# la acción «virtualbox»: crear y cambiar máquinas (lista cerrada de vbox.py; nada de órdenes de VBoxManage escritas)
+M_VBOX_OP = ("En «virtualbox», «op» «{op}» no existe. Operaciones: " + ", ".join(vbox.OPS) + ".")
+M_VBOX_LISTA = ("En «virtualbox», «cambios» tiene que ser una lista de operaciones, cada una un objeto con «op» y sus "
+                "datos (o una sola operación con «op» en «args»).")
+M_VBOX_LOTE = "En «virtualbox» van " + str(MAX_VBOX_LOTE) + " operaciones como mucho de una vez."
+M_VBOX_TOPE = "Ya has usado las {n} operaciones de VirtualBox de esta tarea. Termina con lo que tienes."
+M_VBOX_QUEDAN = ("En esta tarea van {n} operaciones de VirtualBox como mucho y te quedan {quedan}: pide solo las que de "
+                 "verdad hagan falta.")
+M_VBOX_NO = "En «virtualbox», «{op}» no vale: {motivo}"
+M_VBOX_SIN_MAQUINA = ("En «virtualbox», «{op}» no vale: {motivo} Las máquinas se escriben con su nombre de VirtualBox; "
+                      "una que crea este mismo «virtualbox» (crear, clonar, importar) va antes en «cambios».")
+M_VBOX_EXACTA = ("En «virtualbox», «{op}» pierde datos: la máquina va con su nombre exacto de VirtualBox, no con uno "
+                 "parecido. Las que hay: {lista}.")
 M_OPCIONES = "En «preguntar», «opciones» tiene que ser una lista de 2 a 4 respuestas cortas."
 M_PASOS = "En «plan», «pasos» tiene que ser una lista de 1 a 8 pasos cortos."
 M_RESPONDER = ("Has hecho un plan para la máquina y aún no has mirado nada en ella: usa «orden» o «mirar_pantalla», "
@@ -414,6 +430,11 @@ ALIAS_ACCION = {
     "ordenador": ("ordenador", "ordinador", "pc", "computer", "mi_ordenador", "el_ordenador", "abrir_en_ordenador",
                   "abrir_en_el_ordenador", "abrir_en_pc", "abrir_pc", "abrir_web", "abrir_pagina", "abrir_programa", "open_url",
                   "open_web", "pc_alumno", "ordenador_alumno"),
+    "virtualbox": ("virtualbox", "vbox", "virtual_box", "vboxmanage", "vbox_manage", "maquina_virtual", "maquinas_virtuales",
+                   "configurar_maquina", "configura_maquina", "configurar_vm", "crear_maquina", "crear_vm", "modificar_maquina",
+                   "modificar_vm", "cambiar_maquina", "virtual_machine", "configure_vm", "create_vm", "modify_vm",
+                   "configurar_maquina_virtual", "crear_maquina_virtual", "configurar_virtualbox", "canviar_maquina",
+                   "crear_maquina_virtual_nova", "configura_vm", "vm_config", "vm_settings", "ajustes_maquina"),
     "responder": ("responder", "answer", "respon", "reply", "contestar", "respondre", "explicar", "respuesta"),
     "terminar": ("terminar", "finish", "done", "acaba", "fi", "end", "final", "finalizar", "acabar", "terminate", "fin",
                  "acabat", "terminado"),
@@ -429,6 +450,10 @@ CLAVES = {      # argumentos de cada acción (los que se reconocen; lo demás se
     "escribir_codigo": ("encargo", "temas", "maquinas", "corregir", "no_tocar_antes_de"),
     "ejecutar_practica": ("desde",),
     "ordenador": ("que", "valor", "donde", "navegador"),
+    # (mapa 3.5; además «video», «descripcion» y «cambios», la lista de operaciones de una vez)
+    "virtualbox": ("cambios", "op", "maquina", "nombre", "valor", "adaptador", "tipo", "red", "gb", "ruta", "sistema",
+                   "memoria", "cpus", "video", "puerto_pc", "puerto_maquina", "protocolo", "solo_lectura", "modo",
+                   "descripcion"),
     "responder": (),
     "terminar": ("estado", "reintentar_desde", "nota", "respuesta"),
 }
@@ -463,6 +488,88 @@ ALIAS_ARGS = {
     "donde": ("donde", "where", "en", "sitio", "site", "motor", "engine", "lugar", "buscador"),
     "navegador": ("navegador", "browser", "con", "navegador_web", "navigator"),
 }
+# los de «virtualbox», aparte: sus nombres chocan con los de las otras acciones («nombre», «ruta» y «tipo» son aquí lo
+# que son, no «valor» ni «que»)
+ALIAS_VBOX = {
+    "cambios": ("cambios", "changes", "canvis", "operaciones", "operacions", "operations", "ops", "lote", "batch", "lista"),
+    "op": ("op", "operacion", "operation", "operacio", "que", "what", "cambio", "canvi", "change", "accion_vbox", "tarea"),
+    "maquina": ("maquina", "machine", "vm", "maquina_virtual", "nombre_maquina", "nom_maquina", "vm_name", "equipo", "en",
+                "origen", "source"),
+    "nombre": ("nombre", "name", "nom", "nuevo_nombre", "nombre_nuevo", "new_name", "nom_nou", "destino", "nombre_snapshot",
+               "nombre_instantanea"),
+    "valor": ("valor", "value", "valors"),
+    "adaptador": ("adaptador", "adapter", "nic", "tarjeta", "targeta", "tarjeta_red", "targeta_xarxa", "interfaz", "numero_nic"),
+    "tipo": ("tipo", "type", "tipus", "modo_red", "attachment", "conexion", "connexio", "tipo_red", "tipus_xarxa"),
+    "red": ("red", "network", "xarxa", "nombre_red", "nom_xarxa", "net", "red_interna", "network_name", "intnet"),
+    "gb": ("gb", "size", "tamano", "mida", "disco_gb", "size_gb", "tamano_gb", "capacidad", "capacitat", "disk_size"),
+    "ruta": ("ruta", "path", "archivo", "fitxer", "fichero", "file", "iso", "carpeta", "folder", "ova", "directorio",
+             "directori", "carpeta_pc", "host_path"),
+    "sistema": ("sistema", "system", "os", "ostype", "so", "tipo_so", "sistema_operativo", "sistema_operatiu", "guest_os"),
+    "memoria": ("memoria", "memory", "ram", "mb", "memoria_mb", "memory_mb", "ram_mb"),
+    "cpus": ("cpus", "cpu", "procesadores", "processadors", "processors", "nucleos", "nuclis", "cores", "vcpus"),
+    "video": ("video", "vram", "memoria_video", "video_memory", "memoria_de_video", "vram_mb"),
+    "puerto_pc": ("puerto_pc", "host_port", "port_pc", "puerto_anfitrion", "port_amfitrio", "puerto_host", "hostport"),
+    "puerto_maquina": ("puerto_maquina", "guest_port", "port_maquina", "puerto_invitado", "puerto_vm", "guestport", "port_vm"),
+    "protocolo": ("protocolo", "protocol", "proto"),
+    "solo_lectura": ("solo_lectura", "readonly", "read_only", "nomes_lectura", "lectura", "solo_leer"),
+    "modo": ("modo", "mode", "manera", "forma", "como_borrar"),
+    "descripcion": ("descripcion", "description", "descripcio", "nota", "comentario"),
+}
+# los nombres de cada operación de vbox.OPS (además del suyo) en castellano, catalán e inglés, y en VBoxManage
+ALIAS_OP_VBOX = {
+    "consultar": ("ver", "mirar", "info", "configuracion", "configuracio", "settings", "show", "showvminfo", "ver_config",
+                  "mostrar", "consulta", "ajustes", "detalles", "details"),
+    "estado": ("estat", "state", "status", "ver_estado", "esta_encendida"),
+    "instantaneas": ("instantanies", "snapshots", "listar_instantaneas", "list_snapshots", "ver_instantaneas"),
+    "sistemas": ("sistemes", "ostypes", "systems", "list_ostypes", "tipos_de_sistema"),
+    "redes": ("xarxes", "networks", "listar_redes", "list_networks", "ver_redes"),
+    "espacio": ("espai", "space", "free_space", "disco_libre", "espacio_libre", "espai_lliure"),
+    "crear": ("create", "nueva", "nueva_maquina", "crear_maquina", "createvm", "new", "new_vm", "crear_vm", "nova"),
+    "memoria": ("memory", "ram", "memoria_ram", "cambiar_memoria", "subir_memoria", "set_memory"),
+    "cpus": ("cpu", "procesadores", "processadors", "processors", "nucleos", "cores", "set_cpus"),
+    "video": ("vram", "memoria_video", "video_memory", "memoria_de_video"),
+    "arranque": ("boot", "arrencada", "orden_arranque", "boot_order", "ordre_arrencada"),
+    "portapapeles": ("clipboard", "porta_retalls", "portaretalls", "portapapers"),
+    "raton": ("mouse", "ratoli", "puntero"),
+    "red": ("network", "xarxa", "adaptador", "nic", "adaptador_red", "adaptador_xarxa", "tipo_red", "conectar_red"),
+    "cable": ("cable_red", "cable_xarxa", "link", "cable_conectado"),
+    "mac": ("direccion_mac", "mac_address", "adreca_mac", "cambiar_mac"),
+    "promiscuo": ("promiscuous", "promiscu", "modo_promiscuo", "mode_promiscu"),
+    "puerto": ("port", "reenvio", "port_forwarding", "natpf", "redireccion", "regla_puerto", "redirigir_puerto",
+               "reenviament", "abrir_puerto"),
+    "quitar_puerto": ("remove_port", "treure_port", "borrar_puerto", "quitar_regla", "delete_port"),
+    "disco_nuevo": ("new_disk", "disc_nou", "disco", "anadir_disco", "add_disk", "afegir_disc", "nuevo_disco"),
+    "iso": ("poner_iso", "montar_iso", "insertar_iso", "posar_iso", "insert_iso", "dvd", "mount_iso"),
+    "sacar_iso": ("eject", "expulsar", "treure_iso", "quitar_iso", "eject_iso", "expulsar_iso"),
+    "guest_additions": ("additions", "guestadditions", "complementos", "instalar_additions", "poner_additions"),
+    "carpeta": ("carpeta_compartida", "shared_folder", "sharedfolder", "compartir_carpeta", "add_shared_folder"),
+    "quitar_carpeta": ("treure_carpeta", "remove_shared_folder", "quitar_carpeta_compartida", "borrar_carpeta"),
+    "instantanea": ("instantania", "snapshot", "take_snapshot", "hacer_instantanea", "crear_instantanea", "fer_instantania"),
+    "clonar": ("clone", "clonevm", "copiar", "duplicar", "clonar_maquina"),
+    "exportar": ("export", "exportvm", "exportar_ova"),
+    "importar": ("import", "importar_ova", "import_ova"),
+    "red_nat": ("nat_network", "xarxa_nat", "natnetwork", "crear_red_nat", "red_nat_nueva"),
+    "red_solo_anfitrion": ("host_only", "hostonly", "xarxa_nomes_amfitrio", "solo_anfitrion", "host_only_network",
+                           "crear_red_solo_anfitrion"),
+    "encender": ("start", "encendre", "arrancar", "startvm", "power_on", "engegar", "iniciar"),
+    "apagar": ("shutdown", "shut_down", "acpi", "apaga", "apagar_ordenado", "acpipowerbutton"),
+    "guardar_estado": ("save_state", "savestate", "desar_estat", "suspender", "guardar"),
+    "reanudar": ("resume", "reprendre", "continuar"),
+    "restaurar": ("restore", "restaurar_instantanea", "restore_snapshot", "restaurar_instantania", "volver_a_instantanea"),
+    "borrar_instantanea": ("delete_snapshot", "esborrar_instantania", "eliminar_instantanea", "quitar_instantanea"),
+    "apagar_forzado": ("poweroff", "power_off", "forzar_apagado", "apagar_a_la_fuerza", "apagar_a_la_forca",
+                       "apagado_forzado", "force_off"),
+    "reiniciar": ("reset", "reboot", "restart", "reiniciar_maquina"),
+    "descartar_estado": ("discard_state", "discardstate", "descartar_estat", "discard"),
+    "quitar_disco": ("detach_disk", "treure_disc", "desconectar_disco", "quitar_el_disco"),
+    "borrar_disco": ("delete_disk", "esborrar_disc", "eliminar_disco"),
+    "borrar": ("delete", "esborrar", "eliminar", "borrar_maquina", "unregistervm", "delete_vm", "eliminar_maquina",
+               "esborrar_maquina"),
+    "quitar_red_nat": ("remove_nat_network", "treure_xarxa_nat", "borrar_red_nat", "eliminar_red_nat"),
+    "quitar_red_solo_anfitrion": ("remove_host_only", "treure_xarxa_nomes_amfitrio", "borrar_red_solo_anfitrion",
+                                  "eliminar_red_solo_anfitrion"),
+}
+_OP_VBOX = {**{alias: op for op, v in ALIAS_OP_VBOX.items() for alias in v}, **{op: op for op in vbox.OPS}}
 ALIAS_TEMA = {
     "linux": ("linux", "ubuntu", "ubuntu_server", "debian", "terminal", "consola", "linux_server", "servidor_linux"),
     "linux_escritorio": ("linux_escritorio", "linux_desktop", "ubuntu_escritorio", "escritorio_linux", "linux_grafico",
@@ -716,9 +823,11 @@ def _lista(v, partir=r"[\n|;]"):
 
 def _args_de(accion, crudos, arriba):
     """Los argumentos de esa acción: los de `args` y, si faltan, los que vengan sueltos arriba (con sus alias)."""
+    tabla = ALIAS_VBOX if accion == "virtualbox" else ALIAS_ARGS
+
     def buscar(fuente, arg):
         for k, v in fuente.items():
-            if _clave(k) in ALIAS_ARGS[arg]:
+            if _clave(k) in tabla[arg]:
                 return True, v
         return False, None
     out = {}
@@ -831,6 +940,8 @@ def _normalizar_args(accion, a):
             if nav is None:
                 raise TurnoMalo(M_PC_NAVEGADOR)
         out.update(que=que, valor=valor, donde=donde, navegador=nav)
+    elif accion == "virtualbox":
+        out["cambios"] = _cambios_vbox(a)
     elif accion == "terminar":
         estado = _ESTADO.get(_clave(a.get("estado") or "hecho"))
         out["estado"] = estado or "a_medias"
@@ -838,6 +949,49 @@ def _normalizar_args(accion, a):
         out["reintentar_desde"] = n if n and n >= 1 else None
         out["nota"] = _texto(a.get("nota"), 300)
         out["respuesta"] = _texto(a.get("respuesta"), 600)
+    return out
+
+
+def _cambios_vbox(a):
+    """Las operaciones de una acción «virtualbox», [{"op", …datos}], en orden: de «cambios» (una lista, o un objeto) o,
+    sin ella, la operación suelta de los args. «op» con sus nombres en castellano, catalán o inglés (ALIAS_OP_VBOX) y los
+    datos con los suyos (ALIAS_VBOX). Lanza TurnoMalo con el motivo exacto. Los datos no se miran aquí: eso es vbox."""
+    crudos = a.get("cambios")
+    if isinstance(crudos, str) and crudos.strip():      # (la lista escrita como texto con JSON dentro)
+        objetos = _objetos(crudos)
+        crudos = [o for o, _ in objetos] if objetos else None
+        if crudos is None:
+            raise TurnoMalo(M_VBOX_LISTA)
+    if isinstance(crudos, dict):
+        crudos = [crudos]
+    if crudos in (None, "", []):
+        crudos = [{k: v for k, v in a.items() if k != "cambios"}]
+    if not isinstance(crudos, (list, tuple)) or not all(isinstance(x, dict) for x in crudos):
+        raise TurnoMalo(M_VBOX_LISTA)
+    if len(crudos) > MAX_VBOX_LOTE:
+        raise TurnoMalo(M_VBOX_LOTE)
+    out = []
+    for x in crudos:
+        d = _args_de("virtualbox", x, {})
+        d.pop("cambios", None)
+        crudo = d.pop("op", None)
+        if not _texto(crudo):
+            raise TurnoMalo(M_FALTA.format(accion="virtualbox", arg="op"))
+        op = _OP_VBOX.get(re.sub(r"^\W+|\W+$", "", _clave(crudo)))
+        if op is None:
+            raise TurnoMalo(M_VBOX_OP.format(op=_texto(crudo, 40)))
+        datos = {"op": op}
+        for k, v in d.items():
+            if isinstance(v, bool) or (isinstance(v, int) and not isinstance(v, bool)):
+                datos[k] = v
+            elif isinstance(v, float):
+                if math.isfinite(v):
+                    datos[k] = int(v) if v.is_integer() else v
+            elif v is not None:
+                v = _texto(v, 400) if k == "ruta" else " ".join(_texto(v).split())[:200]      # (una ruta, tal cual)
+                if v:
+                    datos[k] = v
+        out.append(datos)
     return out
 
 
@@ -1941,9 +2095,12 @@ def _y(cosas):
     return cosas[0] if len(cosas) == 1 else (", ".join(cosas[:-1]) + " y " + cosas[-1] if cosas else "")
 
 
-def _dicho_negado(clave):
-    """Lo negado (su clave, ACUERDOS A3) dicho al alumno: «sudo rm -rf /srv/web» o «ejecutar la práctica»."""
+def _dicho_negado(clave, dichos=None):
+    """Lo negado (su clave, ACUERDOS A3) dicho al alumno: «sudo rm -rf /srv/web» o «ejecutar la práctica». `dichos`: las
+    frases de las operaciones de VirtualBox negadas ({clave: «Memoria de «UbuntuSrv»: 2048 MB → 4096 MB»})."""
     clave = str(clave or "")
+    if dichos and clave in dichos:
+        return f"«{dichos[clave]}»"
     if clave.startswith(clave_practica("", "").split("|", 1)[0] + "|"):
         return TEXTO_LA_PRACTICA
     return "«" + clave.split("|", 1)[-1] + "»" if "|" in clave else ""
@@ -1953,6 +2110,8 @@ def _dicho_cambio(c):
     """Un cambio de verdad (H2) dicho al alumno: «sudo mv /srv/web /srv/web.viejo» en Ubuntu Server."""
     if c.get("practica"):
         return TEXTO_LA_PRACTICA
+    if c.get("vbox"):
+        return f"«{c['vbox']}» en VirtualBox"
     orden = " ".join(str(c.get("orden") or "").split())
     return f"«{orden}» en {c['maquina']}" if c.get("maquina") else f"«{orden}»"
 
@@ -3528,7 +3687,8 @@ class _Hacer(_Turno):
         a, t, c = turno["args"], self.t, self.t["contadores"]
         accion = turno["accion"]
         notas = []
-        if accion in ("orden", "mirar_pantalla", "escribir_codigo", "ejecutar_practica") and not t["plan"] and not turno["plan"]:
+        if accion in ("orden", "mirar_pantalla", "escribir_codigo", "ejecutar_practica", "virtualbox") and not t["plan"] \
+                and not turno["plan"]:
             raise Rechazo(M_PLAN)
         # nada de lo que ve el alumno puede pedirle una contraseña (SEG-5): ni el aviso, ni la respuesta ni la nota. La
         # primera vez se le devuelve al modelo para que lo diga de otra forma (sin contar como respuesta mala: pasada R1);
@@ -3594,6 +3754,8 @@ class _Hacer(_Turno):
             a["maquinas"] = list(dict.fromkeys(self.resolver_maquina(m) for m in a["maquinas"]))
         elif accion == "ordenador":
             self.validar_pc(a)
+        elif accion == "virtualbox":
+            self.validar_vbox(a)
         elif accion == "ejecutar_practica":
             if not t["doc_id"] or not t["codigo_valido"]:
                 raise Rechazo(M_CODIGO)
@@ -3625,6 +3787,60 @@ class _Hacer(_Turno):
             if (self.ctx.limpiar(url) != url or peligro.quitar_claves(peligro.quitar_contrasenas(url)) != url
                     or (_lleva_dato_sensible(url) and not _escrita_por_alumno(url, self.textos_alumno()))):
                 raise Rechazo(M_PC_CLAVE)
+
+    def validar_vbox(self, a):
+        """La acción «virtualbox»: el tope de la tarea, el nombre de VirtualBox de cada máquina (sin el aviso de «la
+        enciendo»: aquí no se enciende nada por usarla) y los datos de cada operación (vbox.validar, el motivo exacto). Una
+        máquina que crea, clona o importa este mismo «virtualbox» no existe aún: lo de después sobre ella no se mira aquí
+        (lo mira herramientas al llegar a ella). El estado de las máquinas tampoco: eso lo dice vbox.previsto."""
+        c = self.t["contadores"]
+        usadas = int(c.get("virtualbox") or 0)
+        if usadas >= TOPE_VBOX:
+            raise Rechazo(M_VBOX_TOPE.format(n=TOPE_VBOX), "tope")
+        if usadas + len(a["cambios"]) > TOPE_VBOX:      # (aún quedan, pero no tantas: que pida solo esas)
+            raise Rechazo(M_VBOX_QUEDAN.format(n=TOPE_VBOX, quedan=TOPE_VBOX - usadas))
+        textos = self.textos_alumno()
+        nuevas = set()
+        for d in a["cambios"]:
+            op = d["op"]
+            m = str(d.get("maquina") or "").strip()
+            nueva_antes = bool(m) and m.casefold() in nuevas
+            if m and not nueva_antes and op not in ("crear", "importar"):
+                exacta = vbox.nivel(op, {k: v for k, v in d.items() if k != "op"}) >= 2      # (lo que pierde datos)
+                d["maquina"] = m = self.resolver_vbox(m, op, exacta)
+            if not nueva_antes:
+                motivo = vbox.validar(op, {k: v for k, v in d.items() if k != "op"}, "es", textos)
+                if motivo:
+                    raise Rechazo(M_VBOX_NO.format(op=op, motivo=motivo))
+            if op in ("crear", "clonar", "importar"):
+                nueva = str(d.get("nombre") or (m if op == "crear" else "")).strip()
+                if nueva:
+                    nuevas.add(nueva.casefold())
+
+    def resolver_vbox(self, nombre, op, exacta=False):
+        """El nombre de VirtualBox de una máquina para «virtualbox» (herramientas.resolver_maquina, con el inventario recién
+        leído si no está; y si no, la única que encaja por su sistema, `unica_que_encaja`). Rechazo con el motivo.
+        `exacta` (lo que pierde datos): solo el nombre tal cual, sin mirar mayúsculas; nada de adivinar por parecido."""
+        if exacta:
+            inv = herramientas.inventario(True)
+            nombres = [str(x.get("name") or "") for x in inv]
+            igual = [n for n in nombres if n.casefold() == str(nombre).strip().casefold()]
+            if not inv or len(igual) == 1:
+                return igual[0] if igual else nombre
+            raise Rechazo(M_VBOX_EXACTA.format(op=op, lista=", ".join(f"«{n}»" for n in nombres if n)))
+        try:
+            return herramientas.resolver_maquina(nombre)
+        except ValueError:
+            pass
+        inv = herramientas.inventario(True)
+        try:
+            return herramientas.resolver_maquina(nombre, inv)
+        except ValueError as e:
+            motivo = str(e)
+        unica = unica_que_encaja(nombre, inv)
+        if unica:
+            return unica
+        raise Rechazo(M_VBOX_SIN_MAQUINA.format(op=op, motivo=motivo))
 
     def textos_alumno(self, conv=None):
         """Lo que ha escrito el alumno en esta conversación (sus mensajes y la petición de la tarea)."""
@@ -3774,6 +3990,8 @@ class _Hacer(_Turno):
             return self.buscar(a, apuntar)
         if accion == "ordenador":
             return self.ordenador(a, paso, apuntar, explicito=bool(turno.get("paso")), tambien=tambien)
+        if accion == "virtualbox":
+            return self.virtualbox(a, paso, apuntar, explicito=bool(turno.get("paso")), tambien=tambien)
         if accion == "escribir_codigo":
             # (R1-10: escribir no enciende nada; lo avisa `ejecutar`, justo antes de ejecutar la práctica)
             return self.escribir(a, paso, apuntar)
@@ -3837,7 +4055,8 @@ class _Hacer(_Turno):
         if not cambios:
             return TEXTO_NEGADO
         negadas = list(self.t.get("negadas") or []) + sorted(k for k in self.negadas() if k not in (self.t.get("negadas") or []))
-        return TEXTO_NEGADO_Y.format(negado=_y(dict.fromkeys(_dicho_negado(k) for k in negadas)) or "eso",
+        dichos = self.t.get("vbox_dichos") or {}
+        return TEXTO_NEGADO_Y.format(negado=_y(dict.fromkeys(_dicho_negado(k, dichos) for k in negadas)) or "eso",
                                      hecho=_y(dict.fromkeys(_dicho_cambio(c) for c in cambios)))
 
     def queda_otro_paso(self, fuera=(), solo_antes_de=None):
@@ -4185,6 +4404,74 @@ class _Hacer(_Turno):
             texto += " Se parecen: " + ", ".join(f"«{x}»" for x in r["parecidos"]) + "."
         apuntar(r["ok"], texto)
         return False
+
+    def virtualbox(self, a, paso, apuntar, explicito=False, tambien=()):
+        """La acción «virtualbox»: crear y cambiar máquinas de VirtualBox (lista cerrada de vbox.py; el modelo nunca escribe
+        una orden de VBoxManage). Lo hace herramientas.virtualbox: con una práctica en marcha no toca nada; UNA tarjeta
+        para los cambios que se pueden deshacer y una roja, sola, para lo que pierde datos; cada operación comprobada
+        releyendo VirtualBox. Aquí: lo negado no se vuelve a pedir (insistir), un «No» se apunta, sin respuesta se acaba;
+        lo hecho cuenta como prueba y como cambio (el final lo dice), y el paso del plan solo queda hecho si TODO lo pedido
+        ha salido «hecho y comprobado» (o ya estaba así). `tambien`: los demás pasos que declara (varias operaciones de una
+        vez pueden cumplir varios pasos del plan): cuentan igual que `paso`."""
+        c = self.t["contadores"]
+        lote = a["cambios"]
+        c["virtualbox"] = int(c.get("virtualbox") or 0) + len(lote)
+        if any(self.ya_negada(herramientas.clave_vbox(d["op"], {k: v for k, v in d.items() if k != "op"})) for d in lote):
+            return self.insiste(apuntar)
+        lengua = idioma_resumen(self.t.get("peticion") or "") or "es"
+        r = herramientas.virtualbox(self.ctx, lote, lengua, self.textos_alumno())
+        self.prueba(r)
+        if r.get("parado"):
+            apuntar(False, r.get("texto") or "Parado.")
+            raise herramientas.Parado()
+        if r["estado"] == "sin_respuesta":      # nadie contestó a la tarjeta: no es un «No»; no se hace y se acaba aquí
+            apuntar(False, herramientas.TEXTO_SIN_RESPUESTA)
+            self.final(forzado="parado", sin_respuesta=True)
+            return True
+        if r["estado"] == "sin_permiso":
+            if r.get("ya_negada"):
+                return self.insiste(apuntar)
+            self.t.setdefault("vbox_dichos", {}).update(r.get("dichos") or {})
+            for k in r.get("negadas") or []:
+                self.anotar_negada(k, paso)
+            apuntar(False, r.get("texto") or TEXTO_YA_NEGADO)
+            if not self.queda_otro_paso(fuera=(paso,) if paso else ()):
+                self.final(forzado="parado", negado=True)
+                return True
+            return False
+        for x in r.get("cambios") or []:      # (hecho y comprobado: el final lo cuenta, también tras un «No», H2)
+            self.apuntar_cambio({"vbox": x["cambio"], "maquina": x["maquina"]})
+            self.t.setdefault("virtualbox", []).append(x)
+        cambia = any(int(x.get("nivel") or 0) >= 1 and x.get("estado") in ("hecho", "ya_estaba")
+                     for x in r.get("resultados") or [])
+        if r["ok"]:
+            plan = self.t["plan"] or []
+            for k, dicho in [(paso, explicito)] + [(x, True) for x in tambien]:
+                self.tocar(k, dicho, r, actua=cambia)
+                if k and 1 <= k <= len(plan) and _hecho_de_verdad(plan[k - 1]):
+                    self.marcar(k, "hecho")
+                    if k == len(plan):
+                        self.esperada = "terminar"
+        if c["virtualbox"] >= TOPE_VBOX:
+            self.esperada = "terminar"
+        texto = r.get("texto") or ""
+        if r.get("necesita") in ("apagar", "descartar_estado", "reanudar") and not r["ok"]:
+            texto += f" (Si hace falta, pide antes la operación «{r['necesita']}» en este mismo «virtualbox».)"
+        apuntar(bool(r["ok"]), texto)
+        return False
+
+    def lineas_vbox(self, lengua="es"):
+        """Lo cambiado en VirtualBox en esta tarea, una frase cada cosa («En VirtualBox: Memoria de «UbuntuSrv»: 2048 MB →
+        4096 MB (hecho y comprobado).»), en el idioma del alumno y sin repetir."""
+        return list(dict.fromkeys(herramientas._tv("linea", lengua, cambio=x.get("cambio") or "")
+                                  for x in self.t.get("virtualbox") or [] if isinstance(x, dict) and x.get("cambio")))
+
+    def con_vbox(self, texto, lengua="es"):
+        """El texto con lo cambiado en VirtualBox detrás, dicho por el programa (lo que ya dice el texto no se repite)."""
+        lineas = [x for x in self.lineas_vbox(lengua) if x not in str(texto or "")]
+        if not lineas:
+            return texto
+        return (str(texto or "").rstrip() + "\n\n" if str(texto or "").strip() else "") + "\n".join(lineas)
 
     def marcar_pc(self, paso, explicito):
         """El pedido al PC ha sido aceptado (estado «pedido»): el paso del plan que la acción declara queda hecho, solo si
@@ -5518,6 +5805,9 @@ class _Hacer(_Turno):
         ev.update({k: v for k, v in (extra or {}).items() if v is not None})
         if pc_usado:      # (lo pedido al PC, para el resumen: «He pedido a tu ordenador que abra…»)
             ev["ordenador"] = self.pc_lineas()
+        if t.get("virtualbox"):      # (lo cambiado en VirtualBox, hecho y comprobado: una frase cada cosa, y cuántas)
+            ev["virtualbox"] = self.lineas_vbox(idioma_resumen(t.get("peticion") or "") or "es")
+            ev["virtualbox_cambios"] = len(t["virtualbox"])
         fuentes = consultado(t)      # (PENSAR-B: lo consultado de verdad, dicho por el programa; si nada, ni una palabra)
         if fuentes:
             ev["consultadas"] = fuentes
@@ -5571,6 +5861,8 @@ class _Hacer(_Turno):
                     # (el código de la IA integrada no ha salido válido tras las vueltas: no se ha ejecutado, se dice
                     # y se ofrece otro motor; el texto del modelo no basta, puede no decirlo)
                     texto = (texto.rstrip() + "\n\n" if texto.strip() else "") + TEXTO_LOCAL_CON_ERRORES
+            if ev.get("virtualbox"):      # (lo cambiado en VirtualBox lo dice el programa, haya dicho lo que haya dicho)
+                texto = self.con_vbox(texto, idioma_resumen(t.get("peticion") or "") or "es")
             if ev.get("consultadas"):      # (ACCION-BUSCAR: lo hallado con «buscar» se dice también sin práctica, una vez)
                 texto = con_consultado(texto, ev["consultadas"], idioma_resumen(t.get("peticion") or "") or "es")
             self.ev("respuesta", rid, texto=self.ctx.limpiar(texto), motor="", cortada=False, chip_hacer=False)
@@ -5903,6 +6195,7 @@ class _Hacer(_Turno):
         frases += lineas_ejercicios(ev, "es")      # (DISENO C: cómo ha ido cada ejercicio, según su acta)
         frases += list(ev.get("positivas") or [])
         frases += list(ev.get("ordenador") or [])      # (lo pedido al PC, tal cual lo dice pc: no se ve su pantalla)
+        frases += list(ev.get("virtualbox") or [])      # (lo cambiado en VirtualBox, hecho y comprobado)
         if ev.get("word"):
             frases.append(f"El Word está en {ev['word']}.")
         # (lo consultado NO va en estos datos: el modelo lo copiaba detrás de su última frase y salía dos veces; la línea
@@ -5936,6 +6229,7 @@ class _Hacer(_Turno):
         lineas += lineas_ejercicios(ev, "es")      # (DISENO C: un renglón por ejercicio)
         lineas += ev["positivas"]
         lineas += list(ev.get("ordenador") or [])
+        lineas += list(ev.get("virtualbox") or [])
         if ev.get("word"):
             lineas.append(f"El Word está en {ev['word']}.")
         return con_consultado("\n".join(lineas), ev.get("consultadas"), "es")
@@ -6164,6 +6458,7 @@ def resumen_programa_en(ev, lengua):
     lineas += lineas_ejercicios(ev, lengua)      # (DISENO C: un renglón por ejercicio)
     lineas += [x for x in (_decir_en(p, lengua) for p in ev.get("positivas") or []) if x]
     lineas += list(ev.get("ordenador") or [])      # (lo pedido al PC, tal cual lo dice pc.py)
+    lineas += list(ev.get("virtualbox") or [])      # (lo cambiado en VirtualBox, ya en su idioma)
     if ev.get("word"):
         lineas.append(tabla["word"].format(w=ev["word"]))
     return con_consultado("\n".join(lineas), ev.get("consultadas"), lengua)

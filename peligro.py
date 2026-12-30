@@ -66,8 +66,13 @@ SESION = "cambia la sesión de la máquina"
 CUENTA_TUYA = "borra o bloquea la cuenta con la que trabajas en esa máquina"
 CUENTA_SISTEMA = "borra o bloquea una cuenta del sistema"
 CUENTA_DUDA = "borra o bloquea una cuenta que puede ser la tuya"
+# La acción «virtualbox» del Asistente (vbox.py): un cambio que se puede deshacer (memoria, adaptadores, discos nuevos,
+# instantáneas…) y lo que pierde datos (borrar una máquina, restaurar una instantánea, apagar a la fuerza…). Las redes
+# del anfitrión (red NAT, solo anfitrión) siguen con RED_VBOX.
+VBOX_CAMBIA = "cambia la configuración de VirtualBox en tu PC"
+VBOX_PIERDE = "borra o pierde datos de una máquina de VirtualBox"
 MOTIVOS = (BORRA, FORMATEA, APAGA, SIN_RED, BASE_DATOS, ARRANQUE, ROOT, OPACA, CARPETAS_PC, FUERA, RED_VBOX, SESION,
-           CUENTA_TUYA, CUENTA_SISTEMA, CUENTA_DUDA)
+           CUENTA_TUYA, CUENTA_SISTEMA, CUENTA_DUDA, VBOX_CAMBIA, VBOX_PIERDE)
 
 # Primera palabra (tras sudo) de las órdenes de solo lectura; además valen las que empiezan por Get- (PowerShell).
 SOLO_LECTURA = ("ip", "ifconfig", "ipconfig", "hostname", "whoami", "id", "groups", "uname", "cat", "head", "tail", "ls",

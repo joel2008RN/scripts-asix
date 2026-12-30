@@ -46,6 +46,7 @@ import ocr
 import peligro
 import screen      # (screen.state: si una máquina recién encendida ya está lista o aún arranca)
 import term      # (term.changes_session: una orden que deja la terminal en otra sesión)
+import vbox      # (la acción «virtualbox»: crear y cambiar máquinas con una lista cerrada de operaciones)
 import vm
 
 # ---------------------------------------------------------------- constantes
@@ -119,6 +120,8 @@ CONFIRMAR_INF = {
     peligro.CUENTA_TUYA: "borrar o bloquear la cuenta con la que trabajas en esa máquina",
     peligro.CUENTA_SISTEMA: "borrar o bloquear una cuenta del sistema",
     peligro.CUENTA_DUDA: "borrar o bloquear una cuenta que puede ser la tuya",
+    peligro.VBOX_CAMBIA: "cambiar la configuración de VirtualBox en tu PC",
+    peligro.VBOX_PIERDE: "borrar o perder datos de una máquina de VirtualBox",
 }
 
 # ---------------------------------------------------------------- textos (los que ve el alumno o el modelo)
@@ -1667,27 +1670,334 @@ def confirmar_peligro(ctx, peligros: list[dict]) -> bool:
     return pedir_permiso(ctx, peligros) == "si"
 
 
-def pedir_permiso(ctx, peligros: list[dict]) -> str:
+def pedir_permiso(ctx, peligros: list[dict], *, texto: str | None = None, **campos) -> str:
     """Como confirmar_peligro, pero dice qué pasó: "si" | "no" (el alumno pulsó «No») | "sin_respuesta" (nadie contestó
     en ESPERA_PERMISO s: NO es un «No», P4) | "parado" (Parar, o el vigilante del servidor). La tarjeta acaba en el
-    estado "si", "no", "sin_respuesta" o "parada"."""
-    motivos = []
+    estado "si", "no", "sin_respuesta" o "parada". `texto` cambia el título de siempre («Esto puede …. ¿Lo hago?») por
+    otro (la tarjeta de VirtualBox, en el idioma del alumno) y `campos` van tal cual en el evento (`vbox`, `rojo`,
+    `idioma`). En cada orden, `detalle` (opcional) es la orden de VBoxManage que se enseña en pequeño."""
+    if texto is None:
+        motivos = []
+        for p in peligros:
+            m = p.get("motivo", "")
+            if m and m not in motivos:
+                motivos.append(m)
+        texto = TEXTO_CONFIRMAR.format(que=_y([CONFIRMAR_INF.get(m, m) for m in motivos] or ["hacer algo arriesgado"]))
+    ordenes = []
     for p in peligros:
-        m = p.get("motivo", "")
-        if m and m not in motivos:
-            motivos.append(m)
-    texto = TEXTO_CONFIRMAR.format(que=_y([CONFIRMAR_INF.get(m, m) for m in motivos] or ["hacer algo arriesgado"]))
-    ordenes = [dict(p, orden=ctx.limpiar(p.get("orden", ""))) for p in peligros]
+        o = dict(p, orden=ctx.limpiar(p.get("orden", "")))
+        for k in ("detalle", "pierde"):
+            if o.get(k):
+                o[k] = ctx.limpiar(o[k])
+        ordenes.append(o)
     eid = ctx.nuevo_id("c")
     ctx.buzon.abrir("confirmar")
-    ctx.ev("confirmar", id=eid, texto=texto, ordenes=ordenes, estado="esperando")
+    ctx.ev("confirmar", id=eid, texto=texto, ordenes=ordenes, estado="esperando", **campos)
     que, valor = ctx.buzon.esperar("confirmar", ESPERA_PERMISO, ctx.parar, ctx.reloj)
     if que == "respuesta":
         res = "si" if valor is True else "no"
     else:
         res = "sin_respuesta" if que == "tiempo" else "parado"
-    ctx.ev("confirmar", id=eid, texto=texto, ordenes=ordenes, estado="parada" if res == "parado" else res)
+    ctx.ev("confirmar", id=eid, texto=texto, ordenes=ordenes, estado="parada" if res == "parado" else res, **campos)
     return res
+
+
+# ---------------------------------------------------------------- VirtualBox (la acción «virtualbox»)
+# Lo hace vbox.py (lista cerrada, la orden la monta él, comprueba releyendo). Aquí: la práctica en marcha (no se toca
+# nada), las tarjetas (UNA para todos los cambios que se pueden deshacer de la lista, y una roja para lo que pierde
+# datos, que va sola), el «No» que no se vuelve a pedir, encender con el motor (como siempre) y olvidar el inventario.
+
+# (castellano, catalán, inglés): los ve el alumno
+VBOX_TEXTOS = {
+    "titulo": ("Voy a cambiar esto en VirtualBox. ¿Lo hago?", "Canviaré això a VirtualBox. Ho faig?",
+               "I am going to change this in VirtualBox. Shall I?"),
+    "titulo_rojo": ("Esto pierde datos y no se puede deshacer. ¿Lo hago?", "Això perd dades i no es pot desfer. Ho faig?",
+                    "This loses data and cannot be undone. Shall I?"),
+    "ocupado": ("Hay una práctica en marcha: no cambio nada en VirtualBox hasta que termine.",
+                "Hi ha una pràctica en marxa: no canvio res a VirtualBox fins que acabi.",
+                "A practice is running: I won't change anything in VirtualBox until it finishes."),
+    "en_marcha": ("VirtualBox: {que}…", "VirtualBox: {que}…", "VirtualBox: {que}…"),
+    "avance": ("VirtualBox: {que}… {p} %", "VirtualBox: {que}… {p} %", "VirtualBox: {que}… {p} %"),
+    "nada": ("No he cambiado nada en VirtualBox: {motivo}", "No he canviat res a VirtualBox: {motivo}",
+             "I changed nothing in VirtualBox: {motivo}"),
+    "sin_llegar": (" No he llegado a hacer: {lista}.", " No he arribat a fer: {lista}.", " I did not get to: {lista}."),
+    "despues": ("{que} de «{m}» (después de lo anterior)", "{que} de «{m}» (després de l'anterior)",
+                "{que} of «{m}» (after the previous step)"),
+    "despues_escritura": ("con escritura: la máquina podrá cambiar lo que hay en la carpeta",
+                          "amb escriptura: la màquina podrà canviar el que hi ha a la carpeta",
+                          "with write access: the machine will be able to change what is in the folder"),
+    "parado": ("Parado: no he seguido con VirtualBox.", "Aturat: no he continuat amb VirtualBox.",
+               "Stopped: I did not go on with VirtualBox."),
+    "sola": ("Lo que pierde datos va solo, sin otros cambios: así lo ves aparte.",
+             "El que perd dades va sol, sense altres canvis: així ho veus a part.",
+             "What loses data goes alone, without other changes: so you see it apart."),
+    "vacia": ("No me has dicho qué hacer en VirtualBox.", "No m'has dit què fer a VirtualBox.",
+              "You did not tell me what to do in VirtualBox."),
+    "linea": ("En VirtualBox: {cambio} (hecho y comprobado).", "A VirtualBox: {cambio} (fet i comprovat).",
+              "In VirtualBox: {cambio} (done and checked)."),
+}
+# cada operación de vbox.OPS dicha en llano (para la tarjeta de lo que va después de otra y para «no he llegado a…»)
+VBOX_OP_LLANO = {
+    "consultar": ("mirar la configuración", "mirar la configuració", "look at the settings"),
+    "estado": ("mirar el estado", "mirar l'estat", "check the state"),
+    "instantaneas": ("ver las instantáneas", "veure les instantànies", "list the snapshots"),
+    "sistemas": ("ver los sistemas", "veure els sistemes", "list the systems"),
+    "redes": ("ver las redes", "veure les xarxes", "list the networks"),
+    "espacio": ("mirar el espacio libre", "mirar l'espai lliure", "check the free space"),
+    "crear": ("crear la máquina", "crear la màquina", "create the machine"),
+    "memoria": ("Memoria", "Memòria", "Memory"),
+    "cpus": ("Procesadores", "Processadors", "Processors"),
+    "video": ("Memoria de vídeo", "Memòria de vídeo", "Video memory"),
+    "arranque": ("Orden de arranque", "Ordre d'arrencada", "Boot order"),
+    "portapapeles": ("Portapapeles", "Porta-retalls", "Clipboard"),
+    "raton": ("Ratón", "Ratolí", "Mouse"),
+    "red": ("Adaptador de red", "Adaptador de xarxa", "Network adapter"),
+    "cable": ("Cable de red", "Cable de xarxa", "Network cable"),
+    "mac": ("Dirección MAC", "Adreça MAC", "MAC address"),
+    "promiscuo": ("Modo promiscuo", "Mode promiscu", "Promiscuous mode"),
+    "puerto": ("Regla de puertos", "Regla de ports", "Port forwarding rule"),
+    "quitar_puerto": ("Quitar una regla de puertos", "Treure una regla de ports", "Remove a port rule"),
+    "disco_nuevo": ("Disco nuevo", "Disc nou", "New disk"),
+    "iso": ("Poner la ISO", "Posar la ISO", "Insert the ISO"),
+    "sacar_iso": ("Sacar la ISO", "Treure la ISO", "Eject the ISO"),
+    "guest_additions": ("Poner el CD de las Guest Additions", "Posar el CD de les Guest Additions",
+                        "Insert the Guest Additions CD"),
+    "carpeta": ("Carpeta compartida", "Carpeta compartida", "Shared folder"),
+    "quitar_carpeta": ("Quitar la carpeta compartida", "Treure la carpeta compartida", "Remove the shared folder"),
+    "instantanea": ("Instantánea", "Instantània", "Snapshot"),
+    "clonar": ("Clonar", "Clonar", "Clone"),
+    "exportar": ("Exportar", "Exportar", "Export"),
+    "importar": ("Importar", "Importar", "Import"),
+    "red_nat": ("Red NAT", "Xarxa NAT", "NAT network"),
+    "red_solo_anfitrion": ("Red solo anfitrión", "Xarxa només amfitrió", "Host-only network"),
+    "encender": ("Encender", "Encendre", "Start"),
+    "apagar": ("Apagar", "Apagar", "Shut down"),
+    "guardar_estado": ("Guardar el estado", "Desar l'estat", "Save the state"),
+    "reanudar": ("Reanudar", "Reprendre", "Resume"),
+    "restaurar": ("Restaurar una instantánea", "Restaurar una instantània", "Restore a snapshot"),
+    "borrar_instantanea": ("Borrar una instantánea", "Esborrar una instantània", "Delete a snapshot"),
+    "apagar_forzado": ("Apagar a la fuerza", "Apagar a la força", "Power off by force"),
+    "reiniciar": ("Reiniciar", "Reiniciar", "Reset"),
+    "descartar_estado": ("Descartar el estado guardado", "Descartar l'estat desat", "Discard the saved state"),
+    "quitar_disco": ("Quitar un disco", "Treure un disc", "Detach a disk"),
+    "borrar_disco": ("Borrar un disco", "Esborrar un disc", "Delete a disk"),
+    "borrar": ("Borrar la máquina", "Esborrar la màquina", "Delete the machine"),
+    "quitar_red_nat": ("Quitar una red NAT", "Treure una xarxa NAT", "Remove a NAT network"),
+    "quitar_red_solo_anfitrion": ("Quitar una red solo anfitrión", "Treure una xarxa només amfitrió",
+                                  "Remove a host-only network"),
+}
+_VBOX_RED_PC = ("red_nat", "red_solo_anfitrion", "quitar_red_nat", "quitar_red_solo_anfitrion")      # (motivo RED_VBOX)
+_VBOX_NUEVA = ("crear", "clonar", "importar")                      # las que dejan una máquina nueva con «nombre»
+_VBOX_CAMBIA_ESTADO = ("apagar", "apagar_forzado", "descartar_estado", "encender", "reanudar")
+
+
+def _tv(clave: str, idioma: str, **kw) -> str:
+    tabla = VBOX_OP_LLANO if clave in VBOX_OP_LLANO else VBOX_TEXTOS
+    es, ca, en = tabla[clave]
+    return {"es": es, "ca": ca, "en": en}.get(idioma, es).format(**kw)
+
+
+def clave_vbox(op: str, datos: dict) -> str:
+    """La clave de una operación de VirtualBox en `Contexto.negadas` (ACUERDOS A3) y en las ya permitidas de la tarea: la
+    operación y sus datos, sin mayúsculas ni espacios de más (la misma petición escrita igual es la misma)."""
+    limpios = {k: " ".join(str(v).split()).casefold() for k, v in sorted((datos or {}).items())
+               if k != "op" and v not in (None, "")}
+    return f"virtualbox|{op}|{json.dumps(limpios, ensure_ascii=False, sort_keys=True)}"
+
+
+def cambio_vbox(r: dict, idioma: str = "es") -> str:
+    """De un resultado «hecho» de vbox, solo lo cambiado («Memoria de «UbuntuSrv»: 2048 MB → 4096 MB»), sin el «Hecho y
+    comprobado.» ni los avisos de detrás."""
+    k = vbox.IDIOMAS.index(idioma) if idioma in vbox.IDIOMAS else 0
+    sufijo = vbox.T["hecho"][k].split("{cambio}", 1)[-1]      # (». Hecho y comprobado.»)
+    texto = str(r.get("texto") or "").strip()
+    trozo = texto.split(sufijo, 1)[0] if sufijo and sufijo in texto else texto.split("\n", 1)[0]
+    return trozo.strip().rstrip(".").strip()
+
+
+def _corto(texto: str, n: int = 200) -> str:
+    linea = str(texto or "").strip().split("\n", 1)[0]
+    return linea if len(linea) <= n else linea[:n - 1].rstrip() + "…"
+
+
+def _vbox_aprobadas(ctx) -> list:
+    """Las operaciones (sus claves) que el alumno ya ha permitido en esta tarea: un «Sí» vale para esa lista, no para
+    otras nuevas."""
+    if isinstance(ctx.tarea, dict):
+        return ctx.tarea.setdefault("vbox_si", [])
+    if not isinstance(getattr(ctx, "vbox_si", None), list):
+        ctx.vbox_si = []
+    return ctx.vbox_si
+
+
+def _vbox_encender(ctx, previsto: dict) -> dict:
+    """«encender» con el motor (como siempre que el Asistente enciende una máquina: memoria, esperar el arranque, la
+    tarjeta «Inicia sesión»), con la forma de un resultado de vbox."""
+    enc = _encender(ctx, previsto["maquina"], previsto.get("antes") or "apagada")
+    estado = "hecho" if enc["ok"] else ("ocupado" if enc["estado"] == "ocupado" else "error")
+    return dict(previsto, ok=enc["ok"], estado=estado, texto=enc["texto"], parado=bool(enc.get("parado")),
+                ahora=previsto.get("ahora") if enc["ok"] else previsto.get("antes", ""))
+
+
+def virtualbox(ctx, pedidas: list[dict], idioma: str = "es", textos_alumno=None) -> dict:
+    """La acción «virtualbox»: una o varias operaciones de vbox.py ([{"op", "maquina", …}], en orden). Primero se mira
+    lo que haría cada una sin cambiar nada (vbox.previsto); si alguna no se puede, no se hace ninguna y se dice por qué.
+    Con una práctica en marcha no se cambia nada (ni con permiso). Los cambios que se pueden deshacer salen juntos en UNA
+    tarjeta (la frase llana y, en pequeño, la orden de VBoxManage); lo que pierde datos, en una roja, y solo. Un «Sí»
+    vale para esas operaciones en esta tarea; un «No» se recuerda (sin otra tarjeta); sin respuesta no se hace nada.
+    La roja no se recuerda: la misma operación que pierde datos, pedida otra vez, vuelve a preguntar.
+    Después se hacen una a una (cada una comprobada releyendo VirtualBox), parando en la primera que no sale, y tras
+    cada cambio se olvida el inventario. Devuelve {"ok", "estado", "texto", "resultados", "cambios", "negadas",
+    "dichos", "ya_negada", "parado", "prueba", "necesita"}; "texto" va para el modelo y "cambios" son los hechos y comprobados.
+    No lanza: Parar lo dice con "parado" (solo pasan los AssertionError de las pruebas, como en vbox)."""
+    idioma = idioma if idioma in vbox.IDIOMAS else "es"
+    res = {"ok": False, "estado": "error", "texto": "", "resultados": [], "cambios": [], "negadas": [], "dichos": {},
+           "ya_negada": False, "parado": False, "prueba": None, "necesita": ""}
+
+    def acabar(**kw):
+        res.update(kw)
+        res["texto"] = ctx.limpiar(res["texto"])
+        hechos = [r for r in res["resultados"] if r.get("estado") in ("hecho", "ya_estaba")]
+        if hechos:
+            res["prueba"] = {"tipo": "virtualbox", "texto": ctx.limpiar("VirtualBox:\n" + "\n".join(r["texto"] for r in hechos))}
+        res["cambios"] = [{"op": r["op"], "maquina": r.get("maquina", ""), "nivel": r.get("nivel", 1),
+                           "cambio": ctx.limpiar(cambio_vbox(r, idioma)), "antes": r.get("antes", ""),
+                           "ahora": r.get("ahora", ""), "orden": ctx.limpiar(r.get("orden", ""))}
+                          for r in res["resultados"] if r.get("estado") == "hecho" and int(r.get("nivel") or 0) >= 1]
+        return res
+
+    lote = []
+    for p in pedidas or []:
+        if isinstance(p, dict) and str(p.get("op") or "").strip():
+            lote.append((str(p["op"]).strip(), {k: v for k, v in p.items() if k != "op" and v not in (None, "")}))
+    if not lote:
+        return acabar(estado="no_permitido", texto=_tv("vacia", idioma))
+    if ctx.parar.is_set():
+        return acabar(estado="parada", parado=True, texto=_tv("parado", idioma))
+    cambia = any(vbox.nivel(op, d) >= 1 for op, d in lote)
+    if cambia and not ctx.puesto.libre():
+        ctx.ev("aviso", texto=_tv("ocupado", idioma), nivel="warn")
+        return acabar(estado="ocupado", texto=_tv("ocupado", idioma))
+    if len(lote) > 1 and any(vbox.nivel(op, d) >= 2 for op, d in lote):
+        return acabar(estado="no_permitido", texto=_tv("nada", idioma, motivo=_tv("sola", idioma)))
+
+    # 1. lo que haría cada una, sin cambiar nada (las de mirar se hacen luego, en su sitio)
+    vistas, nuevas, cambiadas = [], set(), {}
+    for op, d in lote:
+        m = str(d.get("maquina") or "").strip()
+        clave = clave_vbox(op, d)
+        if vbox.nivel(op, d) == 0:
+            vistas.append({"op": op, "d": d, "r": None, "clave": clave, "aplazada": False})
+            continue
+        r = vbox.previsto(op, d, idioma, textos_alumno)
+        aplazada = False
+        if r["estado"] not in ("previsto", "ya_estaba"):
+            despues_de = cambiadas.get(m.casefold(), ())
+            if (m.casefold() in nuevas and r["estado"] == "no_encontrado") or \
+                    (r["estado"] == "necesita_apagada" and {"apagar", "apagar_forzado", "descartar_estado"} & set(despues_de)) \
+                    or (r.get("necesita") and r["necesita"] in despues_de):
+                aplazada = True      # (va detrás de lo que la crea o la apaga: se mira de verdad al llegar a ella)
+                valores = ", ".join(str(x) for k2, x in d.items() if k2 not in ("maquina", "solo_lectura"))
+                lectura = d.get("solo_lectura", True)
+                if op == "carpeta" and (lectura is False or vbox._plano(lectura) in ("false", "no", "0")):
+                    valores += (", " if valores else "") + _tv("despues_escritura", idioma)      # (que lo diga la tarjeta)
+                r = dict(r, estado="previsto", nivel=vbox.nivel(op, d), maquina=m, orden="", necesita="",
+                         texto=_tv("despues", idioma, que=_tv(op, idioma), m=m) + (f": {valores}" if valores else ""))
+            else:
+                res["resultados"] = [r]
+                motivo = r["texto"] or _tv(op, idioma)
+                return acabar(estado=r["estado"], texto=_tv("nada", idioma, motivo=motivo), necesita=r.get("necesita", ""))
+        if op in _VBOX_NUEVA:
+            nueva = str(d.get("nombre") or (m if op == "crear" else "")).strip()
+            if nueva:
+                nuevas.add(nueva.casefold())
+        if op in _VBOX_CAMBIA_ESTADO and m:
+            cambiadas.setdefault(m.casefold(), []).append(op)
+        vistas.append({"op": op, "d": d, "r": r, "clave": clave, "aplazada": aplazada})
+
+    # 2. lo que ya negó no se vuelve a pedir
+    if any(_ya_negada(ctx, v["clave"]) for v in vistas):
+        return acabar(estado="sin_permiso", ya_negada=True, texto=TEXTO_YA_NEGADO)
+
+    # 3. la tarjeta: las que cambian algo y aún no tienen permiso en esta tarea
+    aprobadas = _vbox_aprobadas(ctx)
+    pedir = [v for v in vistas if v["r"] is not None and v["r"]["estado"] == "previsto" and v["clave"] not in aprobadas]
+    if pedir:
+        rojo = any(int(v["r"].get("nivel") or 0) >= 2 for v in pedir)
+        ordenes = []
+        for v in pedir:
+            r = v["r"]
+            pierde = (r.get("datos") or {}).get("pierde", "") if int(r.get("nivel") or 0) >= 2 else ""
+            frase = r["texto"].replace(": " + pierde, "", 1) if pierde else r["texto"]
+            motivo = peligro.VBOX_PIERDE if pierde else (peligro.RED_VBOX if v["op"] in _VBOX_RED_PC else peligro.VBOX_CAMBIA)
+            o = {"paso": None, "orden": frase, "detalle": r.get("orden", ""), "motivo": motivo}
+            if pierde:
+                o["pierde"] = pierde
+            ordenes.append(o)
+        permiso = pedir_permiso(ctx, ordenes, texto=_tv("titulo_rojo" if rojo else "titulo", idioma), vbox=True,
+                                rojo=rojo, idioma=idioma)
+        if permiso == "parado" or ctx.parar.is_set():
+            return acabar(estado="parada", parado=True, texto=_tv("parado", idioma))
+        if permiso == "sin_respuesta":
+            return acabar(estado="sin_respuesta", texto=TEXTO_SIN_RESPUESTA)
+        if permiso != "si":
+            for v in pedir:
+                _negar(ctx, v["clave"])
+            dichos = {v["clave"]: o["orden"] for v, o in zip(pedir, ordenes)}
+            lista = "; ".join(f"«{x}»" for x in dichos.values())
+            return acabar(estado="sin_permiso", negadas=[v["clave"] for v in pedir], dichos=dichos,
+                          texto=TEXTO_NO_PERMISO.format(lista=lista))
+        # (solo se recuerdan las que se pueden deshacer: lo que pierde datos pide su tarjeta roja cada vez)
+        aprobadas.extend(v["clave"] for v in pedir
+                         if v["clave"] not in aprobadas and int(v["r"].get("nivel") or 0) < 2)
+
+    # 4. hacerlas, una a una
+    for k, v in enumerate(vistas):
+        op, d, r0 = v["op"], v["d"], v["r"]
+        if ctx.parar.is_set():
+            res["texto"] = "\n".join(r["texto"] for r in res["resultados"]) + "\n" + _tv("parado", idioma)
+            return acabar(estado="parada", parado=True)
+        if r0 is not None and r0["estado"] == "ya_estaba":
+            res["resultados"].append(r0)      # (ya lo ha leído así: no se manda nada)
+            continue
+        nivel = vbox.nivel(op, d)
+        if nivel >= 1 and not ctx.puesto.libre():
+            r = {k2: "" for k2 in vbox.CLAVES}
+            r.update(ok=False, estado="ocupado", op=op, nivel=nivel, datos={}, texto=_tv("ocupado", idioma))
+        elif op == "encender":
+            previsto = r0 if r0 is not None and not v["aplazada"] else vbox.previsto(op, d, idioma, textos_alumno)
+            r = _vbox_encender(ctx, previsto) if previsto["estado"] == "previsto" else previsto
+            if r.get("parado"):
+                res["resultados"].append(r)
+                return acabar(estado="parada", parado=True, texto=_tv("parado", idioma))
+        else:
+            que = _corto(r0["texto"], 120) if r0 is not None else \
+                (_tv(op, idioma) + (f" «{d['maquina']}»" if d.get("maquina") else ""))
+            h = ctx.ev("herramienta", texto=_tv("en_marcha", idioma, que=que), estado="en_marcha")
+            visto = [-10]
+
+            def avance(p, h=h, que=que, visto=visto):
+                if p >= visto[0] + 10 or (p == 100 and visto[0] != 100):
+                    visto[0] = p
+                    ctx.ev("herramienta", id=h.get("id"), texto=_tv("avance", idioma, que=que, p=p), estado="en_marcha")
+            try:
+                r = vbox.hacer(op, d, idioma, textos_alumno, avance=avance)
+            except AssertionError:
+                raise
+            except Exception:  # noqa: BLE001  (vbox no lanza; por si acaso, nada sale hacia fuera)
+                r = {k2: "" for k2 in vbox.CLAVES}
+                r.update(ok=False, estado="error", op=op, nivel=nivel, datos={}, texto=vbox.T["inesperado"][0])
+            ctx.ev("herramienta", id=h.get("id"), texto=ctx.limpiar(_corto(r["texto"])), estado="ok" if r["ok"] else "fallo")
+        if nivel >= 1:
+            olvidar_inventario()      # (lo que se ha cambiado, o intentado: el inventario de hace un momento ya no vale)
+        res["resultados"].append(r)
+        if not r["ok"]:
+            faltan = [_tv(x["op"], idioma) for x in vistas[k + 1:]]
+            texto = "\n".join(x["texto"] for x in res["resultados"])
+            if faltan:
+                texto += _tv("sin_llegar", idioma, lista=", ".join(faltan))
+            return acabar(estado=r["estado"], texto=texto, necesita=r.get("necesita", ""))
+    return acabar(ok=True, estado="hecho", texto="\n".join(r["texto"] for r in res["resultados"]))
 
 
 def ctrl_c(ctx, maquina: str, sistema: str = "") -> bool:

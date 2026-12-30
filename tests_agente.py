@@ -440,7 +440,8 @@ class LeerTurno(unittest.TestCase):
 
     def test_malas(self):
         no_json = "Tu respuesta no vale: no es un objeto JSON. Responde SOLO con un objeto como en los ejemplos."
-        acciones = "preguntar, plan, mirar_pantalla, orden, buscar, escribir_codigo, ejecutar_practica, ordenador, responder, terminar"
+        acciones = ("preguntar, plan, mirar_pantalla, orden, buscar, escribir_codigo, ejecutar_practica, ordenador, virtualbox, "
+                    "responder, terminar")
         self.malo('{"accion":"orden","args":{"maquina":"S","orden":"ls"', no_json)          # cortado
         self.malo("No tengo ni idea de qué hacer.", no_json)                                 # sin llaves
         self.malo("", no_json)
@@ -4874,6 +4875,307 @@ class Tarde:
 
     def __str__(self):
         return self.fn()
+
+
+# ==================================================================== la acción «virtualbox» (con la VirtualBox de mentira)
+
+PLAN_VB = {"objetivo": "Subir la memoria de Windows 10", "hecho_si": "VirtualBox dice 4096 MB",
+           "pasos": ["Subir la memoria de Windows 10 a 4096 MB"]}
+PLAN_VB_2 = {"objetivo": "Subir la memoria de Ubuntu Server", "hecho_si": "VirtualBox dice 4096 MB",
+             "pasos": ["Apagar Ubuntu Server", "Subir la memoria de Ubuntu Server a 4096 MB"]}
+MEMORIA_W10 = {"op": "memoria", "maquina": "Windows 10", "memoria": 4096}
+
+
+class VirtualBoxAccion(Base):
+    """La acción «virtualbox»: alias y datos mal escritos, el tope, el paso del plan solo con «hecho y comprobado», el
+    «No» que se recuerda, el final que cuenta lo cambiado, el catalán y apagar antes de cambiar la memoria."""
+
+    def setUp(self):
+        super().setUp()
+        from testkit_vbox import VirtualBoxFalsa
+        casa = Path(tempfile.mkdtemp(prefix="vbox-", dir=testkit.TMP))
+        self.addCleanup(shutil.rmtree, casa, True)
+        p = mock.patch.dict(os.environ, {"HOME": str(casa)})
+        p.start()
+        self.addCleanup(p.stop)
+        self.vb = VirtualBoxFalsa(casa / "VirtualBox VMs").instalar(self)
+        self.vb.maquina("Ubuntu Server", estado="running")          # (las mismas que el inventario de mentira, INV)
+        self.vb.maquina("Windows 10", ostype="Windows10_64", memoria=2048)
+
+    def test_alias_de_la_accion_y_de_las_operaciones_en_tres_idiomas(self):
+        for texto, op in (('{"accion":"vbox","args":{"operacion":"Memòria","machine":"Windows 10","ram":"4096"}}', "memoria"),
+                          ('{"action":"virtual_box","arguments":{"op":"snapshot","vm":"Windows 10","name":"antes"}}',
+                           "instantanea"),
+                          ('{"accion":"configurar_maquina","op":"instantània","maquina":"Windows 10","nom":"abans"}',
+                           "instantanea"),
+                          ('{"accion":"virtualbox","args":{"op":"port forwarding","maquina":"Windows 10","host_port":2222,'
+                           '"guest_port":22.0}}', "puerto"),
+                          ('{"accion":"virtualbox","args":{"op":"apagar a la força","maquina":"Windows 10"}}', "apagar_forzado")):
+            t, _ = agente.leer_turno(texto)
+            self.assertEqual((t["accion"], t["args"]["cambios"][0]["op"]), ("virtualbox", op), texto)
+        t, _ = agente.leer_turno('{"accion":"virtualbox","args":{"op":"puerto","maquina":"W","host_port":2222,"guest_port":22.0}}')
+        self.assertEqual(t["args"]["cambios"], [{"op": "puerto", "maquina": "W", "puerto_pc": 2222, "puerto_maquina": 22}])
+        t, _ = agente.leer_turno(json.dumps({"accion": "virtualbox", "args": {"cambios": [
+            {"op": "apagar", "maquina": "W"}, {"operation": "cpu", "machine": "W", "cpus": 2}]}}))
+        self.assertEqual(t["args"]["cambios"], [{"op": "apagar", "maquina": "W"}, {"op": "cpus", "maquina": "W", "cpus": 2}])
+        for texto, motivo in (('{"accion":"virtualbox","args":{"op":"volar","maquina":"W"}}', "«op» «volar» no existe"),
+                              ('{"accion":"virtualbox","args":{"maquina":"W"}}', "A «virtualbox» le falta «op»."),
+                              ('{"accion":"virtualbox","args":{"cambios":7}}', "tiene que ser una lista"),
+                              (json.dumps({"accion": "virtualbox", "args": {"cambios": [{"op": "estado"}] * 11}}),
+                               "10 operaciones como mucho")):
+            with self.assertRaises(agente.TurnoMalo) as e:
+                agente.leer_turno(texto)
+            self.assertIn(motivo, str(e.exception))
+        for k in ("op", "maquina", "nombre", "valor", "adaptador", "tipo", "red", "gb", "ruta", "sistema", "memoria", "cpus",
+                  "puerto_pc", "puerto_maquina", "protocolo", "solo_lectura", "modo"):      # (mapa 3.5)
+            self.assertIn(k, agente.CLAVES["virtualbox"])
+
+    def test_datos_que_no_valen_se_le_dicen_al_modelo_sin_tocar_nada(self):
+        guion = [J("virtualbox", {"op": "memoria", "maquina": "Windows 10", "memoria": "mucha"}, plan=PLAN_VB),
+                 J("virtualbox", {"op": "memoria", "maquina": "Servidor Fantasma", "memoria": 1024}),
+                 J("virtualbox", {"op": "iso", "maquina": "Windows 10", "ruta": "/srv/isos/w10.iso"}),
+                 J("terminar", {"estado": "no_se_pudo", "respuesta": "No he podido."})]
+        with tka.conversar_por_guion(guion) as ll:
+            evs = self.enviar("Sube la memoria de la máquina Windows 10", "hacer")
+        self.assertIn("«memoria» no vale: «mucha» no es un número válido para la memoria.", ll[1]["mensajes"][-1]["content"])
+        self.assertIn("Servidor Fantasma", ll[2]["mensajes"][-1]["content"])
+        self.assertIn("no la has escrito tú", ll[3]["mensajes"][-1]["content"])
+        self.assertEqual((self.vb.cambios(), self.de(evs, "confirmar")), ([], []))
+        self.assertEqual(self.tarea()["contadores"]["malas"], 0)      # (son Rechazo: no cuentan como respuestas malas)
+
+    def test_sin_plan_no_se_hace(self):
+        guion = [J("virtualbox", MEMORIA_W10), J("terminar", {"estado": "no_se_pudo", "respuesta": "Nada."})]
+        with tka.conversar_por_guion(guion) as ll:
+            self.enviar("Sube la memoria de la máquina Windows 10", "hacer")
+        self.assertIn(agente.M_PLAN, ll[1]["mensajes"][-1]["content"])
+        self.assertEqual(self.vb.cambios(), [])
+
+    def test_lo_que_pierde_datos_solo_con_el_nombre_exacto_de_la_maquina(self):
+        self.alumno(None, confirmar=False)
+        plan = {"objetivo": "Borrar Windows 10", "hecho_si": "Ya no está", "pasos": ["Borrar Windows 10"]}
+        guion = [J("virtualbox", {"op": "borrar", "maquina": "Windows"}, plan=plan),      # (parecido: no se adivina)
+                 J("virtualbox", {"op": "reiniciar", "maquina": "Ubuntu"}),
+                 J("virtualbox", {"op": "borrar", "maquina": "windows 10"}),      # (el nombre, sin mirar mayúsculas: sí)
+                 J("terminar", {"estado": "no_se_pudo", "respuesta": "No me has dejado."})]
+        with tka.conversar_por_guion(guion) as ll:
+            evs = self.enviar("Borra la máquina de Windows", "hacer")
+        for k in (1, 2):
+            self.assertIn("nombre exacto de VirtualBox", ll[k]["mensajes"][-1]["content"])
+        self.assertIn("«Windows 10»", ll[1]["mensajes"][-1]["content"])
+        c = self.de(evs, "confirmar")
+        self.assertEqual(len(c), 1)
+        self.assertEqual((c[0]["rojo"], c[0]["estado"]), (True, "no"))
+        self.assertIn("«Windows 10»", c[0]["ordenes"][0]["orden"])
+        self.assertEqual(self.vb.cambios(), [])
+
+    def test_mirar_no_saca_tarjeta_y_cuenta_como_visto(self):
+        plan = {"objetivo": "Saber la red de Windows 10", "hecho_si": "Sé el tipo de red", "pasos": ["Mirar la red de Windows 10"]}
+        guion = [J("virtualbox", {"op": "consultar", "maquina": "windows 10"}, plan=plan, paso=1),
+                 J("terminar", {"estado": "hecho", "respuesta": "Windows 10 tiene el adaptador 1 en NAT."}, paso=1)]
+        with tka.conversar_por_guion(guion) as ll:
+            evs = self.enviar("¿Qué red tiene mi máquina Windows 10?", "hacer")
+        self.assertIn("RESULTADO de virtualbox (ok)", ll[1]["mensajes"][-1]["content"])
+        self.assertIn("NAT", ll[1]["mensajes"][-1]["content"])
+        self.assertEqual((self.de(evs, "confirmar"), self.vb.cambios()), ([], []))
+        t = self.tarea()
+        self.assertEqual([p["tipo"] for p in t["pruebas"]], ["virtualbox"])
+        self.assertEqual((t["cambios"], self.final(evs)["estado"]), ([], "hecho"))
+        self.assertNotIn("virtualbox", self.final(evs))      # (nada cambiado: nada que contar)
+
+    def test_cambio_con_si_marca_el_paso_y_el_final_lo_cuenta(self):
+        self.alumno(None, confirmar=True)
+        guion = [J("virtualbox", MEMORIA_W10, plan=PLAN_VB, paso=1),
+                 J("terminar", {"estado": "hecho", "respuesta": "Listo."}, paso=1)]
+        with tka.conversar_por_guion(guion) as ll:
+            evs = self.enviar("Sube la memoria de la máquina Windows 10 a 4096 MB", "hacer")
+        c = self.de(evs, "confirmar")
+        self.assertEqual(len(c), 1)
+        self.assertEqual((c[0]["estado"], c[0]["vbox"], c[0]["rojo"]), ("si", True, False))
+        self.assertEqual(c[0]["ordenes"][0]["orden"], "Memoria de «Windows 10»: 2048 MB → 4096 MB")
+        self.assertIn("VBoxManage modifyvm", c[0]["ordenes"][0]["detalle"])
+        self.assertIn("Hecho y comprobado", ll[1]["mensajes"][-1]["content"])
+        self.assertEqual(self.vb.por_nombre("Windows 10")["memoria"], 4096)
+        t, f = self.tarea(), self.final(evs)
+        self.assertEqual([p["estado"] for p in t["plan"]], ["hecho"])
+        self.assertEqual(f["estado"], "hecho")
+        linea = "En VirtualBox: Memoria de «Windows 10»: 2048 MB → 4096 MB (hecho y comprobado)."
+        self.assertEqual((f["virtualbox"], f["virtualbox_cambios"]), ([linea], 1))
+        self.assertEqual(self.de(evs, "respuesta")[-1]["texto"], "Listo.\n\n" + linea)
+        self.assertEqual(t["cambios"], [{"vbox": "Memoria de «Windows 10»: 2048 MB → 4096 MB", "maquina": "Windows 10"}])
+        self.assertEqual(t["contadores"]["virtualbox"], 1)
+        self.assertIn(linea, agente._Hacer.datos_resumen(f))
+
+    def test_sin_comprobar_el_paso_no_queda_hecho(self):
+        self.vb.mentira(("modifyvm", "--memory=4096"))      # (VirtualBox dice que sí y no cambia nada)
+        self.alumno(None, confirmar=True)
+        guion = [J("virtualbox", MEMORIA_W10, plan=PLAN_VB, paso=1),
+                 J("terminar", {"estado": "hecho", "respuesta": "Listo."}, paso=1)]
+        with tka.conversar_por_guion(guion) as ll:
+            evs = self.enviar("Sube la memoria de la máquina Windows 10 a 4096 MB", "hacer")
+        self.assertIn("RESULTADO de virtualbox (fallo)", ll[1]["mensajes"][-1]["content"])
+        t, f = self.tarea(), self.final(evs)
+        self.assertNotEqual(t["plan"][0]["estado"], "hecho")
+        self.assertNotEqual(f["estado"], "hecho")
+        self.assertEqual((t["cambios"], f.get("virtualbox")), ([], None))
+
+    def test_si_una_del_lote_no_sale_el_paso_no_queda_hecho(self):
+        self.vb.mentira(("modifyvm", "--memory=4096"))      # (la segunda dice que sí y no cambia nada)
+        self.alumno(None, confirmar=True)
+        guion = [J("virtualbox", {"cambios": [{"op": "cpus", "maquina": "Windows 10", "cpus": 2}, MEMORIA_W10]},
+                   plan=PLAN_VB, paso=1),
+                 J("terminar", {"estado": "hecho", "respuesta": "Listo."}, paso=1)]
+        with tka.conversar_por_guion(guion) as ll:
+            evs = self.enviar("Pon 2 procesadores y 4096 MB a la máquina Windows 10", "hacer")
+        self.assertIn("RESULTADO de virtualbox (fallo)", ll[1]["mensajes"][-1]["content"])
+        t = self.tarea()
+        self.assertEqual(self.vb.por_nombre("Windows 10")["cpus"], 2)      # la primera sí se hizo (y se cuenta)
+        self.assertNotEqual(t["plan"][0]["estado"], "hecho")
+        self.assertNotEqual(self.final(evs)["estado"], "hecho")
+
+    def test_con_no_no_se_cambia_y_no_se_vuelve_a_pedir(self):
+        self.alumno(None, confirmar=False)
+        plan = dict(PLAN_VB, pasos=PLAN_VB["pasos"] + ["Comprobar la memoria"])
+        guion = [J("virtualbox", MEMORIA_W10, plan=plan, paso=1),
+                 J("virtualbox", dict(MEMORIA_W10, maquina="windows 10"), paso=1),
+                 J("terminar", {"estado": "no_se_pudo", "respuesta": "No."})]
+        with tka.conversar_por_guion(guion) as ll, \
+                mock.patch.object(agente.herramientas, "virtualbox", wraps=agente.herramientas.virtualbox) as vb:
+            evs = self.enviar("Sube la memoria de la máquina Windows 10 a 4096 MB", "hacer")
+        self.assertEqual(vb.call_count, 1)      # (lo negado ni se vuelve a mirar en VirtualBox)
+        self.assertEqual([e["estado"] for e in evs if e["tipo"] == "confirmar"], ["esperando", "no"])
+        self.assertIn("NO ha dado permiso", ll[1]["mensajes"][-1]["content"])
+        self.assertIn(agente.TEXTO_YA_NEGADO, ll[2]["mensajes"][-1]["content"])
+        self.assertEqual(self.vb.cambios(), [])
+        f = self.final(evs)
+        self.assertEqual((f["estado"], f["negado"]), ("parado", True))
+        self.assertEqual(self.de(evs, "respuesta")[-1]["texto"], agente.TEXTO_NEGADO)
+        self.assertEqual(len(self.tarea()["negadas"]), 1)
+
+    def test_tras_un_no_el_final_dice_lo_que_si_se_hizo(self):
+        respuestas = [True, False]      # (la primera tarjeta, «Sí»; la segunda, «No»)
+        hilo_fin = threading.Event()
+        self.addCleanup(hilo_fin.set)
+
+        def alumno():
+            while respuestas and not hilo_fin.is_set():
+                try:
+                    agente.confirmar(self.cid, respuestas[0])
+                    respuestas.pop(0)
+                except ValueError:
+                    pass
+                time.sleep(0.01)
+        threading.Thread(target=alumno, daemon=True).start()
+        plan = dict(PLAN_VB, pasos=PLAN_VB["pasos"] + ["Poner 2 procesadores"])
+        guion = [J("virtualbox", MEMORIA_W10, plan=plan, paso=1),
+                 J("virtualbox", {"op": "cpus", "maquina": "Windows 10", "cpus": 2}, paso=2)]
+        with tka.conversar_por_guion(guion):
+            evs = self.enviar("Sube la memoria de Windows 10 a 4096 MB y ponle 2 procesadores", "hacer")
+        texto = self.de(evs, "respuesta")[-1]["texto"]
+        self.assertEqual(texto, "Dijiste que no a «Procesadores de «Windows 10»: 1 → 2»: eso no lo he hecho. Lo que sí he "
+                                "hecho: «Memoria de «Windows 10»: 2048 MB → 4096 MB» en VirtualBox.")
+
+    def test_sin_respuesta_no_se_cambia(self):
+        with mock.patch.object(H, "ESPERA_PERMISO", 0.3), \
+                tka.conversar_por_guion([J("virtualbox", MEMORIA_W10, plan=PLAN_VB, paso=1)]) as ll:
+            evs = self.enviar("Sube la memoria de la máquina Windows 10 a 4096 MB", "hacer")
+        self.assertEqual((len(ll), self.vb.cambios()), (1, []))
+        f = self.final(evs)
+        self.assertEqual((f["estado"], f.get("sin_respuesta")), ("parado", True))
+        self.assertEqual(self.tarea().get("negadas") or [], [])
+
+    def test_el_tope_de_la_tarea(self):
+        self.assertEqual(agente.TOPE_VBOX, 15)
+        plan = {"objetivo": "Mirar las máquinas", "hecho_si": "Sé cómo están", "pasos": ["Mirar el estado de las máquinas"]}
+        diez = [{"op": "estado", "maquina": "Windows 10"}] * 10
+        guion = [J("virtualbox", {"cambios": diez}, plan=plan, paso=1),
+                 J("virtualbox", {"cambios": diez[:6]}, paso=1),
+                 J("virtualbox", {"cambios": diez[:5]}, paso=1),
+                 J("virtualbox", {"op": "estado", "maquina": "Windows 10"}, paso=1),
+                 "Windows 10 está apagada."]
+        with tka.conversar_por_guion(guion) as ll:
+            evs = self.enviar("Mira el estado de Windows 10", "hacer")
+        self.assertIn("te quedan 5", ll[2]["mensajes"][-1]["content"])
+        self.assertEqual(self.tarea()["contadores"]["virtualbox"], 15)
+        self.assertEqual(len(ll), 5)      # (el cuarto choca con el tope: el programa acaba con lo visto)
+        self.assertEqual(ll[-1]["papel"], "charla")
+        self.assertIn(agente.M_VBOX_TOPE.format(n=15), self.tarea()["turnos"][-1]["resultado"])
+        self.assertEqual(self.vb.cambios(), [])
+        self.final(evs)
+
+    def test_en_maquina_encendida_pide_apagarla_y_luego_cambia(self):
+        """El flujo: «memoria» con la máquina encendida → «hay que apagarla» → «apagar» (tarjeta) → «memoria» (tarjeta) →
+        hecho y comprobado."""
+        self.alumno(None, confirmar=True)
+        memoria = {"op": "memoria", "maquina": "Ubuntu Server", "memoria": 4096}
+        guion = [J("virtualbox", memoria, plan=PLAN_VB_2, paso=2),
+                 J("virtualbox", {"op": "apagar", "maquina": "Ubuntu Server"}, paso=1),
+                 J("virtualbox", memoria, paso=2),
+                 J("terminar", {"estado": "hecho", "respuesta": "Hecho."}, paso=2)]
+        with tka.conversar_por_guion(guion) as ll:
+            evs = self.enviar("Sube la memoria de Ubuntu Server a 4096 MB", "hacer")
+        primero = ll[1]["mensajes"][-1]["content"]
+        self.assertIn("RESULTADO de virtualbox (fallo)", primero)
+        self.assertIn("hay que apagar «Ubuntu Server»", primero)
+        self.assertIn("«apagar»", primero)
+        tarjetas = self.de(evs, "confirmar")
+        self.assertEqual(len(tarjetas), 2)
+        self.assertIn("Apagar «Ubuntu Server» de forma ordenada", tarjetas[0]["ordenes"][0]["orden"])
+        self.assertEqual(tarjetas[1]["ordenes"][0]["orden"], "Memoria de «Ubuntu Server»: 2048 MB → 4096 MB")
+        m = self.vb.por_nombre("Ubuntu Server")
+        self.assertEqual((m["estado"], m["memoria"]), ("poweroff", 4096))
+        t, f = self.tarea(), self.final(evs)
+        self.assertEqual([p["estado"] for p in t["plan"]], ["hecho", "hecho"])
+        self.assertEqual((f["estado"], f["virtualbox_cambios"]), ("hecho", 2))
+
+    def test_el_ejemplo_g_de_agente_md_una_tarjeta_y_dos_pasos_hechos(self):
+        """Varias operaciones de una vez («cambios») que cumplen dos pasos del plan ("paso": [1, 2]): UNA tarjeta con las
+        tres, todo hecho y comprobado, y los dos pasos ✓."""
+        self.alumno(None, confirmar=True)
+        md = (Path(agente.__file__).parent / "instrucciones" / "agente.md").read_text(encoding="utf-8")
+        trozo = md.split("\nG. ", 1)[1].split("\nF. ", 1)[0]
+        ejemplos = [e for e in ejemplos_json(trozo)]
+        self.assertEqual([e["accion"] for e in ejemplos], ["virtualbox", "virtualbox", "terminar"])
+        guion = [json.dumps(ejemplos[1] | {"plan": ejemplos[0]["plan"]}, ensure_ascii=False),
+                 json.dumps(ejemplos[2], ensure_ascii=False)]
+        with tka.conversar_por_guion(guion) as ll:
+            evs = self.enviar("Ponle 4 GB de memoria a Ubuntu Server y una instantánea antes", "hacer")
+        self.assertIn("RESULTADO de virtualbox (ok)", ll[1]["mensajes"][-1]["content"])
+        tarjetas = self.de(evs, "confirmar")
+        self.assertEqual([len(c["ordenes"]) for c in tarjetas], [3])
+        m = self.vb.por_nombre("Ubuntu Server")
+        self.assertEqual((m["estado"], m["memoria"], len(m["instantaneas"])), ("poweroff", 4096, 1))
+        t, f = self.tarea(), self.final(evs)
+        self.assertEqual([p["estado"] for p in t["plan"]], ["hecho", "hecho"])
+        self.assertEqual((f["estado"], f["virtualbox_cambios"]), ("hecho", 3))
+
+    def test_en_catalan_los_textos_en_catalan(self):
+        self.alumno(None, confirmar=True)
+        guion = [J("virtualbox", MEMORIA_W10, plan=PLAN_VB, paso=1),
+                 J("terminar", {"estado": "hecho", "respuesta": "Fet."}, paso=1)]
+        with tka.conversar_por_guion(guion) as ll:
+            evs = self.enviar("Puja la memòria de la màquina Windows 10 a 4096 MB, si us plau", "hacer")
+        c = self.de(evs, "confirmar")[0]
+        self.assertEqual((c["texto"], c["idioma"]), ("Canviaré això a VirtualBox. Ho faig?", "ca"))
+        self.assertEqual(c["ordenes"][0]["orden"], "Memòria de «Windows 10»: 2048 MB → 4096 MB")
+        self.assertIn("Fet i comprovat", ll[1]["mensajes"][-1]["content"])
+        linea = "A VirtualBox: Memòria de «Windows 10»: 2048 MB → 4096 MB (fet i comprovat)."
+        self.assertEqual(self.final(evs)["virtualbox"], [linea])
+        self.assertEqual(self.de(evs, "respuesta")[-1]["texto"], "Fet.\n\n" + linea)
+
+    def test_con_una_practica_en_marcha_no_se_toca_nada(self):
+        self.puesto.run = mock.Mock(status="running", doc={"id": "0a0b0c0d0e0f"})
+        self.alumno(None, confirmar=True)
+        guion = [J("virtualbox", MEMORIA_W10, plan=PLAN_VB, paso=1), J("terminar", {"estado": "no_se_pudo", "respuesta": "No."})]
+        with tka.conversar_por_guion(guion) as ll:
+            evs = self.enviar("Sube la memoria de la máquina Windows 10 a 4096 MB", "hacer")
+        self.assertIn("práctica en marcha", ll[1]["mensajes"][-1]["content"])
+        self.assertEqual((self.de(evs, "confirmar"), self.vb.cambios()), ([], []))
+
+    def test_el_resumen_del_programa_cuenta_lo_cambiado(self):
+        ev = {"estado": "hecho", "hechos": 0, "total": 0, "fallos": [], "positivas": [], "dudosos": [],
+              "virtualbox": ["En VirtualBox: Memoria de «Windows 10»: 2048 MB → 4096 MB (hecho y comprobado)."]}
+        self.assertIn(ev["virtualbox"][0], agente.resumen_programa_en(dict(ev), "ca"))
+        self.assertIn(ev["virtualbox"][0], agente._Hacer.datos_resumen(ev))
 
 
 if __name__ == "__main__":

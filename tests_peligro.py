@@ -1220,5 +1220,20 @@ class CuentasHR14(unittest.TestCase):
         self.assertEqual(self.motivos("www-data", cuenta_sesion="alumne"), [CUENTA_SISTEMA])
 
 
+class MotivosVirtualBox(unittest.TestCase):
+    """La acción «virtualbox» del Asistente: un motivo para lo que cambia la configuración y otro para lo que pierde
+    datos, los dos en MOTIVOS y con su frase en la tarjeta de permiso (herramientas.CONFIRMAR_INF)."""
+
+    def test_estan_en_motivos_y_en_la_tarjeta(self):
+        import herramientas
+        for m in (peligro.VBOX_CAMBIA, peligro.VBOX_PIERDE):
+            self.assertIn(m, peligro.MOTIVOS)
+            self.assertIn(m, herramientas.CONFIRMAR_INF)
+            self.assertIn("VirtualBox", herramientas.CONFIRMAR_INF[m])
+        self.assertEqual(len(set(peligro.MOTIVOS)), len(peligro.MOTIVOS))
+        self.assertEqual(set(peligro.MOTIVOS) - set(herramientas.CONFIRMAR_INF), set())
+        self.assertNotEqual(peligro.VBOX_CAMBIA, peligro.RED_VBOX)
+
+
 if __name__ == "__main__":
     unittest.main()

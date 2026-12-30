@@ -4859,5 +4859,258 @@ class RealBucle(Base):
         self.assertEqual(suceso["estado"], "fallo")
         self.assertIn("El puesto está ocupado.", suceso["detalle"])
 
+
+# ---------------------------------------------------------------- la acción «virtualbox» (con la VirtualBox de mentira)
+
+class XVirtualBox(Base):
+    """`H.virtualbox`: con una práctica en marcha no se toca nada; UNA tarjeta para los cambios que se pueden deshacer
+    y una roja, sola, para lo que pierde datos; «No» y sin respuesta no mandan ninguna orden; el inventario se olvida."""
+
+    def setUp(self):
+        super().setUp()
+        import os
+        import shutil
+        from testkit_vbox import VirtualBoxFalsa
+        raiz = Path(tempfile.mkdtemp(prefix="vbox-"))
+        self.addCleanup(shutil.rmtree, str(raiz), True)
+        p = mock.patch.dict(os.environ, {"HOME": str(raiz / "casa")})
+        p.start()
+        self.addCleanup(p.stop)
+        self.vb = VirtualBoxFalsa(raiz / "casa" / "VirtualBox VMs").instalar(self)
+        self.vb.maquina("UbuntuSrv")
+        self.vb.maquina("PC-W11", estado="running", ostype="Windows11_64", memoria=4096)
+
+    def vbox(self, *ops, idioma="es", si=None):
+        if si is not None:
+            self.contestar("confirmar", si)
+        return H.virtualbox(self.ctx, [dict(o) for o in ops], idioma, [])
+
+    def test_con_una_practica_en_marcha_no_se_cambia_nada(self):
+        self.puesto.run = mock.Mock(status="running", doc={"id": "0a0b0c0d0e0f"})      # (una práctica de la pestaña Código)
+        r = self.vbox({"op": "memoria", "maquina": "UbuntuSrv", "memoria": 4096}, si=True)
+        self.assertEqual((r["ok"], r["estado"]), (False, "ocupado"))
+        self.assertIn("práctica en marcha", r["texto"])
+        self.assertEqual(self.de_tipo("confirmar"), [])          # ni la tarjeta: no se hace aunque diga que sí
+        self.assertEqual(self.vb.cambios(), [])
+        r = self.vbox({"op": "consultar", "maquina": "UbuntuSrv"})      # mirar sí se puede
+        self.assertTrue(r["ok"], r)
+        self.assertIn("2048", r["texto"])
+        self.assertEqual(self.vb.cambios(), [])
+
+    def test_una_sola_tarjeta_para_todos_los_cambios_y_el_si_vale_solo_para_esos(self):
+        r = self.vbox({"op": "memoria", "maquina": "UbuntuSrv", "memoria": 4096},
+                      {"op": "cpus", "maquina": "UbuntuSrv", "cpus": 2}, si=True)
+        self.assertTrue(r["ok"], r)
+        tarjetas = self.de_tipo("confirmar")
+        self.assertEqual(len(tarjetas), 1)
+        c = tarjetas[0]
+        self.assertEqual((c["estado"], c["vbox"], c["rojo"], c["idioma"]), ("si", True, False, "es"))
+        self.assertEqual(c["texto"], H.VBOX_TEXTOS["titulo"][0])
+        self.assertEqual([o["orden"] for o in c["ordenes"]],
+                         ["Memoria de «UbuntuSrv»: 2048 MB → 4096 MB", "Procesadores de «UbuntuSrv»: 1 → 2"])
+        self.assertEqual([o["detalle"] for o in c["ordenes"]],
+                         ["VBoxManage modifyvm UbuntuSrv --memory=4096", "VBoxManage modifyvm UbuntuSrv --cpus=2"])
+        self.assertEqual({o["motivo"] for o in c["ordenes"]}, {peligro.VBOX_CAMBIA})
+        self.assertEqual([x[2] for x in self.vb.cambios()], ["--memory=4096", "--cpus=2"])
+        self.assertEqual([x["cambio"] for x in r["cambios"]],
+                         ["Memoria de «UbuntuSrv»: 2048 MB → 4096 MB", "Procesadores de «UbuntuSrv»: 1 → 2"])
+        self.assertEqual(r["prueba"]["tipo"], "virtualbox")
+        self.assertIn("Hecho y comprobado", r["prueba"]["texto"])
+        self.eventos.clear()
+        r = self.vbox({"op": "memoria", "maquina": "UbuntuSrv", "memoria": 4096})      # ya está así: ni tarjeta ni orden
+        self.assertEqual((r["ok"], r["cambios"]), (True, []))
+        self.assertEqual(self.de_tipo("confirmar"), [])
+        self.assertEqual(len(self.vb.cambios()), 2)
+        r = self.vbox({"op": "memoria", "maquina": "UbuntuSrv", "memoria": 3072}, si=True)      # otra cosa: otra tarjeta
+        self.assertTrue(r["ok"], r)
+        self.assertEqual(len(self.de_tipo("confirmar")), 1)
+
+    def test_lo_que_pierde_datos_va_en_una_tarjeta_roja_y_sola(self):
+        r = self.vbox({"op": "memoria", "maquina": "UbuntuSrv", "memoria": 4096}, {"op": "borrar", "maquina": "UbuntuSrv"})
+        self.assertEqual((r["ok"], r["estado"]), (False, "no_permitido"))
+        self.assertIn("solo", r["texto"])
+        self.assertEqual((self.de_tipo("confirmar"), self.vb.cambios()), ([], []))
+        r = self.vbox({"op": "borrar", "maquina": "UbuntuSrv"}, si=True)
+        self.assertTrue(r["ok"], r)
+        c = self.de_tipo("confirmar")[0]
+        self.assertEqual((c["rojo"], c["texto"]), (True, H.VBOX_TEXTOS["titulo_rojo"][0]))
+        self.assertEqual(len(c["ordenes"]), 1)
+        o = c["ordenes"][0]
+        self.assertEqual((o["orden"], o["motivo"]), ("Borrar del disco «UbuntuSrv» (su carpeta, «~/VirtualBox VMs/UbuntuSrv»)", peligro.VBOX_PIERDE))
+        self.assertIn("No se puede deshacer", o["pierde"])
+        self.assertIn("unregistervm", o["detalle"])
+        self.assertNotIn("UbuntuSrv", [m["nombre"] for m in self.vb.maquinas.values()])
+
+    def test_la_roja_no_se_recuerda_la_misma_operacion_vuelve_a_preguntar(self):
+        for k in range(3):      # reiniciar tres veces en la misma tarea: tres tarjetas rojas
+            self.eventos.clear()
+            r = self.vbox({"op": "reiniciar", "maquina": "PC-W11"}, si=True)
+            self.assertTrue(r["ok"], r)
+            tarjetas = self.de_tipo("confirmar")
+            self.assertEqual(len(tarjetas), 1, k)
+            self.assertTrue(tarjetas[0]["rojo"])
+        self.assertEqual(len(self.vb.ordenes("controlvm")), 3)
+        r = self.vbox({"op": "instantanea", "maquina": "UbuntuSrv", "nombre": "S1"}, si=True)
+        self.assertTrue(r["ok"], r)
+        self.eventos.clear()
+        r = self.vbox({"op": "restaurar", "maquina": "UbuntuSrv", "nombre": "S1"}, si=True)
+        self.assertTrue(r["ok"], r)
+        self.eventos.clear()
+        r = self.vbox({"op": "restaurar", "maquina": "UbuntuSrv", "nombre": "S1"}, si=False)      # la segunda: otra roja
+        self.assertEqual((r["ok"], r["estado"]), (False, "sin_permiso"))
+        self.assertEqual(len(self.de_tipo("confirmar")), 1)
+        self.assertEqual(len([c for c in self.vb.ordenes("snapshot") if "restore" in c]), 1)
+
+    def test_no_y_sin_respuesta_no_mandan_ninguna_orden(self):
+        pedida = {"op": "apagar_forzado", "maquina": "PC-W11"}
+        r = self.vbox(pedida, si=False)
+        self.assertEqual((r["estado"], r["ya_negada"]), ("sin_permiso", False))
+        self.assertIn("NO ha dado permiso", r["texto"])
+        self.assertEqual(self.de_tipo("confirmar")[0]["estado"], "no")
+        self.assertEqual(self.vb.cambios(), [])
+        self.assertEqual(r["negadas"], [H.clave_vbox("apagar_forzado", pedida)])
+        self.assertIn(r["negadas"][0], self.ctx.negadas)
+        self.eventos.clear()
+        r = self.vbox(dict(pedida, maquina="  pc-w11 "))      # lo mismo otra vez: sin otra tarjeta
+        self.assertEqual((r["estado"], r["ya_negada"], r["texto"]), ("sin_permiso", True, H.TEXTO_YA_NEGADO))
+        self.assertEqual(self.de_tipo("confirmar"), [])
+        self.ctx.reloj = testkit.Clock()      # sin respuesta en 15 minutos: no se hace, pero NO es un «No»
+        r = self.vbox({"op": "memoria", "maquina": "UbuntuSrv", "memoria": 4096})
+        self.assertEqual((r["estado"], r["texto"]), ("sin_respuesta", H.TEXTO_SIN_RESPUESTA))
+        self.assertEqual(self.de_tipo("confirmar")[-1]["estado"], "sin_respuesta")
+        self.assertEqual(self.ctx.negadas, {H.clave_vbox("apagar_forzado", pedida)})
+        self.assertEqual(self.vb.cambios(), [])
+
+    def test_parar_no_hace_nada(self):
+        self.ctx.parar.set()
+        r = self.vbox({"op": "memoria", "maquina": "UbuntuSrv", "memoria": 4096}, si=True)
+        self.assertEqual((r["estado"], r["parado"]), ("parada", True))
+        self.assertEqual(self.vb.cambios(), [])
+
+    def test_parar_con_la_tarjeta_abierta_no_hace_nada_aunque_diga_que_si(self):
+        def tarjeta(*a, **k):
+            self.ctx.parar.set()      # (el alumno pulsa Parar y la respuesta llega igual)
+            return "si"
+        with mock.patch.object(H, "pedir_permiso", tarjeta):
+            r = self.vbox({"op": "memoria", "maquina": "UbuntuSrv", "memoria": 4096})
+        self.assertEqual((r["estado"], r["parado"]), ("parada", True))
+        self.assertEqual(self.vb.cambios(), [])
+        self.ctx.parar.clear()      # ese «Sí» no vale para después: lo mismo otra vez vuelve a preguntar
+        r = self.vbox({"op": "memoria", "maquina": "UbuntuSrv", "memoria": 4096}, si=False)
+        self.assertEqual((r["estado"], len(self.de_tipo("confirmar"))), ("sin_permiso", 1))
+        self.assertEqual(self.vb.cambios(), [])
+
+    def test_parar_a_mitad_del_lote_no_sigue(self):
+        hacer = H.vbox.hacer
+
+        def una_y_parar(*a, **k):
+            r = hacer(*a, **k)
+            self.ctx.parar.set()
+            return r
+        with mock.patch.object(H.vbox, "hacer", una_y_parar):
+            r = self.vbox({"op": "memoria", "maquina": "UbuntuSrv", "memoria": 4096},
+                          {"op": "cpus", "maquina": "UbuntuSrv", "cpus": 2}, si=True)
+        self.assertEqual((r["estado"], r["parado"]), ("parada", True))
+        self.assertEqual([x[2] for x in self.vb.cambios()], ["--memory=4096"])      # la segunda no se manda
+        self.assertEqual([x["op"] for x in r["cambios"]], ["memoria"])
+
+    def test_si_arranca_una_practica_mientras_contesta_no_se_cambia_nada(self):
+        def tarjeta(*a, **k):
+            self.puesto.run = mock.Mock(status="running", doc={"id": "0a0b0c0d0e0f"})
+            return "si"
+        with mock.patch.object(H, "pedir_permiso", tarjeta):
+            r = self.vbox({"op": "memoria", "maquina": "UbuntuSrv", "memoria": 4096})
+        self.assertEqual((r["ok"], r["estado"]), (False, "ocupado"))
+        self.assertEqual(self.vb.cambios(), [])
+
+    def test_tras_cada_cambio_se_olvida_el_inventario(self):
+        H.inventario()
+        self.assertIsNotNone(H._INV["t"])
+        with mock.patch.object(H, "olvidar_inventario", wraps=H.olvidar_inventario) as olvidar:
+            r = self.vbox({"op": "memoria", "maquina": "UbuntuSrv", "memoria": 4096},
+                          {"op": "video", "maquina": "UbuntuSrv", "video": 64}, si=True)
+        self.assertTrue(r["ok"], r)
+        self.assertEqual(olvidar.call_count, 2)
+        self.assertIsNone(H._INV["t"])
+
+    def test_una_que_no_se_puede_para_todo_el_lote(self):
+        r = self.vbox({"op": "cpus", "maquina": "UbuntuSrv", "cpus": 2},
+                      {"op": "memoria", "maquina": "PC-W11", "memoria": 8192}, si=True)
+        self.assertEqual((r["ok"], r["estado"], r["necesita"]), (False, "necesita_apagada", "apagar"))
+        self.assertTrue(r["texto"].startswith("No he cambiado nada en VirtualBox"), r["texto"])
+        self.assertIn("apagarla de forma ordenada", r["texto"])
+        self.assertEqual((self.de_tipo("confirmar"), self.vb.cambios()), ([], []))
+
+    def test_apagar_y_luego_la_memoria_en_la_misma_tarjeta(self):
+        r = self.vbox({"op": "apagar", "maquina": "PC-W11"}, {"op": "memoria", "maquina": "PC-W11", "memoria": 8192}, si=True)
+        self.assertTrue(r["ok"], r)
+        c = self.de_tipo("confirmar")
+        self.assertEqual(len(c), 1)
+        self.assertEqual(len(c[0]["ordenes"]), 2)
+        self.assertIn("después de lo anterior", c[0]["ordenes"][1]["orden"])
+        self.assertIn("8192", c[0]["ordenes"][1]["orden"])
+        self.assertEqual(self.vb.por_nombre("PC-W11")["memoria"], 8192)
+        self.assertEqual(self.vb.por_nombre("PC-W11")["estado"], "poweroff")
+        self.assertEqual([x["op"] for x in r["cambios"]], ["apagar", "memoria"])
+
+    def test_crear_y_cambiar_la_nueva_en_el_mismo_lote(self):
+        r = self.vbox({"op": "crear", "nombre": "Deb", "sistema": "Debian_64"},
+                      {"op": "cpus", "maquina": "Deb", "cpus": 2}, si=True)
+        self.assertTrue(r["ok"], r)
+        self.assertEqual(len(self.de_tipo("confirmar")), 1)
+        self.assertEqual(self.vb.por_nombre("Deb")["cpus"], 2)
+
+    def test_la_tarjeta_de_lo_que_va_despues_dice_si_la_carpeta_es_con_escritura(self):
+        r = self.vbox({"op": "crear", "nombre": "Deb", "sistema": "Debian_64"},
+                      {"op": "carpeta", "maquina": "Deb", "ruta": "~/datos", "solo_lectura": False}, si=False)
+        self.assertEqual(r["estado"], "sin_permiso")
+        o = self.de_tipo("confirmar")[0]["ordenes"][1]["orden"]
+        self.assertIn("después de lo anterior", o)
+        self.assertIn("la máquina podrá cambiar lo que hay en la carpeta", o)
+        self.assertNotIn("False", o)
+        self.assertEqual(self.vb.cambios(), [])
+
+    def test_encender_pasa_por_el_motor(self):
+        llamadas = []
+
+        def encender(ctx, nombre, estado):
+            llamadas.append((nombre, estado))
+            return {"ok": True, "estado": "lista", "texto": f"«{nombre}» encendida.", "parado": False, "png": None}
+        with mock.patch.object(H, "_encender", encender):
+            r = self.vbox({"op": "encender", "maquina": "UbuntuSrv"}, si=True)
+        self.assertTrue(r["ok"], r)
+        self.assertEqual(llamadas, [("UbuntuSrv", "apagada")])
+        self.assertEqual(self.vb.ordenes("startvm"), [])          # no la enciende vbox por su cuenta
+        self.assertEqual(len(self.de_tipo("confirmar")), 1)        # (encender también pide permiso: ENC, tabla de niveles)
+
+    def test_en_catalan_la_tarjeta_y_los_textos_en_catalan(self):
+        r = self.vbox({"op": "memoria", "maquina": "UbuntuSrv", "memoria": 4096}, idioma="ca", si=True)
+        self.assertTrue(r["ok"], r)
+        c = self.de_tipo("confirmar")[0]
+        self.assertEqual((c["texto"], c["idioma"]), ("Canviaré això a VirtualBox. Ho faig?", "ca"))
+        self.assertEqual(c["ordenes"][0]["orden"], "Memòria de «UbuntuSrv»: 2048 MB → 4096 MB")
+        self.assertIn("Fet i comprovat", r["texto"])
+        self.assertEqual(r["cambios"][0]["cambio"], "Memòria de «UbuntuSrv»: 2048 MB → 4096 MB")
+        self.puesto.run = mock.Mock(status="running", doc={"id": "0a0b0c0d0e0f"})      # (una práctica de la pestaña Código)
+        r = self.vbox({"op": "cpus", "maquina": "UbuntuSrv", "cpus": 2}, idioma="en")
+        self.assertEqual(r["texto"], H.VBOX_TEXTOS["ocupado"][2])
+
+    def test_textos_en_los_tres_idiomas_y_todas_las_operaciones_dichas(self):
+        import vbox
+        self.assertEqual(set(H.VBOX_OP_LLANO), set(vbox.OPS))
+        for tabla in (H.VBOX_TEXTOS, H.VBOX_OP_LLANO):
+            for k, v in tabla.items():
+                self.assertEqual(len(v), 3, k)
+                self.assertTrue(all(x.strip() for x in v), k)
+
+    def test_pedir_permiso_de_siempre_no_cambia(self):
+        self.contestar("confirmar", True)
+        self.assertEqual(H.pedir_permiso(self.ctx, [{"paso": 1, "orden": "sudo reboot", "motivo": peligro.APAGA}]), "si")
+        c = self.de_tipo("confirmar")[0]
+        self.assertEqual(c["texto"], "Esto puede apagar o reiniciar la máquina. ¿Lo hago?")
+        self.assertNotIn("vbox", c)
+        self.assertNotIn("detalle", c["ordenes"][0])
+
+
 if __name__ == "__main__":
     unittest.main()

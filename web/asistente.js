@@ -1198,16 +1198,43 @@
   }
 
   // -- permiso para algo arriesgado
+  // (la tarjeta de VirtualBox, `ev.vbox`: en el idioma del alumno, `ev.idioma`; cada cambio dicho en llano y debajo, en
+  // pequeño, la orden de VBoxManage que se mandará; la roja, `ev.rojo`, es la de lo que pierde datos y dice qué se pierde)
+  const TEXTOS_VBOX = {
+    es: { titulo: "¿Lo hago?", si: "Sí, hazlo", si_rojo: "Sí, hazlo igualmente", no: "No", pierde: "Se pierde: ",
+          hecho: "✓ Has dado permiso.", no_dado: "✕ No has dado permiso: no he cambiado nada.",
+          sin_respuesta: "⏱ No has contestado a tiempo: no he cambiado nada.",
+          parada: "■ Parado antes de contestar: no he cambiado nada.", orden: "Orden de VirtualBox" },
+    ca: { titulo: "Ho faig?", si: "Sí, fes-ho", si_rojo: "Sí, fes-ho igualment", no: "No", pierde: "Es perd: ",
+          hecho: "✓ Has donat permís.", no_dado: "✕ No has donat permís: no he canviat res.",
+          sin_respuesta: "⏱ No has contestat a temps: no he canviat res.",
+          parada: "■ Aturat abans de contestar: no he canviat res.", orden: "Ordre de VirtualBox" },
+    en: { titulo: "Shall I?", si: "Yes, do it", si_rojo: "Yes, do it anyway", no: "No", pierde: "You lose: ",
+          hecho: "✓ You gave permission.", no_dado: "✕ You did not give permission: I changed nothing.",
+          sin_respuesta: "⏱ You did not answer in time: I changed nothing.",
+          parada: "■ Stopped before you answered: I changed nothing.", orden: "VirtualBox command" },
+  };
   function pintaConfirmar(ev) {
-    const m = nodo("div", "a-tarjeta-chat a-confirmar");
+    const vb = ev.vbox ? (TEXTOS_VBOX[ev.idioma] || TEXTOS_VBOX.es) : null;
+    const m = nodo("div", "a-tarjeta-chat a-confirmar" + (vb ? " a-vbox" + (ev.rojo ? " a-vbox-rojo" : "") : ""));
     m.setAttribute("role", "alertdialog");
-    m.append(nodo("div", "a-tc-titulo", ev.texto || "¿Lo hago?"));
+    m.append(nodo("div", "a-tc-titulo", ev.texto || (vb ? vb.titulo : "¿Lo hago?")));
     if ((ev.ordenes || []).length) {
       const ul = nodo("ul", "a-ordenes");
       for (const o of ev.ordenes) {
         const li = nodo("li");
-        if (o.paso) li.append(nodo("span", "a-paso-n", "Paso " + o.paso));      // (una orden suelta no tiene paso)
-        li.append(nodo("code", "", o.orden || ""), nodo("span", "a-motivo", o.motivo || ""));
+        if (vb) {
+          li.append(nodo("span", "a-vbox-frase", o.orden || ""));
+          if (o.pierde) li.append(nodo("span", "a-vbox-pierde", vb.pierde + o.pierde));
+          if (o.detalle) {
+            const c = nodo("code", "a-vbox-orden", o.detalle);
+            c.title = vb.orden;
+            li.append(c);
+          }
+        } else {
+          if (o.paso) li.append(nodo("span", "a-paso-n", "Paso " + o.paso));      // (una orden suelta no tiene paso)
+          li.append(nodo("code", "", o.orden || ""), nodo("span", "a-motivo", o.motivo || ""));
+        }
         ul.append(li);
       }
       m.append(ul);
@@ -1216,8 +1243,9 @@
     if (estado !== "esperando") {
       m.classList.add("cerrada");
       // sin contestar o con «Parar» no es un «No» (acuerdo del cierre, P4)
-      const dicho = { si: "✓ Has dado permiso.", sin_respuesta: "⏱ No has contestado a tiempo: no lo he hecho.",
-        parada: "■ Parado antes de contestar: no lo he hecho." }[estado] || "✕ No has dado permiso: busco otra forma.";
+      const dicho = vb ? ({ si: vb.hecho, sin_respuesta: vb.sin_respuesta, parada: vb.parada }[estado] || vb.no_dado)
+        : ({ si: "✓ Has dado permiso.", sin_respuesta: "⏱ No has contestado a tiempo: no lo he hecho.",
+          parada: "■ Parado antes de contestar: no lo he hecho." }[estado] || "✕ No has dado permiso: busco otra forma.");
       m.append(nodo("div", "a-tc-sub", dicho));
       return m;
     }
@@ -1228,7 +1256,8 @@
       try { await pedir("/api/asistente/confirmar", { conv: S.conv, si }); }
       catch (e) { fila.querySelectorAll("button").forEach((b) => { b.disabled = false; }); avisoLocal(e.message, "error"); }
     };
-    fila.append(boton("Sí, hazlo", "peligro", resp(true)), boton("No", "", resp(false)));
+    if (vb) fila.append(boton(ev.rojo ? vb.si_rojo : vb.si, ev.rojo ? "peligro" : "primary", resp(true)), boton(vb.no, "", resp(false)));
+    else fila.append(boton("Sí, hazlo", "peligro", resp(true)), boton("No", "", resp(false)));
     m.append(fila);
     return m;
   }

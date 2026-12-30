@@ -14,6 +14,7 @@ import unicodedata
 
 import fleet
 import ocr
+import pc
 
 # ---------------------------------------------------------------- teclado (scancodes, set 1)
 
@@ -122,12 +123,19 @@ NO_API = ("Falta la pieza de Python de VirtualBox (vboxapi), y sin ella no puedo
           "abrir la aplicación.")
 
 
+def _cerrojo_pruebas():
+    """Bajo las pruebas solo se llega a VBoxManage si `subprocess.run` es un doble: la de verdad, nunca (como host.py)."""
+    if os.environ.get("SCRIPTS_ASIX_PRUEBAS") and getattr(subprocess.run, "__module__", "") == "subprocess":
+        raise AssertionError("una prueba ha intentado usar el VirtualBox de verdad")
+
+
 def running_vms():
     """Los nombres de las máquinas encendidas. Si VirtualBox no contesta a tiempo o no está, una lista vacía: la app
     sigue viva y dice que no ve la máquina, en vez de quedarse esperando."""
+    _cerrojo_pruebas()
     try:
         out = subprocess.run(["VBoxManage", "list", "runningvms"], capture_output=True, text=True, errors="replace",
-                             timeout=10).stdout
+                             timeout=10, env=pc.entorno_limpio()).stdout
     except (OSError, subprocess.SubprocessError):
         return []
     return re.findall(r'^"(.+)" \{', out, re.M)
@@ -544,8 +552,9 @@ def guest_ip(name):
 
 def _vbox(*args):
     """Una orden a VirtualBox. Devuelve (ha ido bien, lo que ha dicho)."""
+    _cerrojo_pruebas()
     try:
-        r = subprocess.run(["VBoxManage", *args], capture_output=True, text=True, timeout=40)
+        r = subprocess.run(["VBoxManage", *args], capture_output=True, text=True, timeout=40, env=pc.entorno_limpio())
         return r.returncode == 0, (r.stdout + r.stderr).strip()
     except (OSError, subprocess.SubprocessError) as e:
         return False, str(e)

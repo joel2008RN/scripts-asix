@@ -1,0 +1,756 @@
+"""La VirtualBox de mentira para las pruebas de vbox.py (y de lo que lo use): `VirtualBoxFalsa`.
+
+Es un modelo en memoria (máquinas con sus ajustes, estado, controladoras, discos, lector de DVD, adaptadores, reglas de
+puertos, carpetas compartidas e instantáneas; redes NAT; redes solo anfitrión) con una carpeta de máquinas temporal de
+verdad, donde los discos son archivos pequeños. Entiende SOLO las órdenes de la lista cerrada de vbox.py y contesta como
+VBoxManage 7.2 (`showvminfo --machinereadable` con las claves que da esa versión, «0%...100%» en las largas). Una orden
+o una opción que no entienda hace FALLAR la prueba (AssertionError), igual que una con «--delete-all».
+
+Se le pueden meter fallos: `fallo(("createmedium",), "VBoxManage: error: …")`, `mentira(("modifyvm", "--memory=4096"))`
+(dice que sí y no cambia nada), `sin_contestar(("clonevm",))` (tiempo agotado), `no_se_apaga = True`, y
+`bloquear(nombre)` (la máquina abierta en otra ventana de VirtualBox).
+
+    falsa = VirtualBoxFalsa(carpeta).instalar(self)      # sustituye vbox._vbox y lo demás, y lo quita al acabar
+    falsa.maquina("UbuntuSrv", memoria=2048)
+"""
+import copy
+import os
+import random
+import re
+import uuid as _uuid
+from types import SimpleNamespace
+from unittest import mock
+
+DESC = {"Ubuntu_64": "Ubuntu (64-bit)", "Ubuntu24_LTS_64": "Ubuntu 24.04 LTS (Noble Numbat) (64-bit)",
+        "Debian_64": "Debian (64-bit)", "Windows11_64": "Windows 11 (64-bit)", "Windows10_64": "Windows 10 (64-bit)",
+        "Windows2022_64": "Windows Server 2022 (64-bit)", "Other_64": "Other/Unknown (64-bit)"}
+ARM = {"Windows11_arm64": "Windows 11 on ARM (64-bit)", "Ubuntu_arm64": "Ubuntu (ARM 64-bit)"}
+ADDITIONS = "/usr/share/virtualbox/VBoxGuestAdditions.iso"
+_NICS = ("none", "null", "nat", "bridged", "intnet", "hostonly", "natnetwork")
+
+
+class _Modulo:
+    """Un módulo (time, shutil, os) igual que el de verdad salvo lo que se le cambia, solo para quien lo usa así."""
+
+    def __init__(self, real, **cambios):
+        self._real = real
+        self.__dict__.update(cambios)
+
+    def __getattr__(self, nombre):
+        return getattr(self._real, nombre)
+
+
+def _mac():
+    return "080027" + "".join(random.choice("0123456789ABCDEF") for _ in range(6))
+
+
+class VirtualBoxFalsa:
+    def __init__(self, carpeta, libre_gb=200.0, memoria_total=16384, memoria_libre=12000):
+        self.carpeta = os.path.realpath(carpeta)          # la carpeta de máquinas («Default machine folder»)
+        os.makedirs(self.carpeta, exist_ok=True)
+        self.maquinas = {}                                # uuid → máquina (en el orden en que se registran)
+        self.natnets = {}                                 # nombre → {"red", "dhcp", "de", "a", "activa"}
+        self.hostonly = {}                                # vboxnetN → {"ip", "mascara", "dhcp"}
+        self.medios = {}                                  # uuid → {"ruta", "mb"} (los discos que VirtualBox conoce)
+        self.puentes = [{"nombre": "eth0", "activa": True, "wifi": False}, {"nombre": "wlan0", "activa": False, "wifi": True}]
+        self.libre_gb, self.memoria_total, self.memoria_libre = libre_gb, memoria_total, memoria_libre
+        self.llamadas = []                                # {"args", "tope", "avance"} de cada orden, en orden
+        self.desconocidas = []
+        self._fallos, self._mentiras, self._sin_contestar = [], [], []
+        self.no_se_apaga = False                          # el botón de apagado (ACPI) y «shutdown» no hacen nada
+        self.sin_red_nueva = False                        # «hostonlyif create» falla (sin permisos en el PC)
+
+    # ---------------------------------------------------------------- montar el escenario
+
+    def instalar(self, prueba):
+        """Pone esta VirtualBox en vez de la de verdad durante la prueba `prueba` (y la quita al acabar). Al acabar,
+        además, falla si alguien le mandó una orden que no entiende."""
+        import vbox
+        meminfo = os.path.join(self.carpeta, "..", "meminfo-falso")
+        with open(meminfo, "w", encoding="utf-8") as f:
+            f.write(f"MemTotal:       {self.memoria_total * 1024} kB\nMemAvailable:   {self.memoria_libre * 1024} kB\n")
+        # (solo para vbox: cambiar time.sleep, shutil.disk_usage u os.cpu_count del módulo de verdad lo cambiaría para
+        # todo el programa, y una espera de otro hilo de la prueba, la tarjeta de permiso por ejemplo, no esperaría)
+        libre = lambda _p: SimpleNamespace(total=10 ** 12, used=0, free=int(self.libre_gb * 1024 ** 3))  # noqa: E731
+        parches = [mock.patch.object(vbox, "_vbox", self), mock.patch.object(vbox, "MEMINFO", meminfo),
+                   mock.patch.object(vbox, "shutil", _Modulo(vbox.shutil, disk_usage=libre)),
+                   mock.patch.object(vbox, "time", _Modulo(vbox.time, sleep=lambda _s: None)),
+                   mock.patch.object(vbox, "os", _Modulo(vbox.os, cpu_count=lambda: 8))]
+        try:
+            import vm
+            parches.append(mock.patch.object(vm, "default_interface", lambda: "eth0"))
+        except ImportError:
+            pass
+        for p in parches:
+            p.start()
+            prueba.addCleanup(p.stop)
+        prueba.addCleanup(lambda: prueba.assertEqual(self.desconocidas, [], "órdenes que la VirtualBox de mentira no entiende"))
+        return self
+
+    def maquina(self, nombre, estado="poweroff", ostype="Ubuntu_64", memoria=2048, cpus=1, vram=16, disco=True,
+                dvd=True, additions=False, nics=None, raton="ps2mouse", usb=False, firmware="BIOS"):
+        """Registra una máquina y devuelve su UUID. `nics` = {1: ("nat", ""), 2: ("intnet", "RedClase")…}."""
+        u = str(_uuid.uuid4())
+        carpeta = os.path.join(self.carpeta, nombre)
+        os.makedirs(carpeta, exist_ok=True)
+        cfg = os.path.join(carpeta, nombre + ".vbox")
+        with open(cfg, "w", encoding="utf-8") as f:
+            f.write("<VirtualBox/>")
+        m = {"nombre": nombre, "uuid": u, "ostype": ostype, "estado": estado, "memoria": memoria, "cpus": cpus, "vram": vram,
+             "firmware": firmware, "tpm": "none", "nvram": [], "secureboot": False,
+             "boot": ["floppy", "dvd", "disk", "none"], "clipboard": "disabled", "dnd": "disabled", "raton": raton,
+             "usb": {"usb": usb, "ehci": False, "xhci": False}, "cfg": cfg, "additions": additions,
+             "nics": {n: {"tipo": "none", "red": "", "cable": True, "mac": _mac(), "promisc": "deny", "reglas": []}
+                      for n in range(1, 9)},
+             "ctls": [{"nombre": "SATA", "tipo": "IntelAhci", "puertos": 2, "max": 30}],
+             "ranuras": {}, "carpetas": {}, "instantaneas": [], "actual": "", "bloqueada": False}
+        for n, (tipo, red) in (nics or {1: ("nat", "")}).items():
+            m["nics"][n].update(tipo=tipo, red=red)
+        if disco:
+            ruta = os.path.join(carpeta, nombre + ".vdi")
+            m["ranuras"][("SATA", 0, 0)] = {"clase": "hdd", "medio": ruta, "uuid": self._disco(ruta, 10240)}
+        if dvd:
+            m["ranuras"][("SATA", 1, 0)] = {"clase": "dvd", "medio": "emptydrive", "uuid": ""}
+        self.maquinas[u] = m
+        return u
+
+    def disco_suelto(self, nombre, carpeta=None):
+        """Un disco registrado en VirtualBox que no está puesto en ninguna máquina. Devuelve su ruta."""
+        ruta = os.path.join(carpeta or self.carpeta, nombre)
+        os.makedirs(os.path.dirname(ruta), exist_ok=True)
+        self._disco(ruta, 2048)
+        return ruta
+
+    def _disco(self, ruta, mb):
+        with open(ruta, "wb") as f:
+            f.write(b"\0" * 1024)
+        u = str(_uuid.uuid4())
+        self.medios[u] = {"ruta": ruta, "mb": mb}
+        return u
+
+    def natnet(self, nombre, red, dhcp=True):
+        self.natnets[nombre] = {"red": red, "dhcp": dhcp, "de": "", "a": "", "activa": True}
+
+    def red_solo_anfitrion(self, nombre="vboxnet0", ip="192.168.56.1"):
+        self.hostonly[nombre] = {"ip": ip, "mascara": "255.255.255.0", "dhcp": False}
+
+    def por_nombre(self, nombre):
+        return next(m for m in self.maquinas.values() if m["nombre"] == nombre)
+
+    def bloquear(self, nombre):
+        self.por_nombre(nombre)["bloqueada"] = True
+
+    def fallo(self, patron, mensaje="VBoxManage: error: algo ha ido mal", veces=1):
+        """La próxima orden que lleve todas las palabras de `patron` falla con `mensaje` (`veces` veces)."""
+        self._fallos.append([tuple(patron), mensaje, veces])
+
+    def mentira(self, patron):
+        """Las órdenes con todas las palabras de `patron` dicen que sí pero no cambian nada."""
+        self._mentiras.append(tuple(patron))
+
+    def sin_contestar(self, patron):
+        self._sin_contestar.append(tuple(patron))
+
+    # ---------------------------------------------------------------- lo que se le ha pedido
+
+    def cambios(self):
+        """Las órdenes que cambian algo (todas menos list, showvminfo e import --dry-run), como tuplas."""
+        return [c["args"] for c in self.llamadas
+                if c["args"][0] not in ("list", "showvminfo") and not (c["args"][0] == "import" and "--dry-run" in c["args"])]
+
+    def ordenes(self, palabra):
+        return [c for c in self.cambios() if c[0] == palabra]
+
+    # ---------------------------------------------------------------- VBoxManage
+
+    def __call__(self, args, timeout=30, avance=None):
+        a = [str(x) for x in args]
+        self.llamadas.append({"args": tuple(a), "tope": timeout, "avance": avance is not None})
+        if "--delete-all" in a:
+            return self._no_entiendo(a)
+        for f in self._fallos:
+            if f[2] > 0 and all(p in a for p in f[0]):
+                f[2] -= 1
+                return False, "", f[1]
+        if any(all(p in a for p in pat) for pat in self._sin_contestar):
+            import vbox
+            return False, "", vbox.ERR_TIEMPO
+        if any(all(p in a for p in pat) for pat in self._mentiras):
+            return True, "", ""
+        hacer = getattr(self, "_o_" + a[0], None) if a else None
+        if not hacer:
+            return self._no_entiendo(a)
+        if avance:
+            for p in (0, 10, 50, 100):
+                avance(p)
+        try:
+            r = hacer(a)
+        except _NoEntiendo:
+            return self._no_entiendo(a)
+        if r is None:
+            return True, "", ""
+        if isinstance(r, str):
+            return True, r, ""
+        return r
+
+    def _no_entiendo(self, a):
+        self.desconocidas.append(tuple(a))
+        raise AssertionError(f"la VirtualBox de mentira no entiende: {a}")
+
+    def _m(self, ref):
+        for m in self.maquinas.values():
+            if ref in (m["uuid"], m["nombre"]):
+                return m
+        return None
+
+    @staticmethod
+    def _no_esta(ref):
+        return False, "", f"VBoxManage: error: Could not find a registered machine named '{ref}'"
+
+    @staticmethod
+    def _opciones(resto):
+        """{opción: valor} de «--opcion=valor»; una opción sin «=» o un argumento suelto es que no se entiende."""
+        out = {}
+        for x in resto:
+            k, sep, v = x.partition("=")
+            if not x.startswith("--"):
+                raise _NoEntiendo
+            out[k[2:]] = v if sep else True
+        return out
+
+    def _encendida(self, m):
+        return m["estado"] in ("running", "paused")
+
+    @staticmethod
+    def _bloqueo(m):
+        return False, "", (f"VBoxManage: error: The machine '{m['nombre']}' is already locked for a session (or being "
+                           "unlocked)\nVBoxManage: error: Details: code VBOX_E_INVALID_OBJECT_STATE")
+
+    # ---- list
+    def _o_list(self, a):
+        que = a[1] if len(a) > 1 else ""
+        if que == "vms":
+            return "".join(f'"{m["nombre"]}" {{{m["uuid"]}}}\n' for m in self.maquinas.values())
+        if que == "runningvms":
+            return "".join(f'"{m["nombre"]}" {{{m["uuid"]}}}\n' for m in self.maquinas.values() if self._encendida(m))
+        if que == "systemproperties":
+            return (f"API version:                     7_2\nMinimum guest RAM size:          4 Megabytes\n"
+                    f"Maximum video RAM size:          256 Megabytes\nDefault machine folder:          {self.carpeta}\n")
+        if que == "ostypes":
+            out = "Supported guest OS types:\n\n"
+            for ident, desc in DESC.items():
+                fam = "Windows (Microsoft Windows)" if ident.startswith("Windows") else "Linux / Ubuntu (Linux)"
+                out += f"ID / Description: {ident} -- {desc}\nFamily:           {fam}\nArchitecture:     x86 (64-bit)\n\n"
+            for ident, desc in ARM.items():
+                out += f"ID / Description: {ident} -- {desc}\nFamily:           Other (Other)\nArchitecture:     ARMv8 (64-bit)\n\n"
+            return out
+        if que in ("natnets", "natnetworks"):
+            return "".join(f"Name:         {n}\nNetwork:      {v['red']}\nGateway:      x\nDHCP Server:  "
+                           f"{'Yes' if v['dhcp'] else 'No'}\nIPv6:         No\n\n" for n, v in self.natnets.items())
+        if que == "hostonlyifs":
+            return "".join(f"Name:            {n}\nDHCP:            {'Enabled' if v['dhcp'] else 'Disabled'}\n"
+                           f"IPAddress:       {v['ip']}\nNetworkMask:     {v['mascara']}\nStatus:          Down\n\n"
+                           for n, v in self.hostonly.items())
+        if que == "intnets":
+            redes = sorted({n["red"] for m in self.maquinas.values() for n in m["nics"].values() if n["tipo"] == "intnet"})
+            return "".join(f"Name:        {r}\n" for r in redes)
+        if que == "bridgedifs":
+            return "".join(f"Name:            {p['nombre']}\nWireless:        {'Yes' if p['wifi'] else 'No'}\n"
+                           f"Status:          {'Up' if p['activa'] else 'Down'}\n\n" for p in self.puentes)
+        if que == "hdds":
+            return "".join(f"UUID:           {u}\nParent UUID:    base\nState:          created\nType:           normal (base)\n"
+                           f"Location:       {d['ruta']}\nStorage format: VDI\nCapacity:       {d['mb']} MBytes\n"
+                           f"Encryption:     disabled\n\n" for u, d in self.medios.items())
+        raise _NoEntiendo
+
+    # ---- showvminfo
+    def _o_showvminfo(self, a):
+        m = self._m(a[1]) if len(a) > 1 else None
+        if not m:
+            return self._no_esta(a[1] if len(a) > 1 else "")
+        if a[2:] == ["--machinereadable"]:
+            return self._ficha(m)
+        if a[2:]:
+            raise _NoEntiendo
+        return "".join(f"NIC {n}:                       MAC: {v['mac']}, Attachment: x, Cable connected: "
+                       f"{'on' if v['cable'] else 'off'}, Type: 82540EM, Promisc Policy: {v['promisc']}, Bandwidth group: none\n"
+                       if v["tipo"] != "none" else f"NIC {n}:                       disabled\n" for n, v in m["nics"].items())
+
+    def _ficha(self, m):
+        L = [f'name="{m["nombre"]}"', 'platformArchitecture="x86"', f'ostype="{DESC.get(m["ostype"], m["ostype"])}"',
+             f'UUID="{m["uuid"]}"', f'CfgFile="{m["cfg"]}"', f'memory={m["memoria"]}', f'vram={m["vram"]}',
+             f'firmware="{m["firmware"]}"', f'cpus={m["cpus"]}']
+        L += [f'boot{k}="{m["boot"][k - 1]}"' for k in range(1, 5)]
+        L += [f'VMState="{m["estado"]}"']
+        for k, c in enumerate(m["ctls"]):
+            L += [f'storagecontrollername{k}="{c["nombre"]}"', f'storagecontrollertype{k}="{c["tipo"]}"',
+                  f'storagecontrollermaxportcount{k}="{c["max"]}"', f'storagecontrollerportcount{k}="{c["puertos"]}"',
+                  f'storagecontrollerbootable{k}="on"']
+            sitios = [(p, d) for p in range(2) for d in range(2)] if c["tipo"] in ("PIIX4", "PIIX3", "ICH6") else \
+                [(p, 0) for p in range(c["puertos"])]
+            for p, d in sitios:
+                r = m["ranuras"].get((c["nombre"], p, d))
+                if not r:
+                    L.append(f'"{c["nombre"]}-{p}-{d}"="none"')
+                    continue
+                L.append(f'"{c["nombre"]}-{p}-{d}"="{r["medio"]}"')
+                if r["clase"] == "dvd":
+                    L.append(f'"{c["nombre"]}-IsEjected-{p}-{d}"="off"')
+                if r["uuid"]:
+                    L.append(f'"{c["nombre"]}-ImageUUID-{p}-{d}"="{r["uuid"]}"')
+        for n, v in m["nics"].items():
+            clave = {"natnetwork": "nat-network", "intnet": "intnet", "bridged": "bridgeadapter",
+                     "hostonly": "hostonlyadapter"}.get(v["tipo"])
+            if v["tipo"] == "none":
+                L.append(f'nic{n}="none"')
+                continue
+            if clave:
+                L.append(f'{clave}{n}="{v["red"]}"')
+            L += [f'macaddress{n}="{v["mac"]}"', f'cableconnected{n}="{"on" if v["cable"] else "off"}"',
+                  f'nic{n}="{v["tipo"]}"', f'nictype{n}="82540EM"']
+            L += [f'Forwarding({k})="{r}"' for k, r in enumerate(v["reglas"])]
+        L += [f'hidpointing="{m["raton"]}"', f'clipboard="{m["clipboard"]}"', f'draganddrop="{m["dnd"]}"']
+        L += [f'{k}="{"on" if v else "off"}"' for k, v in m["usb"].items()]
+        if m["firmware"] == "EFI":
+            L.append(f'SecureBoot="{"on" if m["secureboot"] else "off"}"')
+        k = 1
+        for nombre, c in m["carpetas"].items():
+            tipo = "Transient" if c["transitoria"] else "Machine"
+            L += [f'SharedFolderName{tipo}Mapping{k}="{nombre}"', f'SharedFolderPath{tipo}Mapping{k}="{c["ruta"]}"']
+            k += 1
+        if m["additions"]:
+            L += ['GuestAdditionsRunLevel=2', 'GuestAdditionsVersion="7.2.0 r170000"']
+        for k, s in enumerate(m["instantaneas"]):
+            sufijo = "" if k == 0 else f"-{k}"
+            L += [f'SnapshotName{sufijo}="{s["nombre"]}"', f'SnapshotUUID{sufijo}="{s["uuid"]}"']
+        actual = next((s for s in m["instantaneas"] if s["uuid"] == m["actual"]), None)
+        if actual:
+            L += [f'CurrentSnapshotName="{actual["nombre"]}"', f'CurrentSnapshotUUID="{actual["uuid"]}"']
+        L.append('description="una descripción\nVMState="running"\nmemory=1"')      # texto libre: no debe confundir
+        return "\n".join(L) + "\n"
+
+    # ---- crear
+    def _o_createvm(self, a):
+        o = self._opciones(a[1:])
+        if set(o) - {"name", "ostype", "platform-architecture", "register", "default"} or o.get("register") is not True:
+            raise _NoEntiendo
+        if o.get("platform-architecture") != "x86" or not o.get("name"):
+            raise _NoEntiendo
+        if any(m["nombre"] == o["name"] for m in self.maquinas.values()):
+            return False, "", f"VBoxManage: error: Machine settings file '{o['name']}.vbox' already exists"
+        u = self.maquina(o["name"], ostype=o.get("ostype", "Other_64"), memoria=1024, disco=False, dvd=False, nics={1: ("nat", "")})
+        m = self.maquinas[u]
+        if o.get("default") is True:      # lo que pone «--default»: controladora SATA con un lector de DVD vacío
+            m["ranuras"][("SATA", 1, 0)] = {"clase": "dvd", "medio": "emptydrive", "uuid": ""}
+            m["raton"] = "usbtablet"
+            m["usb"]["xhci"] = True
+            if o.get("ostype", "").startswith("Windows11"):
+                m.update(memoria=4096, cpus=2)
+        return f"Virtual machine '{o['name']}' is created and registered.\nUUID: {u}\nSettings file: '{m['cfg']}'\n"
+
+    def _o_modifyvm(self, a):
+        m = self._m(a[1])
+        if not m:
+            return self._no_esta(a[1])
+        resto = a[2:]
+        borrar = None
+        if len(resto) == 2 and re.fullmatch(r"--nat-pf\d=delete", resto[0]):
+            borrar = resto[1]
+            resto = [resto[0]]
+        o = self._opciones(resto)
+        if m["bloqueada"] or self._encendida(m):
+            return self._bloqueo(m)
+        if m["estado"] == "saved":
+            return False, "", "VBoxManage: error: The machine is in saved state (state is Saved)"
+        cambios = []
+        for k, v in o.items():
+            n = re.search(r"(\d)$", k)
+            n = int(n.group(1)) if n else 0
+            base = k[:-1] if n else k
+            if k in ("memory", "cpus", "vram") and str(v).isdigit():
+                cambios.append(({"memory": "memoria", "cpus": "cpus", "vram": "vram"}[k], int(v)))
+            elif base == "boot" and v in ("none", "floppy", "dvd", "disk", "net"):
+                cambios.append(lambda v=v, n=n: m["boot"].__setitem__(n - 1, v))
+            elif k == "clipboard-mode" and v in ("disabled", "hosttoguest", "guesttohost", "bidirectional"):
+                cambios.append(("clipboard", v))
+            elif k == "drag-and-drop" and v in ("disabled", "hosttoguest", "guesttohost", "bidirectional"):
+                cambios.append(("dnd", v))
+            elif k == "mouse" and v in ("ps2", "usb", "usbtablet"):
+                cambios.append(("raton", {"ps2": "ps2mouse", "usb": "usbmouse"}.get(v, v)))
+            elif k == "usb-ohci" and v == "on":
+                cambios.append(lambda: m["usb"].__setitem__("usb", True))
+            elif k == "firmware" and v in ("bios", "efi"):
+                cambios.append(("firmware", v.upper()))
+            elif k == "tpm-type" and v in ("none", "1.2", "2.0"):
+                cambios.append(("tpm", v))
+            elif base == "nic" and v in _NICS:
+                cambios.append(lambda v=v, n=n: m["nics"][n].update(tipo=v, red="" if v in ("nat", "none") else m["nics"][n]["red"]))
+            elif base in ("intnet", "bridge-adapter", "host-only-adapter", "nat-network") and v:
+                cambios.append(lambda v=v, n=n: m["nics"][n].update(red=v))
+            elif base == "cable-connected" and v in ("on", "off"):
+                cambios.append(lambda v=v, n=n: m["nics"][n].update(cable=v == "on"))
+            elif base == "mac-address" and (v == "auto" or re.fullmatch(r"[0-9A-F]{12}", str(v))):
+                cambios.append(lambda v=v, n=n: m["nics"][n].update(mac=_mac() if v == "auto" else v))
+            elif base == "nic-promisc" and v in ("deny", "allow-vms", "allow-all"):
+                cambios.append(lambda v=v, n=n: m["nics"][n].update(promisc=v))
+            elif base == "nat-pf" and borrar:
+                if not any(r.split(",")[0] == borrar for r in m["nics"][n]["reglas"]):
+                    return False, "", "VBoxManage: error: A NAT rule of this name does not exist"
+                cambios.append(lambda n=n: m["nics"][n].update(reglas=[r for r in m["nics"][n]["reglas"]
+                                                                        if r.split(",")[0] != borrar]))
+            elif base == "nat-pf" and isinstance(v, str) and len(v.split(",")) == 6:
+                if m["nics"][n]["tipo"] != "nat":
+                    return False, "", "VBoxManage: error: The adapter is not in NAT mode"
+                cambios.append(lambda v=v, n=n: m["nics"][n]["reglas"].append(v))
+            else:
+                raise _NoEntiendo
+        for cambio in cambios:
+            if callable(cambio):
+                cambio()
+            else:
+                m[cambio[0]] = cambio[1]
+        return None
+
+    def _o_modifynvram(self, a):
+        m = self._m(a[1])
+        if not m:
+            return self._no_esta(a[1])
+        if a[2:] in (["inituefivarstore"], ["enrollmssignatures"], ["enrollorclpk"]):
+            m["nvram"].append(a[2])
+        elif a[2:] == ["secureboot", "--enable"]:
+            m["secureboot"] = True
+        else:
+            raise _NoEntiendo
+        return None
+
+    def _o_storagectl(self, a):
+        m = self._m(a[1])
+        if not m:
+            return self._no_esta(a[1])
+        o = self._opciones(a[2:])
+        if set(o) == {"name", "add", "controller", "portcount", "bootable"} and o["add"] == "sata":
+            m["ctls"].append({"nombre": o["name"], "tipo": o["controller"], "puertos": int(o["portcount"]), "max": 30})
+        elif set(o) == {"name", "portcount"}:
+            c = next((c for c in m["ctls"] if c["nombre"] == o["name"]), None)
+            if not c:
+                return False, "", "VBoxManage: error: Could not find a storage controller named"
+            c["puertos"] = int(o["portcount"])
+        else:
+            raise _NoEntiendo
+        return None
+
+    def _o_createmedium(self, a):
+        if a[1:2] != ["disk"]:
+            raise _NoEntiendo
+        o = self._opciones(a[2:])
+        if set(o) != {"filename", "size", "format", "variant"} or o["format"] != "VDI" or o["variant"] != "Standard":
+            raise _NoEntiendo
+        if os.path.exists(o["filename"]):
+            return False, "", "VBoxManage: error: Failed to create medium\nVERR_ALREADY_EXISTS"
+        u = self._disco(o["filename"], int(o["size"]))
+        return f"0%...10%...20%...100%\nMedium created. UUID: {u}\n"
+
+    def _o_storageattach(self, a):
+        m = self._m(a[1])
+        if not m:
+            return self._no_esta(a[1])
+        o = self._opciones(a[2:])
+        if set(o) - {"storagectl", "port", "device", "type", "medium"} or "medium" not in o:
+            raise _NoEntiendo
+        c = next((c for c in m["ctls"] if c["nombre"] == o["storagectl"]), None)
+        if not c:
+            return False, "", f"VBoxManage: error: Could not find a controller named '{o['storagectl']}'"
+        sitio = (c["nombre"], int(o["port"]), int(o["device"]))
+        actual = m["ranuras"].get(sitio)
+        medio = o["medium"]
+        if self._encendida(m) and not (actual and actual["clase"] == "dvd" and o.get("type") == "dvddrive"):
+            return self._bloqueo(m)      # en marcha solo se cambia el disco del lector que ya hay
+        if m["bloqueada"]:
+            return self._bloqueo(m)
+        if medio == "none":
+            m["ranuras"].pop(sitio, None)
+            return None
+        if o.get("type") == "dvddrive":
+            ruta = ADDITIONS if medio == "additions" else medio
+            if medio not in ("emptydrive", "additions") and not os.path.isfile(medio):
+                return False, "", f"VBoxManage: error: Could not find file for the medium '{medio}' (VERR_FILE_NOT_FOUND)"
+            m["ranuras"][sitio] = {"clase": "dvd", "medio": ruta, "uuid": ""}
+            return None
+        if o.get("type") == "hdd":
+            disco = next((u for u, d in self.medios.items() if d["ruta"] == medio or u == medio), None)
+            if not disco:
+                return False, "", f"VBoxManage: error: Could not find file for the medium '{medio}'"
+            m["ranuras"][sitio] = {"clase": "hdd", "medio": self.medios[disco]["ruta"], "uuid": disco}
+            return None
+        raise _NoEntiendo
+
+    def _o_closemedium(self, a):
+        if a[1:2] != ["disk"] or a[3:] not in ([], ["--delete"]):
+            raise _NoEntiendo
+        u = next((u for u, d in self.medios.items() if a[2] in (u, d["ruta"])), None)
+        if not u:
+            return False, "", "VBoxManage: error: Could not find file for the medium"
+        if any(r["uuid"] == u for m in self.maquinas.values() for r in m["ranuras"].values()):
+            return False, "", "VBoxManage: error: Cannot close medium because it is still attached to 1 virtual machines"
+        ruta = self.medios.pop(u)["ruta"]
+        if "--delete" in a and os.path.exists(ruta):
+            os.remove(ruta)
+        return None
+
+    def _o_sharedfolder(self, a):
+        accion, m = a[1], self._m(a[2])
+        if not m:
+            return self._no_esta(a[2])
+        o = self._opciones(a[3:])
+        if accion == "add" and set(o) <= {"name", "hostpath", "readonly", "automount", "transient"} and "hostpath" in o:
+            if self._encendida(m) != bool(o.get("transient")):
+                return self._bloqueo(m) if self._encendida(m) else (False, "", "VBoxManage: error: Machine is not running")
+            m["carpetas"][o["name"]] = {"ruta": o["hostpath"], "solo_lectura": bool(o.get("readonly")),
+                                        "transitoria": bool(o.get("transient"))}
+            return None
+        if accion == "remove" and set(o) <= {"name", "transient"}:
+            if o["name"] not in m["carpetas"]:
+                return False, "", "VBoxManage: error: Could not find a shared folder named"
+            del m["carpetas"][o["name"]]
+            return None
+        raise _NoEntiendo
+
+    # ---- instantáneas, clonar, exportar, importar, borrar
+    def _estado_copiable(self, m):
+        return copy.deepcopy({k: m[k] for k in ("memoria", "cpus", "vram", "boot", "clipboard", "dnd", "raton", "nics",
+                                                 "ranuras", "carpetas", "firmware")})
+
+    def _o_snapshot(self, a):
+        m = self._m(a[1])
+        if not m:
+            return self._no_esta(a[1])
+        accion = a[2] if len(a) > 2 else ""
+        if accion == "take" and len(a) >= 4:
+            o = self._opciones(a[4:])
+            if set(o) - {"description", "live"} or (self._encendida(m) and not o.get("live")):
+                raise _NoEntiendo
+            s = {"nombre": a[3], "uuid": str(_uuid.uuid4()), "copia": self._estado_copiable(m)}
+            m["instantaneas"].append(s)
+            m["actual"] = s["uuid"]
+            return f"0%...10%...100%\nSnapshot taken. UUID: {s['uuid']}\n"
+        s = next((s for s in m["instantaneas"] if a[3:4] and a[3] in (s["uuid"], s["nombre"])), None) if len(a) == 4 else None
+        if accion in ("restore", "delete") and len(a) == 4:
+            if not s:
+                return False, "", "VBoxManage: error: Could not find a snapshot named"
+            if self._encendida(m):
+                return self._bloqueo(m)
+            if accion == "restore":
+                m.update(copy.deepcopy(s["copia"]))
+                m["actual"] = s["uuid"]
+            else:
+                m["instantaneas"].remove(s)
+                if m["actual"] == s["uuid"]:
+                    m["actual"] = m["instantaneas"][-1]["uuid"] if m["instantaneas"] else ""
+            return "0%...100%\n"
+        raise _NoEntiendo
+
+    def _o_clonevm(self, a):
+        m = self._m(a[1])
+        if not m:
+            return self._no_esta(a[1])
+        o = self._opciones(a[2:])
+        if set(o) - {"name", "register", "mode", "options", "snapshot"} or o.get("mode") != "machine" or o.get("register") is not True:
+            raise _NoEntiendo
+        if ("options" in o) != ("snapshot" in o) or o.get("options", "Link") != "Link":
+            raise _NoEntiendo
+        if self._encendida(m):
+            return self._bloqueo(m)
+        if any(x["nombre"] == o["name"] for x in self.maquinas.values()):
+            return False, "", "VBoxManage: error: Machine settings file already exists"
+        u = self.maquina(o["name"], ostype=m["ostype"], memoria=m["memoria"], cpus=m["cpus"], disco=False, dvd=False)
+        nueva = self.maquinas[u]
+        nueva.update({k: copy.deepcopy(m[k]) for k in ("vram", "boot", "clipboard", "dnd", "raton", "nics", "ctls", "firmware")})
+        for n in nueva["nics"].values():
+            n["mac"] = _mac()
+        for sitio, r in m["ranuras"].items():
+            r = dict(r)
+            if r["clase"] == "hdd":
+                ruta = os.path.join(os.path.dirname(nueva["cfg"]), o["name"] + os.path.basename(r["medio"])[len(m["nombre"]):])
+                r.update(medio=ruta, uuid=self._disco(ruta, self.medios.get(r["uuid"], {}).get("mb", 1)))
+            nueva["ranuras"][sitio] = r
+        return "0%...10%...100%\nMachine has been successfully cloned as \"" + o["name"] + "\"\n"
+
+    def _o_export(self, a):
+        m = self._m(a[1])
+        if not m:
+            return self._no_esta(a[1])
+        o = self._opciones(a[2:])
+        if set(o) != {"output", "ovf20", "manifest"}:
+            raise _NoEntiendo
+        if not os.path.isdir(os.path.dirname(o["output"])):
+            return False, "", "VBoxManage: error: Appliance write failed (VERR_PATH_NOT_FOUND)"
+        with open(o["output"], "wb") as f:
+            f.write(b"ova de mentira")
+        return "0%...10%...100%\nSuccessfully exported 1 machine(s).\n"
+
+    def _o_import(self, a):
+        archivo = a[1]
+        if not os.path.isfile(archivo):
+            return False, "", f"VBoxManage: error: Appliance read failed\nVBoxManage: error: File '{archivo}' not found"
+        sugerido = os.path.splitext(os.path.basename(archivo))[0]
+        if a[2:] == ["--dry-run"]:
+            return (f"Interpreting {archivo}...\nOK.\nDisks:\n  vmdisk1\nVirtual system 0:\n"
+                    f' 0: Suggested OS type: "Ubuntu_64"\n 1: Suggested VM name "{sugerido}"\n'
+                    f" 4: Guest memory: 1024 MB\n 5: Number of CPUs: 1\n"
+                    f" 9: Hard disk image: source image=x-disk001.vmdk, target path={self.carpeta}/x.vdi, controller=7;channel=0\n")
+        o = self._opciones(a[2:])
+        if set(o) != {"vsys", "vmname", "basefolder"} or o["vsys"] != "0" or os.path.realpath(o["basefolder"]) != self.carpeta:
+            raise _NoEntiendo
+        if any(x["nombre"] == o["vmname"] for x in self.maquinas.values()):
+            return False, "", "VBoxManage: error: Machine settings file already exists"
+        self.maquina(o["vmname"], memoria=1024)
+        return "0%...10%...100%\nSuccessfully imported the appliance.\n"
+
+    def _o_unregistervm(self, a):
+        m = self._m(a[1])
+        if not m:
+            return self._no_esta(a[1])
+        if a[2:] not in ([], ["--delete"]):
+            raise _NoEntiendo
+        if self._encendida(m) or m["bloqueada"]:
+            return self._bloqueo(m)
+        del self.maquinas[m["uuid"]]
+        if "--delete" in a:
+            for r in m["ranuras"].values():
+                if r["clase"] == "hdd" and r["uuid"] in self.medios:
+                    ruta = self.medios.pop(r["uuid"])["ruta"]
+                    if os.path.exists(ruta):
+                        os.remove(ruta)
+            if os.path.exists(m["cfg"]):
+                os.remove(m["cfg"])
+            carpeta = os.path.dirname(m["cfg"])
+            if os.path.isdir(carpeta) and not os.listdir(carpeta):
+                os.rmdir(carpeta)
+        return None
+
+    # ---- encender, apagar y en marcha
+    def _o_startvm(self, a):
+        m = self._m(a[1])
+        if not m:
+            return self._no_esta(a[1])
+        if a[2:] != ["--type=gui"]:
+            raise _NoEntiendo
+        if self._encendida(m):
+            return False, "", "VBoxManage: error: The machine is already running"
+        m["estado"] = "running"
+        return f"Waiting for VM \"{m['nombre']}\" to power on...\nVM \"{m['nombre']}\" has been successfully started.\n"
+
+    def _o_discardstate(self, a):
+        m = self._m(a[1])
+        if not m:
+            return self._no_esta(a[1])
+        if len(a) != 2:
+            raise _NoEntiendo
+        if m["estado"] != "saved":
+            return False, "", "VBoxManage: error: Machine is not in saved state"
+        m["estado"] = "poweroff"
+        return None
+
+    def _o_controlvm(self, a):
+        m = self._m(a[1])
+        if not m:
+            return self._no_esta(a[1])
+        resto = a[2:]
+        if not resto:
+            raise _NoEntiendo
+        if m["estado"] not in ("running", "paused", "gurumeditation"):
+            return False, "", f"VBoxManage: error: Machine '{m['nombre']}' is not currently running"
+        orden, n = resto[0], re.search(r"(\d)$", resto[0])
+        n = int(n.group(1)) if n else 0
+        if orden == "acpipowerbutton" and len(resto) == 1:
+            if not self.no_se_apaga and m["estado"] == "running":
+                m["estado"] = "poweroff"
+        elif orden == "shutdown" and len(resto) == 1:
+            if not m["additions"]:
+                return False, "", "VBoxManage: error: Guest Additions are not installed"
+            if not self.no_se_apaga:
+                m["estado"] = "poweroff"
+        elif orden == "savestate" and len(resto) == 1:
+            m["estado"] = "saved"
+        elif orden == "poweroff" and len(resto) == 1:
+            m["estado"] = "poweroff"
+        elif orden == "reset" and len(resto) == 1:
+            m["reinicios"] = m.get("reinicios", 0) + 1
+        elif orden == "resume" and len(resto) == 1:
+            m["estado"] = "running"
+        elif re.fullmatch(r"nic\d", orden) and resto[1:2] and resto[1] in _NICS:
+            m["nics"][n].update(tipo=resto[1], red=resto[2] if len(resto) > 2 else "")
+        elif re.fullmatch(r"setlinkstate\d", orden) and resto[1:] in (["on"], ["off"]):
+            m["nics"][n]["cable"] = resto[1] == "on"
+        elif re.fullmatch(r"nicpromisc\d", orden) and resto[1:2] and resto[1] in ("deny", "allow-vms", "allow-all"):
+            m["nics"][n]["promisc"] = resto[1]
+        elif re.fullmatch(r"natpf\d", orden) and len(resto) == 2 and len(resto[1].split(",")) == 6:
+            m["nics"][n]["reglas"].append(resto[1])
+        elif re.fullmatch(r"natpf\ddelete", orden) and len(resto) == 2:
+            n = int(orden[5])
+            m["nics"][n]["reglas"] = [r for r in m["nics"][n]["reglas"] if r.split(",")[0] != resto[1]]
+        elif orden == "clipboard" and resto[1:2] == ["mode"] and len(resto) == 3:
+            m["clipboard"] = resto[2]
+        elif orden == "draganddrop" and len(resto) == 2:
+            m["dnd"] = resto[1]
+        else:
+            raise _NoEntiendo
+        return None
+
+    # ---- redes del anfitrión
+    def _o_natnetwork(self, a):
+        accion = a[1] if len(a) > 1 else ""
+        o = self._opciones(a[2:])
+        nombre = o.get("netname")
+        if accion == "add" and set(o) == {"netname", "network", "enable", "dhcp"} and o["dhcp"] == "on":
+            if nombre in self.natnets:
+                return False, "", "VBoxManage: error: NATNetwork server already exists"
+            self.natnet(nombre, o["network"])
+        elif accion == "modify" and set(o) == {"netname", "dhcp"} and nombre in self.natnets:
+            self.natnets[nombre]["dhcp"] = o["dhcp"] == "on"
+        elif accion == "remove" and set(o) == {"netname"} and nombre in self.natnets:
+            del self.natnets[nombre]
+        elif accion in ("start", "stop") and set(o) == {"netname"} and nombre in self.natnets:
+            self.natnets[nombre]["activa"] = accion == "start"
+        else:
+            raise _NoEntiendo
+        return None
+
+    def _o_dhcpserver(self, a):
+        accion = a[1] if len(a) > 1 else ""
+        o = self._opciones(a[2:])
+        if accion == "modify" and set(o) == {"network", "lower-ip", "upper-ip"} and o["network"] in self.natnets:
+            self.natnets[o["network"]].update(de=o["lower-ip"], a=o["upper-ip"])
+        elif accion == "add" and set(o) == {"interface", "server-ip", "netmask", "lower-ip", "upper-ip", "enable"} \
+                and o["interface"] in self.hostonly:
+            self.hostonly[o["interface"]]["dhcp"] = True
+        else:
+            raise _NoEntiendo
+        return None
+
+    def _o_hostonlyif(self, a):
+        accion = a[1] if len(a) > 1 else ""
+        if accion == "create" and len(a) == 2:
+            if self.sin_red_nueva:
+                return False, "", "VBoxManage: error: Failed to create the host-only adapter"
+            k = 0
+            while f"vboxnet{k}" in self.hostonly:
+                k += 1
+            self.hostonly[f"vboxnet{k}"] = {"ip": "", "mascara": "", "dhcp": False}
+            return f"0%...100%\nInterface 'vboxnet{k}' was successfully created\n"
+        if accion == "ipconfig" and len(a) == 5 and a[2] in self.hostonly:
+            o = self._opciones(a[3:])
+            if set(o) != {"ip", "netmask"}:
+                raise _NoEntiendo
+            self.hostonly[a[2]].update(ip=o["ip"], mascara=o["netmask"])
+            return None
+        if accion == "remove" and len(a) == 3:
+            if a[2] not in self.hostonly:
+                return False, "", "VBoxManage: error: Could not find interface"
+            del self.hostonly[a[2]]
+            return None
+        raise _NoEntiendo
+
+
+class _NoEntiendo(Exception):
+    pass
