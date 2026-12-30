@@ -148,6 +148,22 @@ class Bloqueo(unittest.TestCase):
         st = screen.state(PLAIN, items, size=(1189, 781))
         self.assertEqual((st["kind"], st["who"], st["detail"]["user"]), ("lock", "student", "kali"))
 
+    def test_kali_pantalla_de_entrada_es_iniciar_sesion(self):
+        # (prueba de verdad: recién encendida, la pantalla de entrada de Kali —el usuario, «Cancel» y «Log In»— se tomaba
+        # por escritorio: el Asistente no sacaba la tarjeta «Inicia sesión»)
+        items = [box("kali", 3, 3, 30, 18), box("us 29 Dec,19:13", 993, 1, 191, 23), box("kali", 549, 334, 30, 19),
+                 box("Cancel", 459, 437, 50, 22), box("Log In", 684, 436, 50, 25), box("KALI", 533, 638, 126, 54)]
+        st = screen.state(PLAIN, items, size=(1189, 781))
+        self.assertEqual((st["kind"], st["who"], st["detail"]["user"]), ("login", "student", "kali"))
+        for cancelar, entrar in (("Cancelar", "Iniciar sesión"), ("Cancel·la", "Inicia la sessió")):
+            otros = [box("kali", 549, 334, 30, 19), box(cancelar, 459, 437, 70, 22), box(entrar, 684, 436, 110, 25)]
+            self.assertEqual(screen.state(PLAIN, otros, size=(1189, 781))["kind"], "login", entrar)
+        # una ventana corriente (con «OK») o una terminal abierta no son la pantalla de entrada
+        self.assertEqual(kind([box("Log In", 684, 436, 50, 25), box("Cancel", 459, 437, 50, 22), box("OK", 300, 437, 30, 22)]),
+                         "desktop")
+        self.assertEqual(kind([box("Log In", 684, 436, 50, 25), box("Cancel", 459, 437, 50, 22),
+                               box("prova1@kali:~$", 10, 600, 120, 18)]), "desktop")
+
     def test_kali_con_un_logotipo_enorme_leido_como_texto(self):
         items = [box("kali", 3, 5, 32, 19), box("kali", 1205, 688, 42, 26), box("ALI", 1460, 720, 244, 144),
                  box("Switch User", 1123, 782, 85, 20), box("Cancel", 1255, 783, 51, 18), box("Unlock", 1369, 782, 53, 21)]

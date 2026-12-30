@@ -284,6 +284,11 @@ def _lock(items, width, height):
     others = "Switch User|Cambiar de usuario|Canvia d'usuari|Cancel|Cancelar|Cancel·la"
     if unlock and n <= 14 and any(_is(it, others) for it in items) and not _ventana_de_dialogo(items):
         return _out("lock", _LOCKED, detail={"user": _user(items, unlock, width)})
+    # La pantalla de entrada de Kali y de otros escritorios ligeros: casi sin textos, el usuario en el centro y los
+    # botones «Cancel» y «Log In» (prueba de verdad: recién encendida se tomaba por escritorio y no salía la tarjeta).
+    entrar = next((it for it in items if _is(it, "Log In|Iniciar sesión|Inicia la sessió")), None)
+    if entrar and n <= 14 and any(_is(it, "Cancel|Cancelar|Cancel·la") for it in items) and not _ventana_de_dialogo(items):
+        return _out("login", _LOGIN, detail={"user": _user(items, entrar, width)})
     if n <= 14 and any(_CTRL_ALT.search(t) for t in texts):
         login = any(re.search(r"iniciar sesion|sign in|inicia la sessio", t) for t in texts)
         return _out("login" if login else "lock", "Hace falta Ctrl+Alt+Supr y tu contraseña, en la máquina.", detail={"user": None})
