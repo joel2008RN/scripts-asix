@@ -9,6 +9,7 @@ import ast
 import os
 import re
 import shutil
+import struct
 import sys
 import tempfile
 import time
@@ -33,6 +34,8 @@ class Base(unittest.TestCase):
         self.otra = self.raiz / "otra"             # una carpeta que NO es ni la personal ni la de prácticas
         self.share = self.raiz / "share"
         self.apps = self.share / "applications"
+        self.langpack = self.raiz / "locale-langpack"       # (traducciones de mentira: nunca se lee /usr/share/locale)
+        self.locale = self.raiz / "locale"
         for d in (self.casa, self.out, self.otra, self.apps):
             d.mkdir(parents=True)
         self.programas = {"xdg-open", "gio", "google-chrome", "firefox"}
@@ -40,6 +43,7 @@ class Base(unittest.TestCase):
             mock.patch.dict(os.environ, {"HOME": str(self.casa), "XDG_DATA_DIRS": str(self.share),
                                          "SCRIPTS_ASIX_OUT": str(self.out)}),
             mock.patch.object(pc, "_APPS_EXTRA", ()),
+            mock.patch.object(pc, "_LOCALEDIRS", (str(self.langpack), str(self.locale))),
             mock.patch.object(pc, "_sistema", return_value="linux"),
             mock.patch.object(pc, "_which", side_effect=lambda n: "/usr/bin/" + n if n in self.programas else None),
             mock.patch("subprocess.Popen", side_effect=AssertionError("las pruebas no lanzan nada de verdad")),
@@ -60,6 +64,29 @@ class Base(unittest.TestCase):
         ruta = Path(carpeta or self.apps) / (ident + ".desktop")
         ruta.parent.mkdir(parents=True, exist_ok=True)
         ruta.write_text(cuerpo, encoding="utf-8")
+        return ruta
+
+    def traduccion(self, carpeta, idioma, dominio, mensajes):
+        """Escribe un .mo mínimo (gettext) con {original: traducido}."""
+        pares = {"": "Content-Type: text/plain; charset=UTF-8\n", **mensajes}
+        claves = sorted(pares)
+        ids, cadenas, tabla = b"", b"", []
+        for k in claves:
+            kb, vb = k.encode("utf-8"), pares[k].encode("utf-8")
+            tabla.append((len(ids), len(kb), len(cadenas), len(vb)))
+            ids += kb + b"\0"
+            cadenas += vb + b"\0"
+        inicio = 28 + 16 * len(claves)
+        fin_ids = inicio + len(ids)
+        nums = []
+        for o1, l1, _, _ in tabla:
+            nums += [l1, o1 + inicio]
+        for _, _, o2, l2 in tabla:
+            nums += [l2, o2 + fin_ids]
+        ruta = Path(carpeta) / idioma / "LC_MESSAGES" / (dominio + ".mo")
+        ruta.parent.mkdir(parents=True, exist_ok=True)
+        ruta.write_bytes(struct.pack("<7I", 0x950412DE, 0, len(claves), 28, 28 + 8 * len(claves), 0, 0)
+                         + struct.pack(f"<{len(nums)}I", *nums) + ids + cadenas)
         return ruta
 
     def fichero(self, ruta, contenido="x"):
@@ -137,14 +164,49 @@ class Direcciones(Base):
 
     def test_sitio_conocido_si(self):
         for u in ("https://www.google.com/search?q=x", "google.com", "https://news.google.com/?hl=es",
-                  "https://www.youtube.com/results?search_query=x", "https://ca.wikipedia.org/wiki/Linux",
-                  "http://es.wikipedia.org"):
+                  "https://www.youtube.com/results?search_query=x", "https://ca.wikipedia.org/w/index.php?search=Linux",
+                  "http://es.wikipedia.org", "https://www.google.com/maps/search/pizzer%C3%ADas+Girona",
+                  "https://www.google.com/search?tbm=isch&q=gatos", "https://news.google.com/search?q=a&hl=es&gl=ES&ceid=ES:es",
+                  "https://news.google.com/?hl=ca&gl=ES&ceid=ES:ca", "https://www.google.com/"):
             self.assertTrue(pc.sitio_conocido(u), u)
 
     def test_sitio_conocido_no(self):
         for u in ("https://example.com", "https://www.google.com.malo.example.org", "https://example.org/www.google.com",
                   "https://google.com" + ARROBA + "malo.example.org", "javascript:alert(1)", "", None, "https://www.google.com:8443/"):
             self.assertFalse(pc.sitio_conocido(u), u)
+
+
+class SitiosConocidos(Base):
+    """R2-2: solo son «conocidas» las rutas fijas que montan las plantillas; los redireccionadores, con tarjeta."""
+
+    def test_los_redireccionadores_de_sitios_conocidos_no_son_conocidos(self):
+        for u in ("https://www.google.com/amp/s/malo.example/c?d=datos", "https://google.com/url?q=https://malo.example",
+                  "https://www.google.com/url?sa=t&url=https://malo.example", "https://www.youtube.com/redirect?q=https://malo.example",
+                  "https://www.youtube.com/watch?v=abc", "https://news.google.com/articles/CBMi", "https://news.google.com/rss",
+                  "https://es.wikipedia.org/wiki/Linux", "https://es.wikipedia.org/w/index.php?title=Special:Redirect",
+                  "https://es.wikipedia.org/wiki/Especial:Redirect/page/1", "https://maps.google.com/maps?q=x",
+                  "https://www.google.com/maps/search/a/b", "https://www.google.com/maps/search/", "https://www.google.com/maps/search/..",
+                  "https://www.google.com/maps/search/%2e%2e",
+                  "https://www.google.com/accounts/Login", "https://www.google.com/search/../url?q=x"):
+            self.assertFalse(pc.sitio_conocido(u), u)
+
+    def test_claves_de_consulta_que_no_monta_ninguna_plantilla(self):
+        for u in ("https://www.google.com/search?q=x&btnI=1", "https://www.google.com/?continue=https://malo.example",
+                  "https://www.youtube.com/results?search_query=x&redirect=1", "https://es.wikipedia.org/w/index.php?search=x&go=Ir"):
+            self.assertFalse(pc.sitio_conocido(u), u)
+
+    def test_con_almohadilla_no_es_conocida(self):
+        for u in ("https://www.google.com/search?q=x#ip=192.168.56.10", "https://www.google.com/#x", "https://www.google.com/#"):
+            self.assertFalse(pc.sitio_conocido(u), u)
+
+    def test_todas_las_plantillas_son_conocidas(self):
+        for idioma in pc.IDIOMAS:
+            for donde in ("google", "noticias", "youtube", "imagenes", "mapas", "wikipedia"):
+                for q in ("", "gatos y perros", "a/b", "ñandú & más", "100%", "x" * 150):
+                    if not q and donde != "noticias":
+                        continue
+                    u = pc._plantilla(donde, q, idioma)
+                    self.assertTrue(pc.sitio_conocido(u), u)
 
 
 for _i, (_e, _s) in enumerate(BUENAS):
@@ -542,6 +604,80 @@ class Programas(Base):
         self.assertEqual(r["texto"], "He pedido a tu ordenador que abra Terminal (no puedo ver tu pantalla para comprobarlo).")
         self.assertEqual(r["valor"], "Terminal")
 
+    # ---- el nombre que se ENSEÑA va en el idioma del alumno
+    def test_name_es_y_name_ca_de_la_entrada(self):
+        r = pc.abrir_programa("calculadora", "es")
+        self.assertEqual(r["valor"], "Calculadora")
+        self.assertIn("abra Calculadora ", r["texto"])
+        self.assertNotIn("Calculator", r["texto"])
+        r = pc.hacer({"que": "programa", "valor": "archivos", "donde": "", "navegador": ""}, "ca")
+        self.assertEqual(r["valor"], "Fitxers")
+        self.assertIn("abra Fitxers ", r["texto"])
+        r = pc.hacer({"que": "programa", "valor": "archivos", "donde": "", "navegador": ""}, "en")
+        self.assertEqual(r["valor"], "Files")
+        r = pc.hacer({"que": "programa", "valor": "archivos", "donde": "", "navegador": ""}, "zz")      # (idioma raro: castellano)
+        self.assertEqual(r["valor"], "Archivos")
+
+    def test_name_con_pais(self):
+        self.desktop("Gedit", **{"Name[ca_ES]": "Editor gedit", "Name[es_ES]": "Editor de gedit"}, _id="gedit")
+        self.assertEqual(pc.abrir_programa("gedit", "ca")["valor"], "Editor gedit")
+        self.assertEqual(pc.abrir_programa("gedit", "es")["valor"], "Editor de gedit")
+
+    def test_gettext_si_la_entrada_no_trae_name_traducido(self):
+        self.desktop("Disk Usage", _id="baobab", **{"X-Ubuntu-Gettext-Domain": "baobab"})
+        self.traduccion(self.langpack, "es", "baobab", {"Disk Usage": "Analizador de uso de disco"})
+        self.traduccion(self.locale, "ca", "baobab", {"Disk Usage": "Analitzador d'ús del disc"})
+        r = pc.abrir_programa("Disk Usage", "es")
+        self.assertTrue(r["ok"], r)
+        self.assertEqual(r["valor"], "Analizador de uso de disco")
+        self.assertIn("abra Analizador de uso de disco ", r["texto"])
+        self.assertEqual(pc.abrir_programa("Disk Usage", "ca")["valor"], "Analitzador d'ús del disc")
+        self.assertEqual(pc.abrir_programa("Disk Usage", "en")["valor"], "Disk Usage")
+
+    def test_gettext_con_el_dominio_de_gnome(self):
+        self.desktop("Calendar", _id="org.gnome.Calendar", **{"X-GNOME-Gettext-Domain": "gnome-calendar"})
+        self.traduccion(self.locale, "es", "gnome-calendar", {"Calendar": "Calendario"})
+        self.assertEqual(pc.abrir_programa("calendar", "es")["valor"], "Calendario")
+
+    def test_name_de_la_entrada_manda_sobre_gettext(self):
+        self.desktop("Maps", _id="maps", **{"Name[es]": "Mapas de la entrada", "X-GNOME-Gettext-Domain": "maps"})
+        self.traduccion(self.locale, "es", "maps", {"Maps": "Mapas de gettext"})
+        self.assertEqual(pc.abrir_programa("maps", "es")["valor"], "Mapas de la entrada")
+
+    def test_se_encuentra_por_el_nombre_traducido(self):
+        e = self.desktop("Calculator", _id="org.gnome.Calculator.gettext", **{"X-Ubuntu-Gettext-Domain": "gnome-calculator"})
+        self.traduccion(self.langpack, "es", "gnome-calculator", {"Calculator": "Calculadora del sistema"})
+        self.traduccion(self.langpack, "ca", "gnome-calculator", {"Calculator": "Calculadora del sistema (ca)"})
+        # (la otra «Calculator» del sistema de pruebas se quita: solo queda esta, sin Name[es])
+        for f in self.apps.glob("org.gnome.Calculator.desktop"):
+            f.unlink()
+        self.lanzar.reset_mock()
+        r = pc.abrir_programa("calculadora del sistema", "es")
+        self.assertTrue(r["ok"], r)
+        self.assertEqual(self.args(), [["gio", "launch", str(e)]])
+        r = pc.abrir_programa("calculadora del sistema (ca)", "es")
+        self.assertTrue(r["ok"], r)
+        self.assertEqual(pc.entender("abre la calculadora del sistema"),
+                         {"que": "programa", "valor": "calculadora del sistema", "donde": "", "navegador": ""})
+
+    def test_gettext_sin_fichero_o_roto_no_rompe(self):
+        self.desktop("Raro", _id="raro-gt", **{"X-Ubuntu-Gettext-Domain": "no-existe"})
+        self.desktop("Roto", _id="roto-gt", **{"X-Ubuntu-Gettext-Domain": "roto"})
+        d = self.langpack / "es" / "LC_MESSAGES"
+        d.mkdir(parents=True)
+        (d / "roto.mo").write_bytes(b"esto no es un mo")
+        self.assertEqual(pc.abrir_programa("raro", "es")["valor"], "Raro")
+        self.assertEqual(pc.abrir_programa("roto", "es")["valor"], "Roto")
+
+    def test_dominio_con_barras_no_sale_de_las_carpetas_de_traducciones(self):
+        self.assertEqual(pc._traducir("../../etc/algo", "x", "es"), "")
+        self.assertEqual(pc._traducir("", "x", "es"), "")
+
+    def test_parecidos_en_el_idioma_del_alumno(self):
+        r = pc.abrir_programa("Fitxer", "ca")
+        self.assertEqual(r["estado"], "no_encontrado")
+        self.assertIn("Fitxers", r["parecidos"])
+
     def test_leer_dirs_con_xdg_data_dirs(self):
         with mock.patch.dict(os.environ, {"XDG_DATA_DIRS": "/uno/share:/dos/share"}):
             d = pc._dirs_aplicaciones()
@@ -586,12 +722,27 @@ class Rutas(Base):
         self.forma(r)
         return r
 
+    def vista(self, real):
+        """Cómo se tiene que ENSEÑAR una ruta: «~/…» (o «prácticas/…» fuera de la carpeta personal), nunca la absoluta."""
+        real = Path(real).resolve()
+        for raiz, pre in ((self.casa.resolve(), "~"), (self.out.resolve(), "prácticas")):
+            try:
+                rel = real.relative_to(raiz)
+            except ValueError:
+                continue
+            return pre if rel.as_posix() == "." else pre + "/" + rel.as_posix()
+        self.fail(f"{real} no está en ninguna carpeta permitida")
+
     def bien(self, ruta, real):
         r = self.abre(ruta)
         self.assertTrue(r["ok"], (ruta, r))
-        self.assertEqual(self.args(), [["xdg-open", str(Path(real).resolve())]], ruta)
+        self.assertEqual(self.args(), [["xdg-open", str(Path(real).resolve())]], ruta)    # (lo que se lanza SÍ es la real)
         self.assertEqual(r["que"], "ruta")
-        self.assertEqual(r["valor"], str(Path(real).resolve()))
+        self.assertEqual(r["valor"], self.vista(real))
+        for campo in ("valor", "texto"):                  # nunca la ruta absoluta ni el nombre de usuario del sistema
+            self.assertNotIn(str(self.raiz), r[campo], ruta)
+            self.assertNotIn(self.raiz.name, r[campo], ruta)
+            self.assertNotIn(os.path.expanduser("~"), r[campo], ruta)
         return r
 
     def mal(self, ruta, estado="no_permitido"):
@@ -636,9 +787,64 @@ class Rutas(Base):
         with mock.patch.dict(os.environ, env, clear=True):
             self.mal("prácticas", "no_encontrado")
 
+    def test_practicas_sin_variable_usa_el_valor_por_defecto_de_server_py(self):
+        # server.py usa ~/practiques cuando SCRIPTS_ASIX_OUT no está en el entorno: pc.py tiene que usar lo mismo
+        env = {k: v for k, v in os.environ.items() if k != "SCRIPTS_ASIX_OUT"}
+        por_defecto = self.casa / "practiques"
+        por_defecto.mkdir()
+        f = self.fichero(por_defecto / "memoria.pdf")
+        with mock.patch.dict(os.environ, env, clear=True):
+            r = self.abre("prácticas")
+            self.assertTrue(r["ok"], r)
+            self.assertEqual(self.args(), [["xdg-open", str(por_defecto.resolve())]])
+            self.assertEqual(r["valor"], "~/practiques")
+            r = self.abre("prácticas/memoria.pdf")
+            self.assertTrue(r["ok"], r)
+            self.assertEqual(self.args(), [["xdg-open", str(f.resolve())]])
+        con_variable = self.out / "x.pdf"
+        self.fichero(con_variable)
+        r = self.abre("prácticas/x.pdf")                             # con la variable puesta manda ella
+        self.assertTrue(r["ok"], r)
+        self.assertEqual(self.args(), [["xdg-open", str(con_variable.resolve())]])
+
     def test_carpeta_personal(self):
-        self.bien("~", self.casa)
-        self.bien("carpeta personal", self.casa)
+        r = self.bien("~", self.casa)
+        self.assertEqual(r["valor"], "~")
+        r = self.bien("carpeta personal", self.casa)
+        self.assertIn("tu carpeta personal", r["texto"])
+
+    def test_el_texto_y_el_valor_de_las_carpetas_conocidas_no_llevan_la_ruta_absoluta(self):
+        r = self.bien("descargas", self.desc)
+        self.assertEqual(r["valor"], "~/Descargas")
+        self.assertIn("tu carpeta Descargas", r["texto"])
+        r = self.bien("prácticas", self.out)
+        self.assertEqual(r["valor"], "prácticas")
+        self.assertIn("tu carpeta de prácticas", r["texto"])
+
+    def test_documento_con_ruta_absoluta_escrita_por_el_alumno(self):
+        f = self.fichero(self.docs / "notas.txt")
+        r = self.bien(str(f), f)                      # (escribió la ruta absoluta: no vuelve en el texto)
+        self.assertEqual(r["valor"], "~/Documentos/notas.txt")
+        self.assertIn("el documento ~/Documentos/notas.txt", r["texto"])
+
+    def test_los_errores_tampoco_llevan_la_ruta_absoluta(self):
+        f = self.fichero(self.docs / "a.sh")
+        r = self.mal(str(f))
+        self.assertEqual(r["valor"], "~/Documentos/a.sh")
+        for campo in ("valor", "texto"):
+            self.assertNotIn(str(self.raiz), r[campo])
+        r = self.mal(str(self.docs / "no-esta.pdf"), "no_encontrado")
+        for campo in ("valor", "texto"):
+            self.assertNotIn(str(self.raiz), r[campo])
+            self.assertNotIn(self.raiz.name, r[campo])
+        self.programas = set()
+        r = self.mal("documentos", "no_disponible")
+        self.assertNotIn(str(self.raiz), r["valor"] + r["texto"])
+        self.programas = {"xdg-open"}
+        self.lanzar.return_value = False
+        r = pc.abrir_ruta("documentos")
+        self.assertEqual(r["estado"], "error")
+        self.assertNotIn(str(self.raiz), r["valor"] + r["texto"])
 
     def test_documento_dentro_de_un_alias(self):
         f = self.fichero(self.desc / "informe.pdf")
@@ -773,7 +979,10 @@ class Rutas(Base):
         self.assertIn("He pedido a tu ordenador que abra el documento", r["texto"])
         self.assertIn("no puedo ver tu pantalla", r["texto"])
         r = self.bien("documentos", self.docs)
-        self.assertIn("la carpeta", r["texto"])
+        self.assertIn("tu carpeta Documentos", r["texto"])
+        (self.docs / "curso").mkdir()
+        r = self.bien("Documentos/curso", self.docs / "curso")
+        self.assertIn("la carpeta ~/Documentos/curso", r["texto"])
 
 
 # ---------------------------------------------------------------- otro sistema operativo
@@ -1008,6 +1217,20 @@ NEGATIVAS = [
     "abre example.com\nborra todo", "x" * 300,
     # no son frases
     None, 5, ["abre Chrome"],
+    # R2-3: nombres de archivo y de consola de una máquina virtual, no páginas web
+    "abre services.msc", "abre gpedit.msc", "obre sysdm.cpl", "abre ncpa.cpl", "abre nginx.conf", "abre resolv.conf",
+    "abre named.conf", "abre index.html", "abre info.php", "abre netplan.yaml", 'obre "lusrmgr.msc"', "abre Services.MSC",
+    "abre la página index.htm", "abre config.json", "abre script.ps1", "abre backup.sql",
+    "abre ssh.service", "abre notas.log", "abre clave.pem", "abre cert.crt",
+    # R1-7: detrás de lo que se abre o se busca hay un segundo pedido
+    "busca en google cómo configurar samba y explícamelo", "busca en google cómo configurar samba y explica los pasos",
+    "busca en youtube recetas de pasta y dime cuál es la mejor", "busca en google qué es DHCP y cuéntame lo que encuentres",
+    "busca en google qué es DHCP y resume el primer resultado", "busca en google cómo se hace y hazlo",
+    "cerca a google configurar samba i explica'm els passos", "cerca a google samba i explica", "cerca a google samba i digues què trobes",
+    "search on google how to set up samba and tell me the steps", "search on google samba and explain it",
+    "abre youtube.com y explícamelo", "abre Chrome y explícame qué es", "abre example.com y dime qué hay",
+    "busca en wikipedia Linux y resúmelo", "busca en google samba y luego explícamelo", "busca en google samba, explícamelo",
+    "busca en google samba y por favor dime qué es",
 ]
 
 
@@ -1035,6 +1258,12 @@ class Entender(Base):
     def test_programa_instalado_que_no_esta_en_las_tablas(self):
         self.desktop("Sonido Raro", _id="sonido-raro")
         self.assertEqual(pc.entender("abre Sonido Raro"), {"que": "programa", "valor": "Sonido Raro", "donde": "", "navegador": ""})
+
+    def test_programa_que_solo_se_conoce_por_su_nombre_traducido(self):
+        self.desktop("Sound Recorder", _id="sound-recorder", **{"X-GNOME-Gettext-Domain": "gnome-sound-recorder"})
+        self.traduccion(self.locale, "es", "gnome-sound-recorder", {"Sound Recorder": "Grabadora de sonido"})
+        self.assertEqual(pc.entender("abre la grabadora de sonido"),
+                         {"que": "programa", "valor": "grabadora de sonido", "donde": "", "navegador": ""})
 
     def test_programa_que_no_esta_instalado_ni_es_conocido(self):
         self.assertIsNone(pc.entender("abre Sonido Raro"))

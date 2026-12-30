@@ -16,6 +16,7 @@ está abierto». Contrato con el resto de la app: ENC-PC.md (fuera del repositor
 """
 import difflib
 import functools
+import gettext
 import ipaddress
 import os
 import re
@@ -66,6 +67,9 @@ EXT_IMAGENES = frozenset("png jpg jpeg gif bmp webp tif tiff".split())
 EXT_AUDIO = frozenset("mp3 wav ogg flac m4a aac opus".split())
 EXT_VIDEO = frozenset("mp4 mkv avi mov webm mpeg mpg".split())
 EXT_ABRIBLES = EXT_DOCUMENTOS | EXT_IMAGENES | EXT_AUDIO | EXT_VIDEO
+
+# Carpetas con las traducciones de los programas (gettext). Las pruebas las cambian por carpetas temporales.
+_LOCALEDIRS = ("/usr/share/locale-langpack", "/usr/share/locale")
 
 # Carpetas de apps que se suman a XDG_DATA_DIRS (las pruebas la vacían para no leer el sistema de verdad).
 _APPS_EXTRA = ("/var/lib/snapd/desktop/applications", "/var/lib/flatpak/exports/share/applications")
@@ -231,14 +235,53 @@ def url_valida(url):
         return ""
 
 
+_CLAVES_NEWS = frozenset(("hl", "gl", "ceid"))
+
+
+def _ruta_fija(host, ruta, claves):
+    """¿Es la ruta (con esas claves de consulta) de una de las que montan nuestras plantillas de búsqueda?"""
+    ruta = ruta or "/"
+    if host in ("www.google.com", "google.com"):
+        if ruta in ("/", "/maps"):
+            return not claves
+        if ruta == "/search":
+            return claves <= {"q", "tbm"}
+        if ruta.startswith("/maps/search/"):
+            resto = ruta[len("/maps/search/"):]
+            return (not claves and bool(resto) and "/" not in resto
+                    and urllib.parse.unquote(resto) not in (".", ".."))
+        return False
+    if host == "news.google.com":
+        if ruta == "/":
+            return claves <= _CLAVES_NEWS
+        return ruta == "/search" and claves <= (_CLAVES_NEWS | {"q"})
+    if host == "maps.google.com":
+        return ruta == "/" and not claves
+    if host in ("www.youtube.com", "youtube.com", "m.youtube.com"):
+        if ruta == "/":
+            return not claves
+        return ruta == "/results" and claves <= {"search_query"}
+    if host.endswith("wikipedia.org"):
+        if ruta == "/":
+            return not claves
+        return ruta == "/w/index.php" and claves <= {"search"} and host not in ("www.wikipedia.org", "wikipedia.org")
+    return False
+
+
 def sitio_conocido(url):
-    """¿Es de la lista cerrada de buscadores y sitios conocidos?"""
+    """¿Es una dirección de la lista cerrada de buscadores y sitios conocidos? Cuentan el sitio Y la ruta: solo las rutas
+    fijas que montan nuestras plantillas (portada, /search, /maps/search/…, /results, /w/index.php, la portada y /search
+    de Google News). Cualquier otra ruta (/url, /amp/…, /redirect…), o una dirección con «#…», no."""
     try:
         u = url_valida(url)
-        if not u:
+        if not u or "#" in u:
             return False
         p = urllib.parse.urlsplit(u)
-        return (p.hostname or "").lower() in SITIOS_CONOCIDOS and p.port in (None, 80, 443)
+        host = (p.hostname or "").lower()
+        if host not in SITIOS_CONOCIDOS or p.port not in (None, 80, 443):
+            return False
+        claves = {k for k, _ in urllib.parse.parse_qsl(p.query, keep_blank_values=True)}
+        return _ruta_fija(host, p.path, claves)
     except Exception:  # noqa: BLE001
         return False
 
@@ -446,8 +489,51 @@ def _campo(campos, base, idiomas=("es", "ca", "en")):
     return fuera
 
 
+def _campo_idioma(campos, base, idioma):
+    """El valor de `base[idioma]` (o `base[idioma_PAÍS]`…), o "" si la entrada no lo trae."""
+    exacto = campos.get(f"{base}[{idioma}]")
+    if exacto:
+        return exacto
+    for k, v in campos.items():
+        if k.startswith(base + "[") and k.endswith("]") and v and re.split(r"[_@.]", k[len(base) + 1:-1])[0] == idioma:
+            return v
+    return ""
+
+
+@functools.lru_cache(maxsize=256)
+def _catalogo(ruta, _firma):
+    """El catálogo gettext de un .mo (`_firma` = fecha y tamaño: si el archivo cambia, se vuelve a leer), o None."""
+    try:
+        with open(ruta, "rb") as f:
+            return gettext.GNUTranslations(f)
+    except Exception:  # noqa: BLE001  (archivo roto)
+        return None
+
+
+def _traducir(dominio, texto, idioma):
+    """La traducción de gettext de `texto` en ese idioma ("" si no hay): lee `dominio.mo` de las carpetas de
+    traducciones del sistema (`_LOCALEDIRS`) con el módulo `gettext`, SOLO de esas carpetas. Nunca lanza."""
+    if not dominio or idioma == "en" or not re.fullmatch(r"[A-Za-z0-9_.+\-]{1,80}", dominio) or dominio.startswith("."):
+        return ""
+    for carpeta in _LOCALEDIRS:
+        for lengua in (idioma + "_ES", idioma):
+            ruta = os.path.join(carpeta, lengua, "LC_MESSAGES", dominio + ".mo")
+            try:
+                st = os.stat(ruta)
+                if not os.path.isfile(ruta) or st.st_size > 8_000_000:
+                    continue
+                cat = _catalogo(ruta, (st.st_mtime_ns, st.st_size))
+                fuera = cat.gettext(texto) if cat is not None else ""
+            except Exception:  # noqa: BLE001  (sin fichero, fichero roto…)
+                continue
+            if isinstance(fuera, str) and fuera and fuera != texto:
+                return fuera
+    return ""
+
+
 def _entradas():
-    """Las entradas instaladas y visibles: [{"id", "ruta", "nombre", "nt" (nombres troceados), "it", "kw"}]."""
+    """Las entradas instaladas y visibles: [{"id", "ruta", "nombre", "noms" (nombre que se enseña en es, ca y en),
+    "nt" (nombres troceados, en todos los idiomas), "it", "kw"}]."""
     vistos, fuera = set(), []
     for carpeta in _dirs_aplicaciones():
         try:
@@ -465,14 +551,27 @@ def _entradas():
                 continue
             if campos.get("NoDisplay", "").lower() == "true" or campos.get("Hidden", "").lower() == "true":
                 continue
+            dominio = campos.get("X-Ubuntu-Gettext-Domain") or campos.get("X-GNOME-Gettext-Domain") or ""
             nombres_vis = _campo(campos, "Name") + _campo(campos, "GenericName")
+            noms = {}
+            for idioma in IDIOMAS:
+                # Name[es] / Name[ca] de la entrada; si no hay, la traducción de gettext; si no, el nombre sin traducir.
+                n = _campo_idioma(campos, "Name", idioma) or _traducir(dominio, campos["Name"], idioma) or campos["Name"]
+                noms[idioma] = _limpio(n, 60)
+                if idioma != "en":
+                    nombres_vis += [_traducir(dominio, campos[b], idioma) for b in ("Name", "GenericName") if campos.get(b)]
             kw = []
             for v in _campo(campos, "Keywords"):
                 kw += [_norm(x) for x in v.split(";") if _norm(x)]
-            fuera.append({"id": ident, "ruta": ruta, "nombre": _limpio(campos["Name"], 60),
-                          "nt": [t for t in (_norm(n).split() for n in nombres_vis) if t],
+            fuera.append({"id": ident, "ruta": ruta, "nombre": _limpio(campos["Name"], 60), "noms": noms,
+                          "nt": [t for t in (_norm(n).split() for n in nombres_vis if n) if t],
                           "it": _norm(ident).split(), "kw": kw})
     return fuera
+
+
+def _nombre_en(e, idioma):
+    """El nombre del programa que se ENSEÑA al alumno, en su idioma."""
+    return e["noms"].get(idioma if idioma in IDIOMAS else "es") or e["nombre"]
 
 
 # Sinónimos corrientes: nombres que dice el alumno -> palabras que se buscan en los nombres de las entradas.
@@ -552,7 +651,7 @@ def _sin_articulos(texto):
     return " ".join(t)
 
 
-def _buscar_programa(nombre):
+def _buscar_programa(nombre, idioma="es"):
     """(entrada | None, puntos, parecidos). Nunca devuelve la lista entera: como mucho 5 nombres parecidos."""
     q = _sin_articulos(nombre)
     if not q:
@@ -574,7 +673,7 @@ def _buscar_programa(nombre):
             if len(nt) > 1:
                 mx = max(mx, max(difflib.SequenceMatcher(None, q, t).ratio() for t in nt) * 0.9)
         if mx >= 0.6:
-            ptos.append((-mx, e["nombre"]))
+            ptos.append((-mx, _nombre_en(e, idioma)))
     parecidos = []
     for _, n in sorted(ptos):
         if n not in parecidos:
@@ -592,27 +691,30 @@ def _args_entrada(e):
 
 
 @_seguro("programa")
-def abrir_programa(nombre):
-    """Abre un programa INSTALADO por su nombre: se busca su entrada .desktop y se lanza esa entrada, sin argumentos."""
+def abrir_programa(nombre, idioma="es"):
+    """Abre un programa INSTALADO por su nombre: se busca su entrada .desktop y se lanza esa entrada, sin argumentos.
+    El nombre que se enseña sale en el idioma del alumno (es, ca o en)."""
     n = _limpio(nombre, 60)
     if not isinstance(nombre, str) or not n:
         return _r("error", "programa", "", "", "No me has dicho qué programa abrir.")
     if not _linux():
         return _r("no_disponible", "programa", n, "", "En este sistema todavía no sé abrir programas desde el Asistente "
                   "(solo páginas web). No he abierto nada.")
-    e, _, parecidos = _buscar_programa(nombre)
+    idioma = idioma if idioma in IDIOMAS else "es"
+    e, _, parecidos = _buscar_programa(nombre, idioma)
     if e is None:
         sug = (" ¿Quizá quieres decir: " + ", ".join(parecidos) + "?") if parecidos else ""
         return _r("no_encontrado", "programa", n, "", f"No encuentro ningún programa llamado «{n}» en tu ordenador.{sug}",
                   parecidos)
+    visible = _nombre_en(e, idioma)
     args = _args_entrada(e)
     if args is None:
-        return _r("no_disponible", "programa", e["nombre"], "", "No tengo con qué abrir programas en este ordenador "
+        return _r("no_disponible", "programa", visible, "", "No tengo con qué abrir programas en este ordenador "
                   "(faltan gio y gtk-launch). No he abierto nada.")
     if not _lanzar(args):
-        return _r("error", "programa", e["nombre"], "", f"No he podido pedir a tu ordenador que abra {e['nombre']}: el "
+        return _r("error", "programa", visible, "", f"No he podido pedir a tu ordenador que abra {visible}: el "
                   "sistema no ha arrancado el programa.")
-    return _r("pedido", "programa", e["nombre"], "", f"He pedido a tu ordenador que abra {e['nombre']}{_NO_VEO}.")
+    return _r("pedido", "programa", visible, "", f"He pedido a tu ordenador que abra {visible}{_NO_VEO}.")
 
 
 # ---------------------------------------------------------------- carpetas y documentos
@@ -652,13 +754,19 @@ def _casa():
     return os.path.expanduser("~")
 
 
+def _out():
+    """La carpeta de prácticas, con el MISMO valor por defecto que server.py (~/practiques) cuando la variable
+    SCRIPTS_ASIX_OUT no está puesta en el entorno."""
+    return os.environ.get("SCRIPTS_ASIX_OUT", os.path.join(_casa(), "practiques"))
+
+
 def _carpeta_alias(clave):
     """La ruta de la carpeta del alias, o None si no hay forma de saberla."""
     casa = _casa()
     if clave == "personal":
         return casa
     if clave == "practicas":
-        return os.environ.get("SCRIPTS_ASIX_OUT") or None
+        return _out() or None
     xdg, nombres = _XDG[clave]
     try:
         with open(os.path.join(casa, ".config", "user-dirs.dirs"), encoding="utf-8", errors="replace") as f:
@@ -679,12 +787,60 @@ def _carpeta_alias(clave):
 def _raices():
     """Las carpetas dentro de las que se puede abrir algo (reales): la personal y la de prácticas."""
     raices = []
-    for r in (_casa(), os.environ.get("SCRIPTS_ASIX_OUT")):
+    for r in (_casa(), _out()):
         if r and os.path.isabs(r):
             real = os.path.realpath(r)
             if real != os.sep and os.path.isdir(real) and real not in raices:
                 raices.append(real)
     return raices
+
+
+def _ocultar(texto):
+    """Un texto con una ruta: la carpeta personal sale como «~» y la de prácticas como «prácticas» (nunca el nombre de
+    usuario del sistema)."""
+    if not isinstance(texto, str):
+        return texto
+    t = texto
+    cambios = []
+    for r, pre in ((_casa(), "~"), (_out(), "prácticas")):
+        if r and os.path.isabs(r) and len(r.rstrip("/")) > 1:
+            for v in {r.rstrip("/"), os.path.realpath(r).rstrip("/")}:
+                if len(v) > 1:
+                    cambios.append((v, pre))
+    for v, pre in sorted(cambios, key=lambda c: -len(c[0])):
+        t = re.sub(re.escape(v) + r"(?=/|$|\W)", pre, t)
+    return t
+
+
+def _dentro_de(real, raiz):
+    rel = os.path.relpath(real, raiz)
+    return rel if rel == os.curdir or not (rel == os.pardir or rel.startswith(os.pardir + os.sep)) else None
+
+
+def _mostrar_ruta(real):
+    """Cómo se ENSEÑA una ruta real: «~/Descargas/informe.pdf» (nunca la absoluta ni el usuario del sistema). Lo de la
+    carpeta de prácticas que esté fuera de la personal sale como «prácticas/…»."""
+    for raiz, pre in ((os.path.realpath(_casa()), "~"), (os.path.realpath(_out() or os.sep), "prácticas")):
+        if len(raiz) <= 1:
+            continue
+        rel = _dentro_de(real, raiz)
+        if rel is not None:
+            return pre if rel == os.curdir else pre + "/" + rel.replace(os.sep, "/")
+    return _limpio(os.path.basename(real) or "…", 60)
+
+
+def _carpeta_conocida(real):
+    """«tu carpeta Descargas», «tu carpeta personal»… si `real` es una de las carpetas de siempre; si no, None."""
+    if os.path.realpath(_casa()) == real:
+        return "tu carpeta personal"
+    salida = _out()
+    if salida and os.path.isabs(salida) and os.path.realpath(salida) == real:
+        return "tu carpeta de prácticas"
+    for clave in _XDG:
+        base = _carpeta_alias(clave)
+        if base and os.path.realpath(base) == real:
+            return "tu carpeta " + _limpio(os.path.basename(real), 40)
+    return None
 
 
 _MSG_RUTA = ("Esa ruta no la abro: solo abro carpetas y documentos (pdf, texto, imágenes, audio o vídeo) dentro de tu "
@@ -737,41 +893,43 @@ def _resolver_ruta(ruta):
     if not dentro:
         return "no_permitido", None, _MSG_RUTA
     if not os.path.exists(real):
-        return "no_encontrado", None, f"No encuentro «{_limpio(ruta, 80)}» en tu ordenador."
+        return "no_encontrado", None, f"No encuentro «{_limpio(_ocultar(ruta), 80)}» en tu ordenador."
     return "ok", real, ""
 
 
 @_seguro("ruta")
 def abrir_ruta(ruta):
     """Abre una carpeta o un documento del alumno con su programa de siempre (solo dentro de su carpeta personal o de la
-    de prácticas; nada oculto; de archivos, solo documentos, imágenes, audio y vídeo)."""
+    de prácticas; nada oculto; de archivos, solo documentos, imágenes, audio y vídeo). Lo que se devuelve y se cuenta
+    lleva la ruta como «~/…», nunca la absoluta: esa solo se usa por dentro, para lanzar."""
     if not _linux():
-        return _r("no_disponible", "ruta", _limpio(ruta, 120), "", "En este sistema todavía no sé abrir carpetas ni "
+        return _r("no_disponible", "ruta", _limpio(_ocultar(ruta), 120), "", "En este sistema todavía no sé abrir carpetas ni "
                   "documentos desde el Asistente (solo páginas web). No he abierto nada.")
     estado, real, texto = _resolver_ruta(ruta)
     if estado != "ok":
-        return _r(estado, "ruta", _limpio(ruta, 120), "", texto)
+        return _r(estado, "ruta", _limpio(_ocultar(ruta), 120), "", texto)
+    vista = _mostrar_ruta(real)
     if os.path.isdir(real):
-        que_es = "la carpeta"
+        que_es = _carpeta_conocida(real) or f"la carpeta {vista}"
     elif os.path.isfile(real):
         ext = os.path.splitext(real)[1].lstrip(".").lower()
         if ext not in EXT_ABRIBLES:
-            return _r("no_permitido", "ruta", real, "", "Ese archivo no lo abro: solo abro documentos, imágenes, audio y "
+            return _r("no_permitido", "ruta", vista, "", "Ese archivo no lo abro: solo abro documentos, imágenes, audio y "
                       "vídeo (pdf, texto, png, jpg, mp3, mp4…), nunca programas ni guiones.")
-        que_es = "el documento"
+        que_es = f"el documento {vista}"
     else:
-        return _r("no_permitido", "ruta", real, "", _MSG_RUTA)
+        return _r("no_permitido", "ruta", vista, "", _MSG_RUTA)
     if _which("xdg-open"):
         args = ["xdg-open", real]
     elif _which("gio"):
         args = ["gio", "open", real]
     else:
-        return _r("no_disponible", "ruta", real, "", "No tengo con qué abrir carpetas en este ordenador (faltan xdg-open y "
+        return _r("no_disponible", "ruta", vista, "", "No tengo con qué abrir carpetas en este ordenador (faltan xdg-open y "
                   "gio). No he abierto nada.")
     if not _lanzar(args):
-        return _r("error", "ruta", real, "", f"No he podido pedir a tu ordenador que abra {que_es} {real}: el sistema no "
+        return _r("error", "ruta", vista, "", f"No he podido pedir a tu ordenador que abra {que_es}: el sistema no "
                   "ha arrancado el programa.")
-    return _r("pedido", "ruta", real, "", f"He pedido a tu ordenador que abra {que_es} {real} con tu programa de siempre{_NO_VEO}.")
+    return _r("pedido", "ruta", vista, "", f"He pedido a tu ordenador que abra {que_es} con tu programa de siempre{_NO_VEO}.")
 
 
 # ---------------------------------------------------------------- entender una frase
@@ -822,7 +980,19 @@ _RE_RUTA = re.compile(r"^(?:carpeta|directorio|directori|folder|directory|docume
 _RE_POSESIVO = re.compile(r"^(?:mis|mi|my|els\s+meus|les\s+meves|meus)\s+(?P<r>.+)$")
 _RE_PAGINA = re.compile(r"^(?:pagina\s+web|pagina|web|sitio\s+web|sitio|website|site|web\s+page|page)\s+(?:de\s+|d'|of\s+)?")
 _RE_DOMINIO = re.compile(r"^(?:https?://)?(?:[a-z0-9\-]+\.)+(?P<tld>[a-z]{2,})(?::\d+)?(?:[/?#].*)?$")
-_NO_TLD = EXT_ABRIBLES | {"sh", "py", "exe", "deb", "run", "jar", "desktop", "appimage", "js", "zip", "tar", "gz", "bat"}
+# Terminaciones de archivos y consolas que se oyen en una máquina virtual («abre services.msc», «abre nginx.conf»): un
+# «nombre.ext» así no es una página web.
+_EXT_ARCHIVO = frozenset("msc cpl conf cfg cnf ini html htm php yaml yml xml json toml log sql key pem crt ps1 sh bat "
+                         "service py pkt".split())
+_NO_TLD = EXT_ABRIBLES | _EXT_ARCHIVO | {"exe", "deb", "run", "jar", "desktop", "appimage", "js", "zip", "tar", "gz"}
+# Un segundo pedido detrás de lo que se abre o se busca («… y explícamelo», «i explica…», «and tell me…»): lo decide el modelo.
+_RE_SEGUNDO = re.compile(
+    r"(?:(?:^|\s)(?:y|i|e|and|then|luego|despues|despres|ademas|tambien|tambe)\s+|[,;:]\s*|[.!?]\s+)"
+    r"(?:(?:luego|despues|despres|then|tambien|tambe|ademas|please|por\s+favor|si\s+us\s+plau)\s+)*"
+    r"(?:(?:me|em|nos|te)\s+)?"
+    r"(?:explic(?:a|ar)(?:me|nos|lo|la|los|las|melo|mela)?|explique|expliques|explain|dime(?:lo)?|dinos|di|digues|digueu|"
+    r"digam|cuent(?:ame|anos|alo)|conta'?m|resum(?:e|ir|eix)(?:me|lo|la|nos)?|haz(?:lo|me)?|fes|tell|summari[sz]e)"
+    r"(?:'m|'ns|-m|-ns|-ho|-lo)?(?![a-z0-9])")
 _SITIOS_WEB = {"google": "https://www.google.com", "youtube": "https://www.youtube.com", "you tube": "https://www.youtube.com",
                "wikipedia": "https://es.wikipedia.org", "viquipedia": "https://ca.wikipedia.org",
                "google maps": "https://www.google.com/maps", "google mapas": "https://www.google.com/maps",
@@ -933,6 +1103,8 @@ def _objeto(o, f):
         o, f = o[m.end():], f[m.end():]
     if " " not in f:                                              # una dirección: youtube.com, https://sitio.es/x
         m = _RE_DOMINIO.match(f)
+        if m and m.group("tld") in _EXT_ARCHIVO and "/" not in f and not f.startswith(("http://", "https://", "www.")):
+            return None                                           # «services.msc», «nginx.conf»: no es una página web
         if m and m.group("tld") not in _NO_TLD:
             u = url_valida(o)
             return _pedido("web", u, "", nav) if u else None
@@ -997,6 +1169,8 @@ def _entender(texto):
             o, f = o[m.end():], f[m.end():]
     if (pregunta and not cortes) or _RE_PREGUNTA.match(f) or _RE_NEGACION.search(f) or f.startswith("no "):
         return None
+    if _RE_SEGUNDO.search(f):
+        return None
     m = _RE_A.match(f)
     if m:
         return _consulta(o[m.start("q"):], f[m.start("q"):], _nav_de_texto(m.group("nav")), True)
@@ -1039,7 +1213,7 @@ def hacer(pedido, idioma="es"):
         if que == "buscar":
             return buscar_web(valor, donde or "google", nav, idioma if idioma in IDIOMAS else "es")
         if que == "programa":
-            return abrir_programa(valor)
+            return abrir_programa(valor, idioma if idioma in IDIOMAS else "es")
         if que == "ruta":
             return abrir_ruta(valor)
         return _r("error", _limpio(que, 20), "", "", "No sé hacer eso: solo puedo abrir páginas, búsquedas, programas, "
