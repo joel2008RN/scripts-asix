@@ -4750,6 +4750,28 @@ class XPorEjercicio(Base):
         self.assertEqual([e["ej"] for e in f2["ejercicios"]], ["1", "2", "3"])
         self.assertIn("3", self.tarea()["ej_inicios"])
 
+    def test_seguir_desde_el_2_repara_tambien_un_fallo_del_3(self):
+        """(«Seguir desde» el principio del 2 ejecuta el 2 y el 3: un fallo del 3 también se ronda, no se deja)"""
+        self.runs_ssh()
+        evs, _ = self.enviar_ssh()
+        t, doc = self.tarea(), next(iter(self.puesto.docs.values()))
+        self.assertEqual(self.final(evs)["fallos"], [])
+        scp = self.indice(doc, "executa", "scp ")
+        self.assertGreater(scp + 1, t["ej_inicios"]["3"])
+        rondas_antes = t["contadores"]["rondas"]
+        creados = self.runs_ssh(planes=[{scp: "lost connection"}])
+        desde = conversaciones.CANAL.ultimo()
+        escritor = Segun(self)
+        with tka.conversar_por_guion([escritor] * 20) as ll2:
+            escritor.ll = ll2
+            agente.reintentar(self.cid, t["ej_inicios"]["2"], tarea=t["id"])
+            self.esperar(desde)
+        self.assertEqual(creados[0].start, t["ej_inicios"]["2"] - 1)
+        rondas = [x for x in ll2 if "QUÉ PASÓ AL EJECUTAR" in x["mensajes"][0]["content"]]
+        self.assertTrue(rondas)                                                  # (antes del arreglo: ninguna)
+        self.assertIn(f"Ha fallado el paso {scp + 1}", rondas[0]["mensajes"][0]["content"])
+        self.assertGreater(self.tarea()["contadores"]["rondas"], rondas_antes)
+
     def test_sin_consultas_para_el_3_lo_dice_y_no_lo_inventa(self):
         self.runs_ssh()
         real = agente._Hacer.ejercicio
@@ -6812,3 +6834,197 @@ class OrdenadorPermiso(Base):
         with tka.conversar_por_guion(guion):
             evs = self.enviar("Abre la calculadora, las descargas y busca ofertas en mi ordenador", "hacer")
         self.assertEqual((self.de(evs, "confirmar"), len(self.pc.hechos)), ([], 3))
+
+
+# ==================================================================== la prueba real del bucle «ejercicio a ejercicio»
+
+ENCARGO_TALLER = {"encargo": "En el Ubuntu Server (consola): el grupo taller12 con prova12a, la carpeta /srv/taller12 del "
+                             "grupo con permisos 2770 y la caducidad de la contraseña de prova12a a 30 días.",
+                  "temas": ["linux"], "maquinas": ["Ubuntu Server"]}
+PLAN_TALLER = {"objetivo": "Hacer el taller de usuarios y permisos", "hecho_si": "Todo hecho y comprobado",
+               "pasos": ["Ejercicio 1", "Ejercicio 2", "Ejercicio 3"]}
+# (el arreglo del 2.c que, como en la prueba real, trae además el ejercicio siguiente, que aún no tocaba)
+TALLER_2_ARREGLADO = TH.TALLER_EJ2.replace('executa "sudo chmod 2770 /srv/taller12"',
+                                           'executa "sudo chmod 2770 /srv/taller12"\nexecuta "sudo chmod g+s /srv/taller12"')
+TALLER_RONDA_2 = TH.TALLER_EJ1.replace("final\n", "") + TALLER_2_ARREGLADO + TH.TALLER_EJ3 + "final\n"
+
+
+class EscritorTaller:
+    """El escritor de mentira del taller: el bloque de cada ejercicio; en la ronda del 2, el arreglo que trae también el
+    3; en la del 3, lo guardado con `LC_ALL=C` delante de `chage -l` (la orden, no la comprobación); a cualquier otro
+    papel (el resumen), un error."""
+
+    def __init__(self, test):
+        self.test, self.ll, self.ultimo = test, None, ""
+
+    def __str__(self):
+        ultima = self.ll[-1]
+        if ultima["papel"] != "escritor":
+            raise RuntimeError("sin resumen IA")
+        texto = ultima["mensajes"][0]["content"]
+        guardado = dsl.build_doc(next(iter(self.test.puesto.docs.values())))[2] if self.test.puesto.docs else ""
+        if "AÑADIR · EJERCICIO 2 " in texto:
+            self.ultimo = TH.TALLER_EJ2
+        elif "AÑADIR · EJERCICIO 3 " in texto:
+            self.ultimo = TH.TALLER_EJ3
+        elif "QUÉ PASÓ AL EJECUTAR" in texto:
+            self.ultimo = (TALLER_RONDA_2 if 'titol "3' not in guardado
+                           else guardado.replace('"sudo chage -l prova12a"', '"sudo LC_ALL=C chage -l prova12a"'))
+        elif "ERRORES DEL VALIDADOR" not in texto:
+            self.ultimo = TH.TALLER_EJ1
+        return bloque(self.ultimo)
+
+
+class RealBucleAgente(Base):
+    """La prueba real del bucle ejercicio a ejercicio con el agente entero (modelos, máquina y puesto de mentira): el
+    padre con hijos no es «a mano» (F), la ronda de una comprobación empieza en su apartado (A), la ronda del 2 no deja
+    el 3 escrito y el 3 no se duplica (C), lo guardado vuelve a ser lo ejecutado (D, E), los renglones por ejercicio dicen
+    lo que pasó (G) y al resumen no le llegan fallos ya reparados ni la pantalla (H)."""
+
+    def setUp(self):
+        super().setUp()
+        self.alumno("empezar")
+
+    def runs_taller(self, plan=lambda doc, k: {}):
+        """nuevo_run da un RunFalso; `plan(doc, k)` (k: la ejecución, de 0) da sus pasos_mal, dudosos y salidas."""
+        creados = []
+
+        def fn(doc, layout, start, out, onfail, verify, settings):
+            kw = plan(doc, len(creados)) if doc.get("practica") != "ASISTENTE" else {}
+            r = tka.RunFalso(doc, segundos=0.002, layout=layout, start=start, out_root=out, onfail=onfail, verify=verify,
+                             settings=settings, **kw)
+            creados.append(r)
+            return r
+        p = mock.patch.object(H, "nuevo_run", fn)
+        p.start()
+        self.addCleanup(p.stop)
+        return creados
+
+    def enviar_taller(self):
+        escritor = EscritorTaller(self)
+        with tka.conversar_por_guion([J("escribir_codigo", ENCARGO_TALLER, plan=PLAN_TALLER, paso=1)]
+                                     + [escritor] * 30) as ll:
+            escritor.ll = ll
+            evs = self.enviar(TH.ENUNCIADO_TALLER)
+        return evs, ll
+
+    def guardado(self):
+        return next(iter(self.puesto.docs.values()))
+
+    @staticmethod
+    def indice(doc, fn, texto=""):
+        return next(i for i, st in enumerate(doc["steps"]) if st["fn"] == fn and texto in str((st.get("a") or [""])[0]))
+
+    def test_f_todo_bien_el_padre_con_hijos_no_es_un_apartado_sin_hacer(self):
+        """(prueba real: «Paso 22: El apartado 2 no lo he hecho…» con el 2.a, el 2.b y el 2.c hechos y con captura)"""
+        self.runs_taller()
+        evs, _ = self.enviar_taller()
+        f, t = self.final(evs), self.tarea()
+        textos = " ".join(d["texto"] for d in f["dudosos"])
+        self.assertNotIn("no lo he hecho", textos)
+        self.assertEqual(f["estado"], "hecho", f["dudosos"])
+        self.assertEqual(t["apartados_a_mano"], [])
+        lineas = agente.lineas_ejercicios(f)
+        self.assertIn("Ejercicio 2: 4 de 4 apartados.", lineas)      # (antes «3 de 4 apartados; 2 a mano»)
+        self.assertEqual([p["estado"] for p in t["plan"]], ["hecho"] * 3)      # (antes «Ejercicio 2: pendiente»)
+
+    def test_la_historia_real_rondas_que_no_pierden_el_hilo(self):
+        mal, dudoso = {}, {}
+
+        def plan(doc, k):
+            if k == 1:      # (el ejercicio 2: el `drwxrws---` del 2.c no sale)
+                mal[k] = self.indice(doc, "ha_de_sortir", "drwxrws")
+                return {"pasos_mal": {mal[k]: "No ha salido «drwxrws---»; ha salido: «cat: /srv/x: No such file»."}}
+            if k == 3:      # (el ejercicio 3: `chage -l` contesta en castellano; la IA dice que ya está)
+                dudoso[k] = self.indice(doc, "ha_de_sortir", "Password")
+                return {"dudosos": {dudoso[k]: "No he podido comprobar «Password expires»: la IA dice que ya está."},
+                        "salidas": {dudoso[k] - 1: TH.CHAGE_ES}}
+            return {}
+        creados = self.runs_taller(plan)
+        evs, ll = self.enviar_taller()
+        f, t, doc = self.final(evs), self.tarea(), self.guardado()
+        codigo = dsl.build_doc(doc)[2]
+        # (C) el 3 una sola vez: la ronda del 2 no lo dejó escrito y AÑADIR lo puso en su sitio
+        self.assertEqual(codigo.count('titol "3.a"'), 1, codigo)
+        self.assertIn("chmod g+s", codigo)
+        self.assertIn("LC_ALL=C chage -l", codigo)
+        self.assertEqual(len(creados), 5, [c.start for c in creados])
+        # (A) la ronda del 3 empieza en el principio de su apartado (su `clear`), no en la comprobación
+        clear3 = self.indice(doc, "ha_de_sortir", "Password") - 3
+        self.assertEqual(doc["steps"][clear3]["a"][0], "clear")
+        self.assertEqual(creados[4].start, clear3)
+        # (D, E) ninguna ronda tirada, lo guardado es lo ejecutado y los pasos son los del código guardado
+        self.assertFalse(t.get("rondas_motivos"))
+        self.assertEqual(H.huellas_pasos(doc), t["ejecutado"]["pasos"])
+        self.assertEqual(f["total"], len(doc["steps"]))
+        # (G) un renglón por ejercicio con lo de verdad: nada del 3 en el 2
+        lineas = agente.lineas_ejercicios(f)
+        self.assertEqual(lineas[:3], ["Ejercicio 1: 2 de 2 apartados.", "Ejercicio 2: 4 de 4 apartados.",
+                                      "Ejercicio 3: 2 de 2 apartados."], lineas)
+        self.assertEqual([p["estado"] for p in t["plan"]], ["hecho"] * 3)
+        # (H) al resumen no le llega el fallo que la ronda ya reparó ni la pantalla
+        resumen = next(x["mensajes"][0]["content"] for x in ll if x["papel"] == "resumen")
+        self.assertNotIn("No such file", resumen)
+        self.assertNotIn("Pantalla al acabar", resumen)
+        self.assertNotIn("fallidos 1", resumen)      # (la cuenta de la ejecución del 2 que la ronda reparó)
+
+    def test_e_si_lo_guardado_ya_no_es_lo_ejecutado_se_vuelve_a_lo_ejecutado(self):
+        """(prueba real: una ronda tirada se quedó guardada; el 5 se escribió detrás de ella y no se pudo ejecutar)"""
+        creados = self.runs_taller()
+        real = agente._Hacer.ejercicio
+
+        def ejercicio(yo, k, ej, *a, **kw):
+            if k == 3:      # (lo guardado pierde el final del 2, como la versión tirada de la prueba real)
+                doc = yo.doc_guardado()
+                doc["steps"] = doc["steps"][:-4]
+                self.puesto.guardar_doc(doc)
+                yo.t["version"] += 1
+            return real(yo, k, ej, *a, **kw)
+        with mock.patch.object(agente._Hacer, "ejercicio", ejercicio):
+            evs, _ = self.enviar_taller()
+        f, t = self.final(evs), self.tarea()
+        self.assertEqual(len(creados), 3)                                   # (el 3 se ha ejecutado)
+        self.assertEqual(creados[2].start, t["ej_inicios"]["3"] - 1)
+        self.assertNotIn("El código ha cambiado antes del paso", json.dumps(t["turnos"], ensure_ascii=False))
+        self.assertIn('ha_de_sortir "drwxrws---"', dsl.build_doc(self.guardado())[2])      # (el 2, entero)
+        self.assertEqual(f["ejercicios"][2]["estado"], "hecho")
+
+    def test_g_un_ejercicio_escrito_que_no_se_puede_ejecutar_lo_dice(self):
+        """(prueba real: «Ejercicio 5: no lo he empezado» con el 5 escrito; y «95 de 96 pasos» de un código que ya no
+        era el guardado)"""
+        self.runs_taller()
+        real, vistas = H.ejecutar_practica, []
+
+        def ejecutar(ctx, *a, **k):
+            vistas.append(1)
+            if len(vistas) == 3:
+                return {"ejecutada": False, "ok": False, "estado": "inicio_cambiado", "parado": False,
+                        "texto": "El código ha cambiado antes del paso 30 desde la última vez que se ejecutó."}
+            return real(ctx, *a, **k)
+        with mock.patch.object(H, "ejecutar_practica", ejecutar):
+            evs, _ = self.enviar_taller()
+        f = self.final(evs)
+        self.assertEqual(f["ejercicios"][2]["estado"], "sin_ejecutar")
+        self.assertIn("Ejercicio 3: escrito, pero no lo he podido ejecutar.", agente.lineas_ejercicios(f))
+        self.assertEqual(f["total"], len(self.guardado()["steps"]))
+        self.assertLess(f["hechos"], f["total"])
+        self.assertNotEqual(f["estado"], "hecho")
+
+    def test_h_lo_de_una_ejecucion_que_va_al_resumen(self):
+        texto = ("Estado: terminada\nPasos: 64 · hechos 62 · fallidos 2\nFallos:\n- Paso 51 (Creo el archivo): ha_de_sortir"
+                 " \"hola\" → No ha salido «hola»; ha salido: «No such file or directory».\nPasos sin comprobar (la IA dice "
+                 "que ya estaban; no está comprobado):\n- Paso 52: La captura 5 no enseña nada.\nAvisos:\n- Paso 49: "
+                 "permission denied.\nCapturas: 7\nWord: X.docx\nÚltimas salidas:\n- Paso 41 · ls -ld /srv/taller12: "
+                 "drwxrws--- 2 root taller12\nPantalla al acabar:\nUSUARIO@EQUIPO:~$ ls -ld\ndrwxrws--- 2 root ta1ler12")
+        limpio = agente._prueba_para_resumen(texto)
+        for fuera in ("No such file", "La captura 5", "permission denied", "Pantalla al acabar", "ta1ler12"):
+            self.assertNotIn(fuera, limpio)
+        for dentro in ("Estado: terminada", "Capturas: 7", "Últimas salidas:", "drwxrws--- 2 root taller12"):
+            self.assertIn(dentro, limpio)
+        # (de una ejecución que no es la última, ni su cuenta de pasos ni sus salidas: prueba real, «fallidos 2» y «No
+        # existe el archivo o directorio» de un fallo que la ronda siguiente reparó)
+        vieja = agente._prueba_para_resumen(texto.replace("drwxrws--- 2 root taller12", "ls: No such file"), ultima=False)
+        for fuera in ("fallidos", "Pasos:", "Últimas salidas", "No such file", "Pantalla al acabar"):
+            self.assertNotIn(fuera, vieja)
+        for dentro in ("Estado: terminada", "Capturas: 7", "Word: X.docx"):
+            self.assertIn(dentro, vieja)

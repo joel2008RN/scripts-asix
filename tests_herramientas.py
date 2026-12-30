@@ -4586,5 +4586,278 @@ class XInstrucciones(unittest.TestCase):
         self.assertIn("Va ADEMÁS de `como` o `wiki`, nunca en su lugar.", con)      # (R1-8)
 
 
+
+# ==================================================================== la prueba real del bucle «ejercicio a ejercicio»
+# (un taller inventado de usuarios y permisos en un servidor de texto, como el de la prueba real: el grupo taller12, la
+# carpeta /srv/taller12 y la caducidad de la contraseña; la máquina contesta en castellano a `chage -l`)
+ENUNCIADO_TALLER = """Práctica: taller de usuarios y permisos (en el servidor Ubuntu)
+
+Ejercicio 1. Crea el grupo taller12 y el usuario prova12a dentro de ese grupo. Comprueba con id que está en el grupo.
+
+Ejercicio 2. Crea la carpeta /srv/taller12, que sea del grupo taller12 y tenga permisos 2770. Comprueba cómo ha quedado.
+
+Ejercicio 3. Haz que la contraseña de prova12a caduque a los 30 días y comprueba la fecha con la orden que lo enseña.
+"""
+TALLER_EJ1 = """PRACTICA="TALLER-PERMISOS"
+TITOL="Taller de usuarios y permisos"
+context "Objetivo: el grupo taller12 con prova12a, la carpeta /srv/taller12 y la caducidad de la contraseña."
+vm srv "Ubuntu Server" ubuntu-server
+terminal
+neteja "sudo groupdel taller12" 10
+titol "1" "Crea el grupo taller12 y el usuario prova12a dentro de ese grupo"
+titol "1.a" "Creo el grupo taller12 y el usuario prova12a"
+executa "clear"
+executa "sudo groupadd taller12"
+executa "sudo useradd -m -s /bin/bash -G taller12 prova12a"
+executa "id prova12a"
+ha_de_sortir "taller12"
+captura_vm "la salida de id prova12a con el grupo taller12" "Creo el grupo y el usuario y lo compruebo con id."
+final
+"""
+TALLER_EJ2 = """vm srv "Ubuntu Server" ubuntu-server
+terminal
+neteja "sudo rmdir /srv/taller12" 10
+titol "2" "Crea la carpeta /srv/taller12, que sea del grupo taller12 y tenga permisos 2770"
+titol "2.a" "Creo la carpeta /srv/taller12"
+executa "clear"
+executa "sudo mkdir /srv/taller12"
+executa "ls -ld /srv/taller12"
+ha_de_sortir "/srv/taller12"
+captura_vm "la carpeta /srv/taller12 creada" "Creo la carpeta y la compruebo con ls -ld."
+titol "2.b" "Pongo el grupo taller12 a la carpeta"
+executa "clear"
+executa "sudo chown :taller12 /srv/taller12"
+executa "ls -ld /srv/taller12"
+ha_de_sortir "taller12"
+captura_vm "ls -ld con el grupo taller12" "Pongo el grupo taller12 a la carpeta y lo compruebo con ls -ld."
+titol "2.c" "Pongo permisos 2770 a la carpeta"
+executa "clear"
+executa "sudo chmod 2770 /srv/taller12"
+executa "ls -ld /srv/taller12"
+ha_de_sortir "drwxrws---"
+captura_vm "ls -ld con los permisos drwxrws---" "Pongo los permisos 2770 y los compruebo con ls -ld."
+"""
+TALLER_EJ3 = """vm srv "Ubuntu Server" ubuntu-server
+terminal
+titol "3" "Haz que la contraseña de prova12a caduque a los 30 días"
+titol "3.a" "Hago que la contraseña de prova12a caduque a los 30 días"
+executa "clear"
+executa "sudo chage -M 30 prova12a"
+executa "sudo chage -l prova12a"
+ha_de_sortir "Password expires"
+captura_vm "chage -l con la fecha de caducidad" "Pongo la caducidad a 30 días y compruebo la fecha con chage -l."
+"""
+TALLER_12 = TALLER_EJ1.replace("final\n", "") + TALLER_EJ2 + "final\n"
+TALLER_TODO = TALLER_EJ1.replace("final\n", "") + TALLER_EJ2 + TALLER_EJ3 + "final\n"
+CHAGE_ES = ("Último cambio de contraseña\t\t\t\t\t: dic 30, 2026\n"
+            "La contraseña caduca\t\t\t\t\t: ene 28, 2027\nNúmero máximo de días entre cambio de contraseña\t\t: 30")
+
+
+def indice_de(codigo, fn, texto=""):
+    """El índice (de 0) del primer paso `fn` del código cuyo primer argumento contiene `texto`."""
+    return next(i for i, st in enumerate(nuevo_doc(codigo)["steps"])
+                if st["fn"] == fn and texto in str((st.get("a") or [""])[0]))
+
+
+class RealBucle(Base):
+    """Lo que falló en la prueba real del bucle ejercicio a ejercicio, reproducido con modelo, máquina y puesto de
+    mentira: el padre con hijos hechos no es un apartado «a mano» (F), la ronda de una comprobación empieza en su
+    apartado y ve la salida real (A, I), la ronda no escribe ejercicios de detrás y lo que tira no se guarda (C, D), un
+    ejercicio que ya estaba escrito se sustituye (C) y la ayuda de la máquina se ejecuta de verdad (B)."""
+
+    def setUp(self):
+        super().setUp()
+        self.ctx.peticion = ENUNCIADO_TALLER
+        self.unidades = H.apartados_enunciado(ENUNCIADO_TALLER)
+
+    def escribir(self, guion, **kw):
+        with tka.conversar_por_guion(guion) as llamadas:
+            e = H.escribir_codigo(self.ctx, "En el Ubuntu Server: el taller de usuarios y permisos.", ["linux"],
+                                  ["Ubuntu Server"], **kw)
+        return e, [ll["mensajes"][0]["content"] for ll in llamadas]
+
+    def codigo_guardado(self):
+        return dsl.build_doc(self.puesto.cargar_doc(self.tarea["doc_id"]))[2]
+
+    # ------------------------------------------------ F: un padre que solo agrupa no es un apartado sin hacer
+    def test_f_el_padre_con_hijos_hechos_no_es_a_mano(self):
+        self.assertEqual([u["id"] for u in self.unidades], ["1", "2", "3"])
+        self.assertEqual(H.apartados_a_mano(TALLER_TODO, self.unidades), [])      # (antes: el 2, «a mano»)
+        self.assertEqual(H.apartados_sin_hacer(TALLER_TODO, self.unidades), [])
+        # el acta del 2: sus apartados, hechos (antes «3 de 4 apartados; 2 a mano»)
+        doc = nuevo_doc(TALLER_TODO)
+        i2 = indice_de(TALLER_TODO, "neteja", "rmdir")
+        i3 = [k for k, st in enumerate(doc["steps"]) if st["fn"] == "vm"][2]
+        acta = H.acta_de(doc, {"estado": "terminada", "desde": i2 - 1}, i2 - 1, i3, "2", self.unidades)
+        self.assertEqual(acta["estado"], "hecho", acta["apartados"])
+        self.assertNotIn("a_mano", acta["apartados"].values())
+        # y si un hijo falla, el padre no sale «hecho»
+        mal = indice_de(TALLER_TODO, "ha_de_sortir", "drwxrws")
+        acta = H.acta_de(doc, {"estado": "terminada", "fallidos": [{"paso": mal + 1, "msg": "no"}]}, i2 - 1, i3, "2",
+                         self.unidades)
+        self.assertEqual((acta["apartados"]["2"], acta["apartados"]["2.c"]), ("fallo", "fallo"))
+        # una pregunta cuyo padre agrupa y cuya respuesta está en el hijo, contestada
+        preg = (ENUNCIADO_TALLER + "\nEjercicio 4. Explica en dos frases qué diferencia hay entre bloquear una cuenta y "
+                "borrarla.\n")
+        cod = TALLER_TODO.replace("final\n", 'titol "4" "Explica qué diferencia hay entre bloquear una cuenta y borrarla"\n'
+                                  'titol "4.a" "Diferencia entre bloquear y borrar una cuenta"\n'
+                                  'text "Bloquear impide entrar, pero el usuario y sus archivos se quedan. Borrar quita el '
+                                  'usuario y, con userdel -r, su carpeta."\nfinal\n')
+        us = H.apartados_enunciado(preg)
+        self.assertEqual(H.apartados_sin_hacer(cod, us), [])
+        self.assertEqual(H.apartados_a_mano(cod, us), [])
+
+    def test_g_el_acta_de_un_ejercicio_no_cuenta_los_apartados_de_otro(self):
+        doc = nuevo_doc(TALLER_TODO)
+        i2 = indice_de(TALLER_TODO, "neteja", "rmdir")
+        mal = indice_de(TALLER_TODO, "ha_de_sortir", "Password")
+        acta = H.acta_de(doc, {"estado": "terminada", "fallidos": [{"paso": mal + 1, "msg": "no"}]}, i2 - 1,
+                         len(doc["steps"]), "2", self.unidades)
+        self.assertFalse([i for i in acta["apartados"] if i.startswith("3")], acta["apartados"])
+
+    # ------------------------------------------------ A e I: la ronda de una comprobación
+    def test_a_la_ronda_de_una_comprobacion_empieza_en_su_apartado_y_ve_la_salida_real(self):
+        """(prueba real: el `ha_de_sortir "Password expires"` quedó sin comprobar porque `chage -l` contesta en
+        castellano; la ronda se ejecutó desde la comprobación, sin la orden de antes, y no había salida que mirar)"""
+        codigo = TALLER_EJ1.replace("final\n", "") + TALLER_EJ3 + "final\n"
+        check = indice_de(codigo, "ha_de_sortir", "Password")
+        self.runs_falsos(dudosos={check: "No he podido comprobar «Password expires»: la IA dice que ya está."},
+                         salidas={check - 1: CHAGE_ES})
+        self.guardar(codigo)
+        r = H.ejecutar_practica(self.ctx)
+        self.assertEqual([d["paso"] for d in r["dudosos"]], [check + 1])
+        nuevo = codigo.replace("compruebo la fecha con chage -l.", "compruebo con chage -l la fecha en que caduca.")
+        # (la vuelta del validador pide los datos del ejercicio 2, que este código no lleva: el mismo código otra vez)
+        e, ms = self.escribir([bloque(nuevo)] * 3, corregir="x", no_tocar_antes_de=check + 1, fallo=check + 1)
+        self.assertTrue(e["ok"] and e["mismo_inicio"], e)
+        clear = check - 3      # (titol 3.a, clear, chage -M, chage -l, ha_de_sortir)
+        self.assertEqual(nuevo_doc(codigo)["steps"][clear]["a"][0], "clear")
+        self.assertEqual(e["ejecutar_desde"], clear + 1)      # (antes: desde la comprobación, el paso check + 1)
+        # (I) al escritor le llega lo que de verdad salió en la orden, para elegir de ahí el dato
+        self.assertIn("SALIDA REAL de la orden del paso", ms[0])
+        self.assertIn("La contraseña caduca", ms[0])
+
+    def test_a_nunca_desde_una_comprobacion_sin_su_orden(self):
+        viejo = nuevo_doc(TALLER_EJ1)
+        check = indice_de(TALLER_EJ1, "ha_de_sortir") + 1
+        nuevo = nuevo_doc(TALLER_EJ1.replace("lo compruebo con id.", "lo compruebo con la orden id."))
+        # (groupadd y useradd no se repiten; la orden `id` sí: la ronda va desde ella, no desde el ha_de_sortir)
+        self.assertEqual(H.inicio_bloque(viejo, check), check - 1)
+        self.assertEqual(H.desde_donde_ejecutar(viejo, nuevo, check - 1, check), check - 1)
+        # la orden cuya salida mira la comprobación no ha hecho lo suyo: cuenta como fallada (se cambia y se repite)
+        self.assertEqual(H._orden_mirada(viejo, check), {check - 1})
+        self.assertEqual(H._orden_mirada(viejo, check - 1), set())
+        chage = nuevo_doc(TALLER_EJ1.replace("final\n", "") + TALLER_EJ3 + "final\n")
+        c = indice_de(TALLER_EJ1.replace("final\n", "") + TALLER_EJ3 + "final\n", "ha_de_sortir", "Password") + 1
+        with mock.patch.object(H, "paso_repetible", lambda st: st.get("fn") in peligro.PASOS_QUIETOS):
+            # (aunque `chage -l` no se pudiera repetir, al estar en fallados la ronda va desde ella)
+            self.assertEqual(H.desde_donde_ejecutar(chage, chage, c - 1, c, {c - 1}), c - 1)
+            self.assertEqual(H.inicio_bloque(chage, c, {c - 1}), c - 1)
+        for orden in ("sudo chage -M 30 prova12a", "sudo chage -l prova12a", "sudo passwd -S prova12b"):
+            self.assertTrue(H.orden_repetible(orden), orden)
+        self.assertFalse(H.orden_repetible("sudo chage prova12a"))      # (sin opciones pregunta: no se repite)
+
+    def test_a_la_orden_mirada_que_no_se_puede_repetir_no_se_repite(self):
+        """(REV-3) Una comprobación que falla (el OCR lee «ta1ler12») no hace repetible la orden de antes si ya hizo su
+        trabajo y no se puede repetir: `tee -a` dos veces deja la línea duplicada."""
+        codigo = TALLER_EJ1.replace('executa "id prova12a"', 'executa "echo taller12 | sudo tee -a /tmp/n.txt"')
+        tee = indice_de(codigo, "executa", "tee -a") + 1
+        check = tee + 1
+        self.runs_falsos(pasos_mal={check - 1: "No ha salido «taller12»; ha salido: «ta1ler12»."},
+                         salidas={tee - 1: "ta1ler12"})
+        self.guardar(codigo)
+        r = H.ejecutar_practica(self.ctx)
+        self.assertEqual(r["primer_fallo"], check)
+        e, ms = self.escribir([bloque(codigo)] * 3, corregir="x", no_tocar_antes_de=check, fallo=check)
+        self.assertGreater(int(e.get("ejecutar_desde") or check), tee, e)      # (nunca otra vez el `tee -a`)
+        self.assertIn("SALIDA REAL de la orden del paso", ms[0])      # (la salida real sí le llega al escritor)
+        self.assertEqual(H._orden_mirada(nuevo_doc(codigo), check), set())      # (antes: {tee})
+
+    def test_i_el_escritor_comprueba_con_un_dato_que_no_depende_del_idioma(self):
+        guia = (Path(__file__).resolve().parent / "instrucciones" / "escritor.md").read_text(encoding="utf-8")
+        self.assertIn("La app recuadra en rojo ella sola, en cada captura, el texto de los `ha_de_sortir` de ese "
+                      "apartado: por eso cada `ha_de_sortir` tiene que ser EL DATO que demuestra el ejercicio, corto y "
+                      "exacto. Usa `ressalta \"texto\"` solo para recuadrar otra cosa.", guia)
+        self.assertIn("«Password expires»", guia)
+        local = (Path(__file__).resolve().parent / "instrucciones" / "escritor-local.md").read_text(encoding="utf-8")
+        self.assertIn("«Password expires»", local)
+        # (lo que se dice al corregir casa con HR-6: con la SALIDA REAL se arregla la ORDEN, nunca se elige de ahí lo
+        # esperado; antes, «elige de ella ese dato», y HR-6 gastaba una consulta más y lo daba por dudoso)
+        for texto in (guia, H.TEXTO_SALIDA_REAL):
+            self.assertNotIn("elige de", texto)
+            self.assertIn("LC_ALL=C", texto)
+            self.assertIn("no cambies la comprobación", texto)
+
+    # ------------------------------------------------ C y D: la ronda de un ejercicio, ejercicio a ejercicio
+    def preparar_ronda_del_2(self):
+        """El 1 y el 2 escritos y ejecutados; falla el `drwxrws---` del 2.c. Devuelve el paso (de 1) que falló."""
+        self.tarea.update(por_ejercicio=True, ejercicios=3, lista_ejercicios=["1", "2", "3"])
+        mal = indice_de(TALLER_12, "ha_de_sortir", "drwxrws")
+        self.runs_falsos(pasos_mal={mal: "No ha salido «drwxrws---»; ha salido: «drwxrwx---»."})
+        self.guardar(TALLER_12)
+        self.assertEqual(H.ejecutar_practica(self.ctx)["primer_fallo"], mal + 1)
+        return mal + 1
+
+    def test_c_la_ronda_del_2_no_escribe_el_3(self):
+        """(prueba real: la ronda del 3 trajo el 4 y el 5; luego el 4 se añadió otra vez y quedó duplicado)"""
+        n = self.preparar_ronda_del_2()
+        arreglo = TALLER_EJ1.replace("final\n", "") + TALLER_EJ2.replace(
+            'executa "sudo chmod 2770 /srv/taller12"', 'executa "sudo chmod 2770 /srv/taller12"\n'
+                                                       'executa "sudo chmod g+s /srv/taller12"') + TALLER_EJ3 + "final\n"
+        e, _ = self.escribir([bloque(arreglo)], corregir="x", no_tocar_antes_de=n, fallo=n)
+        self.assertTrue(e["ok"], e)
+        guardado = self.codigo_guardado()
+        self.assertIn("chmod g+s", guardado)
+        self.assertNotIn('titol "3', guardado)      # (el 3 se escribe en su turno, con AÑADIR)
+        self.assertNotIn("chage", guardado)
+        self.assertEqual(guardado.rstrip().splitlines()[-1], "final")
+
+    def test_d_la_ronda_tirada_no_se_guarda(self):
+        """(prueba real: dos rondas tiradas con «inicio_cambiado» y el documento se quedó con una de ellas, que ya no
+        era lo ejecutado: el ejercicio siguiente ya no se pudo ejecutar)"""
+        n = self.preparar_ronda_del_2()
+        viejo, version = self.codigo_guardado(), self.tarea["version"]
+        otro = TALLER_12.replace('titol "2.c" "Pongo permisos 2770 a la carpeta"', 'titol "2.d" "Los permisos"').replace(
+            'executa "sudo groupadd taller12"', 'executa "sudo groupadd taller12"\nexecuta "getent group taller12"')
+        e, _ = self.escribir([bloque(otro)], corregir="x", no_tocar_antes_de=n, fallo=n)
+        self.assertFalse(e["ok"])
+        self.assertEqual(e["motivo"], "inicio_cambiado", e)
+        self.assertEqual((self.codigo_guardado(), self.tarea["version"]), (viejo, version))
+        self.assertEqual(H.huellas_pasos(self.puesto.cargar_doc(self.tarea["doc_id"])), self.tarea["ejecutado"]["pasos"])
+
+    def test_c_un_ejercicio_que_ya_estaba_escrito_se_sustituye(self):
+        self.guardar(TALLER_TODO)
+        self.tarea.update(por_ejercicio=True, lista_ejercicios=["1", "2", "3"])
+        inicio = [k for k, st in enumerate(nuevo_doc(TALLER_TODO)["steps"]) if st["fn"] == "vm"][2] + 1
+        nuevo3 = TALLER_EJ3.replace('ha_de_sortir "Password expires"', 'ha_de_sortir "30"')
+        e, ms = self.escribir([bloque(nuevo3)], anadir="3")
+        self.assertTrue(e["ok"], e)
+        guardado = self.codigo_guardado()
+        self.assertEqual(guardado.count('titol "3.a"'), 1, guardado)      # (antes: dos veces)
+        self.assertEqual(e["desde"], inicio)
+        self.assertTrue(e.get("sustituye"))
+        self.assertIn('ha_de_sortir "30"', guardado)
+        self.assertNotIn("Password expires", guardado)
+        self.assertNotIn("chage", ms[0].split("LO YA ESCRITO", 1)[-1].split("AÑADIR", 1)[0])
+
+    # ------------------------------------------------ B: la ayuda de la máquina, de verdad y con su porqué
+    def test_b_la_ayuda_de_la_maquina_se_ejecuta_con_el_sistema_de_virtualbox(self):
+        """(prueba real: «Miro la ayuda de «chage»…» falló en 0 segundos: con el sistema «Linux (Ubuntu)» la línea `vm`
+        de la mini-práctica no validaba y la orden no llegaba a ejecutarse; el porqué no se decía)"""
+        for sistema in ("Linux (Ubuntu)", "Ubuntu_64", "ubuntu-server", ""):
+            self.assertEqual(dsl.check_code(H.codigo_orden("Ubuntu Server", "man chage", 15, sistema))[0], [], sistema)
+        self.assertEqual(H.sistema_vm("Ubuntu Server", "Ubuntu_64"), "ubuntu-server")
+        self.runs_falsos(salidas={2: "CHAGE(1)\nNOMBRE\n       chage - cambia la información de caducidad"})
+        r = H.ayuda_maquina(self.ctx, "Ubuntu Server", "chage", "", "Linux (Ubuntu)")
+        self.assertTrue(r["ok"], r)
+        self.assertIn("cambia la información de caducidad", r["texto"])
+        no = {"ok": False, "ejecutada": False, "estado": "ocupado", "texto": "El puesto está ocupado."}
+        with mock.patch.object(H, "orden", lambda *a, **k: dict(no)):
+            r = H.ayuda_maquina(self.ctx, "Ubuntu Server", "chage", "", "ubuntu-server")
+        self.assertFalse(r["ok"])
+        suceso = [ev for ev in self.eventos if ev["tipo"] == "herramienta"][-1]
+        self.assertEqual(suceso["estado"], "fallo")
+        self.assertIn("El puesto está ocupado.", suceso["detalle"])
+
 if __name__ == "__main__":
     unittest.main()

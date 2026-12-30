@@ -234,7 +234,8 @@ TEXTOS_EJ = {
     "es": {"paso": "Ejercicio {k}: {titulo}", "paso_solo": "Ejercicio {k}", "linea": "Ejercicio {k}: {h} de {n} apartados",
            "solo": "Ejercicio {k}: {estado}", "sin_empezar": "no lo he empezado",
            "estados": {"hecho": "hecho", "a_medias": "a medias", "fallo": "no ha salido", "parado": "parado a mitad",
-                       "no_escrito": "no he podido escribirlo"},
+                       "no_escrito": "no he podido escribirlo",
+                       "sin_ejecutar": "escrito, pero no lo he podido ejecutar"},
            "apartados": {"fallo": "no salió", "sin_hacer": "sin hacer", "dudoso": "sin comprobar", "a_mano": "a mano",
                          "no_escrito": "no escrito"},
            "sin_cupo": "Me he quedado sin consultas antes del ejercicio {k}: lo de antes está hecho y guardado. Pulsa "
@@ -242,7 +243,8 @@ TEXTOS_EJ = {
     "ca": {"paso": "Exercici {k}: {titulo}", "paso_solo": "Exercici {k}", "linea": "Exercici {k}: {h} de {n} apartats",
            "solo": "Exercici {k}: {estado}", "sin_empezar": "no l'he començat",
            "estados": {"hecho": "fet", "a_medias": "a mitges", "fallo": "no ha sortit", "parado": "aturat a mitges",
-                       "no_escrito": "no l'he pogut escriure"},
+                       "no_escrito": "no l'he pogut escriure",
+                       "sin_ejecutar": "escrit, però no l'he pogut executar"},
            "apartados": {"fallo": "no ha sortit", "sin_hacer": "sense fer", "dudoso": "sense comprovar",
                          "a_mano": "a mà", "no_escrito": "no escrit"},
            "sin_cupo": "M'he quedat sense consultes abans de l'exercici {k}: el que hi ha abans està fet i desat. Prem "
@@ -250,7 +252,8 @@ TEXTOS_EJ = {
     "en": {"paso": "Exercise {k}: {titulo}", "paso_solo": "Exercise {k}", "linea": "Exercise {k}: {h} of {n} parts",
            "solo": "Exercise {k}: {estado}", "sin_empezar": "not started",
            "estados": {"hecho": "done", "a_medias": "half done", "fallo": "it did not work", "parado": "stopped halfway",
-                       "no_escrito": "I could not write it"},
+                       "no_escrito": "I could not write it",
+                       "sin_ejecutar": "written, but I could not run it"},
            "apartados": {"fallo": "did not work", "sin_hacer": "not done", "dudoso": "not checked", "a_mano": "by hand",
                          "no_escrito": "not written"},
            "sin_cupo": "I ran out of requests before exercise {k}: everything before it is done and saved. Press "
@@ -4535,6 +4538,8 @@ class _Hacer(_Turno):
             if (self.ctx.quedan() < MIN_EJERCICIO or self.tope_total() or c["escribir"] >= topes["escribir"]
                     or c["ejecuciones"] >= topes["ejecuciones"]):
                 return self.sin_cupo(ej)
+            if k > 1:      # (E: lo guardado tiene que ser lo ejecutado antes de añadir nada detrás)
+                self.volver_a_lo_ejecutado()
             ayuda = self.ayudas_antes(ej) if k > 1 else ""      # (las del primero aún no se saben: las pide PENSAR-A)
             c["escribir"] += 1
             version = t["version"]
@@ -4579,7 +4584,7 @@ class _Hacer(_Turno):
             return fin
         parada = bool(r.get("parado") or r.get("estado") == "parada")
         if not parada and _a_reparar(r):
-            r = self.rondas(r, tope=RONDAS_EJERCICIO, desde_min=inicio,
+            r = self.rondas(r, tope=RONDAS_EJERCICIO, desde_min=inicio, ej_hasta=cubre[-1][1],
                             extra=lambda x: self.acta_de_ronda(x, cubre[-1][1], cubre[-1][2]))
             parada = bool(r.get("parado") or r.get("estado") == "parada")
         for i, (j, x, ini) in enumerate(cubre):
@@ -4611,6 +4616,7 @@ class _Hacer(_Turno):
             registro["resultado"] = "RESULTADO de ejecutar_practica (fallo): " + (r.get("texto") or "")
             t["turnos"].append(registro)
             self.no_ejecutada = r
+            self.acta_sin_ejecutar()      # (G: escrito pero no ejecutado; el final no dice «no lo he empezado»)
             if r.get("estado") == "sin_respuesta":      # (no es un «No»: P4)
                 self.final(forzado="parado", sin_respuesta=True)
             elif r.get("estado") == "sin_permiso":      # (el alumno ha dicho que no: lo que viene depende de esto)
@@ -4634,6 +4640,76 @@ class _Hacer(_Turno):
         self.guardar()
         return None, r
 
+    def fin_del_ejercicio(self, ej, steps):
+        """El último paso (de 1) del ejercicio `ej` en `steps`: el de antes del bloque del primer ejercicio que va detrás
+        (ningún acta cuenta como suyo lo de otro ejercicio: prueba real, «Ejercicio 3: …, 4.a no salió»); sin ninguno
+        detrás, el último paso."""
+        lista = [str(x) for x in self.t.get("lista_ejercicios") or []]
+        if str(ej) not in lista:
+            return len(steps)
+        try:
+            corte = herramientas._corte_ejercicios([(st.get("fn"), str((st.get("a") or [""])[0])) for st in steps],
+                                                   lista[lista.index(str(ej)) + 1:], lista,
+                                                   herramientas.unidades_de(self.ctx))
+        except Exception:  # noqa: BLE001  (sin saberlo, como antes)
+            corte = None
+        return len(steps) if corte is None else corte
+
+    def volver_a_lo_ejecutado(self):
+        """(E) Si el código guardado ya no empieza por lo que DE VERDAD se ejecutó (una corrección que cambió lo de antes
+        y se guardó igual), se vuelve a guardar lo ejecutado: el ejercicio siguiente se añade detrás de eso y se puede
+        ejecutar desde su primer paso (prueba real: «El código ha cambiado antes del paso 80…» y el 5 no se ejecutó).
+        True si lo ha hecho."""
+        t = self.t
+        e = t.get("ejecutado")
+        hecho = getattr(self.ctx, "ejecutado", None) or {}
+        doc_ej = hecho.get("doc") if isinstance(hecho.get("doc"), dict) else None
+        if not (isinstance(e, dict) and t.get("doc_id") and e.get("doc_id") == t["doc_id"] and doc_ej is not None):
+            return False
+        pasos = list(e.get("pasos") or [])
+        guardado = self.doc_guardado()
+        if (herramientas.huellas_pasos(guardado)[:len(pasos)] == pasos
+                and str(guardado.get("practica") or "") == str(e.get("practica") or "")):
+            return False
+        if herramientas.huellas_pasos(doc_ej) != pasos:
+            return False
+        doc = copy.deepcopy(doc_ej)
+        doc["id"] = t["doc_id"]
+        try:
+            g = self.ctx.puesto.guardar_doc(doc)
+        except Exception:  # noqa: BLE001  (no se ha podido: sigue como estaba)
+            traceback.print_exc()
+            return False
+        doc["id"] = g.get("id") or doc["id"]
+        t["version"] = int(t.get("version") or 0) + 1
+        t["version_ejecutada"] = t["version"]
+        t["codigo_escritor"] = hecho.get("codigo_escritor") or t.get("codigo_escritor") or ""
+        t["huella"] = herramientas.huella(doc)
+        t["codigo_valido"], t["mismo_inicio"] = True, True
+        self.guardar()
+        return True
+
+    def acta_sin_ejecutar(self):
+        """El acta del ejercicio en curso si está escrito pero no se ha podido ejecutar (estado "sin_ejecutar")."""
+        t = self.t
+        ej = getattr(self, "ej_actual", None)
+        lista = list(t.get("lista_ejercicios") or [])
+        inicio = (t.get("ej_inicios") or {}).get(ej) if ej is not None else None
+        if not t.get("por_ejercicio") or ej not in lista or not inicio:
+            return
+        try:
+            doc = self.doc_guardado()
+            steps = list(doc.get("steps") or [])
+            acta = herramientas.acta_de(doc, {}, inicio, self.fin_del_ejercicio(ej, steps), ej,
+                                        herramientas.unidades_de(self.ctx))
+        except Exception:  # noqa: BLE001
+            traceback.print_exc()
+            return
+        if acta.get("estado") == "no_escrito":
+            return
+        acta.update(estado="sin_ejecutar", ayuda=list(getattr(self, "ayudas_ej", None) or []))
+        self.apuntar_acta(acta, lista.index(ej) + 1)
+
     def doc_guardado(self):
         """El código guardado de la tarea ({"steps": []} si no se puede leer)."""
         try:
@@ -4644,7 +4720,8 @@ class _Hacer(_Turno):
     def acta_de_ronda(self, r, ej, inicio):
         """Lo que pasó de verdad en el ejercicio en curso, para la corrección de una ronda (va en `corregir`)."""
         try:
-            acta = herramientas.acta_de(self.doc_guardado(), r, inicio, len(self.doc_guardado().get("steps") or []), ej,
+            doc = self.doc_guardado()
+            acta = herramientas.acta_de(doc, r, inicio, self.fin_del_ejercicio(ej, list(doc.get("steps") or [])), ej,
                                         herramientas.unidades_de(self.ctx))
             texto = herramientas.acta_texto([acta])
         except Exception:  # noqa: BLE001  (sin acta, la ronda es la de siempre)
@@ -4659,7 +4736,7 @@ class _Hacer(_Turno):
         t = self.t
         doc = self.doc_guardado()
         steps = list(doc.get("steps") or [])
-        hasta = min(hasta or len(steps), len(steps))
+        hasta = min(hasta or self.fin_del_ejercicio(ej, steps), len(steps))
         acta = herramientas.acta_de(doc, r, inicio, hasta, ej, herramientas.unidades_de(self.ctx))
         acta["ayuda"] = list(getattr(self, "ayudas_ej", None) or [])
         dentro = lambda p: isinstance(p, int) and inicio <= p <= hasta      # noqa: E731
@@ -5056,7 +5133,7 @@ class _Hacer(_Turno):
                     self.mirados[n] = ("no" if any(_se_ve(vista2, x, tecleadas) for x in opciones) else "si", maquina, texto)
         self.guardar()
 
-    def rondas(self, r, tope=None, desde_min=None, extra=""):
+    def rondas(self, r, tope=None, desde_min=None, extra="", ej_hasta=None):
         """Reparación automática (P2): hasta RONDAS veces, el escritor corrige SOLO desde el primer paso por reparar (un
         fallo, o un paso que solo dio por bueno la IA: ACUERDOS A1) por otro camino y se ejecuta desde ahí, sin cuenta
         atrás ni preguntas. Devuelve la última ejecución.
@@ -5067,8 +5144,9 @@ class _Hacer(_Turno):
         Ejercicio a ejercicio (DISENO C): `tope` rondas como mucho (sin pasar las que quedan en la práctica), nunca un paso
         antes de `desde_min` (ni se repara ni se ejecuta desde antes: lo de los ejercicios anteriores no se toca), se
         cierran al pasar TOPE_EJERCICIO consultas en el ejercicio, y la corrección lleva `extra` (texto, o una función de
-        la ejecución que lo da: el acta del ejercicio en curso) y, si el error es de uso, la ayuda de la máquina. Sin esos
-        argumentos, todo como siempre."""
+        la ejecución que lo da: el acta del ejercicio en curso) y, si el error es de uso, la ayuda de la máquina; y nunca
+        un paso de detrás de `ej_hasta` (el último ejercicio que cubre esta ejecución: con «Seguir desde», lo último
+        escrito). Sin esos argumentos, todo como siempre."""
         c, t = self.t["contadores"], self.t
         ronda = 0
         topes = self.topes()
@@ -5085,6 +5163,9 @@ class _Hacer(_Turno):
             n = self.a_reparar_otro(r, intentos)
             if not n or (desde_min and n < desde_min):
                 break
+            if desde_min and ej_hasta is not None and \
+                    n > self.fin_del_ejercicio(ej_hasta, list(self.doc_guardado().get("steps") or [])):
+                break      # (C: tampoco un paso de un ejercicio de detrás de los que cubre: ese se ronda en el suyo)
             ronda += 1
             c["rondas"] += 1
             ap = self.apartado_de(n)
@@ -5535,6 +5616,10 @@ class _Hacer(_Turno):
         if por_ej:      # (DISENO C: la última ejecución empieza en el último ejercicio y da por hechos los de antes)
             malos = {p for p in (_entero(x) for x in t.get("pasos_fallados") or []) if p} | set(por_paso)
             hechos = max(0, total - len({p for p in malos if p <= total}))
+            # (G: los pasos son los del código GUARDADO; lo escrito detrás y sin ejecutar cuenta, pero no está hecho)
+            guardados = len(self.doc_guardado().get("steps") or []) if t.get("doc_id") else 0
+            if guardados > total:
+                total = guardados
 
         def raiz(f):
             vistos = set()
@@ -5624,7 +5709,7 @@ class _Hacer(_Turno):
                 ev["ejercicios"].append({"ej": str(ej), "titulo": (t.get("titulos_ej") or {}).get(ej) or "",
                                          "estado": a.get("estado") if a else None,
                                          "apartados": dict(a.get("apartados") or {}) if a else {}})
-                faltan_ej = faltan_ej or not a or a.get("estado") in ("no_escrito", "parado")
+                faltan_ej = faltan_ej or not a or a.get("estado") in ("no_escrito", "parado", "sin_ejecutar")
         if ult.get("ok") and ult.get("estado") == "terminada" and hechos >= total and not fallos and not faltan_ej:
             return "con_dudas" if dudosos else "hecho"
         return "no_se_pudo" if hechos == 0 else "a_medias"
@@ -5757,7 +5842,12 @@ class _Hacer(_Turno):
         el modelo copie, y lo que vuelve pasa por la red de `limpiar_resumen` (y sin frases que pidan una contraseña)."""
         t = self.t
         plan = "\n".join(f"- {p['texto']} ({p['estado']})" for p in t["plan"]) or "(sin plan)"
-        pruebas = "\n\n".join(str(p.get("texto") or "") for p in t["pruebas"])[-6000:]
+        textos = [str(p.get("texto") or "") for p in t["pruebas"]]
+        if t.get("por_ejercicio"):      # (H: ni fallos que una ronda ya reparó ni lecturas de pantalla como hechos)
+            ult = max([i for i, p in enumerate(t["pruebas"]) if p.get("tipo") == "practica"] + [-1])
+            textos = [_prueba_para_resumen(x, ultima=i == ult) if p.get("tipo") == "practica" else x
+                      for i, (p, x) in enumerate(zip(t["pruebas"], textos))]
+        pruebas = "\n\n".join(textos)[-6000:]
         # (P4) lo que opinó la IA del motor es una opinión, no algo hecho: dicho así, para que el resumen no lo cuente
         pruebas = re.sub(r"\bLa IA dice:", "Opinión de la IA del motor (NO es algo que se haya hecho):", pruebas)
         solo_mirar = t.get("solo_lectura") is True
@@ -6001,6 +6091,32 @@ def _decir_en(frase, lengua, n=None):
     return None
 
 
+# los trozos del texto de una ejecución que no van al resumen de una práctica ejercicio a ejercicio (H): sus fallos y
+# dudas los dice el programa con lo que quedó al final (una ronda pudo repararlos), y la pantalla es una lectura que
+# puede venir con letras mal leídas («ta1ler12»)
+_TROZOS_FUERA_RESUMEN = ("Fallos:", "Pasos sin comprobar", "Avisos:", "Pantalla al acabar:")
+# y además, de una ejecución que no es la última: su cuenta de pasos y sus salidas (las de un fallo que pudo repararse
+# después: prueba real, «fallidos 2» y «No existe el archivo o directorio» de los pasos 61 y 62, ya reparados)
+_TROZOS_FUERA_NO_ULTIMA = ("Pasos:", "Últimas salidas:")
+_RE_CABECERA_PRUEBA = re.compile(r"^(?:Estado|Pasos|Fallos|Pasos sin comprobar|Avisos|Capturas|Word|Últimas salidas|"
+                                 r"Pantalla al acabar)\b[^\n]*:")
+
+
+def _prueba_para_resumen(texto, ultima=True):
+    """El texto de una ejecución sin sus trozos _TROZOS_FUERA_RESUMEN (desde «Pantalla al acabar», todo lo de detrás) y,
+    si no es la última ejecución (`ultima` False), tampoco los _TROZOS_FUERA_NO_ULTIMA."""
+    trozos = _TROZOS_FUERA_RESUMEN + (() if ultima else _TROZOS_FUERA_NO_ULTIMA)
+    out, fuera = [], False
+    for linea in str(texto or "").splitlines():
+        if linea.startswith("Pantalla al acabar"):
+            break
+        if _RE_CABECERA_PRUEBA.match(linea):
+            fuera = linea.startswith(trozos)
+        if not fuera:
+            out.append(linea)
+    return "\n".join(out)
+
+
 def lineas_ejercicios(ev, lengua="es"):
     """Un renglón por ejercicio de una práctica ejercicio a ejercicio (ev["ejercicios"], de final_practica), en
     `lengua`: «Ejercicio 3: 5 de 7 apartados; 3.f no salió.». Los estados salen del acta de cada ejercicio (lo que pasó
@@ -6014,7 +6130,7 @@ def lineas_ejercicios(ev, lengua="es"):
         aps, estado = dict(e.get("apartados") or {}), e.get("estado")
         if estado is None:
             linea = txt["solo"].format(k=e.get("ej"), estado=txt["sin_empezar"])
-        elif aps and estado != "no_escrito":
+        elif aps and estado not in ("no_escrito", "sin_ejecutar"):
             linea = txt["linea"].format(k=e.get("ej"), h=sum(1 for v in aps.values() if v == "hecho"), n=len(aps))
             pendientes = [f"{i} {txt['apartados'].get(v, v)}" for i, v in aps.items() if v != "hecho"]
             if pendientes:
