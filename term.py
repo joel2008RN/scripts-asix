@@ -84,7 +84,10 @@ def _fill(img, seed, tol=8, body=False):
         return a, b
     okr, okc = rows >= max(8, 0.3 * rows.max()), cols >= max(8, 0.3 * cols.max())
     sx, sy = seed
-    if not okr[sy] or not okc[sx]:
+    # (con la letra al 150 % la pestaña es tan ancha que sus filas cuentan como llenas: si el tramo del punto no llega a
+    # la fila más rellena, el punto también está en el saliente)
+    off = body and rows.max() and not okr[min(sy, int(rows.argmax())):max(sy, int(rows.argmax())) + 1].all()
+    if not okr[sy] or not okc[sx] or off:
         if not body or not rows.max():
             return None, m
         sy = int(rows.argmax())                         # la fila más rellena y, de ella, la columna más rellena
@@ -93,6 +96,12 @@ def _fill(img, seed, tol=8, body=False):
         if not okc[sx]:
             return None, m
     (y0, y1), (x0, x1) = run(okr, sy), run(okc, sx)
+    if body:      # y sin las filas de arriba que son solo la pestaña (el relleno no llega ni a la mitad del ancho)
+        def wide(y):
+            xs = np.flatnonzero(m[y, x0:x1 + 1])
+            return len(xs) and xs[-1] - xs[0] >= 0.6 * (x1 - x0)
+        while y0 < sy and not wide(y0):
+            y0 += 1
     if x1 - x0 < 200 or y1 - y0 < 30:
         return None, m
     return (int(x0), int(y0), int(x1) + 1, int(y1) + 1), m
@@ -147,11 +156,18 @@ def area(png, hint=None, os_kind="linux"):
     found.sort(key=_size, reverse=True)
     # una ventana con texto no siempre es una terminal (el Explorador, Configuración): gana la mayor cuyo último
     # renglón es un indicador o una petición conocida; si ninguna lo tiene, la mayor
-    for box in found[:4]:
+    for box in found[:6]:
         last = next((t for t in (_read_band(png, b) for b in _bands(png, box)[-2:][::-1]) if not _empty(t)), "")
         shape = _split(_bare(last)) and (os_kind == "cisco" or not cisco_only(last))
         if shape or _ask(last) or _KALI_HEAD.match(_bare(last)):
             return box
+    if os_kind == "windows":
+        # el escritorio de Windows, liso y con las etiquetas de sus iconos alineadas a la izquierda, parece un fondo con
+        # renglones; pero empieza en la esquina de arriba a la izquierda, y una ventana no (lleva su barra de título),
+        # salvo a pantalla completa. Por eso solo se descarta aquí, sin indicador a la vista: una ventana maximizada
+        # con el tema claro (la barra de las pestañas, del color del fondo, va dentro) también empieza en la esquina y
+        # acaba en la barra de tareas, como el escritorio, pero lleva su indicador
+        found = [b for b in found if not (b[0] <= 2 and b[1] <= 2 and (b[2] - b[0] < 0.9 * w or b[3] < h - 8))]
     return found[0] if found else None
 
 
@@ -317,7 +333,7 @@ def _read_band(png, band, scale=None):
     g = _img(png)[1][y0:y1 + 1, x0:x1 + 1]
     cols = (np.abs(g.astype(np.int16) - _bg(g)) > INK).any(axis=0) if g.size else np.zeros(0, bool)
     parts = _runs(cols, gap=max(12, int(1.5 * (y1 - y0 + 1))))
-    right = min(x1 + 3, stop or x1 + 3)
+    right = stop or x1 + 3      # (hasta el cursor, sin él: el margen ayuda al lector, que si no lee «cd ..» como «cd .:»)
     if len(parts) < 2:
         return ocr.read_line(png, (x0 - 2, y0 - 2, right, y1 + 3), scale)[0]
     return " ".join(t for t in (ocr.read_line(png, (x0 + a - 2, y0 - 2, min(x0 + b + 3, right), y1 + 3), scale)[0]
@@ -340,12 +356,14 @@ def _empty(text):
     return not text.strip() or all(c in _CURSOR + " " for c in text.strip())
 
 
-def _typed_end(png, band):
+def _typed_end(png, band, bar=True):
     """zsh pinta a la derecha del cursor, en gris apagado, el resto de una orden del historial («who» + «ami && …»):
     eso no está tecleado. Si en el renglón hay un bloque de cursor (relleno, del alto del renglón; puede llevar una
     letra oscura dentro) y todo lo que hay a su derecha es mucho más apagado (menos del 60 % del contraste de lo de su
     izquierda), devuelve (x donde acaba lo tecleado, x donde empieza lo que no lo es); si no, None. Sin el cursor (en
-    su parpadeo) no se corta nada: PowerShell pinta en gris los parámetros tecleados («-Force»)."""
+    su parpadeo) no se corta nada: PowerShell pinta en gris los parámetros tecleados («-Force»).
+    Con `bar`, también el cursor de raya (`_bar_cursor`, el del Terminal de Windows 11): lo de antes de la raya es lo
+    tecleado y desde ella no hay nada (leída, la raya era una letra más: «ipconfigl», «cd .:»)."""
     y0, y1, x0, x1 = band
     h = y1 - y0 + 1
     img, gray = _img(png)[0][y0:y1 + 1, x0:x1 + 1].astype(np.int16), _img(png)[1][y0:y1 + 1, x0:x1 + 1]
@@ -366,7 +384,58 @@ def _typed_end(png, band):
                 a -= 1
             cols = np.where(ink[:, :a].any(axis=0))[0]
             return (int(x0 + cols[-1]), int(x0 + a)) if len(cols) else None
+    a = _bar_cursor(ink) if bar else None
+    if a is not None:
+        cols = np.where(ink[:, :a].any(axis=0))[0]
+        return (int(x0 + cols[-1]), int(x0 + a)) if len(cols) else None
     return None
+
+
+def _bar_cursor(ink):
+    """La columna donde empieza el cursor de raya al final de un renglón (`ink`: la tinta del renglón), o None. Es lo
+    último con tinta del renglón: una raya vertical lisa de 1-2 px de ancho, sin cortes y con el mismo ancho de arriba
+    abajo, de al menos el 60 % del alto del renglón. Puede ir pegada a la última letra (la raya ocupa el borde izquierdo
+    de su celda y la letra de antes puede llegar al borde derecho de la suya): entonces la columna de su izquierda no
+    llega ni al 80 % de su alto (es la letra, no la misma raya más gruesa). Ninguna letra de terminal es así salvo la
+    «|» (la «l», la «I» y el «1» llevan patas o remates más anchos; la «i», la «!» y los «:» van partidos): quien sepa
+    que lo tecleado acaba en «|» no la corta (`bar=False` en `_typed_end`).
+    Pegada a la letra, en cambio, no se distingue del palo derecho de una «d» o una «q» (o de una «H», una «N»…) con el
+    cursor apagado en su parpadeo: quien la corte tiene que mirar también el renglón entero (`_glued`)."""
+    h = ink.shape[0]
+    runs = _runs(ink.any(axis=0), gap=0)
+    if not runs:
+        return None
+    a0, b = runs[-1]
+    for a in (b, b - 1):      # la raya: la última columna o las dos últimas
+        if a < a0 or (a == a0 and len(runs) < 2):
+            continue
+        ys = np.flatnonzero(ink[:, a:b + 1].any(axis=1))
+        seg = ink[ys[0]:ys[-1] + 1, a:b + 1]
+        widths = seg.sum(axis=1)
+        tall = ys[-1] - ys[0] + 1
+        if tall < 0.6 * h or not widths.all() or widths.max() != widths.min() or widths[0] != b - a + 1:
+            continue
+        if a > a0 and np.ptp(np.flatnonzero(ink[:, a - 1])) + 1 > 0.8 * tall:
+            continue      # la columna de al lado es tan alta como la raya: es una letra (o la raya es más gruesa)
+        return int(a)
+    return None
+
+
+# letras que acaban, a la derecha, en un palo recto y alto: sin el cursor a la vista, ese palo parece la raya del
+# cursor pegada a la letra de antes («pwd» se leía «pwc», «cd» «cc», «ssh -q» «ssh -0»)
+_STEM_END = "dqHJMNU"
+
+
+def _glued(png, band, cut):
+    """Si `cut` (lo que da `_typed_end` para el renglón `band`) corta una raya PEGADA a la última letra, el renglón sin
+    ese corte (para leerlo también así: la raya puede ser el palo de una «d»); si no, None (nada que dudar: sin raya, o
+    con un hueco entre la raya y la letra, o el corte es el de un cursor de bloque)."""
+    if not cut or cut[1] - cut[0] > 1:
+        return None
+    plain = _typed_end(png, band, bar=False)
+    if plain == cut:
+        return None
+    return band[:3] + plain if plain else band
 
 
 def tail(png, box, n=8):
@@ -381,13 +450,18 @@ def tail(png, box, n=8):
             if count >= n:
                 break
         return keep[::-1]
-    out, count = [], 0
+    out, count, known = [], 0, {}
     bands = _bands(png, box)
     cut = _typed_end(png, bands[-1]) if bands else None  # el renglón del cursor: sin la sugerencia gris de zsh
     if cut:
+        whole = _glued(png, bands[-1], cut)
         bands[-1] = bands[-1][:3] + cut
+        if whole is not None:      # raya pegada a la letra: si entero acaba en «d», «q»…, era su palo y no el cursor
+            text = _read_band(png, whole)
+            if text.rstrip()[-1:] in _STEM_END:
+                bands[-1], known[whole] = whole, text
     for band in reversed(bands):
-        text = _read_band(png, band)
+        text = known[band] if band in known else _read_band(png, band)
         if _empty(text):
             continue
         out.append({"text": text, "x": float(band[2]), "y": float(band[0]), "h": float(band[1] - band[0] + 1),
@@ -626,7 +700,8 @@ _MORE = re.compile(r"--\s*(more|mas)\s*--")
 def _ask(text):
     """¿El renglón pide algo (contraseña, sí/no, usuario…)? Para no tomarlo por continuación de un aviso."""
     t = ocr.norm(_bare(text))
-    return bool(_MORE.search(t) or _PAGER.search(t) or _YESNO.search(t) or re.search(r"[:?]$", t))
+    return bool(_MORE.search(t) or _PAGER.search(t) or _YESNO.search(t) or (re.search(r"[:?]$", t) and
+                                                                          not _NOT_ASKING.search(t)))
 
 
 def waiting(rows, cmd=""):
@@ -665,9 +740,14 @@ def waiting(rows, cmd=""):
         return "prompt"                                  # «└─$» mal leído debajo de la cabecera de Kali
     if _CONT.match(unicodedata.normalize("NFKC", text)):
         return "input"
-    if re.search(r"[:?]$", t):
+    if re.search(r"[:?]$", t) and not _NOT_ASKING.search(t):
         return "question"
     return None
+
+
+# renglones que acaban en «:» y no preguntan nada: la cabecera de ping de Windows, que sale antes de las respuestas
+# («Haciendo ping a 10.0.0.1 con 32 bytes de datos:», «Pinging … with 32 bytes of data:», en catalán «… de dades:»)
+_NOT_ASKING = re.compile(r"\b\d+ bytes (de datos|of data|de dades):$")
 
 
 def dirty(rows):
@@ -960,12 +1040,23 @@ def typed(before, after, text, layout, box=None, reader=None):
             # lo tecleado llega hasta el cursor: lo de su derecha (la sugerencia de zsh, en gris) no está tecleado
             bands = [(b[0], b[1], b[2], min(b[3], end)) if b[0] - 2 <= chk["y"] <= b[1] + 2 and b[2] < end else b
                      for b in bands]
-    cut = _typed_end(after, bands[-1])                    # (lo de detrás del cursor, en gris, no está tecleado)
+    cut = _typed_end(after, bands[-1], bar=not text.rstrip().endswith("|"))      # (lo de detrás del cursor, en gris o
+    # el propio cursor de raya, no está tecleado)
+    whole = _glued(after, bands[-1], cut)
     if cut:
         bands[-1] = bands[-1][:3] + cut
-    rows = [{"text": _read_band(after, b), "x": float(b[2]), "y": float(b[0]), "h": float(b[1] - b[0] + 1),
-             "w": float(b[3] - b[2] + 1), "band": b} for b in bands]
+
+    def read(bands):
+        return [{"text": _read_band(after, b), "x": float(b[2]), "y": float(b[0]), "h": float(b[1] - b[0] + 1),
+                 "w": float(b[3] - b[2] + 1), "band": b} for b in bands]
+    rows = read(bands)
     v, score, row, front, seen = _ocr_verdict(rows, text, layout)
+    if v != "ok" and whole is not None:
+        # la raya cortada iba pegada a la última letra y podía ser su palo («pwd» leído «pwc», con el cursor apagado en
+        # su parpadeo): leído entero, si sale la orden tal cual, era eso
+        alt = _ocr_verdict(rows[:-1] + read([whole]), text, layout)
+        if alt[0] == "ok":
+            v, score, row, front, seen = alt
     if v in ("duda", "no") and row is not None and score >= 0.85:
         # segunda opinión: el mismo renglón leído a otra escala; si ahora es la orden tal cual, era cosa de la lectura
         again = dict(row, text=_read_band(after, row["band"], 1 if row["h"] < 24 else 2))

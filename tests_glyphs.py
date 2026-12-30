@@ -510,5 +510,47 @@ class TestCeldaAdivinada(unittest.TestCase):
             self.assertIsNone(r.get("unsure"))               # sin celda segura tampoco hay letras «comprobadas»
 
 
+    def test_el_alto_supuesto_es_el_de_los_renglones(self):
+        """Con la cabecera y sus renglones en blanco el alto no se puede medir (se supone), pero el supuesto sale del
+        paso que más se repite entre los renglones con letra: 18, no 16 (el alto de una letra más 2)."""
+        after = self.shot("hostname")
+        g = glyphs.Reader()._grid(after, area(after))[0]
+        self.assertEqual((g["ch"], g["guess"]), (CH, True))
+
+
+class TestCursorDeBarra(unittest.TestCase):
+    """El cursor de barra a la izquierda de su celda: la del Terminal de Windows 11 no llega al 85 % del alto (se ha
+    visto al 78 %) y se contaba como una tecla de más («sobra alguna tecla»). Ninguna letra puede pasar por él."""
+    SIZES = ((9, 19, 15), (11, 24, 18), (14, 28, 23), (9, 18, 13))      # celda (ancho, alto) y tamaño de letra
+
+    @staticmethod
+    def cell(cw, ch, size, char=None, dx=0, bar=None):
+        img = Image.new("L", (cw * 3, ch), 0)
+        d = ImageDraw.Draw(img)
+        if char:
+            d.text((cw + dx, 1), char, font=ImageFont.truetype(MONO, size), fill=255)
+        if bar:
+            width, frac = bar
+            tall = int(round(frac * ch))
+            top = (ch - tall) // 2
+            d.rectangle([cw + dx, top, cw + dx + width - 1, top + tall - 1], fill=255)
+        a = np.asarray(img)[:, cw:2 * cw].astype(float)
+        return np.clip(np.rint(255 * a / max(a.max(), 1)), 0, 255).astype(np.uint8).reshape(-1)
+
+    def test_la_barra_baja_es_el_cursor(self):
+        for cw, ch, size in self.SIZES:
+            for width in (1, 2):
+                for frac in (0.7, 0.78, 0.85, 1.0):
+                    for dx in (0, 1):
+                        self.assertTrue(glyphs.Reader._cursor(self.cell(cw, ch, size, bar=(width, frac), dx=dx), ch, cw),
+                                        (cw, width, frac, dx))
+
+    def test_ninguna_letra_es_el_cursor(self):
+        for cw, ch, size in self.SIZES:
+            for char in "l|I1i!:;[]jJtf":
+                for dx in (-1, 0, 1):
+                    self.assertFalse(glyphs.Reader._cursor(self.cell(cw, ch, size, char, dx), ch, cw), (cw, char, dx))
+
+
 if __name__ == "__main__":
     unittest.main()

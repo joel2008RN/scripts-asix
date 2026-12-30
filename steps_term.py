@@ -15,6 +15,8 @@ import re
 import time
 import unicodedata
 
+import numpy as np
+
 import ai
 import core
 import dsl
@@ -30,8 +32,10 @@ import vm as vmlib
 
 ANSWERS = ("escriu", "tecla", "tecleja")       # pasos con los que el guion contesta a lo que pregunta una orden
 FIX_TRIES = 2                                  # cada tecla de arreglo (q, Ctrl+U, Ctrl+C, Intro) se prueba como mucho 2 veces
+WAIT_CAP = 90                                  # segundos como mucho esperando una terminal mientras su pantalla cambia
 BG_ROWS = 40                                   # renglones de terminal donde se busca el indicador tapado por un `prog &`
 REWRITES = 2                                   # una orden que no sale bien escrita se borra y se reescribe como mucho 2 veces
+RUN_BOX = "Ejecutar|Run|Executa"               # el título del cuadro «Ejecutar» de Windows (Win+R)
 CALM_CISCO = re.compile(r"^(no\s+sh|end$|exit$|clock\s+rate|copy\s+run|wr(ite)?$)", re.I)    # después llegan avisos
 # el «abecedario»: se teclea SIN Intro (y se borra) para aprender el dibujo de todas las letras de una terminal
 ABC = ("abcdefghijklmnopqrstuvwxyz0123456789", "ABCDEFGHIJKLMNOPQRSTUVWXYZ.,:;_-+*/=", "<>()[]{}@#%&|\\\"'~$?!",
@@ -393,9 +397,19 @@ class TermSteps:
             return term.waiting(now) != w or not now or y is None or abs(now[-1]["y"] - y) > 4
         return gone
 
+    def _win_shell(self):
+        """¿Lo que hay ahora en la terminal es un intérprete de Windows (cmd, PowerShell)? Se decide por la sesión, no
+        por la máquina: en Windows, dentro de un ssh a un Linux (su indicador «usuario@equipo:~$», o sin leer aún pero con
+        una sesión abierta encima) es bash, y allí Escape no borra el renglón."""
+        if self.os_kind() != "windows":
+            return False
+        prompt = self.ts()["prompt"]
+        return term.windows_prompt(prompt) if prompt else not self.ts().get("hops")
+
     def _kill_line(self):
-        """Vacía el renglón de la terminal (lo tecleado sin ejecutar): Escape en Windows, Ctrl+U en los demás."""
-        self.machine().key("escape" if self.os_kind() == "windows" else "ctrl+u")
+        """Vacía el renglón de la terminal (lo tecleado sin ejecutar): Escape en cmd y PowerShell, Ctrl+U en los demás
+        (también en un ssh abierto desde Windows: `_win_shell`)."""
+        self.machine().key("escape" if self._win_shell() else "ctrl+u")
 
     def _wrong_kind(self, png, box, mode):
         """¿La terminal de delante no es la que pide `terminal "mode"`? (powershell: su indicador empieza por «PS»;
@@ -410,8 +424,16 @@ class TermSteps:
         ps = term.powershell(ts["prompt"])      # (nota 4 de RP: la única regla, también «PSC:\…>» pegado)
         wrong = not ps if "powershell" in mode else (ps and "admin" in mode and self.os_kind() == "windows")
         if not wrong and "admin" in mode and self.os_kind() == "windows":
-            title = ocr.read(png, zone=(max(0, box[0] - 12), max(0, box[1] - 44), box[2] + 12, box[1]))
-            wrong = not re.search(r"administra", ocr.norm(" ".join(it["text"] for it in title)))
+            def says(y0, y1):
+                title = ocr.read(png, zone=(max(0, box[0] - 12), max(0, y0), box[2] + 12, y1))
+                # (sin las rutas ni lo que acaba como un indicador: «PS C:\Users\Administrador>» es el indicador de un
+                # usuario que se llama así, no el rótulo «Administrador:» de una ventana con permisos)
+                text = re.sub(r"[A-Za-z]:[\\/|]\S*", " ", " ".join(it["text"] for it in title))
+                words = [w for w in text.split() if not re.search(r"[>$#]$", w)]
+                return bool(re.search(r"administra", ocr.norm(" ".join(words))))
+            # el título va encima del rectángulo; con el tema claro, la barra de las pestañas es del color del fondo y el
+            # rectángulo la incluye: entonces el título está dentro, arriba del todo (solo se mira si fuera no está)
+            wrong = not says(box[1] - 44, box[1]) and not says(box[1], box[1] + 44)
         if wrong:
             ts["photo"] = None
         return wrong
@@ -467,13 +489,20 @@ class TermSteps:
         como se espera, deja de aprender y se sigue como siempre. True si ha tecleado algo (la pantalla puede haber
         cambiado: hay que volver a mirar)."""
         ts, m = self.ts(), self.machine()
-        if ts.get("abc_at") == box:
+        if ts.get("abc_at") == box or ts.get("abc_try") == (box, self.i):
             return False
-        ts["abc_at"] = box
         reader = self._reader()
         if reader is None or self.on_pc() or self.os_kind() == "cisco" or ts["photo"] is None or not term.shell(ts["prompt"]):
+            ts["abc_at"] = box
             return False
         g = reader.grid(png, box)
+        if g and g.get("guess"):
+            # Con el alto de la celda supuesto (pocos renglones a la vista: el Terminal de Windows 11 recién abierto, con
+            # renglones en blanco en su cabecera, o tras un «cls») no se aprende nada: con la rejilla mal puesta, lo
+            # aprendido no valdría. Se vuelve a probar en el paso siguiente, cuando haya más renglones a la vista.
+            ts["abc_try"] = (box, self.i)
+            return False
+        ts["abc_at"] = box
         if not g or (g["cw"], g["ch"]) in ts.setdefault("abc", set()):
             return False
         ts["abc"].add((g["cw"], g["ch"]))
@@ -552,7 +581,7 @@ class TermSteps:
         return ch is None or (ch[2] - ch[0] < g["cw"] + 2 and ch[3] - ch[1] < g["ch"] + 2)
 
     def _abc_clear(self, before, box, g):
-        """Borra la línea tecleada (Escape en Windows; Ctrl+U en bash, zsh y fish) y comprueba que la terminal ha vuelto
+        """Borra la línea tecleada (Escape en cmd y PowerShell; Ctrl+U en bash, zsh y fish) y comprueba que la terminal ha vuelto
         a como estaba. Si no: otro Escape en Windows, Ctrl+C en los demás (sale otro indicador libre). Devuelve la captura
         de la terminal limpia, o None si sigue sin estarlo."""
         ts, m = self.ts(), self.machine()
@@ -560,7 +589,7 @@ class TermSteps:
         now = self.after_input(box)
         if self._abc_same(before, now, box, g):
             return now
-        m.key("escape" if self.os_kind() == "windows" else "ctrl+c")
+        m.key("escape" if self._win_shell() else "ctrl+c")
         now = self.after_input(box)
         return now if self._abc_same(before, now, box, g) or ts["photo"].seen(now, box) else None
 
@@ -594,7 +623,8 @@ class TermSteps:
                 rows, w, seen = mine, "prompt", True
             if box is None or (w is None and not self._same_term(box) and not ts["tty"]):
                 if opened:
-                    self.fail_step(f"No encuentro ninguna terminal en «{self._label()}».")
+                    seen, det = self._seen(want)
+                    self.fail_step(f"No encuentro ninguna terminal en «{self._label()}»: {seen}.", motivo="sin_terminal", **det)
                 self.open_terminal(want)
                 opened = True
                 continue
@@ -610,8 +640,9 @@ class TermSteps:
                     if want and self._wrong_kind(png, box, want):
                         if opened:
                             self.fail_step(f"He abierto la terminal ({want}) en «{self._label()}», pero no es la que pide el "
-                                           "guion. Ábrela tú.")
-                        self.open_terminal(want)
+                                           f"guion: su indicador es «{last[:60]}». Ábrela tú.", motivo="sin_terminal",
+                                           visto=last[:80])
+                        self.open_terminal(want, other=True)
                         opened = True
                         continue
                     ts["launch"] = None      # la terminal abierta ya está confirmada
@@ -644,18 +675,21 @@ class TermSteps:
                 fix = "enter"      # la consola entera tapada de avisos del sistema: un Intro hace salir el indicador
             elif not fixes.get("bg") and calm == [r["text"] for r in rows] and self._bg_back(png, box, last):
                 fix = "bg"      # lo de detrás del indicador lo ha escrito un programa lanzado con `&`: un Intro saca otro
+            elif self._fit(box):
+                continue      # (Windows) no se ve el indicador porque la ventana no cabe: maximizada, se vuelve a mirar
             else:      # sigue trabajando: se le da un poco de tiempo a que vuelva el indicador
                 calm = [r["text"] for r in rows]
                 busy = busy or time.time()
                 if time.time() - busy > 8:
                     self.fail_step(f"La terminal de «{self._label()}» sigue ocupada: «{last[:80]}»." + (
                         f" (La IA dijo que veía libre el indicador «{claim[:60]}», pero en los últimos renglones de la "
-                        "terminal no está, o no está libre.)" if claim else ""))
+                        "terminal no está, o no está libre.)" if claim else ""), motivo="terminal_ocupada", visto=last[:80])
                 self.sleep(1)
                 continue
             fixes[fix] = fixes.get(fix, 0) + 1
             if fixes[fix] > FIX_TRIES:
-                self.fail_step(f"La terminal de «{self._label()}» no queda lista para escribir: su último renglón es «{last[:80]}».")
+                self.fail_step(f"La terminal de «{self._label()}» no queda lista para escribir: su último renglón es «{last[:80]}».",
+                               motivo="terminal_ocupada", visto=last[:80])
             if fix == "line":
                 self._kill_line()
             elif fix == "no":
@@ -666,7 +700,7 @@ class TermSteps:
             else:
                 m.key(fix)
             self.after_input(box)
-        self.fail_step(f"La terminal de «{self._label()}» no queda lista para escribir.")
+        self.fail_step(f"La terminal de «{self._label()}» no queda lista para escribir.", motivo="terminal_ocupada")
 
     def _ai_sees(self, said, rows):
         """Los renglones hasta el indicador que la IA dice ver libre (`reintenta "indicador"`), si es verdad: es uno de
@@ -754,40 +788,36 @@ class TermSteps:
         rest, cmd = ocr.fold(term._split(texts[at[-1]])[1]), ocr.fold(sent)
         return not (rest and cmd and (cmd.startswith(rest) or rest.startswith(cmd)))
 
-    def open_terminal(self, mode=""):
-        """Abre una terminal (paso `terminal`). Consola de texto: no hay nada que abrir. Windows: Win+R, «cmd» o
-        «powershell», Intro (Ctrl+Mayús+Intro con `admin`: el aviso de administrador lo atiende `guard`). GNOME y XFCE:
-        Ctrl+Alt+T y, si a los 15 s no hay indicador, la tecla Super, «terminal», Intro."""
+    def open_terminal(self, mode="", other=False):
+        """Abre una terminal (paso `terminal`). Consola de texto: no hay nada que abrir. Windows: si ya hay una a la vista,
+        se usa (`_use_visible`; no con `other`: la de delante no es la que pide el guion); si no, Win+R, «cmd» o
+        «powershell», Intro (Ctrl+Mayús+Intro con `admin`: el aviso de administrador lo atiende `guard`) y, solo si así no
+        se ha podido lanzar, el buscador de Inicio y el menú de Win+X (`_open_plan_b`). GNOME y XFCE: Ctrl+Alt+T y, si a los 15 s
+        no hay indicador, la tecla Super, «terminal», Intro. Nunca otra encima de una que ya se ha abierto y aún no enseña
+        su indicador (`launch`, `_appeared`). Si no lo consigue, el fallo dice lo que se ve (`_seen`)."""
         m, kind, ts = self.machine(), self.os_kind(), self.ts()
         if kind == "cisco":
-            self.fail_step("En Packet Tracer la consola de un aparato se abre con pc_obre.")
+            self.fail_step("En Packet Tracer la consola de un aparato se abre con pc_obre.", motivo="sin_terminal")
         png = self.guard()["png"]
         if glyphs.console_text(png) is not None:
             return
         ts.update(box=None, photo=None, open=False, prompt="", at=None, grown=[], who0=None, hops=0)      # la que se abra será otra
+        self.__dict__.pop("_waited", None)
         launch = ts.get("launch")
         if launch and launch["mode"] == mode and self._appeared(launch["png"], png):
             # la que se lanzó antes SÍ se abrió, aunque aún no se haya visto su indicador: nunca otra encima
             if self._wait_prompt(10, mode):
                 return
+            seen, det = self._seen(mode)
             self.fail_step(f"Ya he abierto una terminal{f' ({mode})' if mode else ''} en «{self._label()}», pero no consigo "
                            "ver que esté lista para escribir" + (" ni que sea la que pide el guion" if mode else "") +
-                           ". No abro otra encima: mírala tú.")
+                           f". No abro otra encima: mírala tú. Lo que veo: {seen}.", motivo="sin_terminal", **det)
+        if kind == "windows" and not other and self._use_visible(png, mode):
+            return
         ts["launch"] = {"mode": mode, "png": png}
         self.say(f"Abro una terminal en «{self._label()}».")
         if kind == "windows":
-            m.key("win+r")
-            self.after_input()
-            if not self._wait_text("Ejecutar|Run", 8):
-                m.key("escape")
-                self.fail_step(f"No se ha abierto el cuadro «Ejecutar» en «{self._label()}».")
-            m.type("powershell" if "powershell" in mode else "cmd")
-            self.after_input()
-            if "admin" in mode:
-                m.key("ctrl+shift+return")
-            else:
-                m.enter()
-            if self._wait_prompt(25, mode):
+            if self._open_windows(mode, png):
                 return
         else:
             m.key("ctrl+alt+t")
@@ -797,29 +827,187 @@ class TermSteps:
             m.key("super")
             if vmlib.changed_share(base, self.after_input()) < 0.05:      # no se ha abierto el buscador
                 self.fail_step(f"No se abre ninguna terminal en «{self._label()}» (ni con Ctrl+Alt+T ni con el buscador de "
-                               "la tecla Super). No escribo nada para no teclear donde no toca: ábrela tú.")
+                               "la tecla Super). No escribo nada para no teclear donde no toca: ábrela tú.",
+                               motivo="sin_terminal")
             m.type("terminal")
             self.sleep(2.5)      # el buscador tarda en enseñar los resultados
             if not self._term_listed(self.look(fresh=True)["items"], m.size()[1]):
                 m.key("escape")
                 m.key("escape")
                 self.fail_step(f"En el buscador de «{self._label()}» no sale ninguna terminal: no pulso Intro para no "
-                               "teclear donde no toca. Ábrela tú.")
+                               "teclear donde no toca. Ábrela tú.", motivo="sin_terminal")
             m.enter()
             if self._wait_prompt(15, mode):
                 return
-        self.fail_step(f"No he conseguido abrir una terminal en «{self._label()}».")
+        seen, det = self._seen(mode)
+        self.fail_step(f"No he conseguido abrir una terminal en «{self._label()}»: {seen}.", motivo="sin_terminal", **det)
+
+    def _open_windows(self, mode, before):
+        """Windows: Win+R, el nombre e Intro. Las otras vías (`_open_plan_b`) solo si así no se ha podido LANZAR nada: el
+        cuadro «Ejecutar» no sale, o sigue ahí después del Intro. Si se cierra con el Intro, la terminal se ha lanzado
+        aunque aún no se vea (una máquina lenta, o una ventana que no se reconoce): otra por otra vía quedaría encima. True
+        si queda una terminal lista."""
+        m = self.machine()
+        what = "powershell" if "powershell" in mode else "cmd"
+        m.key("win+r")
+        self.after_input()
+        if self._wait_text(RUN_BOX, 8):
+            m.type(what)
+            self.after_input()
+            if "admin" in mode:
+                m.key("ctrl+shift+return")
+            else:
+                m.enter()
+            if self._wait_prompt(25, mode):
+                return True
+            if self._appeared(before, self.guard()["png"]) or not self._run_box_open():
+                return False      # se ha lanzado (o algo se ha abierto, aún sin su indicador): nada más encima
+        m.key("escape")
+        self.after_input()
+        return self._open_plan_b(mode, what)
+
+    def _run_box_open(self):
+        """¿Se ve el cuadro «Ejecutar» (su título y su «Abrir:»)? Lee la pantalla: solo cuando algo ya ha fallado."""
+        items = self.look(fresh=True)["items"]
+        return bool(ocr.find(items, RUN_BOX) and ocr.find(items, r"Abrir|Open|Obr"))
+
+    def _open_plan_b(self, mode, what):
+        """Otras vías para abrir una terminal en Windows, SOLO cuando con Win+R no se ha podido lanzar nada: el buscador de
+        Inicio (la tecla Windows, el nombre e Intro, o Ctrl+Mayús+Intro con `admin`) y el menú de Win+X (su «Terminal»,
+        que abre una PowerShell: no vale si no se pide una PowerShell). Nadie las ha visto aún en un Windows 11 de verdad:
+        cada tecla se comprueba leyendo la pantalla antes de la siguiente y, si no sale lo esperado, Escape y fuera. Solo
+        cuenta lo que ha salido con la tecla (`_new_items`: no un «Windows PowerShell» que ya estaba en otra ventana). Una
+        vez lanzada por una vía, no se prueba la siguiente: quedarían dos ventanas. True si queda una terminal lista."""
+        m, admin = self.machine(), "admin" in mode
+        base = self.guard()["png"]
+        m.key("win")
+        if vmlib.changed_share(base, self.after_input()) >= 0.05:      # se ha abierto Inicio
+            m.type(what)
+            self.sleep(2)      # el buscador tarda en enseñar los resultados
+            app = self._app_listed(self._new_items(base, self.look(fresh=True)["items"]), what)
+            if app:
+                self.say(f"Con Win+R no se ha abierto ninguna terminal: la abro desde el buscador de Inicio («{app}»).", "warn")
+                if admin:
+                    m.key("ctrl+shift+return")
+                else:
+                    m.enter()
+                return self._wait_prompt(25, mode)
+            self._escape_from(base)
+        if "powershell" not in mode:
+            return False      # «Terminal» abre una PowerShell, y el guion pide una cmd (o no dice cuál: Win+R abre una cmd)
+        base = self.guard()["png"]
+        m.key("win+x")
+        self.after_input()
+        hit = self._winx_entry(self._new_items(base, self.look(fresh=True)["items"]), admin)
+        if not hit:
+            self._escape_from(base)
+            return False
+        self.say(f"Con Win+R no se ha abierto ninguna terminal: la abro desde el menú de Win+X («{hit['text'].strip()}»).",
+                 "warn")
+        m.click(int(hit["x"] + hit["w"] / 2), int(hit["y"] + hit["h"] / 2))
+        return self._wait_prompt(25, mode)
+
+    def _escape_from(self, base):
+        """Cierra lo que haya abierto una tecla de las otras vías (Inicio, Win+X): Escape y, si la pantalla aún no ha
+        vuelto a como estaba (`base`), otro."""
+        m = self.machine()
+        m.key("escape")
+        if vmlib.changed_share(base, self.after_input()) >= 0.05:
+            m.key("escape")
+            self.after_input()
+
+    @staticmethod
+    def _new_items(base, items):
+        """De los textos que se ven ahora (`items`), los que NO estaban, en el mismo sitio, en la captura `base` (la de
+        antes de pulsar la tecla): lo que ha sacado la tecla. Lee `base`: solo en las otras vías, cuando algo ya ha fallado."""
+        old = [(ocr.fold(it["text"]), it["x"], it["y"]) for it in ocr.read(base)]
+        return [it for it in items if not any(t == ocr.fold(it["text"]) and abs(x - it["x"]) <= 20 and abs(y - it["y"]) <= 20
+                                              for t, x, y in old)]
+
+    @staticmethod
+    def _app_listed(items, what):
+        """El resultado del buscador de Inicio que abre `what` («Windows PowerShell»; para cmd, «Símbolo del sistema»), o
+        None. Lo tecleado en el campo de búsqueda («powershell», «cmd») no cuenta."""
+        names = ("windows powershell",) if what == "powershell" else ("simbolo del sistema", "command prompt",
+                                                                       "simbol del sistema")
+        for it in items:
+            t = ocr.fold(it["text"])
+            if any(ocr.fold(n) in t for n in names):
+                return it["text"].strip()
+        return None
+
+    @staticmethod
+    def _winx_entry(items, admin):
+        """La entrada del menú de Win+X que abre una terminal: «Terminal» o «Windows PowerShell», con «(Administrador)»
+        detrás si `admin` y sin él si no. None si no se ve."""
+        for it in items:
+            t = ocr.norm(it["text"]).strip()
+            m = re.fullmatch(r"(terminal|windows powershell)( \((administrador|admin|administrator)\))?", t)
+            if m and bool(m.group(2)) == admin:
+                return it
+        return None
+
+    def _use_visible(self, png, mode):
+        """(Windows) Antes de abrir otra: si a la vista hay una ventana con aspecto de terminal (un fondo liso con renglones
+        de texto alineados a la izquierda, aunque no se haya podido leer su indicador), un clic en su barra de arriba, en
+        un sitio que no cambia nada (`_safe_spot`), y unos segundos a ver si sale su indicador. True si queda lista."""
+        box = term.area(png, None, "windows")
+        if box is None or box[1] < 20:
+            return False      # (sin nada encima de la caja no hay barra donde hacer clic)
+        self.say("Hay una ventana que parece una terminal: la pongo delante antes de abrir otra.")
+        self.machine().click(*self._safe_spot(box))
+        self.after_input()
+        if self._wait_prompt(4, mode):
+            return True
+        return self._fit(box) and self._wait_prompt(4, mode)
+
+    def _fit(self, box):
+        """(Windows) Una terminal que llega hasta abajo de la pantalla sin estar maximizada puede tener su indicador
+        escondido por debajo del borde o de la barra de tareas: UNA vez por ventana, Windows+Flecha arriba (la maximiza;
+        en Windows no es de ida y vuelta). True si la ha pulsado: la caja y la foto del indicador se vuelven a tomar."""
+        ts = self.ts()
+        if self.os_kind() != "windows" or self.on_pc():
+            return False
+        w, h = self.machine().size()
+        done = ts.setdefault("fit", [])
+        # (ya maximizada: arriba a la izquierda, o de todo el ancho, aunque con la letra al 150 % empiece más abajo)
+        if box[3] < h - 60 or (box[0] <= 10 and (box[1] <= 60 or box[2] >= w - 10)) or (box[0], box[1]) in done:
+            return False
+        done.append((box[0], box[1]))
+        self.say("La ventana de la terminal no cabe en la pantalla: la maximizo (Windows+Flecha arriba) para ver su "
+                 "indicador.")
+        self.machine().key("win+up")
+        self.after_input()
+        ts.update(box=None, photo=None, prompt="", at=None, abc_at=None)
+        return True
+
+    @staticmethod
+    def _safe_spot(box):
+        """Dónde hacer clic para dar el teclado a una ventana de Windows sin cambiar nada: en su barra de arriba, cerca de
+        la izquierda (sobre el título de la pestaña del Terminal de Windows, o el título de la consola clásica). Ni en el
+        centro (en una ventana estrecha caen ahí el «+» y la «v» de las pestañas nuevas) ni más a la derecha (la «x» que
+        cierra la pestaña), ni en el icono del todo a la izquierda (abre el menú de la ventana)."""
+        return box[0] + min(60, (box[2] - box[0]) // 4), max(2, box[1] - 14)
 
     def _appeared(self, before, now):
-        """¿Desde la captura `before` ha aparecido una terminal? (ahora se ve una y su rectángulo ha cambiado mucho)"""
-        box = term.area(now, None, self.os_kind())
-        if box is None:
-            return False
+        """¿Desde la captura `before` (la de antes de lanzarla) ha aparecido una ventana? Vale que se vea una terminal cuyo
+        rectángulo ha cambiado mucho, y también, sin reconocerla (el incidente de Windows 11: no se reconocía y se abría
+        otra encima, una por intento), que haya cambiado una zona grande de la pantalla, del tamaño de una ventana (el
+        cuadro «Ejecutar», más pequeño, no basta). Para esa zona vale cualquier cambio de gris, por poco que sea: una
+        terminal negra sobre un escritorio oscuro apenas cambia de color (las capturas de la máquina no tienen ruido)."""
         a, b = term._img(before)[1], term._img(now)[1]
         if a.shape != b.shape:
             return True
+        step = np.abs(a.astype(np.int16) - b)
+        big = step > 3
+        if big.mean() >= 0.12 and (big.mean(axis=1) >= 0.15).sum() >= 120 and (big.mean(axis=0) >= 0.15).sum() >= 200:
+            return True
+        diff = step > 30
+        box = term.area(now, None, self.os_kind())
+        if box is None:
+            return False
         x0, y0, x1, y1 = box
-        return float((abs(a[y0:y1, x0:x1].astype(int) - b[y0:y1, x0:x1]) > 30).mean()) >= 0.3
+        return float(diff[y0:y1, x0:x1].mean()) >= 0.3
 
     @staticmethod
     def _term_listed(items, height):
@@ -839,8 +1027,11 @@ class TermSteps:
             self.sleep(1)
 
     def _wait_prompt(self, secs, mode=""):
-        """Espera a que haya una terminal con su indicador (y, con `mode`, que sea la pedida)."""
-        end = time.time() + secs
+        """Espera a que haya una terminal con su indicador (y, con `mode`, que sea la pedida). Mientras la pantalla siga
+        cambiando (la terminal arranca, escribe su cabecera), o se vea una ventana aún vacía, el plazo no corre, hasta un tope de `WAIT_CAP` s: un arranque
+        lento no es una terminal que no ha salido. Lo esperado queda en `_waited` (para el aviso, `_seen`)."""
+        start = last = time.time()
+        end, prev, moving = start + secs, None, False
         while time.time() < end:
             png = self.guard()["png"]      # (el aviso de administrador de Windows lo atiende guard)
             box, rows, w = self._scan(png)
@@ -849,8 +1040,47 @@ class TermSteps:
                 if not mode or not self._wrong_kind(png, box, mode):
                     self.ts()["launch"] = None      # la terminal abierta ya está confirmada
                     return True
+            now = time.time()
+            # (el cursor solo no es un cambio; una ventana aún vacía, sin un solo renglón, es una terminal que arranca)
+            moving = (box is not None and not rows) or (prev is not None and vmlib.changed_share(prev, png) >= 0.002)
+            if moving:
+                end = min(start + WAIT_CAP, end + now - last)
+            prev, last = png, now
             self.sleep(1)
+        self._waited = (int(time.time() - start), moving)
         return False
+
+    def _seen(self, mode=""):
+        """Para el aviso de un fallo al abrir la terminal: lo que se ve AHORA, en llano, y su detalle para
+        `core.con_motivo` (rectángulo, último renglón leído, qué espera, segundos esperados y si la pantalla seguía
+        cambiando). Lee la pantalla: solo se llama cuando algo ya ha fallado."""
+        try:
+            png = self.machine().screenshot()
+            box, rows, w = self._scan(png)
+        except vmlib.VMError:
+            return "no puedo mirar la pantalla", {}
+        det = {}
+        launch = self.ts().get("launch")
+        if box is None and launch and self._appeared(launch["png"], png):
+            said = "ha aparecido una ventana nueva, pero no la reconozco como una terminal"
+            det = {"ventana_nueva": True}
+        elif box is None:
+            said = "no veo ninguna ventana que parezca una terminal"
+        else:
+            last = term._text(rows[-1]).strip() if rows else ""
+            size = f"{box[2] - box[0]}×{box[3] - box[1]}"
+            det = {"caja": size, "visto": last[:80], "espera": w or ""}
+            said = "veo una ventana" + (f" cuyo último renglón es «{last[:60]}»" if last else " sin texto")      # (el
+            # tamaño, en píxeles, solo en el detalle: al alumno no le dice nada)
+            if w == "prompt" and mode:
+                said += f", pero no es la terminal que pide el guion ({mode})"
+            elif last and w != "prompt":
+                said += ", que no es el indicador de una terminal lista para escribir"
+        waited = self.__dict__.get("_waited")
+        if waited and waited[0]:
+            said += f"; he esperado {waited[0]} s" + (" y aún parecía estar abriéndose" if waited[1] else "")
+            det.update(segundos=waited[0], cambiando=waited[1])
+        return said, det
 
     # ---------------------------------------------------------------- escribir
 
@@ -968,18 +1198,20 @@ class TermSteps:
                 break
         if res["verdict"] == "nada":
             self.fail_step(f"He tecleado «{text[:50]}» y no ha salido en la terminal de «{self._label()}»: el teclado no llega "
-                           "a la terminal.")
+                           "a la terminal.", motivo="sin_foco")
         want, got = _where(text, res["seen"], spot=res.get("spot"))
         msg = f"No consigo escribir bien «{want}» en «{self._label()}»: en la terminal se ve «{got}»."
         if res["verdict"] in ("duda", "no") and res.get("blind"):
             # (R13, P4) lo único que no cuadra son mayúsculas o tildes que el lector de pantalla no distingue y el exacto
             # no ha podido ver: puede estar bien, pero nadie lo ha comprobado, y eso se dice así
-            raise core.NoRetry(f"No puedo comprobar que «{want}» esté bien escrita en «{self._label()}»: en la terminal se "
-                               f"lee «{got}» y no puedo distinguir si lleva bien las mayúsculas y las tildes. La he escrito "
-                               f"{REWRITES + 1} veces sin poder comprobarla: no la ejecuto.")
+            raise core.con_motivo(core.NoRetry(
+                f"No puedo comprobar que «{want}» esté bien escrita en «{self._label()}»: en la terminal se lee «{got}» y no "
+                f"puedo distinguir si lleva bien las mayúsculas y las tildes. La he escrito {REWRITES + 1} veces sin poder "
+                "comprobarla: no la ejecuto."), "sin_foco", visto=got[:80])
         if res["verdict"] in ("duda", "no"):      # (R13) ya se ha reescrito `REWRITES` veces: repetir el paso no lo arregla
-            raise core.NoRetry(f"{msg} La he escrito {REWRITES + 1} veces y no sale igual: no la ejecuto.")
-        self.fail_step(msg)
+            raise core.con_motivo(core.NoRetry(f"{msg} La he escrito {REWRITES + 1} veces y no sale igual: no la ejecuto."),
+                                  "sin_foco", visto=got[:80])
+        self.fail_step(msg, motivo="sin_foco", visto=got[:80])
 
     def _wrapped_seen(self, png, box, text, one=False):
         """(R13) Lo que se ve tecleado cuando la orden no cabe en un renglón y sigue en los de debajo: lo de detrás del
@@ -1066,7 +1298,8 @@ class TermSteps:
         m = self.machine()
         missing = m.can_type(cmd) if hasattr(m, "can_type") else []
         if missing:
-            raise core.NoRetry("No sé escribir estos caracteres con el teclado de esa máquina: " + " ".join(sorted(set(missing))))
+            raise core.con_motivo(core.NoRetry("No sé escribir estos caracteres con el teclado de esa máquina: " +
+                                               " ".join(sorted(set(missing)))), "vbox", letras="".join(sorted(set(missing))))
         ts, start = self.ts(), []
 
         def ready():
@@ -1174,7 +1407,8 @@ class TermSteps:
                         still = time.time()
                         continue
                     if now >= end:
-                        self.fail_step(f"«{cmd[:50]}» pregunta «{out['last'][:80]}» y el guion no contesta (falta un escriu).")
+                        self.fail_step(f"«{cmd[:50]}» pregunta «{out['last'][:80]}» y el guion no contesta (falta un escriu).",
+                                       motivo="terminal_ocupada", visto=out["last"][:80])
                 if w in ("more", "pager"):
                     break      # (la página la pasa el guion con tecla; si no, la orden siguiente sale con q)
                 if w == "input":
@@ -1182,7 +1416,8 @@ class TermSteps:
                         break
                     m.key("ctrl+c")
                     self.after_input(box)
-                    self.fail_step(f"«{cmd[:50]}» se ha quedado a medias (¿comillas sin cerrar?): la he cancelado.")
+                    self.fail_step(f"«{cmd[:50]}» se ha quedado a medias (¿comillas sin cerrar?): la he cancelado.",
+                                   motivo="orden_fallida")
                 if w is None and stays and now - still >= 0.8:
                     break      # un editor, otra sesión, un programa que no acaba: no vuelve a su indicador
             if now - full_at >= 3:      # por si ha salido un aviso de administrador, una autenticación o un bloqueo
@@ -1232,7 +1467,8 @@ class TermSteps:
             if back and out["errors"] and not quiet:
                 w0 = cmd.split()
                 self._dead = w0[1] if w0[0] == "sudo" and len(w0) > 1 else w0[0]
-                raise core.NoRetry(f"«{cmd[:50]}» no se ha abierto: en la terminal sale «{out['errors'][0]}».")
+                raise core.con_motivo(core.NoRetry(f"«{cmd[:50]}» no se ha abierto: en la terminal sale «{out['errors'][0]}»."),
+                                      "orden_fallida", visto=out["errors"][0][:80])
             if back and term.is_pager(cmd):
                 self._ended = "pager"      # cabía en una pantalla y ya ha terminado: no hay que pulsar q
             return self.last_out
@@ -1255,18 +1491,22 @@ class TermSteps:
         return self.last_out
 
     def _exit(self, cmd, sent):
-        """`exit` / `logout`: o se vuelve a la sesión de antes (su, ssh) o se cierra la terminal."""
+        """`exit` / `logout`: o se vuelve a la sesión de antes (su, ssh) o se cierra la terminal. Sin ninguna sesión
+        abierta encima, un indicador en otro sitio es el de otra ventana que estaba detrás (varias en cascada): la de la
+        orden se ha cerrado (la misma ventana no se mueve; en cascada, la de detrás está unos 30 px más arriba)."""
         ts = self.ts()
         png = self.after_input(ts["box"])
         box, rows, w = self._scan(png)
         out = {"rows": [], "text": "", "errors": [], "back": w == "prompt", "last": rows[-1]["text"] if rows else "",
                "waiting": w if box else None}
-        if box and w == "prompt":
+        old = ts["box"]
+        other = not ts.get("hops") and old and box and (abs(box[0] - old[0]) > 12 or abs(box[1] - old[1]) > 12)
+        if box and w == "prompt" and not other:
             ts["hops"] = max(0, ts.get("hops", 0) - 1)      # (REV-1b) se ha vuelto a la sesión de antes del su / ssh
             self._learn(png, box, rows)
             self._ended = "cmd"
-        else:
-            ts.update(box=None, photo=None, open=False, prompt="", at=None, who0=None, hops=0)      # la ventana se ha cerrado
+        else:      # la ventana se ha cerrado (si detrás asoma OTRA, en otro sitio, el paso siguiente mira de qué tipo es)
+            ts.update(box=None, photo=None, open=False, prompt="", at=None, who0=None, hops=0)
         self.last_out = dict(out, cmd=cmd, png=png, sent=sent, i=self.i)
         return self.last_out
 
@@ -1327,6 +1567,10 @@ class TermSteps:
         correcto (`_with_sudo`), se repite UNA vez con sudo: lo que mira el paso siguiente es la salida nueva. Si sudo pide
         la contraseña, la escribe el alumno (`after_command`), como siempre."""
         secs = (a[1:2] or [""])[0]
+        if a[0].strip().lower() in ("exit", "logout") and self._nothing_to_exit():
+            self.note(f"No hay ninguna terminal abierta en «{self._label()}»: «{a[0].strip()}» ya está hecho.")
+            self.last_out = None
+            return
         self._sudo_for, self._sudo_again = a[0], None
         try:
             self._exec(a[0], secs)
@@ -1335,6 +1579,19 @@ class TermSteps:
         if again:
             self.note(f"Para «{a[0][:50]}» hacían falta permisos de administrador: la repito con sudo.")
             self._exec(again, secs)
+
+    def _nothing_to_exit(self):
+        """¿Un `exit` no tiene nada que cerrar? Solo si la app ya no tiene terminal en esta máquina (la cerró un `exit`
+        anterior, o nunca la abrió) y en la pantalla no se ve ninguna con su indicador (ni ventana ni consola de texto):
+        abrir una para cerrarla al momento no es lo que pide el guion. Nunca en Packet Tracer ni en este ordenador."""
+        ts = self.ts()
+        if ts["box"] or ts.get("tty") or self.on_pc() or self.os_kind() == "cisco":
+            return False
+        png = self.guard()["png"]
+        if glyphs.console_text(png) is not None:
+            return False
+        box, _rows, w = self._scan(png)
+        return box is None or w != "prompt"      # (un indicador a la vista es de una terminal: el exit va a ella)
 
     def _with_sudo(self, cmd, out):
         """(M1) La orden con sudo delante si hay que repetirla así, o "": solo en el Asistente (`hazlo_tu` False; en la
@@ -1396,7 +1653,7 @@ class TermSteps:
     def do_executa_error(self, a, st):
         out = self._exec(a[0], (a[2:3] or [""])[0], quiet=True)
         if not term.expected(out or {"text": ""}, a[1]):
-            self.fail_step(f"Se esperaba el error «{a[1]}» después de «{a[0][:50]}» y no ha salido.")
+            self.fail_step(f"Se esperaba el error «{a[1]}» después de «{a[0][:50]}» y no ha salido.", motivo="no_encuentro")
         self.review_command(a[0], out.get("sent"), out["png"], self.ts()["prompt"], [], out["rows"])
 
     def do_neteja(self, a, st):
@@ -1423,7 +1680,8 @@ class TermSteps:
             self.sleep(6)
             waited += 6
         self.fail_step(f"He repetido «{a[0][:50]}» {tries} veces en {int(time.time() - start)} s y no ha salido «{a[1]}»" +
-                       (f"; ha ido saliendo: {', '.join(seen[-6:])}{'…' if len(seen) > 6 else ''}." if seen else "."))
+                       (f"; ha ido saliendo: {', '.join(seen[-6:])}{'…' if len(seen) > 6 else ''}." if seen else "."),
+                       motivo="no_encuentro")
 
     def do_executa_tot(self, a, st):
         """Una orden que sale por páginas: una captura de cada página (como mucho `pàgines`), pasando de página sola y
@@ -1456,7 +1714,7 @@ class TermSteps:
         y comprobado antes de su Intro, y al final la huella md5 del archivo comparada con la que calcula la app."""
         self.__dict__.setdefault("not_done", set()).discard(self.i)      # (lo de un intento anterior ya no vale)
         if self.os_kind() != "linux":
-            self.fail_step("fitxer solo sirve en las máquinas Linux.")
+            self.fail_step("fitxer solo sirve en las máquinas Linux.", motivo="sin_terminal")
         path, append = a[0].strip(), (a[1:2] or [""])[0].strip().lower() == "afegeix"
         lines, j = [], self.i + 1
         while j < len(self.steps) and self.steps[j]["fn"] == "linia":
@@ -1476,7 +1734,7 @@ class TermSteps:
                 if append and lines:      # se quitan los renglones añadidos antes de volver a añadirlos
                     cut = "'$d'" if len(lines) == 1 else f"-e ':a' -e '$d;N;2,{len(lines)}ba' -e 'P;D'"
                     self._exec(f"{'sudo ' if sudo else ''}sed -i {cut} {target}", quiet=True)
-        self.fail_step(bad)
+        self.fail_step(bad, motivo="orden_fallida")
 
     def _needs_sudo(self, path):
         """¿Hace falta sudo para escribir ahí? No en la carpeta del usuario, en /tmp, con rutas relativas ni siendo root."""
@@ -1498,7 +1756,8 @@ class TermSteps:
         try:
             out = self.after_command(head, "", 15, sent, block=True, quiet=True)
             if out["waiting"] != "input":
-                self.fail_step(f"Después de «{head}» la terminal no pide los renglones del archivo: «{out['last'][:80]}».")
+                self.fail_step(f"Después de «{head}» la terminal no pide los renglones del archivo: «{out['last'][:80]}».",
+                               motivo="terminal_ocupada", visto=out["last"][:80])
             for n, line in enumerate(lines + [end]):
                 if line.strip():
                     self._put(line, slow=slow)
@@ -1510,7 +1769,8 @@ class TermSteps:
                     if term.waiting(term.tail(png, ts["box"], 2)) == "input":
                         break
                     if k == 2:
-                        self.fail_step(f"Escribiendo el archivo, después del renglón {n + 1} la terminal no pide el siguiente.")
+                        self.fail_step(f"Escribiendo el archivo, después del renglón {n + 1} la terminal no pide el siguiente.",
+                                       motivo="terminal_ocupada")
                     self.sleep(0.6)
                     png = m.screenshot()
         except vmlib.VMError as e:
@@ -1521,7 +1781,8 @@ class TermSteps:
             raise
         out = self.after_command(head, "", 30, sent, quiet=True)      # (si sudo pide su contraseña, la escribe el alumno)
         if not out["back"]:
-            self.fail_step(f"Después de escribir el archivo la terminal no ha vuelto a su indicador: «{out['last'][:80]}».")
+            self.fail_step(f"Después de escribir el archivo la terminal no ha vuelto a su indicador: «{out['last'][:80]}».",
+                           motivo="terminal_ocupada", visto=out["last"][:80])
 
     def _leave_block(self):
         """Sale del `tee … <<'PRACTEXT'` que la propia app ha abierto y no ha podido acabar: Ctrl+C (es su orden, no hay
@@ -1575,14 +1836,14 @@ class TermSteps:
         secs = core.num((a[1:2] or [""])[0], 8)
         if self.last_kind != "orden":      # tras una acción: en la ventana de delante
             if not self.find(a[0], 1, secs):
-                self.fail_step(f"No veo «{a[0]}» en la pantalla.")
+                self.fail_step(f"No veo «{a[0]}» en la pantalla.", motivo="no_encuentro")
             self._evidence(a[0])
             return
         out, end = self.last_out, time.time() + secs
         while not (out and term.expected(out, a[0])):
             if not out or time.time() > end:
                 self.fail_step(f"No ha salido «{a[0]}» en la salida de «{(out or {}).get('cmd', 'la orden')[:50]}»"
-                               f"{self._got(out)}.")
+                               f"{self._got(out)}.", motivo="no_encuentro")
             self.sleep(1)      # la salida puede seguir llegando: se vuelve a leer la terminal
             png = self.machine().screenshot()
             out = self.last_out = dict(out, **self._read(out.get("sent"), png, out["cmd"]), png=png)
@@ -1627,7 +1888,8 @@ class TermSteps:
                 self.vars[var] = value
                 self.note(f"He leído {var} = {value} (lo ha leído la IA: compruébalo).")
                 return
-            self.fail_step(f"No encuentro ningún dato de tipo «{kind}»{f' cerca de «{near}»' if near else ''} en {where}.")
+            self.fail_step(f"No encuentro ningún dato de tipo «{kind}»{f' cerca de «{near}»' if near else ''} en {where}.",
+                           motivo="no_encuentro")
         value, doubt = self._recheck(var, value, rows, kind, near, png)
         self.vars[var] = value
         self.say(f"He leído {var} = {value}.")
@@ -1730,7 +1992,7 @@ class TermSteps:
         except vmlib.VMError as e:
             if type(e) is not vmlib.VMError:
                 raise      # (ya es NoRetry, o es la falta de VirtualBox: lo trata el bucle tal cual)
-            raise core.NoRetry(str(e)) from None
+            raise core.con_motivo(core.NoRetry(str(e)), core.motivo_de(e), **core.detalle_de(e)) from None
 
     def _resume(self):
         """Tras contestar a una orden que preguntaba, se sigue esperando a que termine (o a su pregunta siguiente)."""

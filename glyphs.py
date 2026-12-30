@@ -275,6 +275,24 @@ def _pitch(q, w):
     return None
 
 
+def _pitch_rough(q, w):
+    """Una ESTIMACIÓN del alto de renglón cuando `_pitch` no lo puede medir porque hay renglones en blanco en medio (la
+    cabecera de PowerShell en el Terminal de Windows 11): entre los altos que dejan fronteras limpias, el que más se
+    repite, aunque el parecido salga bajo (los renglones en blanco lo hunden). Nunca da el alto por seguro: quien lo use
+    lo trata como supuesto. None con menos de tres renglones o sin fronteras limpias."""
+    bands = np.diff(np.flatnonzero(np.diff(np.r_[0, q > 0, 0])))[::2]
+    ks = range(int(np.ceil(1.4 * w)), min(3 * w, len(q) - 1) + 1)
+    if len(bands) < 3 or not ks:
+        return None
+    d = q - q.mean()
+    r = np.correlate(d, d, mode="full")[len(d) - 1:]
+    folds = {k: _fold(q, k)[0] for k in ks}
+    low = min(folds.values())
+    if low > 0.25:
+        return None
+    return max((k for k in ks if folds[k] <= low + 0.05), key=lambda k: r[k])
+
+
 def _clean_min(p, w):
     """¿El ancho `w` deja fronteras limpias, y claramente más que los anchos vecinos?"""
     if len(p) < 4 * w:
@@ -325,8 +343,8 @@ def _measure(ink, cw=None, ch=None):
     # sin cursor de bloque: sin el alto medido vale el ya sabido de esta máquina o uno provisional
     bands = np.diff(np.flatnonzero(np.diff(np.r_[0, q > 0, 0])))[::2]
     sure, h = bool(k), k
-    if h is None:
-        h = ch if (ch and w == cw) else int(np.median(bands)) + 2
+    if h is None:      # sin medirlo: el ya sabido de esta máquina o uno supuesto
+        h = ch if (ch and w == cw) else _pitch_rough(q, w) or int(np.median(bands)) + 2
     # fase vertical: en medio del hueco entre renglones (perfil plegado, suavizado)
     fold = np.array([q[k::h].sum() for k in range(h)])
     smooth = fold + np.roll(fold, 1) + np.roll(fold, -1)
@@ -716,6 +734,8 @@ class Reader:
             # Windows 11 daba por mal tecleadas órdenes bien tecleadas («sobra alguna tecla»: la barrita del cursor).
             # Sin esa opinión decide el lector de pantalla, como cuando aún no se conoce la letra.
             out = dict(out, ok=None, unsure=None, why="no estoy segura del tamaño de la celda: " + out["why"])
+        elif out["ok"] is None and g.get("guess") and out.get("unsure") is not None:
+            out = dict(out, unsure=None)      # (con la celda supuesta, ninguna letra cuenta como comprobada)
         return out
 
     def _changed(self, rgb_b, rgb_a, g, area):
@@ -756,10 +776,17 @@ class Reader:
             ys = np.flatnonzero(full)
             if ys[-1] - ys[0] + 1 == len(ys) <= max(2, ch // 4) and ys[0] >= 0.6 * ch:
                 return True
-        full = cols >= 0.85                                # barra a la izquierda
-        if full.any() and cols[~full].max(initial=0) <= 0.05:
-            xs = np.flatnonzero(full)
-            return xs[-1] - xs[0] + 1 == len(xs) <= 2 and xs[0] <= 2 and on[:, xs].mean() >= 0.85
+        # barra a la izquierda: 1 o 2 columnas pegadas al borde izquierdo (a 1 px como mucho), seguidas de arriba abajo
+        # en al menos el 60 % del alto (la del Terminal de Windows 11 no llega al 85 %: se ha visto al 78 %) y nada más
+        # en la celda. Ninguna letra es así: la «|» va en el centro de su celda, y la «l», la «I» y el «1» llevan patas
+        # o remates en otras columnas (la «i», la «!» y los «:» van partidos)
+        bar = cols >= 0.6
+        if bar.any() and cols[~bar].max(initial=0) <= 0.05:
+            xs = np.flatnonzero(bar)
+            if not (xs[-1] - xs[0] + 1 == len(xs) <= 2 and xs[0] <= 1):
+                return False
+            ys = np.flatnonzero(on[:, xs].any(axis=1))
+            return ys[-1] - ys[0] + 1 >= 0.6 * ch and on[ys[0]:ys[-1] + 1, xs].any(axis=1).all()
         return False
 
     def _check(self, rgb_b, rgb_a, ink_b, ink, g, area, text, res):

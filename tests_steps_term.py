@@ -7,14 +7,16 @@ consola de Linux: así pasan por el camino de verdad (term, glyphs, screen), que
 """
 import testkit  # noqa: F401
 import contextlib
+import functools
 import hashlib
 import io
 import re
+import time
 import unittest
 from unittest import mock
 
 import numpy as np
-from PIL import Image
+from PIL import Image, ImageDraw, ImageFilter, ImageFont
 
 import core
 import engine
@@ -2495,3 +2497,723 @@ class SudoConMensajePartidoREV2(unittest.TestCase):
                                                                        "E: Unable to lock directory /var/lib/apt/lists/"], self.P),
                                                        "sudo apt update": (["Done"], self.P)})
         self.assertEqual(cons.ran, ["apt update", "sudo apt update"])
+
+
+# ---------------------------------------------------------------- Windows 11: el Terminal de Windows, dibujado
+
+SANS = "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"
+W11_CELLS = {100: (9, 19, 15), 125: (11, 24, 18), 150: (14, 28, 23)}      # tamaño de letra: (ancho y alto de celda, letra)
+W11_SCHEMES = {"oscuro": dict(bg=(12, 12, 12), fg=(204, 204, 204), cur=(255, 255, 255)),      # Campbell, el de siempre
+               "azul": dict(bg=(1, 36, 86), fg=(204, 204, 204), cur=(255, 255, 255)),         # el de PowerShell antiguo
+               "claro": dict(bg=(250, 250, 250), fg=(56, 58, 66), cur=(0, 0, 0))}             # One Half Light
+W11_STRIP = {"oscuro": (32, 32, 32), "claro": (243, 243, 243)}
+W11_PS = ["Windows PowerShell", "Copyright (C) Microsoft Corporation. Todos los derechos reservados.", "",
+          "Instale la versión más reciente de PowerShell para obtener nuevas características y mejoras. https://aka.ms/PSWindows",
+          ""]
+W11_CMD = ["Microsoft Windows [Versión 10.0.22631.4602]", "(c) Microsoft Corporation. Todos los derechos reservados.", ""]
+W11_FILL = ["Renglón %02d de la salida de una orden anterior" % k for k in range(25)]
+
+
+@functools.lru_cache(maxsize=None)
+def _font(path, size):
+    return ImageFont.truetype(path, size)
+
+
+@functools.lru_cache(maxsize=32)
+def _w11_shape(w, h, radius):
+    """La forma de una ventana de esquinas redondas y la de su interior (sin el borde de 1 px): máscaras suavizadas,
+    dibujadas al cuádruple y bajadas."""
+    def rounded(inset, r):
+        m = Image.new("L", (w * 4, h * 4), 0)
+        ImageDraw.Draw(m).rounded_rectangle((inset * 4, inset * 4, w * 4 - 1 - inset * 4, h * 4 - 1 - inset * 4),
+                                            max(0, r) * 4, fill=255)
+        return m.resize((w, h), Image.LANCZOS)
+    return rounded(0, radius), rounded(1, radius - 1)
+
+
+@functools.lru_cache(maxsize=32)
+def _w11_shadow(size, box, radius):
+    """La sombra suave de una ventana en `box` sobre una pantalla de `size`."""
+    full = Image.new("L", size, 0)
+    full.paste(_w11_shape(box[2] - box[0], box[3] - box[1], radius)[0], box[:2])
+    return full.filter(ImageFilter.GaussianBlur(10)).point(lambda v: int(v * 0.45))
+
+
+def w11_desktop(size=(1024, 768), desk="flor", icons=()):
+    """El escritorio de Windows 11: la «flor» azul (o un color liso), dos iconos (y los de `icons`) y la barra de tareas
+    con los iconos en el centro."""
+    w, h = size
+    im = Image.new("RGB", size, (10, 40, 100) if desk == "flor" else desk)
+    d = ImageDraw.Draw(im)
+    if desk == "flor":
+        for r, col in ((int(h * .42), (0, 60, 140)), (int(h * .30), (10, 90, 190)), (int(h * .17), (60, 140, 230))):
+            d.ellipse((w // 2 - r, h // 2 - r, w // 2 + r, h // 2 + r), fill=col)
+    for k, name in enumerate(("Papelera de reciclaje", "Microsoft Edge") + tuple(icons)):
+        d.rectangle((14, 20 + 80 * k, 46, 52 + 80 * k), fill=(90, 150, 220))
+        d.text((6, 56 + 80 * k), name, font=_font(SANS, 12), fill=(255, 255, 255))
+    d.rectangle((0, h - 48, w, h), fill=(28, 32, 40))
+    for k in range(6):
+        d.rounded_rectangle((w // 2 - 130 + 44 * k, h - 40, w // 2 - 98 + 44 * k, h - 8), 6, fill=(60 + 25 * k, 110, 200))
+    d.text((w - 70, h - 40), "17:38\n30/12/2026", font=_font(SANS, 12), fill=(255, 255, 255))
+    return im
+
+
+def w11_window(im, box, lines, kind="ps", scheme="oscuro", strip="oscuro", cursor="bar", bar=1, bar_h=1.0, dpi=100,
+               admin=False, active=True, radius=8, shadow=True):
+    """Pinta sobre `im` UNA ventana del Terminal de Windows en `box` (la ventana entera; lo que sale de la pantalla se
+    corta): la tira de pestañas con la pestaña activa del color del fondo y pegada a él, los botones, las esquinas
+    redondas con su borde y su sombra, y los renglones, una letra por celda. El cursor va detrás del último renglón:
+    «bar» (una barra de `bar` px de ancho y `bar_h` del alto de la celda), «block», «underline» u «off» (en su parpadeo)."""
+    sc = W11_SCHEMES[scheme]
+    cw, ch, fpx = W11_CELLS[dpi]
+    k = dpi / 100
+    x0, y0, x1, y1 = box
+    W, H = x1 - x0, y1 - y0
+    top = int(40 * k)
+    lay = Image.new("RGB", (W, H), sc["bg"])
+    d = ImageDraw.Draw(lay)
+    d.rectangle((0, 0, W, top), fill=W11_STRIP[strip])
+    tab = int(200 * k)
+    d.rounded_rectangle((8, int(4 * k), 8 + tab, top + 10), 6, fill=sc["bg"])
+    ink = (255, 255, 255) if sum(sc["bg"]) < 384 else (20, 20, 20)
+    d.rectangle((16, int(14 * k), 16 + int(14 * k), int(28 * k)), fill=(230, 170, 0) if admin else (1, 86, 180))
+    name = {"ps": "Windows PowerShell", "cmd": "C:\\Windows\\system32\\cmd.exe"}[kind]
+    title = ("Administrador: " if admin else "") + name
+    small = _font(SANS, int(12 * k))
+    if d.textlength(title, font=small) > tab - 70 * k:
+        title = title[:int((tab - 70 * k) / (6.5 * k))] + "…"
+    d.text((16 + int(22 * k), int(12 * k)), title, font=small, fill=ink)
+    d.text((8 + tab - int(22 * k), int(11 * k)), "x", font=small, fill=ink)
+    btn = (40, 40, 40) if strip == "claro" else (230, 230, 230)
+    d.text((8 + tab + int(14 * k), int(8 * k)), "+   v", font=_font(SANS, int(15 * k)), fill=btn)
+    d.text((W - int(138 * k), int(9 * k)), "—       □       ✕", font=small, fill=btn)
+    if not active:
+        lay = Image.blend(lay, Image.new("RGB", (W, H), (128, 128, 128)), 0.12)
+        d = ImageDraw.Draw(lay)
+    mono, pad = _font(MONO, fpx), 8
+    rows = (H - top - 2 * pad) // ch
+    shown = list(lines)[-rows:]
+    for r, line in enumerate(shown):
+        for c, letter in enumerate(line[:(W - 2 * pad) // cw]):
+            if letter != " ":
+                d.text((pad + c * cw, top + pad + r * ch), letter, font=mono, fill=sc["fg"])
+    cx, cy = pad + len(shown[-1]) * cw, top + pad + (len(shown) - 1) * ch
+    if cursor == "bar":
+        d.rectangle((cx, cy, cx + bar - 1, cy + max(1, int(ch * bar_h)) - 1), fill=sc["cur"])
+    elif cursor == "block":
+        d.rectangle((cx, cy, cx + cw - 1, cy + ch - 1), fill=sc["cur"])
+    elif cursor == "underline":
+        d.rectangle((cx, cy + ch - 3, cx + cw - 1, cy + ch - 1), fill=sc["cur"])
+    if shadow:
+        im.paste(Image.new("RGB", im.size, (0, 0, 0)), (0, 0), _w11_shadow(im.size, tuple(box), radius))
+    outer, inner = _w11_shape(W, H, radius)
+    for mask, what in ((outer, Image.new("RGB", (W, H), (110, 110, 110))), (inner, lay)):
+        im.paste(what, (x0, y0), mask)
+    return im
+
+
+def w11_png(im):
+    buf = io.BytesIO()
+    im.save(buf, "PNG", compress_level=1)
+    return buf.getvalue()
+
+
+class W11(Consola):
+    """Una máquina Windows 11 de mentira con el Terminal de Windows DIBUJADO (no una consola de texto). Win+R abre el
+    cuadro «Ejecutar» y cada Intro en él abre OTRA ventana en cascada (con Ctrl+Mayús+Intro, el aviso de administrador
+    delante: su «Sí» la abre como administrador); «exit» cierra la ventana o sale de la sesión ssh que haya dentro; el
+    cursor es una barra que parpadea; `slow`: las primeras capturas de una ventana nueva salen vacías (arranque lento).
+    Escape borra el renglón en PowerShell y cmd, y Ctrl+U dentro de una sesión ssh (allí Escape no borra nada). La
+    tecla Windows abre el buscador de Inicio y Win+X su menú (`start`, `winx`: si responden). Lo que pasa queda en
+    `opened` (cada ventana abierta: (lo escrito, administrador)), `closed`, `tabs` (clics en «+») y lo de `Consola`.
+    `wins`: ventanas abiertas al empezar ([{"kind", "lines"}]); `hops`: orden → (salida, indicador) de las que abren
+    una sesión dentro de la ventana; `icons`: iconos de más en el escritorio; `step`: cuánto baja cada ventana de la
+    cascada respecto de la anterior."""
+    windows = True
+
+    def __init__(self, wins=(), slow=0, blink=True, dpi=100, scheme="oscuro", strip="oscuro", desk="flor", bar=1,
+                 bar_h=1.0, cursor="bar", answers=None, hops=None, size=(1024, 768), win_size=(900, 560), run=True,
+                 start=True, winx=True, ps="PS C:\\Users\\alumne>", cmd="C:\\Users\\alumne>", icons=(), step=30):
+        self.w = {"lines": [], "line": "", "prompt": "", "base": ""}
+        super().__init__(prompt="", answers=answers)
+        self.wins, self.where, self.query, self.uac = [], "desk", "", None
+        self.slow, self.blink, self.dpi, self.scheme, self.strip, self.desk = slow, blink, dpi, scheme, strip, desk
+        self.bar, self.bar_h, self.cursor, self._size, self.win_size = bar, bar_h, cursor, size, win_size
+        self.hops, self.ps, self.cmd, self.can = hops or {}, ps, cmd, {"run": run, "start": start, "winx": winx}
+        self.ostype, self.tick, self.opened, self.closed, self.tabs = "Windows11_64", 0, [], 0, 0
+        self._png, self.icons, self.step = {}, tuple(icons), step
+        for win in wins:
+            self._open(win.get("kind", "ps"), win.get("admin", False))
+            self.w.update(age=99, lines=list(win.get("lines", [])))
+
+    lines = property(lambda s: s.w["lines"], lambda s, v: s.w.__setitem__("lines", v))
+    line = property(lambda s: s.w["line"], lambda s, v: s.w.__setitem__("line", v))
+    prompt = property(lambda s: s.w["prompt"], lambda s, v: s.w.__setitem__("prompt", v))
+    base = property(lambda s: s.w["base"], lambda s, v: s.w.__setitem__("base", v))
+    os_kind = lambda self: "windows"  # noqa: E731
+    size = lambda self: self._size  # noqa: E731
+
+    def _open(self, query, admin):
+        ps = "powershell" in query or query in ("ps", "terminal")
+        base = self.ps if ps else self.cmd
+        if admin:
+            base = base.replace("Users\\alumne", "WINDOWS\\system32")
+        self.w = {"lines": [], "line": "", "prompt": base, "base": base, "kind": "ps" if ps else "cmd", "admin": admin,
+                  "banner": list(W11_PS if ps else W11_CMD), "age": 0, "stack": [], "max": False}
+        self.wins.append(self.w)
+        self.where = "term"
+        self.opened.append((query, admin))
+
+    def _close(self):
+        self.wins.remove(self.w)
+        self.closed += 1
+        self.w = self.wins[-1] if self.wins else {"lines": [], "line": "", "prompt": "", "base": ""}
+        self.where = "term" if self.wins else "desk"
+
+    def _box(self, k):
+        W, H = self._size
+        if self.wins[k]["max"]:
+            return 0, 0, W, H - 48
+        x, y = 26 + self.step * k, 20 + self.step * k
+        return x, y, x + self.win_size[0], y + self.win_size[1]
+
+    def _rows(self, w):
+        p = w["prompt"]
+        last = p + (" " if p and w["kind"] == "ps" and p.endswith(">") or w["stack"] else "") + w["line"] if p else w["line"]
+        return w["banner"] + w["lines"] + [last]
+
+    def screenshot(self):
+        if self._late > 0:
+            self._late -= 1
+            return self._old
+        self.tick += 1
+        blink = self.blink and self.tick % 2 == 0
+        if self.wins and self.wins[-1]["age"] <= self.slow + 1:
+            self.wins[-1]["age"] += 1
+        state = [self.where, self.query, bool(self.uac)]
+        for k, w in enumerate(self.wins):
+            front = k == len(self.wins) - 1
+            if w["age"] <= self.slow:
+                rows, cur = [""], "off"                      # arranque lento: la ventana sale vacía
+            elif w["age"] <= self.slow + 1:
+                rows, cur = w["banner"][:2] or [""], "off"
+            else:
+                rows, cur = self._rows(w), self.cursor if front and not blink else "off"
+            state.append((tuple(rows), cur, w["kind"], w["admin"], front, self._box(k)))
+        key = repr(state)
+        if key not in self._png:
+            self._png[key] = self._draw(state)
+            while len(self._png) > 40:
+                self._png.pop(next(iter(self._png)))
+        return self._png[key]
+
+    def _draw(self, state):
+        im = w11_desktop(self._size, self.desk, self.icons)
+        for rows, cur, kind, admin, front, box in state[3:]:
+            full = box[1] == 0 and box[0] == 0
+            w11_window(im, box, rows, kind=kind, scheme=self.scheme, strip=self.strip, cursor=cur, bar=self.bar,
+                       bar_h=self.bar_h, dpi=self.dpi, admin=admin, active=front, radius=0 if full else 8, shadow=not full)
+        d, W, H = ImageDraw.Draw(im), *self._size
+        if self.where == "run":
+            y = H - 48 - 200
+            d.rounded_rectangle((4, y, 400, y + 192), 8, fill=(243, 243, 243), outline=(150, 150, 150))
+            d.text((16, y + 10), "Ejecutar", font=_font(SANS, 13), fill=(0, 0, 0))
+            d.text((16, y + 44), "Escriba el nombre de un programa, carpeta,\ndocumento o recurso de Internet y\nWindows "
+                   "lo abrirá por usted.", font=_font(SANS, 12), fill=(0, 0, 0))
+            d.text((16, y + 112), "Abrir:", font=_font(SANS, 12), fill=(0, 0, 0))
+            d.rectangle((70, y + 106, 380, y + 130), fill=(255, 255, 255), outline=(120, 120, 120))
+            d.text((74, y + 110), self.query, font=_font(SANS, 12), fill=(0, 0, 0))
+        elif self.where == "start":
+            d.rounded_rectangle((W // 2 - 300, 120, W // 2 + 300, H - 60), 10, fill=(238, 240, 245))
+            d.rectangle((W // 2 - 280, 140, W // 2 + 280, 176), fill=(255, 255, 255), outline=(160, 160, 160))
+            d.text((W // 2 - 270, 150), self.query or "Escribe aquí para buscar", font=_font(SANS, 14), fill=(60, 60, 60))
+            for n, (name, _q) in enumerate(self._found()):
+                d.text((W // 2 - 260, 220 + 40 * n), name, font=_font(SANS, 15), fill=(0, 0, 0))
+        elif self.where == "winx":
+            d.rectangle((0, H - 48 - 330, 260, H - 48), fill=(243, 243, 243), outline=(150, 150, 150))
+            for n, (name, _q, _a) in enumerate(self._menu()):
+                d.text((14, H - 48 - 320 + 30 * n), name, font=_font(SANS, 13), fill=(0, 0, 0))
+        if self.uac:
+            ov = Image.new("RGBA", im.size, (0, 0, 0, 150))
+            im = Image.alpha_composite(im.convert("RGBA"), ov).convert("RGB")
+            d = ImageDraw.Draw(im)
+            d.rectangle((W // 2 - 230, H // 2 - 150, W // 2 + 230, H // 2 + 150), fill=(243, 243, 243))
+            d.text((W // 2 - 210, H // 2 - 130), "Control de cuentas de usuario", font=_font(SANS, 14), fill=(0, 0, 0))
+            d.text((W // 2 - 210, H // 2 - 90), "¿Quieres permitir que esta aplicación haga\ncambios en el dispositivo?",
+                   font=_font(SANS, 14), fill=(0, 0, 0))
+            d.text((W // 2 - 210, H // 2 - 30), "Windows PowerShell", font=_font(SANS, 14), fill=(0, 0, 0))
+            d.text((W // 2 - 210, H // 2 - 10), "Editor comprobado: Microsoft Windows", font=_font(SANS, 12), fill=(0, 0, 0))
+            d.rectangle((W // 2 - 210, H // 2 + 80, W // 2 - 20, H // 2 + 120), fill=(0, 100, 200))
+            d.text((W // 2 - 130, H // 2 + 92), "Sí", font=_font(SANS, 14), fill=(255, 255, 255))
+            d.rectangle((W // 2 + 20, H // 2 + 80, W // 2 + 210, H // 2 + 120), fill=(200, 200, 200))
+            d.text((W // 2 + 100, H // 2 + 92), "No", font=_font(SANS, 14), fill=(0, 0, 0))
+        return w11_png(im)
+
+    def _found(self):
+        """Los resultados del buscador de Inicio para lo escrito: [(rótulo, lo que abre)]."""
+        q = self.query.lower()
+        apps = [("Windows PowerShell", "powershell"), ("Símbolo del sistema", "cmd"), ("Terminal", "terminal")]
+        return [a for a in apps if q and (q in a[0].lower() or q == a[1])]
+
+    def _menu(self):
+        """Las entradas del menú de Win+X que abren una terminal: [(rótulo, lo que abre, administrador)]."""
+        return [("Aplicaciones instaladas", "", False), ("Configuración", "", False), ("Terminal", "terminal", False),
+                ("Terminal (Administrador)", "terminal", True), ("Administrador de tareas", "", False)]
+
+    def _sent(self, *what):
+        super()._sent(*what)
+        self.last_input = time.time()      # (como una máquina de verdad: el aviso de administrador lo provoca el guion)
+
+    def _launch(self, query, admin):
+        if admin:
+            self.uac, self.where = (query, True), "desk"
+        else:
+            self._open(query, False)
+
+    def type(self, text, slow=False):
+        if self.where in ("run", "start"):
+            self._sent("type", text)
+            self.query += text
+            return []
+        if self.where != "term" or self.uac or not self.wins:
+            self._sent("type", text)
+            return []
+        return super().type(text, slow)
+
+    def enter(self, admin=False):
+        if self.where == "run" or (self.where == "start" and self._found()):
+            self._sent("enter")
+            q = self.query if self.where == "run" else self._found()[0][1]
+            self._launch(q, admin)
+            return
+        if self.where != "term" or self.uac or not self.wins:
+            self._sent("enter")
+            return
+        cmd = self.line.strip()
+        if cmd.lower() == "exit":
+            self._sent("enter")
+            self.ran.append(cmd)
+            if self.w["stack"]:
+                self.lines.append(self._rows(self.w)[-1])
+                self.line = ""
+                self.prompt, self.base = self.w["stack"].pop()
+            else:
+                self._close()
+            return
+        if cmd in self.hops:                              # ssh: otra sesión dentro de la misma ventana
+            self._sent("enter")
+            self.ran.append(cmd)
+            out, inner = self.hops[cmd]
+            self.lines.append(self._rows(self.w)[-1])
+            self.lines += out
+            self.w["stack"].append((self.prompt, self.base))
+            self.line, self.prompt, self.base = "", inner, inner
+            return
+        if cmd.lower() in ("cls", "clear") and not self.stages:
+            self._sent("enter")
+            self.ran.append(cmd)
+            self.line, self.w["lines"], self.w["banner"] = "", [], []
+            return
+        shown, before = self._rows(self.w)[-1], len(self.lines)
+        super().enter()
+        if len(self.lines) > before:
+            self.lines[before] = shown                    # (el renglón de la orden, tal como se veía)
+
+    def key(self, combo):
+        k = combo.lower()
+        if k in ("win+r", "win+x", "win", "win+up", "ctrl+shift+return") or self.where != "term" or self.uac:
+            self._sent("key", k)
+            self.keys.append(k)
+            if k == "win+r" and self.can["run"]:
+                self.where, self.query = "run", ""
+            elif k == "win" and self.can["start"] and not self.uac:
+                self.where, self.query = ("start", "") if self.where != "start" else ("term" if self.wins else "desk", "")
+            elif k == "win+x" and self.can["winx"] and not self.uac:
+                self.where = "winx"
+            elif k == "win+up" and self.wins and self.where == "term":
+                self.w["max"] = True
+            elif k == "ctrl+shift+return" and self.where in ("run", "start"):
+                self.keys.pop()
+                self.log.pop()
+                return self.enter(admin=True)
+            elif k == "escape" and self.where in ("run", "start", "winx"):
+                self.where = "term" if self.wins else "desk"
+            elif self.where == "winx" and k in ("i", "a"):
+                self.where = "term" if self.wins else "desk"
+                self._launch("terminal", k == "a")
+            return
+        if self.w["stack"] and k == "escape":             # dentro de la sesión ssh (bash) Escape no borra el renglón
+            self._sent("key", k)
+            self.keys.append(k)
+            return
+        if not self.w["stack"] and k == "ctrl+u":          # y en PowerShell y cmd, Ctrl+U no lo borra
+            self._sent("key", k)
+            self.keys.append(k)
+            return
+        return super().key(combo)
+
+    def click(self, x, y, button=1, double=False):
+        self._sent("click", x, y)
+        self.clicks.append((x, y))
+        W, H = self._size
+        if self.uac:
+            if W // 2 - 210 <= x <= W // 2 - 20 and H // 2 + 80 <= y <= H // 2 + 120:
+                q, _a = self.uac
+                self.uac = None
+                self._open(q, True)
+            return
+        if self.where == "winx":
+            for n, (name, q, admin) in enumerate(self._menu()):
+                if q and 0 <= x <= 260 and abs(y - (H - 48 - 320 + 30 * n + 8)) <= 12:
+                    self.where = "term" if self.wins else "desk"
+                    return self._launch(q, admin)
+            return
+        for k in range(len(self.wins) - 1, -1, -1):        # la ventana de más arriba que hay en ese punto pasa delante
+            x0, y0, x1, y1 = self._box(k)
+            if x0 <= x < x1 and y0 <= y < y1:
+                win = self.wins[k]
+                strip = y - y0 < int(40 * self.dpi / 100)
+                tab = int(200 * self.dpi / 100)
+                if strip and x0 + 8 + tab <= x <= x0 + 8 + tab + int(40 * self.dpi / 100):
+                    self.tabs += 1                          # el «+»: otra pestaña (no debe pasar nunca)
+                    return
+                if strip and x0 + 8 + tab - int(26 * self.dpi / 100) <= x <= x0 + 8 + tab:
+                    self.w = win                            # la «x» de la pestaña: la cierra (no debe pasar nunca)
+                    return self._close()
+                self.wins.remove(win)
+                self.wins.append(win)
+                self.w, self.where = win, "term"
+                return
+        self.focus = True
+
+
+W11_P = "PS C:\\Users\\alumne>"
+W11_ANS = {"hostname": (["PC-W11"], W11_P), "whoami": (["pc-w11\\alumne"], W11_P),
+           "ipconfig": (["", "Configuración IP de Windows", "", "   Dirección IPv4. . . : 192.168.56.20"], W11_P)}
+
+
+def w11_go(cons, code):
+    """Pasa el guion `code` en la máquina Windows 11 de mentira `cons`: (run, errores)."""
+    with ready(code, cons) as (run, go):
+        run.vm_os["vm"] = "windows"
+        return run, go()
+
+
+def w11_front_has(cons, text):
+    """¿En la ventana de delante hay un renglón que acaba en `text`?"""
+    return any(r.rstrip().endswith(text) for r in cons.w["lines"])
+
+
+class Windows11Terminal(unittest.TestCase):
+    """El Terminal de Windows 11 dibujado (no una consola de texto), de punta a punta: abrir o usar la ventana, teclear y
+    comprobar las órdenes, `exit`, ssh dentro, administrador con su aviso, varias ventanas en cascada y los tamaños,
+    temas y cursores de verdad. Lo que nunca puede pasar: abrir una ventana encima de otra que ya se abrió, hacer clic
+    en el «+» o en la «x» de la pestaña, o teclear las órdenes fuera de la sesión ssh."""
+
+    def ok(self, run, errs, cons):
+        self.assertEqual([str(e) for e in errs], [])
+        self.assertEqual((cons.tabs, [k for k in cons.keys if k in ("alt+f4", "ctrl+w")]), (0, []))
+
+    def test_a_powershell_abierta_tres_ordenes_y_exit(self):
+        cons = W11(wins=[{"kind": "ps"}], answers=W11_ANS)
+        run, errs = w11_go(cons, 'terminal "powershell"\nexecuta "hostname"\nexecuta "ipconfig"\nexecuta "whoami"\n'
+                                 'executa "exit"')
+        self.ok(run, errs, cons)
+        self.assertEqual(cons.ran, ["hostname", "ipconfig", "whoami", "exit"])
+        self.assertEqual((len(cons.opened), cons.closed, [k for k in cons.keys if k.startswith("win")]), (1, 1, []))
+
+    def test_b_nada_abierto_win_r_y_una_sola_ventana(self):
+        for slow in (0, 12, 40):
+            with self.subTest(lento=slow):
+                cons = W11(slow=slow, answers=W11_ANS)
+                run, errs = w11_go(cons, 'terminal "powershell"\nexecuta "hostname"')
+                self.ok(run, errs, cons)
+                self.assertEqual((cons.opened, cons.keys.count("win+r"), cons.ran), ([("powershell", False)], 1, ["hostname"]))
+
+    def test_b_arranque_lentisimo_no_abre_otra(self):
+        """La ventana sale vacía más de lo que se espera (tope de 90 s): el paso falla diciendo lo que ve, y el siguiente
+        intento usa la MISMA ventana cuando por fin enseña su indicador."""
+        cons = W11(slow=120, answers=W11_ANS)
+        run, errs = w11_go(cons, 'terminal "powershell"\nexecuta "hostname"')
+        self.assertEqual(len(errs), 1)
+        self.assertIn("aún parecía estar abriéndose", str(errs[0]))
+        self.assertEqual(core.motivo_de(errs[0]), "sin_terminal")
+        self.assertEqual((cons.opened, cons.ran), ([("powershell", False)], ["hostname"]))
+
+    def test_c_exit_cierra_y_la_siguiente_abre_otra_y_exit_sin_nada_esta_hecho(self):
+        cons = W11(wins=[{"kind": "ps"}], answers=W11_ANS)
+        run, errs = w11_go(cons, 'terminal "powershell"\nexecuta "hostname"\nexecuta "exit"\nexecuta "hostname"\n'
+                                 'executa "exit"\nexecuta "exit"')
+        self.ok(run, errs, cons)
+        self.assertEqual(cons.ran, ["hostname", "exit", "hostname", "exit"])
+        self.assertEqual((len(cons.opened), cons.closed, cons.wins), (2, 2, []))      # el último exit no abre ninguna
+        self.assertTrue(any("ya está hecho" in n for n in notes(run)), notes(run))
+
+    def test_d_ssh_dentro_de_powershell(self):
+        ssh = {"ssh alumne@192.168.56.10": (["alumne@192.168.56.10's password: ", "Welcome to Ubuntu 24.04.1 LTS", ""],
+                                            "alumne@srv01:~$")}
+        ans = dict(W11_ANS, **{"uname -n": (["srv01"], "alumne@srv01:~$"),
+                               "ip -br a": (["lo UNKNOWN 127.0.0.1/8", "enp0s3 UP 192.168.56.10/24"], "alumne@srv01:~$")})
+        code = ('terminal "powershell"\nexecuta "hostname"\nexecuta "ssh alumne@192.168.56.10"\nexecuta "uname -n"\n'
+                'executa "ip -br a"\nexecuta "exit"\nexecuta "hostname"')
+        for fill in (0, 25):      # pocos renglones (la cabecera recién abierta) y muchos
+            with self.subTest(renglones=fill):
+                cons = W11(wins=[{"kind": "ps", "lines": W11_FILL[:fill]}], answers=ans, hops=ssh)
+                run, errs = w11_go(cons, code)
+                self.ok(run, errs, cons)
+                self.assertEqual(cons.ran, ["hostname", "ssh alumne@192.168.56.10", "uname -n", "ip -br a", "exit", "hostname"])
+                self.assertEqual((len(cons.opened), cons.w["stack"], cons.prompt), (1, [], W11_P))
+                self.assertTrue(w11_front_has(cons, "alumne@srv01:~$ uname -n"))      # dentro de la sesión
+                inside = [d for d in cons.log if d[-1] == "alumne@srv01:~$" and d[:2] == ("key", "escape")]
+                self.assertEqual(inside, [])      # dentro de bash, Escape no borra el renglón: Ctrl+U
+
+    def test_e_administrador_con_el_aviso_delante(self):
+        for scheme in ("oscuro", "claro"):      # (claro: la tira de las pestañas es del color del fondo)
+            with self.subTest(tema=scheme):
+                cons = W11(scheme=scheme, strip=scheme,
+                           answers={"whoami": (["pc-w11\\alumne"], "PS C:\\WINDOWS\\system32>")})
+                run, errs = w11_go(cons, 'terminal "powershell admin"\nexecuta "whoami"\nexecuta "exit"')
+                self.ok(run, errs, cons)
+                self.assertEqual((cons.opened, cons.ran, cons.closed), ([("powershell", True)], ["whoami", "exit"], 1))
+                self.assertTrue(any("aviso de administrador" in n for n in notes(run)))
+
+    def test_e_un_usuario_que_se_llama_administrador_no_es_tener_permisos(self):
+        """Tras un «cls», el indicador «PS C:\\Users\\Administrador>» de una PowerShell SIN permisos queda arriba del todo
+        y se tomaba por el rótulo «Administrador:» de la ventana: el guion seguía sin permisos y sin avisar."""
+        ps = "PS C:\\Users\\Administrador>"
+        for scheme in ("oscuro", "claro"):
+            with self.subTest(tema=scheme):
+                cons = W11(wins=[{"kind": "ps"}], ps=ps, scheme=scheme, strip=scheme,
+                           answers={"whoami": (["pc-w11\\administrador"], ps)})
+                cons.w["banner"] = []
+                run, errs = w11_go(cons, 'terminal "powershell admin"\nexecuta "whoami"')
+                self.ok(run, errs, cons)
+                self.assertEqual((cons.opened, cons.ran), ([("ps", False), ("powershell", True)], ["whoami"]))
+        # y una cmd de administrador con el tema claro (el rótulo, dentro del rectángulo, lleva su ruta) sí lo es
+        cons = W11(wins=[{"kind": "cmd", "admin": True}], scheme="claro", strip="claro",
+                   answers={"whoami": (["pc-w11\\alumne"], "C:\\WINDOWS\\system32>")})
+        run, errs = w11_go(cons, 'terminal "cmd admin"\nexecuta "whoami"')
+        self.ok(run, errs, cons)
+        self.assertEqual((cons.opened, cons.ran), ([("cmd", True)], ["whoami"]))
+
+    def test_f_el_incidente_un_reconocimiento_fallido_no_apila_ventanas(self):
+        """Visto de verdad: sin reconocer la ventana nueva, cada intento pulsaba Win+R otra vez (4 ventanas) y el aviso
+        no decía nada de lo que se veía."""
+        cons = W11(answers=W11_ANS)
+        with mock.patch.object(term, "area", lambda *a, **k: None):
+            run, errs = w11_go(cons, 'terminal "powershell"\nexecuta "hostname"')
+        self.assertEqual((cons.opened, cons.keys.count("win+r")), ([("powershell", False)], 1))
+        self.assertTrue(errs)
+        self.assertIn("ha aparecido una ventana nueva, pero no la reconozco", str(errs[0]))
+        self.assertIn("No abro otra encima", str(errs[-1]))
+        self.assertEqual({core.motivo_de(e) for e in errs}, {"sin_terminal"})
+        self.assertTrue(core.detalle_de(errs[0]).get("ventana_nueva"))
+
+    def test_g_cmd_con_espacios_barras_y_redirecciones(self):
+        c = "C:\\Users\\alumne>"
+        ans = {"ipconfig": (["Configuración IP de Windows", "", "   Dirección IPv4. . . : 192.168.56.20"], c),
+               "ping 192.168.56.10 -n 2": (["", "Haciendo ping a 192.168.56.10 con 32 bytes de datos:",
+                                            "Respuesta desde 192.168.56.10: bytes=32 tiempo<1m TTL=64"], c),
+               "dir C:\\Users": (["Directorio de C:\\Users", "", "30/12/2026  17:38    <DIR>          alumne"], c),
+               "type nul > a.txt": ([], c), "echo hola mundo > C:\\Users\\alumne\\saludo.txt": ([], c)}
+        cmds = ["ipconfig", "ping 192.168.56.10 -n 2", "dir C:\\Users", "type nul > a.txt",
+                "echo hola mundo > C:\\Users\\alumne\\saludo.txt", "exit"]
+        cons = W11(wins=[{"kind": "cmd"}], answers=ans)
+        run, errs = w11_go(cons, 'terminal "cmd"\n' + "\n".join('executa "%s"' % k.replace("\\", "\\\\") for k in cmds))
+        self.ok(run, errs, cons)
+        self.assertEqual((cons.ran, len(cons.opened)), (cmds, 1))
+
+    def test_h_ventanas_en_cascada_usa_la_de_delante(self):
+        for n in (2, 3):
+            with self.subTest(ventanas=n):
+                cons = W11(wins=[{"kind": "ps", "lines": W11_FILL[:3 * k]} for k in range(n)], answers=W11_ANS)
+                back = cons.wins[:-1]
+                run, errs = w11_go(cons, 'terminal "powershell"\nexecuta "hostname"\nexecuta "exit"\nexecuta "hostname"')
+                self.ok(run, errs, cons)
+                self.assertEqual((len(cons.opened), cons.closed, len(cons.wins)), (n, 1, n - 1))
+                self.assertTrue(w11_front_has(cons, "hostname"))      # la segunda, en la que ha quedado delante
+                self.assertTrue(all(not any(r.endswith("hostname") for r in w["lines"]) for w in back[:-1]))
+
+    def test_h_tras_exit_la_de_detras_es_otra_ventana(self):
+        """`exit` cierra la PowerShell de delante y asoma una cmd que estaba detrás, en cascada (30 px más arriba): no es
+        «volver a la sesión de antes». Se mira de qué tipo es, y como el guion pide una PowerShell, se abre una y la orden
+        siguiente va en ella, no en la cmd."""
+        c = "C:\\Users\\alumne>"
+        cons = W11(wins=[{"kind": "cmd"}, {"kind": "ps"}], answers=dict(W11_ANS, hostname=(["PC-W11"], c)))
+        cmd = cons.wins[0]
+        run, errs = w11_go(cons, 'terminal "powershell"\nexecuta "exit"\nexecuta "hostname"')
+        self.ok(run, errs, cons)
+        self.assertEqual((cons.ran, cons.opened[-1], cons.closed), (["exit", "hostname"], ("powershell", False), 1))
+        self.assertFalse(any(r.endswith("hostname") for r in cmd["lines"]))
+        self.assertTrue(w11_front_has(cons, "hostname"))
+
+    def test_i_tamanos_temas_fondos_y_cursores(self):
+        for kw in ({"dpi": 125}, {"dpi": 150}, {"scheme": "claro", "strip": "claro"}, {"scheme": "azul"},
+                   {"desk": (0, 0, 0)}, {"desk": (0, 99, 177)}, {"blink": False}, {"cursor": "off"}, {"bar": 2},
+                   {"bar_h": 0.78}):
+            with self.subTest(**{k: str(v) for k, v in kw.items()}):
+                cons = W11(wins=[{"kind": "ps"}], answers=W11_ANS, **kw)
+                run, errs = w11_go(cons, 'terminal "powershell"\nexecuta "hostname"\nexecuta "ipconfig"')
+                self.ok(run, errs, cons)
+                self.assertEqual((cons.ran, len(cons.opened)), (["hostname", "ipconfig"], 1))
+
+    def test_i_ordenes_que_acaban_en_d_con_el_cursor_apagado(self):
+        """Con el cursor apagado en su parpadeo, el palo de la «d» final parecía la raya del cursor: «pwd» se leía «pwc» y
+        la orden, bien tecleada, no se ejecutaba («No consigo escribir bien…»)."""
+        ans = {k: (["x"], W11_P) for k in ("pwd", "id", "cd")}
+        for kw in ({"cursor": "off"}, {"cursor": "off", "dpi": 125}, {"blink": True}):
+            with self.subTest(**{k: str(v) for k, v in kw.items()}):
+                cons = W11(wins=[{"kind": "ps"}], answers=ans, **kw)
+                run, errs = w11_go(cons, 'terminal "powershell"\nexecuta "pwd"\nexecuta "id"\nexecuta "cd"')
+                self.ok(run, errs, cons)
+                self.assertEqual(cons.ran, ["pwd", "id", "cd"])
+
+
+class Windows11PlanB(unittest.TestCase):
+    """Abrir la terminal en Windows 11 cuando Win+R no sirve, y ventanas que no se ven bien a la primera."""
+
+    def test_sin_win_r_abre_desde_el_buscador_de_inicio(self):
+        for mode, got in (("powershell", "powershell"), ("cmd", "cmd")):
+            with self.subTest(mode=mode):
+                cons = W11(run=False, answers=W11_ANS)
+                run, errs = w11_go(cons, f'terminal "{mode}"\nexecuta "hostname"')
+                self.assertEqual([str(e) for e in errs], [])
+                self.assertEqual((cons.opened, cons.ran), ([(got, False)], ["hostname"]))
+                self.assertNotIn("win+x", cons.keys)
+
+    def test_sin_win_r_ni_inicio_abre_desde_el_menu_de_win_x(self):
+        for mode, admin in (("powershell", False), ("powershell admin", True)):
+            with self.subTest(mode=mode):
+                cons = W11(run=False, start=False, answers=dict(W11_ANS, hostname=(["PC-W11"], "PS C:\\WINDOWS\\system32>")))
+                run, errs = w11_go(cons, f'terminal "{mode}"\nexecuta "hostname"')
+                self.assertEqual([str(e) for e in errs], [])
+                self.assertEqual((cons.opened, cons.ran), ([("terminal", admin)], ["hostname"]))
+
+    def test_sin_ninguna_via_escape_y_fuera_sin_teclear(self):
+        """Ni Win+R, ni Inicio, ni Win+X (o se pide una cmd, que Win+X no abre): nada abierto, cada menú cerrado con
+        Escape, nada tecleado y un aviso que dice lo que se ve, con su motivo."""
+        for kw, mode in (({"run": False, "start": False, "winx": False}, "powershell"),
+                         ({"run": False, "start": False}, "cmd")):
+            with self.subTest(mode=mode):
+                cons = W11(answers=W11_ANS, **kw)
+                run, errs = w11_go(cons, f'terminal "{mode}"\nexecuta "hostname"')
+                self.assertTrue(errs)
+                self.assertEqual((cons.opened, cons.where, [d for d in cons.log if d[0] == "type"]), ([], "desk", []))
+                self.assertIn("no veo ninguna ventana que parezca una terminal", str(errs[0]))
+                self.assertEqual(core.motivo_de(errs[0]), "sin_terminal")
+
+    def test_lanzada_con_win_r_no_se_prueba_otra_via(self):
+        """El cuadro «Ejecutar» se ha cerrado con el Intro: la terminal está lanzada aunque no se vea (una máquina muy
+        lenta, o una ventana que no se reconoce sobre un escritorio oscuro). Probar el buscador de Inicio y el menú de
+        Win+X encima abría hasta tres ventanas por intento: como mucho una por intento, y sin las otras vías."""
+        class Late(W11):      # la ventana tarda 65 capturas en dibujarse, sin que cambie nada en la pantalla
+            def _open(self, q, a):
+                super()._open(q, a)
+                self.born = self.tick
+
+            def screenshot(self):
+                if getattr(self, "born", None) is not None and self.tick - self.born < 65 and self.wins:
+                    real, self.wins = self.wins, []
+                    try:
+                        self.tick += 1
+                        return super().screenshot()
+                    finally:
+                        self.wins = real
+                return super().screenshot()
+        cons = Late(answers=W11_ANS)
+        run, errs = w11_go(cons, 'terminal "powershell"\nexecuta "hostname"')
+        self.assertEqual((len(cons.opened), "win" in cons.keys, "win+x" in cons.keys), (cons.keys.count("win+r"), False, False))
+        cons = Late(run=False, answers=W11_ANS)      # (y lanzada desde el buscador de Inicio, tampoco el menú de Win+X)
+        run, errs = w11_go(cons, 'terminal "powershell"\nexecuta "hostname"')
+        self.assertEqual((len(cons.opened), "win+x" in cons.keys), (cons.keys.count("win"), False))
+        for desk in ((0, 0, 0), (20, 24, 40)):
+            with self.subTest(escritorio=desk):
+                cons = W11(answers=W11_ANS, desk=desk)
+                with mock.patch.object(term, "area", lambda *a, **k: None):
+                    run, errs = w11_go(cons, 'terminal "powershell"\nexecuta "hostname"')
+                self.assertEqual((cons.opened, cons.keys), ([("powershell", False)], ["win+r"]))
+                self.assertIn("No abro otra encima", str(errs[-1]))
+
+    def test_las_otras_vias_no_toman_lo_que_ya_estaba_en_la_pantalla(self):
+        """Un icono «Windows PowerShell» en el escritorio NO es un resultado del buscador de Inicio (que aún no ha sacado
+        nada) ni una entrada del menú de Win+X (que no se ha abierto): ni Intro en el buscador (en Windows, una búsqueda
+        en internet) ni clic en el icono."""
+        class Slow(W11):
+            def _found(self):
+                return []      # el buscador aún no ha sacado ningún resultado
+        cons = Slow(run=False, winx=False, icons=("Windows PowerShell",), answers=W11_ANS)
+        run, errs = w11_go(cons, 'terminal "powershell"\nexecuta "hostname"')
+        self.assertTrue(errs)
+        self.assertEqual((cons.opened, cons.clicks), ([], []))
+        self.assertEqual([d for d in cons.log if d[0] == "enter"] + [k for k in cons.keys if k == "ctrl+shift+return"], [])
+
+    def test_sin_decir_cual_win_x_no_abre_una_powershell(self):
+        """`terminal` sin decir cuál (o un `executa` sin `terminal`) abre una cmd con Win+R; el «Terminal» del menú de
+        Win+X abre una PowerShell, que no es lo mismo: esa vía no se usa."""
+        cons = W11(run=False, start=False, answers=W11_ANS)
+        run, errs = w11_go(cons, 'executa "hostname"')
+        self.assertTrue(errs)
+        self.assertEqual((cons.opened, "win+x" in cons.keys), ([], False))
+
+    def test_ventana_que_no_cabe_se_maximiza_una_vez(self):
+        """La ventana llega más abajo que la pantalla y su indicador queda escondido: un clic en su barra (ni en el «+»
+        ni en la «x» de la pestaña), Windows+Flecha arriba UNA vez y se usa, sin abrir otra. También con el tema claro:
+        maximizada, su rectángulo empieza en la esquina de la pantalla y se tomaba por el escritorio (y se abría otra)."""
+        for theme in ("oscuro", "claro"):
+            with self.subTest(tema=theme):
+                cons = W11(wins=[{"kind": "ps", "lines": (W11_FILL * 2)[:40]}], win_size=(900, 820), answers=W11_ANS,
+                           scheme=theme, strip=theme)
+                run, errs = w11_go(cons, 'terminal "powershell"\nexecuta "hostname"')
+                self.assertEqual([str(e) for e in errs], [])
+                self.assertEqual((len(cons.opened), cons.keys.count("win+up"), cons.tabs, cons.closed), (1, 1, 0, 0))
+                self.assertEqual(cons.ran, ["hostname"])
+
+    def test_ya_maximizada_no_se_vuelve_a_maximizar(self):
+        """Maximizada y con la letra al 150 %, su rectángulo empieza más abajo (la barra de las pestañas es más alta): no
+        es una ventana que no cabe, y Windows+Flecha arriba no hace falta."""
+        cons = W11(wins=[{"kind": "ps"}], dpi=150, answers=W11_ANS)
+        cons.wins[0]["max"] = True
+        with ready('terminal "powershell"', cons) as (run, go):
+            run.vm_os["vm"] = "windows"
+            self.assertEqual([str(e) for e in go()], [])
+            box = term.area(cons.screenshot(), None, "windows")
+            self.assertGreater(box[1], 60)
+            self.assertFalse(run._fit(box))
+        self.assertNotIn("win+up", cons.keys)
+
+    def test_tema_claro_ya_maximizada_se_usa(self):
+        """PowerShell con el tema claro, ya maximizada: es la terminal (no el escritorio) y se usa, sin abrir otra."""
+        for dpi in (100, 150):
+            with self.subTest(dpi=dpi):
+                cons = W11(wins=[{"kind": "ps"}], scheme="claro", strip="claro", dpi=dpi, answers=W11_ANS)
+                cons.wins[0]["max"] = True
+                self.assertIsNotNone(term.area(cons.screenshot(), None, "windows"))
+                run, errs = w11_go(cons, 'terminal "powershell"\nexecuta "hostname"\nexecuta "ipconfig"')
+                self.assertEqual([str(e) for e in errs], [])
+                self.assertEqual((cons.opened, cons.ran), ([("ps", False)], ["hostname", "ipconfig"]))
+
+    def test_puntos_de_clic_seguros_en_la_barra(self):
+        for dpi in (100, 125, 150):
+            for size in ((900, 560), (420, 240)):
+                cons = W11(wins=[{"kind": "ps"}, {"kind": "ps"}], dpi=dpi, win_size=size)
+                box = term.area(cons.screenshot(), None, "windows")
+                cons.click(*steps_term.TermSteps._safe_spot(box))
+                self.assertEqual((cons.tabs, cons.closed, len(cons.wins)), (0, 0, 2), (dpi, size))
+
+    def test_el_escritorio_no_es_una_terminal(self):
+        """El escritorio liso con las etiquetas de sus iconos parecía un fondo con renglones: «veo una ventana de
+        311×720 cuyo último renglón es «Microsoft Edge»» (y un `exit` sin terminal abría una para cerrarla)."""
+        for desk in ("flor", (0, 0, 0), (0, 99, 177)):
+            self.assertIsNone(term.area(W11(desk=desk).screenshot(), None, "windows"), desk)
+
+    def test_con_la_rejilla_supuesta_no_aprende_el_abecedario(self):
+        """PowerShell recién abierta (la cabecera con renglones en blanco): el alto de la celda es supuesto y con él no
+        se aprende nada (lo aprendido con la rejilla mal puesta no valdría); se vuelve a probar en otro paso."""
+        cons = W11(wins=[{"kind": "ps"}], answers=W11_ANS)
+        with ready('terminal "powershell"', cons) as (run, go):
+            run.vm_os["vm"] = "windows"
+            self.assertEqual([str(e) for e in go()], [])
+            ts = run.ts()
+            self.assertIsNone(ts.get("abc_at"))
+            self.assertEqual(ts.get("abc_try"), (ts["box"], 0))
+        self.assertEqual([d for d in cons.log if d[0] == "type"], [])

@@ -1255,5 +1255,81 @@ class SudoBienPuestoREV(unittest.TestCase):
         self.assertFalse(term.output(None, shot, box, "ls /srv")["found"])
 
 
+class TestCursorDeRaya(unittest.TestCase):
+    """El cursor del Terminal de Windows 11 es una raya fina detrás de lo tecleado. Leída con el renglón, el lector la
+    tomaba por una letra más («ipconfigl», «cd .:») y una orden bien tecleada parecía mal escrita."""
+
+    def last(self, typed, **kw):
+        shot = _wt(WT_NEW[:-1] + [WT_NEW[-1] + typed], **kw)
+        return term.tail(shot, term.area(shot, os_kind="windows"), 2)[-1]["text"].strip()
+
+    def test_lo_tecleado_se_lee_sin_la_raya(self):
+        for px in (15, 18, 23):
+            for typed in ("ipconfig", "cd ..", "hostname"):
+                with self.subTest(px=px, typed=typed):
+                    self.assertTrue(self.last(typed, px=px).endswith(typed), self.last(typed, px=px))
+
+    def test_que_es_la_raya_del_cursor(self):
+        ink = np.zeros((19, 120), bool)
+        ink[4:14, 2:60] = True                       # lo de antes (unas letras)
+        raya = ink.copy()
+        raya[0:19, 70] = True                        # la raya: 1 px, lisa, de todo el alto
+        self.assertEqual(term._bar_cursor(raya), 70)
+        baja = ink.copy()
+        baja[2:17, 70:72] = True                     # al 78 % y de 2 px
+        self.assertEqual(term._bar_cursor(baja), 70)
+        for name, cut in (("la «l» con su pata", lambda m: (m.__setitem__((slice(0, 15), 70), True),
+                                                            m.__setitem__((slice(13, 15), slice(70, 74)), True))),
+                          ("la «I» con remates", lambda m: (m.__setitem__((slice(2, 15), 71), True),
+                                                            m.__setitem__((2, slice(69, 74)), True),
+                                                            m.__setitem__((14, slice(69, 74)), True))),
+                          ("la «i» partida", lambda m: (m.__setitem__((slice(2, 4), 70), True),
+                                                        m.__setitem__((slice(6, 15), 70), True))),
+                          ("una raya corta («-» de pie)", lambda m: m.__setitem__((slice(8, 12), 70), True))):
+            m = ink.copy()
+            cut(m)
+            self.assertIsNone(term._bar_cursor(m), name)
+        self.assertIsNone(term._bar_cursor(ink))     # sin nada detrás
+
+    def test_sin_cursor_a_la_vista_el_palo_de_la_d_no_es_la_raya(self):
+        """Con el cursor apagado (en su parpadeo) o sin cursor, el palo derecho de una «d» o una «q» parecía la raya del
+        cursor pegada a la letra y se cortaba: «pwd» se leía «pwc», «cd» «cc», «ssh -q» «ssh -0»."""
+        for size in (14, 16):
+            f = ImageFont.truetype(MONO, size)
+            asc, desc = f.getmetrics()
+            ch, cw = asc + desc + 2, int(round(f.getlength("M")))
+            for cmd in ("pwd", "cd", "id", "find", "ls -ld", "sed", "ssh -q", "cmd", "ping -q", "hostname"):
+                lines = ["ls -la /etc", "total 12", "alumne@UbuntuSrv:~$ " + cmd]
+                img = Image.new("RGB", (6 + 70 * cw + 3, 4 + (len(lines) + 2) * ch + 3), (30, 30, 30))
+                d = ImageDraw.Draw(img)
+                for r, line in enumerate(lines):
+                    for c, letter in enumerate(line):
+                        d.text((6 + c * cw, 4 + r * ch), letter, font=f, fill=(220, 220, 220))
+                with self.subTest(size=size, cmd=cmd):
+                    got = term.tail(png(img), (0, 0) + img.size, 2)[-1]["text"].strip()
+                    self.assertTrue(got.endswith(cmd), got)
+
+    def test_si_lo_tecleado_acaba_en_barra_vertical_no_se_corta(self):
+        shot = _wt(WT_NEW[:-1] + [WT_NEW[-1] + "dir"])
+        band = term._bands(shot, term.area(shot, os_kind="windows"))[-1]
+        self.assertIsNotNone(term._typed_end(shot, band))
+        self.assertIsNone(term._typed_end(shot, band, bar=False))
+
+
+class TestCabeceraDePing(unittest.TestCase):
+    """La cabecera de ping en Windows acaba en «:» pero no pregunta nada: tomada por pregunta, se cancelaba el ping
+    con Ctrl+C antes de que saliera ninguna respuesta."""
+
+    def test_no_es_una_pregunta(self):
+        for text in ("Haciendo ping a 192.168.56.10 con 32 bytes de datos:", "Pinging 10.0.0.1 with 32 bytes of data:",
+                     "Haciendo ping a srv01 [192.168.56.10] con 32 bytes de datos:",
+                     "Fem ping a 10.0.0.1 amb 32 bytes de dades:"):
+            row = {"text": text, "x": 0.0, "y": 0.0, "h": 16.0, "w": 300.0}
+            self.assertIsNone(term.waiting([row]), text)
+            self.assertFalse(term._ask(text), text)
+        for text in ("Nombre de usuario:", "Escriba el nombre del archivo:"):
+            self.assertEqual(term.waiting([{"text": text, "x": 0.0, "y": 0.0, "h": 16.0, "w": 300.0}]), "question")
+
+
 if __name__ == "__main__":
     unittest.main()
