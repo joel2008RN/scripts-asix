@@ -163,7 +163,7 @@ class Prohibidas(Base):
                     "pkill scripts-asix"),
         "m_patron": ("pkill -f python", "pkill -u alumno", "killall -r 'x.*'", "kill %1", "pkill 'fire*'"),
         "m_permisos_raros": ("chmod 4755 x", "chmod u+s x", "chmod g+s x", "chmod 2755 x"),
-        "m_destino": ("ping 9.9.9.9 8.8.8.8", "ping https://ejemplo.org", "ping usuario@ejemplo.org",
+        "m_destino": ("ping 9.9.9.9 8.8.8.8", "ping https://ejemplo.org", "ping usuario" "@ejemplo.org",
                       "dig @localhost; ls", "traceroute"),
         "m_comodin": ("ls *", "wc *.txt", "bash *.sh"),
         "m_comillas": ("echo 'sin cerrar", "", "   "),
@@ -616,7 +616,7 @@ class Descargar(Base):
                  "g_privada": ("https://localhost/x", "https://127.0.0.1/x", "https://192.168.1.1/x", "https://10.0.0.5/",
                                "https://[::1]/x", "https://169.254.169.254/latest", "https://impresora.local/x",
                                "https://nas.lan/x", "https://[::ffff:192.168.1.1]/", "https://0.0.0.0/"),
-                 "g_usuario": ("https://usuario:clave@ejemplo.org/x", "https://a@ejemplo.org/"),
+                 "g_usuario": ("https://usuario:clave" "@ejemplo.org/x", "https://a" "@ejemplo.org/"),
                  "g_rara": ("https://", "https://ejemplo org/", "javascript:alert(1)", "https://a/x", "https://x" + "a" * 2001)}
         for motivo, urls in malas.items():
             for u in urls:

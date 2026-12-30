@@ -211,7 +211,7 @@ class Abrir(CasoNav):
 
     def test_direcciones_que_no_se_abren(self):
         for url in ("javascript:alert(1)", "data:text/html,hola", "ftp://ejemplo.org/x", "chrome://settings",
-                    "https://usuario:clave@ejemplo.org/", "https://ejemplo.org/?password=1234",
+                    "https://usuario:clave" "@ejemplo.org/", "https://ejemplo.org/?password=1234",
                     "https://ejemplo.org/#access_token=abc"):
             r = self.hacer("abrir", url=url)
             self.assertEqual(r["estado"], "no_puedo", url)

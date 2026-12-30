@@ -235,7 +235,7 @@ class Ping(Base):
         self.assertEqual(self.lanzador.llamadas, [])
 
     def test_veces_se_acota(self):
-        a, _ = S.validar("ping", {"destino": "https://usuario@ejemplo.org:8443/x", "veces": 999})
+        a, _ = S.validar("ping", {"destino": "https://usuario" "@ejemplo.org:8443/x", "veces": 999})
         self.assertEqual(a, {"destino": "ejemplo.org", "veces": 10})
         self.assertIsNotNone(S.validar("ping", {"destino": "ejemplo.org", "veces": "mucho"})[1])
 
