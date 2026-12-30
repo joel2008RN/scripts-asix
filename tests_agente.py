@@ -3420,7 +3420,8 @@ class Z6AH2LoEjecutado(Base):
 
     def test_r1_2_los_avisos_inofensivos_no_son_errores(self):
         for aviso in ("sudo: unable to resolve host srv1: Name or service not known",
-                      "useradd: warning: the home directory already exists.", "aviso: algo", "Advertencia: algo"):
+                      "useradd: warning: the home directory already exists.", "aviso: algo", "Advertencia: algo",
+                      "userdel: prova12a mail spool (/var/mail/prova12a) not found"):      # (visto en una limpieza de verdad)
             self.assertEqual(agente._renglon_error(aviso + "\nhecho"), "", aviso)
         self.assertEqual(agente._renglon_error("sudo: unable to resolve host srv1\nchmod: Permission denied"),
                          "chmod: Permission denied")
@@ -4599,10 +4600,9 @@ class XPracticaLarga(Base):
         arreglo = Tarde(lambda: bloque(guardado().replace('ha_de_sortir "srv/web"',
                                                           'executa "sudo tar -tzf /tmp/web.tgz"\nha_de_sortir "srv/web"')))
         igual = Tarde(lambda: bloque(guardado()))
-        # (cada ronda del 2.b gasta 2 consultas: herramientas le pide también el «/srv/web» del ejercicio 3, que aún no
-        # está escrito; ver «dudas» del paquete PA)
+        # (cada ronda del 2.b gasta UNA consulta: ya no se le pide el «/srv/web» del ejercicio 3, que aún no está escrito)
         guion = [J("escribir_codigo", ENCARGO_X, plan=PLAN_X, paso=1), bloque(TH.X_EJ1), bloque(TH.X_EJ2), igual, igual,
-                 igual, igual, bloque(TH.X_EJ3), arreglo, RuntimeError("sin resumen IA")]
+                 bloque(TH.X_EJ3), arreglo, RuntimeError("sin resumen IA")]
         with tka.conversar_por_guion(guion) as ll:
             evs = self.enviar(TH.ENUNCIADO_X)
         t = self.tarea()

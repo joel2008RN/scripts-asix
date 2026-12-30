@@ -109,6 +109,10 @@ class VMError(Exception):
     pass
 
 
+class NoScreen(VMError):
+    """La máquina está encendida pero VirtualBox aún no le ha dado pantalla (resolución 0×0): pasa justo al encenderla."""
+
+
 class NoAPI(VMError):
     """Falta la pieza de Python de VirtualBox (`vboxapi`): repetir no lo arregla, hay que instalarla."""
 
@@ -271,7 +275,7 @@ class VM:
         for attempt in range(4):
             w, h = self.size()      # se vuelve a leer cada vez: al despertar, la resolución puede ser otra
             if not w or not h:
-                raise VMError("La máquina todavía no tiene pantalla.")
+                raise NoScreen("La máquina todavía no tiene pantalla.")
             try:
                 return bytes(self.console.display.takeScreenShotToArray(0, w, h, self.mgr.constants.BitmapFormat_PNG))
             except Exception:  # noqa: BLE001

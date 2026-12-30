@@ -1408,8 +1408,10 @@ def _falta_arranque(ctx, nombre: str, sistema: str):
         finally:
             m.close()
         st = screen.state(png, None, sistema)
-    except Exception:  # noqa: BLE001  (sin poder mirar no se espera: mirar_pantalla dirá lo que pase)
-        return None, ""
+    except Exception as e:  # noqa: BLE001
+        if isinstance(e, getattr(vm, "NoScreen", ())):      # recién encendida y aún sin pantalla: está arrancando
+            return None, "arranca"
+        return None, ""      # (sin poder mirar no se espera: mirar_pantalla dirá lo que pase)
     kind = st.get("kind")
     if kind in ("off", "boot"):
         return png, "arranca"

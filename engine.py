@@ -900,7 +900,15 @@ class Run(TermSteps, GuiSteps, PcSteps, Recovery, Review, Rectify):
         def round_():
             for vid in sorted(pending, key=vids.index):
                 self.cur = vid
-                st, d, m = self.look(fresh=True)["state"], info[vid], self.vms[vid]
+                blind = False
+                try:
+                    st = self.look(fresh=True)["state"]
+                except vmlib.NoScreen:
+                    # Justo al encenderla, VirtualBox aún no le ha dado pantalla: es que arranca. (Diagnóstico de verdad:
+                    # este error cortaba la espera entera —`_main` se lo traga— y, en una práctica sin pasos como la que
+                    # usa el Asistente para encender una máquina, nadie esperaba al arranque ni sacaba la tarjeta.)
+                    st, blind = screen._out("off"), True
+                d, m = info[vid], self.vms[vid]
                 kind, now = st["kind"], time.time()
                 if kind not in ("desktop", "busy"):
                     d.pop("desk", None)
@@ -922,7 +930,7 @@ class Run(TermSteps, GuiSteps, PcSteps, Recovery, Review, Rectify):
                     self.note(f"{self.vm_names.get(vid, vid)} no ha terminado de arrancar en 5 minutos: sigo igualmente.")
                 elif kind in ("off", "boot"):
                     self._mstate[vid] = "arrancando"
-                    if kind == "off" and not fresh[vid] and not d["student"] and now - d["wake"] > 10:
+                    if kind == "off" and not blind and not fresh[vid] and not d["student"] and now - d["wake"] > 10:
                         d["wake"] = now      # estaba encendida con la pantalla dormida: se despierta con el ratón
                         fleet.wake(m)
                 elif kind == "curtain" and not d["student"] and now - d["click"] > 8:

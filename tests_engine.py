@@ -478,6 +478,40 @@ class Preparar(unittest.TestCase):
             self.assertIn("Inicia sesión en: «Ubuntu Client»", cards[0])
             self.assertEqual((run.status, {x["estado"] for x in run.machines()}), ("done", {"lista"}))
 
+    def test_recien_encendida_sin_pantalla_todavia_se_espera(self):
+        # (diagnóstico de verdad: justo al encender, VirtualBox aún no le ha dado pantalla y `screenshot` lanza «La máquina
+        # todavía no tiene pantalla»; ese error cortaba la espera entera y, en una práctica SIN pasos —la que usa el
+        # Asistente para encender una máquina—, todo acababa a los 2 s con el logotipo de arranque delante y sin tarjeta)
+        import screen
+        import vm as vmlib
+
+        class SinPantalla(FakeVM):
+            t1, forced = None, None
+
+            def screenshot(self):
+                now = run.clock.now
+                self.t1 = now if self.t1 is None else self.t1
+                t = now - self.t1
+                if not self.forced and t < 3:
+                    raise vmlib.NoScreen("La máquina todavía no tiene pantalla.")
+                self.now = self.forced or ("boot" if t < 20 else "login")
+                return self.now.encode()
+        kinds = {"boot": "boot", "login": "login", "desk": "desktop"}
+        m = SinPantalla({k: [] for k in kinds}, {}, name="Ubuntu Client", state="poweroff", ostype="Ubuntu_64", os="linux")
+
+        def student(run, p):
+            m.forced = "desk"
+        with fake_screen({k: [] for k in kinds}), \
+                mock.patch("screen.state", lambda png, items=None, os_kind="linux", size=None: screen._out(kinds[png.decode()])), \
+                loop('vm u "Ubuntu Client"', {"Ubuntu Client": m}, ["Ana Pi"], student=student) as run:
+            run._main()
+            self.assertEqual(run.started, ["Ubuntu Client"])
+            cards = [x[1] for x in run.asked if x[0] == "espera"]
+            self.assertEqual(len(cards), 1)      # ha esperado al arranque y ha sacado la tarjeta, una sola vez
+            self.assertIn("Inicia sesión en: «Ubuntu Client»", cards[0])
+            self.assertFalse([x for x in run.log if "No he podido preparar" in str(x)])
+            self.assertEqual((run.status, {x["estado"] for x in run.machines()}), ("done", {"lista"}))
+
     def test_una_sola_tarjeta_para_las_que_piden_sesion(self):
         a, b = self.vm("a", now="l"), self.vm("b", now="l")
 

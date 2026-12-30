@@ -2116,7 +2116,8 @@ _TECNICA_CON_CIFRA = re.compile(
 
 
 _AVISO_INOFENSIVO = re.compile(r"^\s*(?:sudo: unable to resolve host\b|sudo: no se puede resolver el (?:host|anfitri)"
-                               r"|(?:[\w.\-]+:\s*)?(?:warning|aviso|advertencia):)", re.I)
+                               r"|(?:[\w.\-]+:\s*)?(?:warning|aviso|advertencia):"
+                               r"|userdel: .*(?:mail spool|buz[oó]n de correo))", re.I)
 
 
 def _renglon_error(texto):

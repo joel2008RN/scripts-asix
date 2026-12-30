@@ -3943,6 +3943,24 @@ class XEncender(Pantalla):
         txt = H.TEXTO_ENCENDIENDO.format(maquina="Windows 10")
         return [e["estado"] for e in self.eventos if e["tipo"] == "herramienta" and e.get("texto") == txt]
 
+    def test_sin_pantalla_todavia_cuenta_como_arrancando(self):
+        # (diagnóstico de verdad: justo al encender, la máquina aún no tiene pantalla; eso es «arranca», no «lista»)
+        import types
+        import vm as vmlib
+
+        class SinPantalla:
+            def __init__(self, *a, **k):
+                pass
+
+            def screenshot(self):
+                raise vmlib.NoScreen("La máquina todavía no tiene pantalla.")
+
+            def close(self):
+                pass
+        ctx = types.SimpleNamespace(puesto=types.SimpleNamespace(conf={"layout": "es"}))
+        with mock.patch.object(H.vm, "VM", SinPantalla):
+            self.assertEqual(H._falta_arranque(ctx, "Ubuntu Client", "linux"), (None, "arranca"))
+
     def test_figura_encendida_pero_aun_arranca_se_espera(self):
         # (prueba de verdad: el motor la dio por lista a los 2 s, con el logotipo de VirtualBox delante)
         self.ctx.reloj = testkit.Clock()
