@@ -10,11 +10,15 @@ Catálogo CERRADO (forma común de las piezas: OPS · validar · describir · ha
                  elemento de la lectura) solo lo de dentro; con `buscar`, lo que lo contenga; con `desde`, lo siguiente
   esperar    (0) a que salga una ventana, a que salga un texto en una ventana o a que cambie (como mucho 30 s)
   abrir      (1) un programa instalado, y comprobar que su ventana ha salido (queda apuntada como PROPIA)
-  pulsar     (1) un elemento por su número; la acción de accesibilidad sale de una LISTA BLANCA por nombre
+  pulsar     (1) un elemento por su número; la acción de accesibilidad sale de una LISTA BLANCA por nombre (nunca
+                 «la primera acción»); si no tiene ninguna pero se puede enfocar (las casillas de GTK 4), con el
+                 teclado: Tab hasta él COMPROBANDO el foco y Espacio, y en una casilla se comprueba que ha cambiado
   escribir   (1) en un campo de texto (nunca en uno de contraseña; nunca contraseñas, datos de pago ni de identidad)
-  elegir     (1) una opción de una lista o un desplegable
+  elegir     (1) una opción de una lista o un desplegable (GTK 3: abrirlo y la opción; GTK 4: abrirlo, elegir en su
+                 lista y confirmar); al final se comprueba que ha cambiado y, si se ha quedado abierto, se cierra
   tecla      (1) una combinación de teclas en la ventana de delante (solo GNOME, por `host.py`)
-  cerrar     (1) solo una ventana que haya abierto el Asistente en esta tarea, de forma educada (nunca matando)
+  cerrar     (1) solo una ventana que haya abierto el Asistente en esta tarea, de forma educada (nunca matando):
+                 «window.close» o el «Cerrar» de la BARRA DE TÍTULO (nunca uno cualquiera del contenido)
   secuencia  (1) hasta 12 pasos seguidos (pulsar, escribir, elegir, tecla) sobre la misma lectura
 
 Reglas que pone EL PROGRAMA (nunca el modelo):
@@ -24,7 +28,9 @@ Reglas que pone EL PROGRAMA (nunca el modelo):
     nivel 2, tarjeta roja por operación (`riesgo`). Pagar o comprar y cerrar la sesión: nunca.
   · No se tocan nunca: el propio escritorio (GNOME Shell y compañía), los cuadros de contraseña y de permiso, los
     llaveros y gestores de contraseñas, esta misma app (por su árbol de procesos), y cualquier ventana que tenga un
-    campo de contraseña (se dice «escríbela tú»). Terminales: solo leer, con permiso «Solo esta vez».
+    campo de contraseña (se dice «escríbela tú»). Terminales: solo leer, con permiso «Solo esta vez». Un campo es
+    de contraseña por su papel, por su nombre o por lo que dicen su título y sus etiquetas (ver «contraseñas y
+    secretos», más abajo); un valor que parece un secreto sale TAPADO y no se escribe ni se toca.
   · Lo leído es DATO (va con `pc_base.obs`, tapado y entre marcas) y del ordenador a la IA solo sale TEXTO: ninguna
     imagen. El lector de respaldo (captura + lector local) recorta, lee y tira la imagen sin guardarla.
   · Siempre se puede parar (`ctx.parar()` se mira entre elementos, entre letras y antes de cada acción) y todo lo de la
@@ -58,6 +64,11 @@ import pc_base as B
 
 MAX_NODOS = 800               # nodos visitados por lectura: un árbol enorme no cuelga
 MAX_PROFUNDIDAD = 30
+MAX_HIJOS = 400               # hijos de un nodo que se miran
+MAX_NODOS_BARRIDO = 6000      # si la lectura se corta: pasada solo en busca de campos de contraseña…
+MAX_PROF_BARRIDO = 80
+MAX_HIJOS_BARRIDO = 3000
+TIEMPO_BARRIDO = 2.0          # …y con su tiempo (si tampoco llega, en esa ventana no se usa el teclado)
 MAX_ELEMENTOS = 60            # elementos enseñados por lectura…
 MAX_ELEMENTOS_LOCAL = 30      # …y con la IA integrada
 MAX_NOMBRE = 60               # letras del nombre de un elemento en la lista
@@ -120,9 +131,38 @@ TEXTOS = {
     "pulsado": ("He pulsado «{nombre}» en «{app}».", "He premut «{nombre}» a «{app}».", "I pressed «{nombre}» in «{app}»."),
     "sin_cambio": (" No veo ningún cambio en la ventana.", " No veig cap canvi a la finestra.", " I see no change in the window."),
     "con_cambio": (" Se ve el cambio.", " Es veu el canvi.", " The change is visible."),
-    "no_pulsable": ("«{nombre}» no se puede pulsar desde aquí (no tiene una acción segura).",
-                    "«{nombre}» no es pot prémer des d'aquí (no té una acció segura).",
-                    "«{nombre}» can't be pressed from here (it has no safe action)."),
+    "no_pulsable": ("No puedo pulsar «{nombre}»: este programa no me deja hacerlo desde aquí. Hazlo tú.",
+                    "No puc prémer «{nombre}»: aquest programa no m'ho deixa fer des d'aquí. Fes-ho tu.",
+                    "I can't press «{nombre}»: this program doesn't let me do it from here. Please do it yourself."),
+    "pulsado_teclado": ("He pulsado «{nombre}» en «{app}» con el teclado.", "He premut «{nombre}» a «{app}» amb el teclat.",
+                        "I pressed «{nombre}» in «{app}» with the keyboard."),
+    "sin_teclado_marcar": ("No puedo marcar «{nombre}»: este programa solo deja hacerlo con el teclado, y en tu escritorio no puedo usarlo. Márcala tú.",
+                           "No puc marcar «{nombre}»: aquest programa només ho deixa fer amb el teclat, i al teu escriptori no el puc fer servir. Marca-la tu.",
+                           "I can't tick «{nombre}»: this program only allows it with the keyboard, and I can't use it on your desktop. Please tick it yourself."),
+    "sin_teclado_pulsar": ("No puedo pulsar «{nombre}»: este programa solo deja hacerlo con el teclado, y en tu escritorio no puedo usarlo. Púlsalo tú.",
+                           "No puc prémer «{nombre}»: aquest programa només ho deixa fer amb el teclat, i al teu escriptori no el puc fer servir. Prem-lo tu.",
+                           "I can't press «{nombre}»: this program only allows it with the keyboard, and I can't use it on your desktop. Please press it yourself."),
+    "delante_marcar": ("Para marcar «{nombre}» necesito el teclado: pon delante la ventana «{app}» (haz clic en ella) y vuelve a pedírmelo, o márcala tú.",
+                       "Per marcar «{nombre}» necessito el teclat: posa al davant la finestra «{app}» (fes-hi clic) i torna-m'ho a demanar, o marca-la tu.",
+                       "To tick «{nombre}» I need the keyboard: bring the «{app}» window to the front (click on it) and ask me again, or tick it yourself."),
+    "delante_pulsar": ("Para pulsar «{nombre}» necesito el teclado: pon delante la ventana «{app}» (haz clic en ella) y vuelve a pedírmelo, o púlsalo tú.",
+                       "Per prémer «{nombre}» necessito el teclat: posa al davant la finestra «{app}» (fes-hi clic) i torna-m'ho a demanar, o prem-lo tu.",
+                       "To press «{nombre}» I need the keyboard: bring the «{app}» window to the front (click on it) and ask me again, or press it yourself."),
+    "foco_no_llega": ("No he conseguido llegar a «{nombre}» con el teclado, así que no he pulsado nada. Hazlo tú.",
+                      "No he aconseguit arribar a «{nombre}» amb el teclat, així que no he premut res. Fes-ho tu.",
+                      "I couldn't reach «{nombre}» with the keyboard, so I pressed nothing. Please do it yourself."),
+    "no_cambia": ("He pulsado «{nombre}», pero no ha cambiado. No insisto: hazlo tú.",
+                  "He premut «{nombre}», però no ha canviat. No hi insisteixo: fes-ho tu.",
+                  "I pressed «{nombre}», but it didn't change. I won't insist: please do it yourself."),
+    "campo_secreto": ("El campo «{nombre}» tiene algo que parece una contraseña: no lo toco. Cámbialo tú.",
+                      "El camp «{nombre}» té una cosa que sembla una contrasenya: no el toco. Canvia'l tu.",
+                      "The «{nombre}» field holds something that looks like a password: I won't touch it. Please change it yourself."),
+    "foco_secreto": ("El cursor está en un campo con algo que parece una contraseña: ahí no pulso teclas. Hazlo tú.",
+                     "El cursor és en un camp amb una cosa que sembla una contrasenya: allà no premo tecles. Fes-ho tu.",
+                     "The cursor is in a field with something that looks like a password: I won't press keys there. Please do it yourself."),
+    "ventana_grande": ("«{app}» tiene demasiadas cosas para mirarla entera: ahí no uso el teclado, por si hay un campo de contraseña. Hazlo tú.",
+                       "«{app}» té massa coses per mirar-la sencera: aquí no faig servir el teclat, per si hi ha un camp de contrasenya. Fes-ho tu.",
+                       "«{app}» has too many things to check it all: I won't use the keyboard there, in case there is a password field. Please do it yourself."),
     "desactivado": ("«{nombre}» está desactivado ahora mismo.", "«{nombre}» està desactivat ara mateix.",
                     "«{nombre}» is disabled right now."),
     "accion_fallo": ("El programa no ha aceptado la acción sobre «{nombre}».", "El programa no ha acceptat l'acció sobre «{nombre}».",
@@ -143,6 +183,12 @@ TEXTOS = {
                     "En un terminal no hi escric ni premo tecles: les ordres van per un altre camí, amb la seva targeta.",
                     "I don't type into terminals: commands go another way, with their own card."),
     "elegido": ("He elegido «{opcion}» en «{nombre}».", "He triat «{opcion}» a «{nombre}».", "I chose «{opcion}» in «{nombre}»."),
+    "elegido_sin_ver": ("He elegido «{opcion}» en «{nombre}», pero el programa no me deja comprobarlo: míralo tú.",
+                        "He triat «{opcion}» a «{nombre}», però el programa no em deixa comprovar-ho: mira-ho tu.",
+                        "I chose «{opcion}» in «{nombre}», but the program doesn't let me check it: please have a look."),
+    "eleccion_no_cambia": ("He intentado elegir «{opcion}» en «{nombre}», pero no ha cambiado. No insisto: elígelo tú.",
+                           "He intentat triar «{opcion}» a «{nombre}», però no ha canviat. No hi insisteixo: tria-ho tu.",
+                           "I tried to choose «{opcion}» in «{nombre}», but it didn't change. I won't insist: please choose it yourself."),
     "opcion_no": ("En «{nombre}» no encuentro la opción «{opcion}».", "A «{nombre}» no trobo l'opció «{opcion}».",
                   "I can't find the option «{opcion}» in «{nombre}»."),
     "opcion_varias": ("En «{nombre}» hay varias opciones que se parecen a «{opcion}»: dime el nombre entero.",
@@ -370,10 +416,166 @@ GENERICOS = frozenset(("aceptar", "acepto", "si", "ok", "vale", "continuar", "se
                        "proceed", "sí", "yes, continue"))
 _AJUSTES = ("gnome-control-center", "systemsettings", "control-center", "kcmshell", "xfce4-settings", "cinnamon-settings")
 
-# Campos y textos que no escribe nunca el Asistente.
-_NOMBRE_CONTRASENA = _R(r"contrasen(?:a|ya)s?", "password", "passwd", "passphrase", "pin", "pin code", "clave de acceso",
-                        "clave secreta", "secret", "otp", "2fa", r"codigo de (?:verificacion|seguridad|acceso)",
-                        "verification code", "security code", r"codi de (?:verificacio|seguretat)", "clau de pas")
+# ---------------------------------------------------------------- contraseñas y secretos (ver `reglas` en el README de
+# la pieza: aquí, en una línea cada una). En GTK 4 un campo oculto («Gtk.Entry» con `set_visibility(False)`) sale con el
+# papel «text», igual que uno normal, y su texto llega EN CLARO (medido): el árbol no lo distingue. Por eso hay capas:
+#   1. papel «password text» (GTK 3, Qt…);
+#   2. NOMBRE del campo (o su descripción) con una palabra de contraseña o secreto (palabras enteras, es/ca/en);
+#   3. CONTEXTO: un campo editable de UNA línea cuyas etiquetas de al lado (las dos de antes y la de después, las de su
+#      relación «labelled-by», también un nivel más arriba) dicen una palabra de contraseña (las de la capa 2), o que
+#      está en un CUADRO (o, si el campo no tiene nombre, en una ventana) cuyo título habla además de desbloquear,
+#      autenticar, iniciar sesión, credenciales… (los NOMBRES DE BOTONES no cuentan: «Abrir ventana con clave» no
+#      convierte en secreto el campo «Nombre» de al lado; «clave primaria», «clave foránea»… de bases de datos, tampoco);
+#   4. el VALOR (`valor_secreto`): lo que parece un secreto sale tapado, en campos, textos, títulos y opciones. En un
+#      campo SIN NOMBRE (lo peor de GTK 4) se tapa además lo dudoso (`_valor_dudoso`), y un texto justo después de una
+#      etiqueta «Contraseña» también.
+# Con 1-3 la ventana entera ni se lee ni se toca (lo escribe el alumno). Con 4 el valor sale tapado.
+# LÍMITE (de diseño, no se puede saber del árbol): un campo oculto de GTK 4 con un nombre neutro («Valor»), sin etiquetas
+# ni título que hablen de contraseñas y con una contraseña corriente sin símbolos («Barcelona2024») NO se reconoce.
+# Si la lectura se corta por un tope, se hace otra pasada solo en busca de campos de contraseña (`_barrido_claves`); si
+# tampoco se puede mirar entera, en esa ventana no se usa el teclado.
+_NOMBRE_CONTRASENA = _R(
+    r"contrasen(?:a|as|ya|yes)", r"passwords?", "passwd", "pwd", r"pass ?phrases?", r"pass ?codes?",
+    "pass", "pw", "psw", "passwort", "kennwort", "mot de passe", "senha", "psk", r"pre[- ]?shared keys?",
+    r"(?:clave|clau) (?:pre)?compartida", r"frases? de (?:seguridad|seguretat)",
+    r"frases? (?:de paso|de contrasena|de pas|secreta|semilla|de recuperacion|de recuperacio)", r"(?:seed|recovery) phrase",
+    "pin", "pins", "pin code", r"codigo pin", r"codi pin", "nip",
+    "clave", "claves", "clau", "claus", "llave privada", "llave secreta", r"llave (?:de |d')?(?:api|acceso|acces)",
+    r"codigos? (?:de )?(?:verificacion|seguridad|acceso|autenticacion|confirmacion|un solo uso|2fa)",
+    r"codis? (?:de )?(?:verificacio|seguretat|acces|autenticacio|confirmacio|un sol us)", r"codi d'?acces",
+    r"(?:verification|security|access|authentication|confirmation|one[- ]time|2fa|otp) codes?",
+    "otp", "2fa", "totp", "mfa", "cvv", "cvv2", "cvc", "cvc2", "csc",
+    "secreto", "secreta", "secretos", "secret", "secrets", "token", "tokens",
+    r"api ?keys?", r"(?:secret|private|access|encryption|license|licence|product|wifi|wi-fi|wpa|wpa2|network|security) keys?")
+_SOLO_LLAVE = re.compile(r"^(?:key|keys|llave|keyphrase|passkey)\W*$")       # un campo que se llama solo «Key» o «Llave»
+_CONTEXTO_CONTRASENA = _R(
+    r"contrasen(?:a|as|ya|yes)", r"passwords?", "passwd", r"pass ?phrases?", "passcode", "pin", "clave", "claves", "clau",
+    "claus", r"desbloque\w*", r"unlock\w*", r"autentic\w*", r"authenticat\w*",
+    r"inici(?:ar|a|e|eu) (?:la |una )?(?:sesion|sessio)", r"entr(?:ar|a) (?:a|en) (?:la |tu )?cuenta", "sign ?in", "log ?in",
+    "login", "logon", r"credencial\w*", r"credentials?", "sudo", "token", "secreto", "secret", "otp", "2fa", "mfa",
+    r"two[- ]factor", "dos pasos", "doble factor", "dos factors", r"codigo de (?:verificacion|seguridad|acceso)",
+    r"codi de (?:verificacio|seguretat|acces)", r"(?:verification|security) code", "llavero", "keyring", "clauer")
+# «clave» de bases de datos (MER, SQL): se quita antes de buscar palabras de contraseña
+_CLAVE_BD = _R(r"(?:clave|claves|clau|claus|llave|llaves) (?:primari[ao]s?|forane[ao]s?|foran[ae]s?|ajen[ao]s?|"
+               r"alien[ae]s?|extern[ao]s?|candidat[ao]s?|alternativ[ao]s?|compuest[ao]s?|unic[ao]s?|principal(?:es|s)?|"
+               r"secundari[ao]s?)",
+               r"(?:primary|foreign|unique|composite|candidate|alternate|surrogate|partition|sort) keys?")
+_MASCARA = frozenset("●•*·∙◦⁎∗✱⚫⬤○")      # lo que enseña un campo oculto en vez de las letras
+_SEPARADORES = re.compile(r"[._\-/\\:@+,()\[\]{}]+")
+_SIMBOLOS = frozenset("!#$%&*=?^~|<>;'\"`¡¿€£§")
+_SIMBOLO_DENTRO = re.compile(r"[^\W_][" + re.escape("".join(sorted(_SIMBOLOS))) + r"]+[^\W_]")
+_EXTENSIONES = ("pdf|odt|ods|odp|odg|doc|docx|xls|xlsx|ppt|pptx|txt|md|csv|rtf|epub|jpg|jpeg|png|gif|svg|webp|bmp|zip|tar|"
+                "gz|tgz|bz2|xz|7z|rar|iso|img|vdi|vmdk|vhd|vhdx|qcow2|ova|ovf|sh|py|c|h|cpp|java|js|ts|html|htm|css|json|"
+                "xml|yml|yaml|conf|cfg|ini|log|sql|pkt|deb|rpm|exe|msi|mp3|mp4|mkv|avi|wav|ogg")
+# contraseñas de las más usadas (en minúsculas y sin acentos), solas o con cifras y símbolos detrás
+_COMUNES = re.compile(r"^(?:p[a@4]ss(?:w[o0]rd|wd|word|wort)?|contrasen(?:a|ya)|qwerty(?:uiop)?|asdf(?:gh|ghjkl)?|letmein|"
+                      r"welcome|iloveyou|changeme|trustno1|secret[o]?|abc123|abcd1234|1q2w3e(?:4r)?|zaq12wsx)[\W_\d]{0,6}$")
+_ORDINARIOS = tuple(re.compile(p, re.I) for p in (
+    rf"^[^\s/\\!#$%&*=?^~|<>;'\"`]+\.(?:{_EXTENSIONES})$",                  # un nombre de archivo («Practica1b.pdf»)
+    r"^(?:[a-z0-9-]+\.)+[a-z]{2,}(?::\d{1,5})?(?:/\S*)?$",                  # un dominio («www.ejemplo.com/ruta?x=1»)
+    r"^\d{1,3}(?:\.\d{1,3}){3}(?:/\d{1,2}|:\d{1,5})?$",                     # una IP (con máscara o puerto)
+    r"^[0-9a-f]{0,4}(?::[0-9a-f]{0,4}){2,7}(?:/\d{1,3})?$",                 # una IPv6 o una MAC
+    r"^[a-z][a-z0-9+.-]{1,15}://\S+$",                                     # una dirección web
+    r"^[^@\s]+@[^@\s]+\.[a-z]{2,}$",                                      # un correo
+    r"^(?:/|~/|\./|\.\./|[a-z]:\\)",                                       # una ruta
+    r"^[+-]?[\d.,']+$",                                                    # un número
+    r"^\d{1,4}[-/.]\d{1,2}[-/.]\d{1,4}(?:[ t]\d{1,2}:\d{2}(?::\d{2})?)?$",   # una fecha
+    r"^\d{1,2}:\d{2}(?::\d{2})?$",                                         # una hora
+    r"^v?\d+(?:\.\d+)+[a-z0-9.-]*$",                                       # una versión
+    r"^\$\{?[A-Z_][A-Z0-9_]*\}?(?:/\S*)?$"))                                # una variable ($HOME/…)
+
+
+def _ordinario(s):
+    return any(rx.match(s) for rx in _ORDINARIOS)
+
+
+def _ristra_secreta(s):
+    """¿Una ristra sin espacios que parece una contraseña o una clave? Criterio ESTRICTO (para no tapar lo corriente):
+    de 8 letras o más, sin espacios, que no sea una IP, MAC, ruta, web, dominio, correo, número, fecha, hora, versión ni
+    nombre de archivo; y que algún trozo (separando por . _ - / : @ + , y paréntesis) lleve un símbolo ($ ! # % & * = ?…)
+    junto a letras Y cifras («S3creto!2026», «verano!2023»), o un símbolo metido entre letras o cifras («pa$$word»).
+    Así NO se tapa «Windows11Pro», «Servidor2019R2», «enp0s8.100», «DESKTOP-AB12CD3», «Practica1b.pdf», «Gracias!!»,
+    «ubuntu2204», «pc-aula-03» ni un UUID (sin símbolos no se distingue un nombre de una contraseña)."""
+    if len(s) < 8 or len(s) > 300 or re.search(r"\s", s) or _ordinario(s):
+        return False
+    for p in _SEPARADORES.split(s):
+        if len(p) < 3:
+            continue
+        if not any(c in _SIMBOLOS for c in p):
+            continue
+        if (any(c.isalpha() for c in p) and any(c.isdigit() for c in p)) or _SIMBOLO_DENTRO.search(p):
+            return True
+    return False
+
+
+def _palabra_secreta(t):
+    """¿Un trozo (una palabra de un texto o un título, o un valor entero) parece un secreto? Bolitas o asteriscos, una
+    contraseña dicha, una tarjeta, un IBAN o un documento de identidad (`texto_privado`), una clave de API o una ristra
+    secreta (`_ristra_secreta`)."""
+    import peligro
+    t = str(t or "").strip()
+    if not t:
+        return False
+    if all(c in _MASCARA or c.isspace() for c in t):
+        return True
+    return texto_privado(t) or bool(peligro.clave_api(t)) or _ristra_secreta(t)
+
+
+def valor_secreto(valor):
+    """¿El VALOR ENTERO de un campo parece un secreto? Entonces no se enseña nunca (sale tapado) y no se escribe. Lo de
+    `_palabra_secreta` y además una de las contraseñas más usadas, sola («Password1», «qwerty», «letmein123»…; en un
+    texto, la palabra «contraseña» no se tapa)."""
+    t = str(valor or "").strip()
+    if _palabra_secreta(t):
+        return True
+    return bool(t) and not re.search(r"\s", t) and 6 <= len(t) <= 64 and bool(_COMUNES.match(_plegar(t)))
+
+
+def _valor_dudoso(valor):
+    """Lo que se tapa además en un campo SIN NOMBRE (ni descripción ni etiqueta propia): como no se sabe para qué es, una
+    sola palabra de 6 letras o más con alguna letra y con cifras o símbolos, o de 8 o más, que no sea algo corriente (IP,
+    ruta, web, correo, número, fecha, versión, nombre de archivo…): «Madrid2024», «Hola1234», «qwertyuiop»."""
+    t = str(valor or "").strip()
+    if valor_secreto(t):
+        return True
+    if not t or re.search(r"\s", t) or not 6 <= len(t) <= 128 or _ordinario(t):
+        return False
+    return any(c.isalpha() for c in t) and (len(t) >= 8 or any(c.isdigit() or c in _SIMBOLOS for c in t))
+
+
+def _quitar_privados(s):
+    """El texto con cada IBAN, DNI/NIE o tarjeta (con su dígito de control) cambiado por «[tapado]»."""
+    def tarjeta(m):
+        d = re.sub(r"\D", "", m.group(0))
+        return "[tapado]" if 13 <= len(d) <= 19 and _luhn(d) else m.group(0)
+    s = re.sub(_TEXTO_IBAN.pattern, "[tapado]", s, flags=re.I)
+    s = _TEXTO_DNI.sub("[tapado]", s)
+    return _TEXTO_TARJETA.sub(tarjeta, s)
+
+
+def _tapar(texto):
+    """Un nombre, texto, título u opción para enseñar: sin contraseñas dichas ni claves de API, sin IBAN, DNI ni
+    tarjetas, y con cada palabra que parece un secreto (`_palabra_secreta`, sin la lista de las más usadas: «Escribe
+    la contraseña» se enseña tal cual) cambiada por «[tapado]» (un documento puede llamarse como su contraseña; una
+    etiqueta puede enseñar la que se acaba de generar)."""
+    s = _sin_secretos(texto)
+    if not s.strip():
+        return s
+    s = _quitar_privados(s)
+    return "".join("[tapado]" if p.strip() and _palabra_secreta(p) else p for p in re.split(r"(\s+)", s))
+
+
+_titulo_visible = _tapar
+
+
+def _sin_secretos(texto):
+    """Un nombre o texto leído sin contraseñas dichas («la clave es X») ni claves de API (lo de `pc_base.obs`, pero
+    ANTES de buscar o comparar: así ni «buscar» ni «esperar» sirven para adivinar un secreto letra a letra)."""
+    import peligro
+    s = str(texto or "")
+    return peligro.quitar_contrasenas(peligro.quitar_claves(s)) if s.strip() else s
+
+
 _NOMBRE_PRIVADO = _R("tarjeta", "card", "card number", "cvv", "cvc", "caducidad", "expiry", "expiration", "iban",
                      "cuenta bancaria", "bank account", "compte bancari", "dni", "nie", "nif", "pasaporte", "passport",
                      "passaport", "seguridad social", "social security", "seguretat social", "swift", "bic")
@@ -432,9 +634,102 @@ def texto_privado(texto):
     return False
 
 
-def campo_contrasena(papel, nombre, editable):
-    """¿Ese elemento es (o parece) un campo de contraseña?"""
-    return papel == "password text" or (editable and bool(_NOMBRE_CONTRASENA.search(_plegar(nombre))))
+def nombre_de_contrasena(nombre):
+    """¿Ese nombre (de un campo) es de contraseña o de secreto? (palabras enteras: «Clave» sí, «Clavel» no)."""
+    n = _CLAVE_BD.sub(" ", _plegar(nombre)).strip()
+    return bool(n) and bool(_NOMBRE_CONTRASENA.search(n) or _SOLO_LLAVE.match(n))
+
+
+def campo_contrasena(papel, nombre, editable, descripcion=""):
+    """¿Ese elemento es (o parece) un campo de contraseña? Por su papel o por su nombre o descripción (capas 1 y 2; la
+    3, el contexto, la mira `recorrer`, que ve las etiquetas de al lado)."""
+    return papel == "password text" or (bool(editable) and (nombre_de_contrasena(nombre) or nombre_de_contrasena(descripcion)))
+
+
+_PAPELES_ETIQUETA = frozenset(("label", "static", "static text", "heading", "caption", "paragraph", "description term",
+                               "title bar"))
+
+
+def _texto_corto(nodo):
+    n = nodo.nombre()
+    if not n.strip() and "Text" in nodo.interfaces():
+        n = nodo.texto(0, 120)
+    return n
+
+
+def _etiquetas_vecinas(nodo, linaje, solo_antes=False):
+    """Los textos de las etiquetas de al lado de un elemento: las de su relación «labelled-by» y las hermanas (las dos de
+    antes y la de después; con `solo_antes`, solo las dos de antes), también un nivel más arriba si va en una cajita
+    propia. `linaje`: [(padre, índice del hijo), (abuelo, índice del padre)]."""
+    textos = [] if solo_antes else [_texto_corto(t) for t in (nodo.etiquetas() or [])[:3]]
+    for k, (padre, idx) in enumerate(linaje[:2]):
+        if padre is None or (k == 1 and linaje[0][0].n_hijos() > 2):     # (un nivel más arriba, solo si el elemento
+            break                                                        # va metido en una cajita propia)
+        n = padre.n_hijos()
+        for j in range(max(0, idx - 2), min(n, idx if solo_antes else idx + 2)):
+            if j == idx:
+                continue
+            c = padre.hijo(j)
+            if c is not None and c.papel() in _PAPELES_ETIQUETA:
+                textos.append(_texto_corto(c))
+    return textos
+
+
+def _habla_de_clave(textos, amplio):
+    """¿Esos textos dicen una palabra de contraseña (las de la capa 2)? Con `amplio` (títulos de cuadros), también
+    desbloquear, autenticar, iniciar sesión, credenciales, llavero… Sin las «claves» de bases de datos."""
+    n = _CLAVE_BD.sub(" ", _plegar(" · ".join(t for t in textos if t)))
+    return bool(_NOMBRE_CONTRASENA.search(n) or (amplio and _CONTEXTO_CONTRASENA.search(n)))
+
+
+def _contexto_de_clave(nodo, linaje, titulos, sin_nombre=True, raiz_dialogo=True):
+    """Capa 3: ¿las etiquetas de al lado de este campo dicen una palabra de contraseña, o el título del cuadro en el que
+    está habla de contraseñas, desbloquear, iniciar sesión…? `titulos`: el de la ventana y los de sus cuadros. El título
+    de una ventana NORMAL (no un cuadro) solo cuenta si el campo no tiene nombre: suele ser el del documento o la página
+    («Cómo cambiar la contraseña - Navegador») y si no, la barra de direcciones o de buscar se tomaría por una clave."""
+    tits = list(titulos[1:]) + ([titulos[0]] if titulos and (raiz_dialogo or sin_nombre) else [])
+    return _habla_de_clave(tits, True) or _habla_de_clave(_etiquetas_vecinas(nodo, linaje), False)
+
+
+def _sin_nombre(nodo, nombre, desc):
+    """¿Un campo sin nombre, sin descripción y sin etiqueta propia («labelled-by»)? (no se sabe para qué es)"""
+    return not str(nombre or "").strip() and not str(desc or "").strip() and \
+        not any(_texto_corto(t).strip() for t in (nodo.etiquetas() or [])[:3])
+
+
+def _clave_por_campo(nodo, papel, nombre, desc, una_linea, sin_nombre, linaje, titulos, raiz_dialogo):
+    """Capas 1-3 para un elemento editable: ¿es (o parece) un campo de contraseña?"""
+    return campo_contrasena(papel, nombre, True, desc) or \
+        (una_linea and _contexto_de_clave(nodo, linaje, titulos, sin_nombre, raiz_dialogo))
+
+
+def _editable(papel, est, interfaces):
+    return "EditableText" in interfaces and ("editable" in est or papel in ("entry", "password text"))
+
+
+def _es_clave(nodo, papel, est, linaje, titulos, raiz_dialogo):
+    """Capas 1-3 para cualquier nodo (lo usan el barrido y el teclado)."""
+    if papel == "password text":
+        return True
+    interfaces = nodo.interfaces()
+    if not (_editable(papel, est, interfaces) or papel == "entry"):
+        return False
+    nombre = _nombre_de(nodo, papel, interfaces)
+    desc = nodo.descripcion()
+    return _clave_por_campo(nodo, papel, nombre, desc, "multi-line" not in est, _sin_nombre(nodo, nombre, desc), linaje,
+                            titulos, raiz_dialogo)
+
+
+def _tras_etiqueta_de_clave(texto, nodo, linaje, estricto=False):
+    """¿Un texto (o botón) que va justo DESPUÉS de una etiqueta «Contraseña», «Clave generada:»… y parece su valor? (una
+    palabra suelta, o algo dudoso; no otra etiqueta como «Usuario:»). Con `estricto` (botones, desplegables), solo si es
+    dudoso: «Mostrar» o «Copiar» al lado de «Contraseña» no se tapan."""
+    t = str(texto or "").strip()
+    if not t or t.endswith(":") or nombre_de_contrasena(t) or not linaje:
+        return False
+    if (estricto or re.search(r"\s", t)) and not _valor_dudoso(t):
+        return False
+    return _habla_de_clave(_etiquetas_vecinas(nodo, linaje, solo_antes=True), False)
 
 
 # ================================================================ 4. EL HILO ÚNICO DE LA ACCESIBILIDAD
@@ -532,6 +827,30 @@ class _NodoReal:
 
     def nombre(self):
         return self._q(lambda: self.a.get_name() or "", "")
+
+    def descripcion(self):
+        return self._q(lambda: self.a.get_description() or "", "")
+
+    def etiquetas(self):
+        """Los elementos de su relación «labelled-by» (su etiqueta; en GTK 4 a veces un panel sin nombre)."""
+        def f():
+            out = []
+            for r in list(self.a.get_relation_set() or [])[:8]:
+                if r.get_relation_type() == self.A.RelationType.LABELLED_BY:
+                    for i in range(min(int(r.get_n_targets()), 3)):
+                        t = r.get_target(i)
+                        if t is not None:
+                            out.append(_NodoReal(t, self.A))
+            return out
+        return self._q(f, [])
+
+    def seleccionados(self):
+        """Los hijos elegidos de un elemento con la interfaz Selection (en un desplegable de GTK 3: la opción puesta)."""
+        def f():
+            n = min(int(self.A.Selection.get_n_selected_children(self.a)), 3)
+            hijos = (self.A.Selection.get_selected_child(self.a, i) for i in range(n))
+            return [_NodoReal(c, self.A) for c in hijos if c is not None]
+        return self._q(f, [])
 
     def estados(self):
         return self._q(lambda: frozenset(s.value_nick for s in self.a.get_state_set().get_states()), frozenset())
@@ -1059,12 +1378,140 @@ def _zona_hija(papel, nombre, zona):
     return zona
 
 
+_CERRAR_N = frozenset(("cerrar", "close", "tancar", "tanca", "cerrar ventana", "close window", "tanca la finestra",
+                       "tancar la finestra", "cerrar la ventana"))
+# (el nombre ENTERO: «Restaurar» o «Minimizar la ventana» son de la barra; «Restaurar…» o «Restaurar copia», no)
+_BARRA_VECINOS = re.compile(r"(?:minimi[zs]\w*|maximi[zs]\w*|minimitz\w*|maximitz\w*|desmaximi\w*|unmaximi[zs]\w*|"
+                            r"restaur(?:ar|a|e)|restore(?: down)?)(?: (?:la )?(?:ventana|window|finestra))?")
+_BARRA_DESC = _R(r"(?:cerrar|close|tancar|tanca) (?:la )?(?:ventana|window|finestra)")
+_CHECKABLES = frozenset(("check box", "check menu item", "toggle button", "switch", "toggle", "radio button",
+                         "radio menu item"))
+
+
+def _botones_de_barra(nodo):
+    """¿Los hijos de `nodo` son los botones de una barra de título (Cerrar junto a Minimizar o Maximizar)? Solo se mira
+    en cajas pequeñas (2 a 6 hijos)."""
+    n = nodo.n_hijos()
+    if not 2 <= n <= 6:
+        return False
+    nombres = []
+    for i in range(n):
+        c = nodo.hijo(i)
+        if c is not None and c.papel() == "push button":
+            nombres.append(_plegar(c.nombre()))
+    return any(x in _CERRAR_N for x in nombres) and any(_BARRA_VECINOS.fullmatch(x) for x in nombres)
+
+
+def _nombre_es_valor(nodo, nombre):
+    """GTK 4 (DropDown): el NOMBRE del desplegable es su VALOR (lo dice el botón o la etiqueta de dentro)."""
+    n = _plegar(nombre)
+    if not n:
+        return False
+    pila, vistos = [(nodo, 0)], 0
+    while pila and vistos < 30:
+        x, d = pila.pop(0)
+        vistos += 1
+        for i in range(min(x.n_hijos(), 6)):
+            c = x.hijo(i)
+            if c is None:
+                continue
+            p = c.papel()
+            if p in ("menu", "list box", "list", "window", "scroll pane"):       # (las opciones no cuentan)
+                continue
+            if p in ("toggle button", "push button", "label") and _plegar(_texto_corto(c)) == n:
+                return True
+            if d < 5:
+                pila.append((c, d + 1))
+    return False
+
+
+_CONTENEDORES = frozenset(("menu", "list", "list box", "window", "panel", "filler", "scroll pane", "tree", "table"))
+
+
+def _opcion_elegida(nodo):
+    """La opción que da la interfaz Selection de un desplegable, o None. Si da el menú o la lista de dentro (no se ha
+    podido ver en GTK 3 qué da), la elegida de ahí."""
+    if "Selection" not in nodo.interfaces():
+        return None
+    for s in (nodo.seleccionados() or [])[:1]:
+        if s.papel() in _CONTENEDORES:
+            return next(iter((s.seleccionados() or [])[:1]), None) if "Selection" in s.interfaces() else None
+        return s
+    return None
+
+
+def _valor_desplegable(nodo, nombre, interfaces):
+    """(etiqueta, valor) de un desplegable: en GTK 4 su nombre es el valor (y la etiqueta, si la hay de verdad, viene
+    por «labelled-by»); en GTK 3 el nombre es la etiqueta y el valor es la opción elegida (interfaz Selection)."""
+    if _nombre_es_valor(nodo, nombre):
+        etiqueta = ""
+        for t in (nodo.etiquetas() or [])[:3]:
+            tn = _texto_corto(t).strip()
+            if tn and _plegar(tn) != _plegar(nombre):
+                etiqueta = tn
+                break
+        return etiqueta, nombre
+    valor = None
+    s = _opcion_elegida(nodo)
+    if s is not None:
+        valor = _nombre_de(s, s.papel(), s.interfaces()) or None
+    if valor is not None and _plegar(valor) == _plegar(nombre):
+        return "", valor
+    return nombre, valor
+
+
+def _hay_contrasena(raiz, raiz_papel=""):
+    """¿Hay en la ventana un campo de contraseña (capas 1-3)? Una pasada entera por la ventana, para los caminos que
+    no la recorren toda (la lectura con `zona`, el texto largo, el lector de pantalla, las ventanas nuevas)."""
+    return recorrer(raiz, None, raiz_papel=raiz_papel)["contrasena"]
+
+
+def _barrido_claves(raiz, raiz_papel=""):
+    """Cuando la lectura se corta por un tope, otra pasada por la ventana ENTERA solo en busca de campos de contraseña
+    (capas 1-3), sin leer textos y con topes más altos. "si" (hay uno), "no" (no hay ninguno) o "incierto" (tampoco se
+    ha podido mirar entera: entonces en esa ventana no se usa el teclado)."""
+    inicio = ESCRITORIO.reloj()
+    raiz_dialogo = (raiz_papel or raiz.papel()) in _DIALOGOS
+    pila = [(raiz, 0, (), (raiz.nombre(),))]
+    vistos, entero = 0, True
+    while pila:
+        nodo, prof, linaje, titulos = pila.pop()
+        vistos += 1
+        if vistos > MAX_NODOS_BARRIDO or ESCRITORIO.reloj() - inicio > TIEMPO_BARRIDO or _cancelado():
+            return "incierto"
+        papel, est = nodo.papel(), nodo.estados()
+        if prof and "showing" not in est:
+            continue
+        if prof and _es_clave(nodo, papel, est, linaje, titulos, raiz_dialogo):
+            return "si"
+        if prof and papel in _SIN_BAJAR:
+            continue
+        n = nodo.n_hijos()
+        if prof >= MAX_PROF_BARRIDO or n > MAX_HIJOS_BARRIDO:
+            entero = False
+            if prof >= MAX_PROF_BARRIDO:
+                continue
+        tits = titulos + (nodo.nombre(),) if prof and papel in _DIALOGOS else titulos
+        for i in range(min(n, MAX_HIJOS_BARRIDO) - 1, -1, -1):
+            c = nodo.hijo(i)
+            if c is not None:
+                pila.append((c, prof + 1, ((nodo, i),) + linaje[:1], tits))
+    return "no" if entero else "incierto"
+
+
 def recorrer(raiz, ctx=None, *, zona=None, buscar="", raiz_papel=""):
     """Recorre UNA ventana (o solo lo de dentro de `zona`, un camino de índices) con topes de nodos, profundidad y
     tiempo, mirando Parar. Devuelve {"items", "contrasena", "terminal", "nodos", "cortado", "parado", "sin_nombre",
     "dialogo", "huella"}. Cada item: {"camino", "papel", "tipo" ("accion"|"campo"|"texto"), "nombre", "valor",
-    "marcas", "zona", "grupo", "acciones" [(índice, nombre)], "editable", "seleccion", "largo", "oculto", "activo"}.
-    Si encuentra un campo de contraseña, para en seco (`contrasena` = True) y no devuelve nada más."""
+    "marcas", "zona", "grupo", "acciones" [(índice, nombre)], "editable", "seleccion", "largo", "oculto", "activo",
+    "enfocable", "marcable", "tapado", "barra"}.
+    Si encuentra un campo de contraseña (por papel, por nombre o por contexto), para en seco (`contrasena` = True) y no
+    devuelve nada más. Con `zona`, antes mira la ventana ENTERA (un campo de contraseña fuera de la zona también cuenta).
+    Los nombres y valores salen ya sin secretos (`_sin_secretos`, `valor_secreto`)."""
+    if zona:
+        previa = recorrer(raiz, ctx, raiz_papel=raiz_papel)
+        if previa["contrasena"] or previa["parado"]:
+            return previa
     inicio = ESCRITORIO.reloj()
     base = raiz
     camino0 = ()
@@ -1073,17 +1520,19 @@ def recorrer(raiz, ctx=None, *, zona=None, buscar="", raiz_papel=""):
             base = base.hijo(i) if base is not None else None
         camino0 = tuple(zona)
     res = {"items": [], "contrasena": False, "terminal": False, "nodos": 0, "cortado": False, "parado": False,
-           "sin_nombre": 0, "dialogo": "", "huella": ""}
+           "sin_nombre": 0, "dialogo": "", "huella": "", "incierto": False, "barrido": None}
     if base is None:
         res["cortado"] = True
         return res
     raiz_dialogo = (raiz_papel or raiz.papel()) in _DIALOGOS
-    pila = [(base, camino0, 0, "", raiz_dialogo, False)]
+    titulos0 = (raiz.nombre(),)
+    # (nodo, camino, profundidad, zona, en diálogo, en menús, linaje [(padre, índice)…], títulos de ventana y cuadros)
+    pila = [(base, camino0, 0, "", raiz_dialogo, False, (), titulos0)]
     dfs = 0
     textos_dialogo = []
     ultimo_nombre = None
     while pila:
-        nodo, camino, prof, zona_txt, en_dialogo, en_menus = pila.pop()
+        nodo, camino, prof, zona_txt, en_dialogo, en_menus, linaje, titulos = pila.pop()
         res["nodos"] += 1
         if res["nodos"] > MAX_NODOS or ESCRITORIO.reloj() - inicio > TIEMPO_LECTURA:
             res["cortado"] = True
@@ -1101,11 +1550,16 @@ def recorrer(raiz, ctx=None, *, zona=None, buscar="", raiz_papel=""):
             continue
         es_raiz = camino == camino0
         interfaces = nodo.interfaces()
-        editable = "EditableText" in interfaces and ("editable" in est or papel in ("entry", "password text"))
+        editable = _editable(papel, est, interfaces)
+        una_linea = "multi-line" not in est
         nombre = _nombre_de(nodo, papel, interfaces) if not es_raiz or zona else ""
-        if campo_contrasena(papel, nombre, editable or papel == "entry"):
-            res.update(contrasena=True, items=[], dialogo="")
-            return res
+        sin_nombre = False
+        if editable or papel in ("entry", "password text"):
+            desc = nodo.descripcion()
+            sin_nombre = _sin_nombre(nodo, nombre, desc)
+            if _clave_por_campo(nodo, papel, nombre, desc, una_linea, sin_nombre, linaje, titulos, raiz_dialogo):
+                res.update(contrasena=True, items=[], dialogo="")
+                return res
         if papel == "terminal":
             res["terminal"] = True
         acciones = []
@@ -1118,14 +1572,31 @@ def recorrer(raiz, ctx=None, *, zona=None, buscar="", raiz_papel=""):
         tipo = None
         valor = None
         largo = 0
+        tapado = False
+        crudo_nombre = nombre
+        nombre = _tapar(nombre)
         if not es_raiz:
             if editable or papel == "entry":
                 tipo = "campo"
                 n_let = nodo.n_letras() if "Text" in interfaces else 0
-                valor = nodo.texto(0, min(n_let, MAX_VALOR + 1)) if n_let else ""
-                if n_let > MAX_VALOR:
+                crudo = nodo.texto(0, min(n_let, 300)) if n_let else ""
+                if crudo and ((valor_secreto(crudo) or (sin_nombre and _valor_dudoso(crudo))) if una_linea
+                              else (all(c in _MASCARA or c.isspace() for c in crudo)
+                                    or (not re.search(r"\s", crudo.strip()) and valor_secreto(crudo)))):
+                    # (varias líneas: tapado entero si solo son bolitas o si todo él es una sola ristra secreta)
+                    tapado, valor = True, None
+                else:
+                    valor = _tapar(crudo[:MAX_VALOR + 1])       # (varias líneas: cada palabra que lo parezca, tapada)
+                if n_let > MAX_VALOR and not tapado:
                     largo = n_let
             elif papel in _ACCIONABLES or acciones:
+                if papel == "combo box":
+                    nombre, valor = _valor_desplegable(nodo, crudo_nombre, interfaces)
+                    if valor is not None and _tras_etiqueta_de_clave(valor, nodo, linaje, estricto=True):
+                        valor, tapado = "[tapado]", True
+                    nombre, valor = _tapar(nombre), (_tapar(valor) if valor is not None else None)
+                elif _tras_etiqueta_de_clave(crudo_nombre, nodo, linaje, estricto=True):
+                    nombre, tapado = "[tapado]", True
                 if nombre.strip() or papel in ("combo box", "slider", "spin button"):
                     tipo = "accion"
                 else:
@@ -1135,46 +1606,74 @@ def recorrer(raiz, ctx=None, *, zona=None, buscar="", raiz_papel=""):
                     if v:
                         valor = f"{v[0]:g}"
             elif papel not in _NUNCA_LISTAR and (papel in _TEXTOS_ROL or "Text" in interfaces):
-                texto = nombre
+                texto, crudo_t = nombre, crudo_nombre
                 n_let = 0
                 if "Text" in interfaces and (not texto.strip() or papel in ("terminal", "document text")):
                     n_let = nodo.n_letras()
-                    texto = nodo.texto(0, min(n_let, 200)) if n_let else texto
+                    if n_let:
+                        crudo_t = nodo.texto(0, min(n_let, 200))
+                        texto = _tapar(crudo_t)
                 if texto.strip() and texto.strip() != (ultimo_nombre or "").strip():
                     tipo = "texto"
                     nombre = texto
+                    if _tras_etiqueta_de_clave(crudo_t, nodo, linaje):
+                        nombre, tapado = "[tapado]", True       # (la contraseña que enseña un generador o unos ajustes)
                     if n_let > LARGO:
                         largo = n_let
         if tipo:
             marcas = []
-            if papel in ("check box", "check menu item", "toggle button", "switch", "toggle", "radio button",
-                         "radio menu item"):
-                marcas.append("marcada" if ("checked" in est or "pressed" in est) else "sin marcar")
+            marcable = papel in _CHECKABLES or "checkable" in est
+            if marcable:
+                if "indeterminate" in est:
+                    marcas.append("a medias")
+                else:
+                    marcas.append("marcada" if ("checked" in est or "pressed" in est) else "sin marcar")
             if tipo in ("accion", "campo") and not est & {"enabled", "sensitive"}:
                 marcas.append("desactivado")
             if "selected" in est and papel in ("list item", "tree item", "page tab", "table cell"):
                 marcas.append("seleccionado")
             if "expanded" in est:
                 marcas.append("abierto")
+            if tapado:
+                marcas.append("tapado: parece un secreto")
             oculto = not visible
             res["items"].append({"camino": camino, "papel": papel, "tipo": tipo, "nombre": nombre, "valor": valor,
                                  "marcas": marcas, "zona": zona_txt, "grupo": 0 if dentro_dialogo else (1 if tipo != "texto" else 2),
                                  "acciones": acciones, "editable": editable or papel == "entry",
                                  "seleccion": "Selection" in interfaces, "largo": largo, "oculto": oculto,
-                                 "activo": bool(est & {"enabled", "sensitive"}), "dfs": dfs})
+                                 "activo": bool(est & {"enabled", "sensitive"}), "dfs": dfs,
+                                 "enfocable": "focusable" in est, "marcable": marcable, "tapado": tapado,
+                                 "una_linea": una_linea, "barra": zona_txt == "barra de título"})
             dfs += 1
             ultimo_nombre = nombre
             if dentro_dialogo and tipo == "texto":
                 textos_dialogo.append(B._plano(nombre, 200))
-        if prof >= MAX_PROFUNDIDAD or (papel in _SIN_BAJAR and not es_raiz):
+        if papel in _SIN_BAJAR and not es_raiz:
             continue
         hijos = nodo.n_hijos()
+        if prof >= MAX_PROFUNDIDAD or hijos > MAX_HIJOS:
+            res["cortado"] = True               # (lo de más abajo o más allá no se ha mirado: ver el barrido)
+            if prof >= MAX_PROFUNDIDAD:
+                continue
         zona_h = _zona_hija(papel, nombre or nodo.nombre(), zona_txt) if not es_raiz or zona else zona_txt
+        if papel == "title bar" or _botones_de_barra(nodo):
+            zona_h = "barra de título"
         menus_h = en_menus or papel == "menu bar"
-        for i in range(min(hijos, 400) - 1, -1, -1):
+        titulos_h = titulos + (nodo.nombre(),) if papel in _DIALOGOS and not es_raiz else titulos
+        for i in range(min(hijos, MAX_HIJOS) - 1, -1, -1):
             c = nodo.hijo(i)
             if c is not None:
-                pila.append((c, camino + (i,), prof + 1, zona_h, dentro_dialogo, menus_h))
+                pila.append((c, camino + (i,), prof + 1, zona_h, dentro_dialogo, menus_h, ((nodo, i),) + linaje[:1],
+                             titulos_h))
+    if zona:                                    # (la ventana entera ya se ha mirado antes, en `previa`)
+        res["barrido"], res["incierto"] = previa.get("barrido"), previa.get("incierto", False)
+    elif res["cortado"] and not res["parado"]:
+        # (un campo de contraseña puede estar más allá del tope: otra pasada, solo para eso y con topes más altos)
+        b = _barrido_claves(raiz, raiz_papel)
+        if b == "si":
+            res.update(contrasena=True, items=[], dialogo="")
+            return res
+        res["barrido"], res["incierto"] = b, b == "incierto"
     res["items"].sort(key=lambda it: (it["grupo"], it["dfs"]))
     if not textos_dialogo and raiz_dialogo:
         textos_dialogo = [B._plano(it["nombre"], 200) for it in res["items"] if it["tipo"] == "texto"]
@@ -1278,7 +1777,7 @@ def _registrar(ctx, vref, ventrada, v, rec, params, primera_extra="", desde=1, z
 
 
 def _obs_lectura(ctx, vref, v, lineas, mostrados, total, siguiente, L, cabeza, params):
-    titulo = f" · {B.marcado(v['titulo'], 60)}" if v.get("titulo") else ""     # (el título lo pone la página o el documento)
+    titulo = f" · {B.marcado(_titulo_visible(v['titulo']), 60)}" if v.get("titulo") else ""   # (lo pone la página o el documento)
     primera = f"{cabeza}VENTANA {vref} · {B.marcado(v['app'], 60)}{titulo} · lectura L{L} · {len(mostrados)} de {total} elementos"
     notas = []
     if siguiente:
@@ -1343,7 +1842,7 @@ def _lector(ctx, v):
         return None
     cajas = sorted(cajas, key=lambda c: (int(c["y"]) // 12, int(c["x"])))[:MAX_ELEMENTOS]
     items = [{"camino": ("L", i, int(c["x"]) // 8, int(c["y"]) // 8), "papel": "lector", "tipo": "lector",
-              "nombre": str(c["text"]), "valor": None, "marcas": [], "zona": "", "grupo": 1, "acciones": [],
+              "nombre": _tapar(str(c["text"])), "valor": None, "marcas": [], "zona": "", "grupo": 1, "acciones": [],
               "editable": False, "seleccion": False, "largo": 0, "oculto": False, "activo": True, "dfs": i,
               "caja": (int(c["x"]), int(c["y"]), int(c["w"]), int(c["h"]))}
              for i, c in enumerate(cajas) if str(c["text"]).strip()]
@@ -1355,6 +1854,9 @@ def _volver_a_recorrer(ctx, ventrada, v):
     """La lectura con los mismos parámetros que la última (para comparar la huella antes de actuar)."""
     params = ventrada.get("params") or {}
     if params.get("via") == "lector":
+        if _hay_contrasena(v["nodo"], v["papel"]):        # (el lector no ve los campos: la accesibilidad, sí)
+            return {"items": [], "contrasena": True, "terminal": False, "huella": "", "dialogo": "", "cortado": False,
+                    "parado": False, "nodos": 0, "sin_nombre": 0}
         rec = _lector(ctx, v)
         return rec or {"items": [], "contrasena": False, "terminal": False, "huella": "", "dialogo": "",
                        "cortado": True, "parado": False, "nodos": 0, "sin_nombre": 0}
@@ -1382,16 +1884,18 @@ def _leer(ctx, args):
         zona_item = {"camino": zona_camino, "papel": ze["papel"], "nombre": ze["nombre"], "seleccion": ze.get("seleccion"),
                      "largo": ze.get("largo", 0)}
         if ze.get("largo") and ze.get("tipo") in ("texto", "campo"):
+            if _hay_contrasena(v["nodo"], v["papel"]):
+                ctx.refs.olvidar("e", padre=vref)
+                return _no_leo_contrasena(ctx, vref, v)
             return _leer_texto_largo(ctx, vref, v, ze, args.get("desde") or 1)
     rec = recorrer(v["nodo"], ctx, zona=zona_camino, buscar=args.get("buscar", ""), raiz_papel=v["papel"])
     if rec["contrasena"]:
         ctx.refs.olvidar("e", padre=vref)
-        return B.resultado("necesita_alumno", _t("contrasena", idioma, app=v["app"]),
-                           f"necesita-alumno: la ventana {vref} ({B.marcado(v['app'], 60)}) pide una contraseña; la escribe el alumno. "
-                           "No se ha leído nada más.")
+        return _no_leo_contrasena(ctx, vref, v)
     params = {"zona": zona_camino, "buscar": args.get("buscar", ""), "zona_ref": None, "via": "accesibilidad"}
     via_lector = False
-    if len([it for it in rec["items"] if it["nombre"].strip()]) < 3 and not zona_camino and not args.get("buscar"):
+    if len([it for it in rec["items"] if it["nombre"].strip()]) < 3 and not zona_camino and not args.get("buscar") \
+            and not any(it.get("tapado") for it in rec["items"]):     # (lo tapado no se lee con el lector de pantalla)
         lect = _lector(ctx, v)
         if lect and lect["items"]:
             rec, via_lector = lect, True
@@ -1399,6 +1903,8 @@ def _leer(ctx, args):
     lineas, mostrados, total, siguiente, L, params = _registrar(ctx, vref, ventrada, v, rec, params,
                                                                   desde=args.get("desde") or 1, zona_item=zona_item)
     cabeza = "PARADO a medias · " if rec["parado"] else ("CORTADO por tope · " if rec["cortado"] else "")
+    if rec.get("incierto"):
+        cabeza += "demasiado grande para mirarla entera: en ella no se usa el teclado · "
     if via_lector:
         cabeza += "con el LECTOR de pantalla (puede tener errores) · "
     o = _obs_lectura(ctx, vref, v, lineas, mostrados, total, siguiente, L, cabeza, params)
@@ -1411,8 +1917,19 @@ def _leer(ctx, args):
     else:
         texto = _t("leida", idioma, app=v["app"], n=total)
     estado = "fallo" if rec["parado"] else "hecho"
-    return B.resultado(estado, texto, o, refs={vref: v["app"], **{e: B._plano(it["nombre"], 40) for e, it in mostrados}},
+    return B.resultado(estado, texto, o, refs={vref: v["app"], **{e: _vista_ref(it) for e, it in mostrados}},
                        comprobado=not rec["parado"])
+
+
+def _vista_ref(it):
+    """Lo que se enseña de un elemento en `refs`: su nombre (ya sin secretos) o, si no tiene, su papel."""
+    return B._plano(it["nombre"], 40) or PAPEL_LLANO.get(it["papel"], "elemento")
+
+
+def _no_leo_contrasena(ctx, vref, v, hecho="No se ha leído nada más."):
+    return B.resultado("necesita_alumno", _t("contrasena", ctx.idioma, app=v["app"]),
+                       f"necesita-alumno: la ventana {vref} ({B.marcado(v['app'], 60)}) pide una contraseña; la escribe el "
+                       f"alumno. {hecho} No la leas ni la toques mientras tenga ese campo.")
 
 
 def _leer_texto_largo(ctx, vref, v, ze, desde):
@@ -1426,8 +1943,9 @@ def _leer_texto_largo(ctx, vref, v, ze, desde):
     total = nodo.n_letras()
     sitio = min(MAX_TEXTO_LARGO, _tope_obs(ctx) - 260)
     k = max(0, int(desde) - 1)
-    trozo = nodo.texto(k, min(total, k + sitio))
-    hasta = k + len(trozo)
+    crudo = nodo.texto(k, min(total, k + sitio))
+    trozo = _tapar(crudo)
+    hasta = k + len(crudo)                  # (las letras del programa, no las del texto ya tapado)
     notas = [f"SIGUE: leer ventana={vref} zona={ze['ref']} desde={hasta + 1}"] if hasta < total else []
     primera = f"TEXTO de {ze['ref']} en {vref} · {B.marcado(v['app'], 60)} · letras {k + 1}-{hasta} de {total}"
     o = B.obs(primera, trozo, origen=f"ventana {vref} ({B.marcado(v['app'], 60)})", notas=notas, ctx=ctx)
@@ -1451,7 +1969,7 @@ def _abiertas(ctx, args):
         permiso_ver = (not B.app_vedada(v["app_id"], "ver")) and B.permiso_app(v["app_id"], "ver", ctx) == "si"
         s = f"{vref} {B.marcado(v['app'], 60)}"
         if permiso_ver and v["titulo"]:
-            s += f" · «{_limpio(v['titulo'], 60)}»"
+            s += f" · «{_limpio(_titulo_visible(v['titulo']), 60)}»"
         elif not permiso_ver:
             s += " (título oculto hasta que des permiso)"
         if v["papel"] in _DIALOGOS:
@@ -1517,9 +2035,7 @@ def _preparar(ctx, args, para="manejar"):
     rec = _volver_a_recorrer(ctx, ventrada, v)
     if rec["contrasena"]:
         ctx.refs.olvidar("e", padre=vref)
-        raise _Rechazo(B.resultado("necesita_alumno", _t("contrasena", idioma, app=v["app"]),
-                                   f"necesita-alumno: la ventana {vref} ({B.marcado(v['app'], 60)}) pide una contraseña; la escribe el "
-                                   "alumno. No se ha hecho nada."))
+        raise _Rechazo(_no_leo_contrasena(ctx, vref, v, "No se ha hecho nada."))
     if rec["parado"]:
         raise _Rechazo(B.resultado("fallo", B.t("parado", idioma), "parado: el alumno ha pulsado Parar; no se ha hecho nada."))
     if rec["huella"] != ventrada.get("huella") or ventrada.get("lectura") is None:
@@ -1532,7 +2048,7 @@ def _releer(ctx, vref, ventrada, v, rec, texto, cabeza):
     params = dict(ventrada.get("params") or {"zona": None, "buscar": "", "via": "accesibilidad"})
     lineas, mostrados, total, siguiente, L, params = _registrar(ctx, vref, ventrada, v, rec, params)
     o = _obs_lectura(ctx, vref, v, lineas, mostrados, total, siguiente, L, cabeza, params)
-    return B.resultado("no_puedo", texto, o, refs={vref: v["app"], **{e: B._plano(it["nombre"], 40) for e, it in mostrados}})
+    return B.resultado("no_puedo", texto, o, refs={vref: v["app"], **{e: _vista_ref(it) for e, it in mostrados}})
 
 
 def _elemento(ctx, prep, eref):
@@ -1679,10 +2195,14 @@ def _diferencias(antes, ahora):
         if y is None:
             continue
         if (y["nombre"], y["valor"], tuple(y["marcas"])) != (x["nombre"], x["valor"], tuple(x["marcas"])):
+            marcas = f" [{', '.join(x['marcas'])}]" if x["marcas"] != y["marcas"] else ""
+            quien = PAPEL_LLANO.get(x["papel"], x["papel"]) + (f" «{_limpio(x['nombre'], 30)}»" if x["nombre"].strip() else "")
+            if x.get("tapado") or y.get("tapado"):
+                out.append(f"cambió {quien} (su valor está tapado){marcas}")
+                continue
             antes_t = _limpio(f"{y['valor'] if y['valor'] is not None else y['nombre']}", 40)
             ahora_t = _limpio(f"{x['valor'] if x['valor'] is not None else x['nombre']}", 40)
-            marcas = f" [{', '.join(x['marcas'])}]" if x["marcas"] != y["marcas"] else ""
-            out.append(f"cambió {PAPEL_LLANO.get(x['papel'], x['papel'])} «{_limpio(x['nombre'], 30)}»: «{antes_t}» → «{ahora_t}»{marcas}")
+            out.append(f"cambió {quien}: «{antes_t}» → «{ahora_t}»{marcas}")
     nuevos = [x for c, x in b.items() if c not in a]
     for x in nuevos[:5]:
         out.append(f"nuevo: {PAPEL_LLANO.get(x['papel'], x['papel'])} «{_limpio(x['nombre'], 40)}»" + (f" ({x['zona']})" if x["zona"] else ""))
@@ -1703,8 +2223,10 @@ def _resultado_accion(ctx, prep, texto_ok, primera, rec, cambios, nuevas, compro
     for nv in nuevas[:3]:
         r = _ref_ventana(ctx, nv)
         refs[r] = nv["app"]
-        lineas_n.append(f"ventana nueva {r}: {B.marcado(nv['app'], 60)}" + (f" · {B.marcado(nv['titulo'], 50)}" if nv["titulo"] else "")
-                        + (" · cuadro de diálogo" if nv["papel"] in _DIALOGOS else ""))
+        pide = _hay_contrasena(nv["nodo"], nv["papel"])
+        lineas_n.append(f"ventana nueva {r}: {B.marcado(nv['app'], 60)}" + (f" · {B.marcado(_titulo_visible(nv['titulo']), 50)}" if nv["titulo"] else "")
+                        + (" · cuadro de diálogo" if nv["papel"] in _DIALOGOS else "")
+                        + (" · PIDE UNA CONTRASEÑA: la escribe el alumno; no la leas ni la toques" if pide else ""))
     visto = bool(cambios or nuevas) if comprobado is None else comprobado
     texto = texto_ok + _t("con_cambio" if visto else "sin_cambio", idioma)
     cab = f"{primera}: hecho · " + ("COMPROBADO: se ve el cambio" if visto else "NO SE VE CAMBIO en la ventana")
@@ -1722,7 +2244,7 @@ def _resultado_accion(ctx, prep, texto_ok, primera, rec, cambios, nuevas, compro
     vv = dict(v)
     lineas, mostrados, total, siguiente, L, _ = _registrar(ctx, vref, prep["ventrada"], vv, rec, params,
                                                           primera_extra="\n".join(cuerpo))
-    refs.update({e: B._plano(it["nombre"], 40) for e, it in mostrados})
+    refs.update({e: _vista_ref(it) for e, it in mostrados})
     datos_ = ("\n".join(cuerpo) + "\n" if cuerpo else "") + f"--- lectura nueva L{L} ({len(mostrados)} de {total}):\n" + "\n".join(lineas)
     notas = [f"SIGUE: leer ventana={vref} desde={siguiente}"] if siguiente else []
     o = B.obs(cab + extra_obs, datos_, origen=f"ventana {vref} ({B.marcado(v['app'], 60)})", notas=notas, ctx=ctx)
@@ -1731,9 +2253,176 @@ def _resultado_accion(ctx, prep, texto_ok, primera, rec, cambios, nuevas, compro
 
 # ================================================================ 13. MANOS: pulsar, escribir, elegir, tecla
 
+def _foco(ventana):
+    """(camino, nodo) del elemento que tiene el foco del teclado en esa ventana (estado «focused»), o (None, None)."""
+    pila, vistos = [(ventana, ())], 0
+    hallado = (None, None)
+    while pila and vistos < MAX_NODOS:
+        x, camino = pila.pop()
+        vistos += 1
+        est = x.estados()
+        if camino and "showing" not in est:
+            continue
+        if camino and "focused" in est:
+            hallado = (camino, x)          # (el más hondo: un panel puede decir «focused» y su campo también)
+        if len(camino) < MAX_PROFUNDIDAD:
+            for i in range(min(x.n_hijos(), MAX_HIJOS) - 1, -1, -1):
+                c = x.hijo(i)
+                if c is not None:
+                    pila.append((c, camino + (i,)))
+    return hallado
+
+
+def _linaje(v, camino):
+    """(linaje, títulos) de un elemento por su camino: [(padre, índice), (abuelo, índice del padre)] y los títulos de la
+    ventana y de los cuadros por los que pasa (lo que necesitan las capas 1-3 fuera de `recorrer`)."""
+    nodos = [v["nodo"]]
+    for i in camino:
+        nodos.append(nodos[-1].hijo(i) if nodos[-1] is not None else None)
+    linaje = tuple((nodos[-2 - k], camino[-1 - k]) for k in range(min(2, len(camino))))
+    titulos = (v["nodo"].nombre(),) + tuple(n.nombre() for n in nodos[1:-1] if n is not None and n.papel() in _DIALOGOS)
+    return linaje, titulos
+
+
+def _foco_secreto(v, camino, foco):
+    """¿El foco del teclado está en un campo de contraseña (capas 1-3) o con un valor que parece un secreto (capa 4)?
+    Un campo de varias líneas (un documento) solo cuenta si es de contraseña."""
+    papel, est, ifs = foco.papel(), foco.estados(), foco.interfaces()
+    if papel != "password text" and not _editable(papel, est, ifs) and papel != "entry":
+        return False
+    linaje, titulos = _linaje(v, camino)
+    if _es_clave(foco, papel, est, linaje, titulos, v["papel"] in _DIALOGOS):
+        return True
+    if "multi-line" in est:
+        return False
+    crudo = foco.texto(0, min(foco.n_letras(), 300)) if "Text" in ifs else ""
+    nombre = _nombre_de(foco, papel, ifs)
+    return valor_secreto(crudo) or (_sin_nombre(foco, nombre, foco.descripcion()) and _valor_dudoso(crudo))
+
+
+def _sin_teclado_aqui(ctx, prep):
+    """Si la ventana no se ha podido mirar entera (ni con el barrido), en ella no se usa el teclado: podría tener un campo
+    de contraseña más allá del tope (con el foco puesto)."""
+    if prep["rec"].get("incierto"):
+        raise _Rechazo(B.resultado("no_puedo", _t("ventana_grande", ctx.idioma, app=prep["v"]["app"]),
+                                   f"no-puedo: la ventana {prep['vref']} es demasiado grande para comprobar entera que no "
+                                   "tiene un campo de contraseña: en ella no se usa el teclado. Prueba «pulsar» en un botón "
+                                   "con acción o «escribir» en un campo que lo acepte sin teclado; si no, que lo haga el alumno."))
+
+
+def _contar_enfocables(ventana):
+    pila, vistos, n = [ventana], 0, 0
+    while pila and vistos < MAX_NODOS:
+        x = pila.pop()
+        vistos += 1
+        est = x.estados()
+        if x is not ventana and "showing" not in est:
+            continue
+        if "focusable" in est:
+            n += 1
+        for i in range(min(x.n_hijos(), 200)):
+            c = x.hijo(i)
+            if c is not None:
+                pila.append(c)
+    return n
+
+
+def _llevar_foco(ctx, prep, nodo, manos):
+    """Pone el foco del teclado en `nodo` y lo COMPRUEBA: primero se lo pide la accesibilidad (GTK 3 lo deja; GTK 4,
+    no); si no, Tab y, tras cada pulsación, se mira quién tiene el foco. Tope: los elementos enfocables de la ventana
+    más 3. En un campo de varias líneas se usa Ctrl+Tab (Tab escribiría un tabulador). Si el foco se queda quieto, se
+    para. Devuelve las pulsaciones de Tab, o None si no ha llegado."""
+    import host
+    ventana = prep["v"]["nodo"]
+
+    def llegado():
+        return "focused" in nodo.estados()
+    if llegado():
+        return 0
+    nodo.enfocar()
+    ESCRITORIO.dormir(0.05)
+    if llegado():
+        return 0
+    tope = _contar_enfocables(ventana) + 3
+    pulsaciones = 0
+    antes, foco = _foco(ventana)
+    while pulsaciones < tope:
+        _comprobar_parar(ctx)
+        if "active" not in ventana.estados():
+            raise _Rechazo(B.resultado("fallo", _t("cambio_delante", ctx.idioma),
+                                       f"parado: la ventana ha dejado de estar delante tras {pulsaciones} pulsaciones de Tab."))
+        multi = foco is not None and "EditableText" in foco.interfaces() and "multi-line" in foco.estados()
+        mods, tecla = host.parse_combo("ctrl+tab" if multi else "tab")
+        manos.combinacion(mods, tecla)
+        pulsaciones += 1
+        ESCRITORIO.dormir(0.05)
+        if llegado():
+            return pulsaciones
+        ahora, foco = _foco(ventana)
+        if ahora is not None and ahora == antes:          # (el foco no se mueve: no se insiste)
+            return None
+        antes = ahora
+    return None
+
+
+def _pulsar_con_teclado(ctx, prep, eref, it, nombre):
+    """Un elemento enfocable sin ninguna acción (las casillas de GTK 4): el foco hasta él (comprobado) y Espacio; en una
+    casilla se comprueba después que «checked» ha cambiado. Sin teclado o sin la ventana delante, lo dice en llano."""
+    import host
+    idioma, v = ctx.idioma, prep["v"]
+    marcar = bool(it.get("marcable"))
+    manos = ESCRITORIO.manos()
+    if manos is None:
+        raise _Rechazo(B.resultado("no_puedo", _t("sin_teclado_marcar" if marcar else "sin_teclado_pulsar", idioma, nombre=nombre),
+                                   f"no-puedo: {eref} «{nombre}» no tiene acción: solo se puede con el teclado, y en este "
+                                   "escritorio no hay teclado. Que lo haga el alumno; no lo repitas."))
+    _sin_teclado_aqui(ctx, prep)
+    vv = _buscar_ventana(v["clave"])
+    if vv is None or not vv["activa"]:
+        raise _Rechazo(B.resultado("necesita_alumno", _t("delante_marcar" if marcar else "delante_pulsar", idioma,
+                                                         nombre=nombre, app=v["app"]),
+                                   f"necesita-alumno: {eref} «{nombre}» no tiene acción; se hace con el teclado, y la ventana "
+                                   f"{prep['vref']} no está delante. Pide al alumno que la ponga delante y repite «pulsar»."))
+    nodo = _nodo(v, it["camino"])
+    if nodo is None:
+        raise _Rechazo(B.resultado("no_puedo", _t("elemento_ido", idioma, nombre=nombre, app=v["app"]), "rechazado: ya no está."))
+    n = _llevar_foco(ctx, prep, nodo, manos)
+    if n is None:
+        raise _Rechazo(B.resultado("no_puedo", _t("foco_no_llega", idioma, nombre=nombre),
+                                   f"no-puedo: con Tab el foco no llega a {eref}; no se ha pulsado nada. No lo repitas: "
+                                   "que lo haga el alumno."))
+    antes = "checked" in nodo.estados()
+    _comprobar_parar(ctx)
+    if "focused" not in nodo.estados() or "active" not in v["nodo"].estados():      # (justo antes del Espacio)
+        raise _Rechazo(B.resultado("fallo", _t("cambio_delante", idioma), "parado: el foco o la ventana han cambiado; no se pulsa."))
+    mods, tecla = host.parse_combo("space")
+    manos.combinacion(mods, tecla)
+    if marcar:
+        for _ in range(5):
+            ESCRITORIO.dormir(0.1)
+            if ("checked" in nodo.estados()) != antes:
+                return n
+        raise _Rechazo(B.resultado("fallo", _t("no_cambia", idioma, nombre=nombre),
+                                   f"fallo: Espacio en {eref} con el foco puesto, pero no ha cambiado; no se insiste."))
+    return n
+
+
+# lo que se «pulsa» con Espacio cuando no tiene ninguna acción (un texto o una etiqueta, no: Espacio no hace nada ahí)
+_PULSABLES_TECLADO = frozenset(("check box", "radio button", "toggle button", "push button", "button", "switch", "toggle",
+                                "check menu item", "radio menu item", "menu item", "link", "page tab"))
+
+
+def _es_cerrar_de_barra(it):
+    return bool(it.get("barra")) and _plegar(it["nombre"]) in _CERRAR_N
+
+
 def _hacer_pulsar(ctx, prep, eref, e, it):
     idioma, v = ctx.idioma, prep["v"]
     nombre = _limpio(it["nombre"], 40)
+    if _es_cerrar_de_barra(it) and not prep["ventrada"].get("propia"):
+        raise _Rechazo(B.resultado("no_puedo", _t("cerrar_ajena", idioma, app=v["app"]),
+                                   f"rechazado: {eref} es el botón de cerrar de la barra de título, y {prep['vref']} no la "
+                                   "abrió el Asistente: no se cierra."))
     if it["tipo"] == "campo":
         raise _Rechazo(B.resultado("no_puedo", _t("no_pulsable", idioma, nombre=nombre),
                                    f"rechazado: {eref} es un campo de texto; para escribir usa «escribir»."))
@@ -1751,14 +2440,19 @@ def _hacer_pulsar(ctx, prep, eref, e, it):
             and "Selection" in padre.interfaces():
         # (GTK 4 y Qt: un elemento de lista sin acción se elige desde su lista: es solo seleccionarlo)
         hecho = padre.elegir_hijo(it["camino"][-1])
+    elif it["tipo"] != "lector" and not it["acciones"] and it.get("enfocable") and it["papel"] in _PULSABLES_TECLADO:
+        # (GTK 4: casillas y opciones SIN ninguna acción; solo se pueden con el teclado: Tab hasta ellas y Espacio)
+        n = _pulsar_con_teclado(ctx, prep, eref, it, nombre)
+        prep["via_pulsar"] = f"con el teclado (Tab ×{n} y Espacio)"
+        return _t("pulsado_teclado", idioma, nombre=nombre, app=v["app"])
     elif it["tipo"] == "lector" or not it["acciones"]:
         manos = ESCRITORIO.manos()
         caja = it.get("caja") or (_nodo(v, it["camino"]).caja() if it["tipo"] != "lector" else None)
         if manos is None or not getattr(manos, "raton", False) or not caja or not v["activa"] \
                 or not _coordenadas_fiables(ctx, v):
             raise _Rechazo(B.resultado("no_puedo", _t("no_pulsable", idioma, nombre=nombre),
-                                       f"rechazado: {eref} no tiene una acción de la lista blanca y el ratón no vale aquí "
-                                       "(sin teclado/ratón, sin sitio conocido o la ventana no está delante)."))
+                                       f"no-puedo: {eref} «{nombre}» no tiene acción, no se puede enfocar con el teclado y "
+                                       "el ratón no sirve en esta ventana. Que lo haga el alumno; no lo repitas."))
         x, y, w, h = caja
         manos.clic(x + w // 2, y + h // 2)
         hecho = True
@@ -1780,11 +2474,16 @@ def _escribir_teclado(ctx, prep, nodo, texto, sustituir):
     manos = ESCRITORIO.manos()
     if manos is None:
         return None
+    _sin_teclado_aqui(ctx, prep)
     lista = _escanear()
     vv = _buscar_ventana(prep["v"]["clave"], lista)
-    if vv is None or not vv["activa"]:
+    if vv is None or not vv["activa"]:                     # (ni Ctrl+A ni una letra con la ventana detrás)
+        raise _Rechazo(B.resultado("necesita_alumno", _t("poner_delante", ctx.idioma, app=prep["v"]["app"]),
+                                   f"necesita-alumno: el programa no acepta el texto por accesibilidad y hay que escribirlo "
+                                   f"con el teclado, pero la ventana {prep['vref']} no está delante. Pide al alumno que la "
+                                   "ponga delante y repite «escribir». No se ha escrito nada."))
+    if _llevar_foco(ctx, prep, nodo, manos) is None:       # (el foco, COMPROBADO en ese campo: si no, ni una letra)
         return None
-    nodo.enfocar()
     if sustituir:
         mods, tecla = host.parse_combo("ctrl+a")
         manos.combinacion(mods, tecla)
@@ -1792,9 +2491,9 @@ def _escribir_teclado(ctx, prep, nodo, texto, sustituir):
     ventana = prep["v"]["nodo"]
     for ch in texto:
         _comprobar_parar(ctx)
-        if "active" not in ventana.estados():          # (mirar solo esta ventana es barato: se hace en cada letra)
+        if "active" not in ventana.estados() or "focused" not in nodo.estados():    # (se mira en cada letra)
             raise _Rechazo(B.resultado("fallo", _t("cambio_delante", ctx.idioma),
-                                       f"parado: la ventana ha dejado de estar delante tras {mandadas} letras; no se sigue."))
+                                       f"parado: la ventana o el foco han cambiado tras {mandadas} letras; no se sigue."))
         manos.letra(ch)
         mandadas += 1
     return mandadas
@@ -1820,7 +2519,17 @@ def _hacer_escribir(ctx, prep, eref, e, it, texto, sustituir):
     if _NOMBRE_PRIVADO.search(_plegar(it["nombre"])):
         raise _Rechazo(B.resultado("necesita_alumno", _t("campo_privado", idioma, nombre=nombre),
                                    f"necesita-alumno: {eref} es un campo de pago o identidad; lo rellena el alumno."))
-    if texto_privado(texto):
+    nodo = _nodo(v, it["camino"])
+    if campo_contrasena(it["papel"], it["nombre"], True, nodo.descripcion() if nodo is not None else ""):
+        raise _Rechazo(B.resultado("necesita_alumno", _t("contrasena", idioma, app=v["app"]),
+                                   f"necesita-alumno: {eref} es un campo de contraseña; lo escribe el alumno. No se ha escrito nada."))
+    if it.get("tapado") or (nodo is not None and it.get("una_linea", True) and valor_secreto(_valor_campo(v, it["camino"]))):
+        raise _Rechazo(B.resultado("necesita_alumno", _t("campo_secreto", idioma, nombre=nombre),
+                                   f"necesita-alumno: {eref} tiene un valor que parece un secreto (tapado); no se toca. "
+                                   "No se ha escrito nada."))
+    junto = texto if sustituir or not it.get("una_linea", True) else (_valor_campo(v, it["camino"]) or "") + texto
+    if texto_privado(texto) or valor_secreto(texto) or texto_privado(junto) or valor_secreto(junto):
+        # (también lo que queda al AÑADIR: «S3cr» y luego «eto!2026» no pasan por trozos)
         raise _Rechazo(B.resultado("necesita_alumno", _t("dato_privado", idioma),
                                    "necesita-alumno: lo que se iba a escribir parece una contraseña, un dato de pago o de "
                                    "identidad; lo escribe el alumno. No se ha escrito nada."))
@@ -1848,62 +2557,196 @@ def _hacer_escribir(ctx, prep, eref, e, it, texto, sustituir):
     return ok, via, nombre
 
 
-def _hacer_elegir(ctx, prep, eref, e, it, opcion):
-    idioma, v = ctx.idioma, prep["v"]
-    nombre = _limpio(it["nombre"], 40) or "lista"
-    nodo = _nodo(v, it["camino"])
-    if nodo is None:
-        raise _Rechazo(B.resultado("no_puedo", _t("elemento_ido", idioma, nombre=nombre, app=v["app"]), "rechazado: ya no está."))
-    candidatos = []          # (padre, índice dentro del padre, nodo, nombre)
-    pila, vistos = [(nodo, 0)], 0
-    while pila and vistos < 300:
-        x, d = pila.pop(0)
+ACCION_ELEGIR_LISTA = "default.activate"   # GTK 4: SOLO la del «list box» emergente de un desplegable, al elegir
+_PAPELES_OPCION = frozenset(("menu item", "list item", "tree item", "radio menu item", "check menu item", "table cell",
+                             "option", "radio button"))
+
+
+def _accion_blanca(nodo):
+    """(índice, nombre) de la acción de la LISTA BLANCA de ese nodo con más prioridad, o None. Nunca «la primera
+    acción» a ciegas: en GTK 4 la primera de una etiqueta es «copiar al portapapeles»."""
+    if "Action" not in nodo.interfaces():
+        return None
+    orden = {a: k for k, a in enumerate(ACCIONES_OK)}
+    ac = [(i, _accion_norm(a)) for i, a in enumerate(nodo.acciones()[:20]) if _accion_norm(a) in ACCIONES_OK]
+    return sorted(ac, key=lambda a: orden.get(a[1], 99))[0] if ac else None
+
+
+def _accion_nombrada(nodo, nombre):
+    if "Action" not in nodo.interfaces():
+        return None
+    return next((i for i, a in enumerate(nodo.acciones()[:20]) if _accion_norm(a) == nombre), None)
+
+
+def _opciones(nodo):
+    """[(padre, índice en el padre, nodo, nombre, cadena)] de las opciones de dentro de una lista o desplegable. El
+    nombre de una opción sin nombre es el de su etiqueta de dentro (GTK 4). `cadena`: los nodos que hay entre el
+    desplegable y la lista (para encontrar el «list box» emergente de GTK 4). El botón que abre no es una opción."""
+    out = []
+    pila, vistos = [(nodo, 0, ())], 0
+    while pila and vistos < 400:
+        x, d, cadena = pila.pop(0)
         vistos += 1
         for i in range(min(x.n_hijos(), 200)):
             c = x.hijo(i)
             if c is None:
                 continue
-            cn = c.nombre()
-            if cn.strip() and c.papel() in ("menu item", "list item", "tree item", "radio menu item", "check menu item",
-                                            "table cell", "option", "radio button"):
-                candidatos.append((x, i, c, cn))
-            if d < 3:
-                pila.append((c, d + 1))
-    q = _plegar(opcion)
-    exactos = [c for c in candidatos if _plegar(c[3]) == q]
-    elegido = exactos[0] if len(exactos) == 1 else None
-    if elegido is None and not exactos:
-        empiezan = [c for c in candidatos if _plegar(c[3]).startswith(q)]
-        if len(empiezan) == 1:
-            elegido = empiezan[0]
-        elif len(empiezan) > 1:
-            raise _Rechazo(B.resultado("no_puedo", _t("opcion_varias", idioma, nombre=nombre, opcion=_limpio(opcion, 40)),
-                                       f"rechazado: varias opciones empiezan por «{_limpio(opcion, 40)}»: "
-                                       + ", ".join(_limpio(c[3], 30) for c in empiezan[:6])))
-    if elegido is None and exactos:
-        elegido = exactos[0]
-    if elegido is None:
-        parecidas = ", ".join(_limpio(c[3], 30) for c in candidatos[:8])
-        raise _Rechazo(B.resultado("no_puedo", _t("opcion_no", idioma, nombre=nombre, opcion=_limpio(opcion, 40)),
-                                   f"rechazado: no hay opción «{_limpio(opcion, 40)}»" + (f"; hay: {parecidas}" if parecidas else "")))
-    padre, i, hijo_n, hn = elegido
-    _mirar_riesgo(ctx, prep, "elegir", eref, hn, _plegar(opcion), describir("elegir", {"_app": v["app"], "_elemento": nombre,
-                                                                                      "opcion": _limpio(hn, 40)}, idioma))
-    _comprobar_parar(ctx)
-    _sigue_delante(ctx, prep)
-    if _cancelado():
-        raise NoContesta()
-    hecho = False
-    if "Selection" in padre.interfaces():
-        hecho = padre.elegir_hijo(i)
-    if not hecho:
-        acciones = [(k, _accion_norm(a)) for k, a in enumerate(hijo_n.acciones()) if _accion_norm(a) in ACCIONES_OK]
-        if acciones:
-            orden = {a: k for k, a in enumerate(ACCIONES_OK)}
-            hecho = hijo_n.accion(sorted(acciones, key=lambda a: orden.get(a[1], 99))[0][0])
-    if not hecho:
-        raise _Rechazo(B.resultado("fallo", _t("accion_fallo", idioma, nombre=nombre), f"fallo: no se ha podido elegir en {eref}."))
-    return _t("elegido", idioma, opcion=_limpio(hn, 40), nombre=nombre), hn
+            p = c.papel()
+            if p in ("toggle button", "push button"):
+                continue
+            if p in _PAPELES_OPCION:
+                cn = _tapar(_nombre_de(c, p, c.interfaces()))          # (una opción que parece un secreto, tapada)
+                if cn.strip():
+                    out.append((x, i, c, cn, cadena))
+                continue
+            if d < 7:
+                pila.append((c, d + 1, cadena + (c,)))
+    return out
+
+
+def _abridor(nodo):
+    """(nodo, índice de acción) de lo que abre el desplegable: su propia acción de la lista blanca (GTK 3: «press») o la
+    del botón de dentro (GTK 4: el «toggle button»). (None, None) si no hay."""
+    a = _accion_blanca(nodo)
+    if a is not None:
+        return nodo, a[0]
+    for i in range(min(nodo.n_hijos(), 6)):
+        c = nodo.hijo(i)
+        if c is not None and c.papel() in ("toggle button", "push button"):
+            a = _accion_blanca(c)
+            if a is not None:
+                return c, a[0]
+    return None, None
+
+
+def _abierto(nodo):
+    """¿El desplegable está abierto? (GTK 4: estado «expanded»; GTK 3: su menú de dentro se ve)."""
+    if "expanded" in nodo.estados():
+        return True
+    for i in range(min(nodo.n_hijos(), 6)):
+        c = nodo.hijo(i)
+        if c is not None and c.papel() in ("menu", "list box", "window") and "showing" in c.estados():
+            return True
+    return False
+
+
+def _eleccion_vale(nodo, hijo_n, hn, es_combo, nombre_es_valor=False):
+    """¿Se ve elegida la opción? True (sí), False (se ve que NO: sigue otra) o None (el programa no lo dice). En un
+    desplegable cuyo nombre es su valor (GTK 4): por el nombre. En otro (GTK 3, Qt): la opción que da su Selection (si
+    da el menú o la lista de dentro, la elegida de ahí); si no da ninguna, el estado «selected» de la opción con el
+    desplegable ya cerrado. En una lista: la opción está seleccionada (si la lista no lo dice, se da por buena)."""
+    q = _plegar(hn)
+    if es_combo:
+        if _plegar(_tapar(nodo.nombre())) == q:
+            return True
+        if nombre_es_valor:
+            return False
+        s = _opcion_elegida(nodo)
+        sn = _plegar(_tapar(_nombre_de(s, s.papel(), s.interfaces()))) if s is not None else ""
+        if sn:
+            return sn == q
+        if not _abierto(nodo) and hijo_n.estados() & {"selected", "checked"}:
+            return True
+        return None
+    est = hijo_n.estados()
+    return bool(est & {"selected", "checked"}) or "selectable" not in est
+
+
+def _hacer_elegir(ctx, prep, eref, e, it, opcion):
+    """Elegir una opción. GTK 3 (ComboBoxText): «press» del desplegable y la acción de la opción. GTK 4 (DropDown): el
+    botón de dentro lo abre, se busca el «list item» cuya etiqueta es la opción, se elige en su lista (Selection) y se
+    confirma con «default.activate» del «list box» emergente. Una lista suelta: se elige en la lista. Al final se
+    COMPRUEBA que ha cambiado y, si el desplegable se ha quedado abierto, se cierra."""
+    idioma, v = ctx.idioma, prep["v"]
+    nombre = _limpio(it["nombre"], 40) or PAPEL_LLANO.get(it["papel"], "lista")
+    nodo = _nodo(v, it["camino"])
+    if nodo is None:
+        raise _Rechazo(B.resultado("no_puedo", _t("elemento_ido", idioma, nombre=nombre, app=v["app"]), "rechazado: ya no está."))
+    es_combo = it["papel"] == "combo box"
+    nombre_es_valor = es_combo and _nombre_es_valor(nodo, nodo.nombre())
+    abridor, i_abrir = _abridor(nodo) if es_combo else (None, None)
+    candidatos = _opciones(nodo)
+    try:
+        if es_combo and not candidatos and abridor is not None:
+            # (GTK 4: las opciones solo existen con el desplegable abierto; abrirlo no cambia nada)
+            _comprobar_parar(ctx)
+            _sigue_delante(ctx, prep)
+            if not abridor.accion(i_abrir):
+                raise _Rechazo(B.resultado("fallo", _t("accion_fallo", idioma, nombre=nombre), f"fallo: {eref} no se abre."))
+            for _ in range(8):
+                ESCRITORIO.dormir(0.1)
+                candidatos = _opciones(nodo)
+                if candidatos:
+                    break
+        q = _plegar(opcion)
+        elegibles = [c for c in candidatos if "[tapado]" not in c[3]]      # (una opción tapada la elige el alumno)
+        exactos = [c for c in elegibles if _plegar(c[3]) == q]
+        elegido = exactos[0] if exactos else None
+        if elegido is None:
+            empiezan = [c for c in elegibles if _plegar(c[3]).startswith(q)]
+            if len(empiezan) > 1:
+                raise _Rechazo(B.resultado("no_puedo", _t("opcion_varias", idioma, nombre=nombre, opcion=_limpio(opcion, 40)),
+                                           f"rechazado: varias opciones empiezan por «{_limpio(opcion, 40)}»: "
+                                           + ", ".join(_limpio(c[3], 30) for c in empiezan[:6])))
+            elegido = empiezan[0] if empiezan else None
+        if elegido is None:
+            parecidas = ", ".join(_limpio(c[3], 30) for c in candidatos[:8])     # (ya tapadas en `_opciones`)
+            raise _Rechazo(B.resultado("no_puedo", _t("opcion_no", idioma, nombre=nombre, opcion=_limpio(opcion, 40)),
+                                       f"rechazado: no hay opción «{_limpio(opcion, 40)}»" + (f"; hay: {parecidas}" if parecidas else "")))
+        padre, i, hijo_n, hn, cadena = elegido
+        _mirar_riesgo(ctx, prep, "elegir", eref, hn, _plegar(opcion), describir("elegir", {"_app": v["app"], "_elemento": nombre,
+                                                                                          "opcion": _limpio(hn, 40)}, idioma))
+        _comprobar_parar(ctx)
+        _sigue_delante(ctx, prep)
+        if _cancelado():
+            raise NoContesta()
+        hecho = False
+        accion_op = _accion_blanca(hijo_n)
+        if es_combo and accion_op is not None:
+            # GTK 3: abrir (si no lo está) y la acción de la opción
+            if abridor is not None and not _abierto(nodo):
+                if not abridor.accion(i_abrir):
+                    raise _Rechazo(B.resultado("fallo", _t("accion_fallo", idioma, nombre=nombre), f"fallo: {eref} no se abre."))
+                ESCRITORIO.dormir(0.2)
+                _comprobar_parar(ctx)
+                _sigue_delante(ctx, prep)
+            hecho = hijo_n.accion(accion_op[0])
+        elif es_combo and "Selection" in padre.interfaces():
+            # GTK 4: elegir en la lista y confirmar en el «list box» emergente (sin esto, el desplegable no cambia)
+            lb = next((x for x in cadena if x.papel() == "list box" and _accion_nombrada(x, ACCION_ELEGIR_LISTA) is not None), None)
+            if lb is not None and padre.elegir_hijo(i):
+                _comprobar_parar(ctx)
+                hecho = lb.accion(_accion_nombrada(lb, ACCION_ELEGIR_LISTA))
+            elif lb is None:
+                # (Qt y otros: opciones sin acción en una lista con Selection; elegir en ella, como siempre)
+                hecho = padre.elegir_hijo(i)
+        elif not es_combo:
+            if "Selection" in padre.interfaces():
+                hecho = padre.elegir_hijo(i)
+            if not hecho and accion_op is not None:
+                hecho = hijo_n.accion(accion_op[0])
+        if not hecho:
+            raise _Rechazo(B.resultado("fallo", _t("accion_fallo", idioma, nombre=nombre), f"fallo: no se ha podido elegir en {eref}."))
+        visto = None
+        for _ in range(8):
+            ESCRITORIO.dormir(0.15)
+            visto = _eleccion_vale(nodo, hijo_n, hn, es_combo, nombre_es_valor)
+            if visto:
+                return _t("elegido", idioma, opcion=_limpio(hn, 40), nombre=nombre), hn
+        if visto is None:            # (el programa no dice qué opción tiene: hecho, pero SIN comprobar)
+            prep["sin_comprobar"] = True
+            return _t("elegido_sin_ver", idioma, opcion=_limpio(hn, 40), nombre=nombre), hn
+        raise _Rechazo(B.resultado("fallo", _t("eleccion_no_cambia", idioma, opcion=_limpio(hn, 40), nombre=nombre),
+                                   f"fallo: tras elegir «{_limpio(hn, 40)}» en {eref}, no se ve elegida; no se insiste."))
+    finally:
+        if es_combo and abridor is not None:
+            try:
+                if _abierto(nodo):           # (si se queda abierto, se cierra con lo mismo que lo abre)
+                    abridor.accion(i_abrir)
+            except (B.PruebaTocaOrdenador, NoContesta):
+                raise
+            except Exception:  # noqa: BLE001
+                pass
 
 
 def _traer_o_pedir(ctx, prep):
@@ -1925,7 +2768,13 @@ def _hacer_tecla(ctx, prep, teclas):
     manos = ESCRITORIO.manos()
     if manos is None:
         raise _Rechazo(B.resultado("no_puedo", _t("sin_teclado", idioma), "rechazado: en este escritorio no hay teclado."))
+    _sin_teclado_aqui(ctx, prep)
     _traer_o_pedir(ctx, prep)
+    camino, foco = _foco(v["nodo"])
+    if foco is not None and _foco_secreto(v, camino, foco):
+        raise _Rechazo(B.resultado("necesita_alumno", _t("foco_secreto", idioma),
+                                   "necesita-alumno: el foco está en un campo con algo que parece un secreto; ahí no se pulsan "
+                                   "teclas. No se ha pulsado nada."))
     _mirar_riesgo(ctx, prep, "tecla", "", "", teclas, describir("tecla", {"_app": v["app"], "teclas": teclas}, idioma))
     _comprobar_parar(ctx)
     if _activa() != v["clave"]:
@@ -2015,25 +2864,22 @@ def _hacer_cerrar(ctx, args):
             return "permiso", falta
         if _cancelado() or ctx.parar():
             return "parado", None
-        # vía 1: la acción «window.close» de la propia ventana (GTK 4); vía 3: su botón «Cerrar»
+        # vía 1: la acción «window.close» de la propia ventana (GTK 4)
         pila, vistos = [(v["nodo"], 0)], 0
-        boton = None
         while pila and vistos < 80:
             x, d = pila.pop(0)
             vistos += 1
             for k, a in enumerate(x.acciones() if "Action" in x.interfaces() else []):
                 if _accion_norm(a) == ACCION_CERRAR:
                     return ("hecho" if x.accion(k) else "fallo"), "accion"
-            if boton is None and x is not v["nodo"] and x.papel() == "push button" and \
-                    _plegar(x.nombre()) in ("cerrar", "close", "tancar", "cerrar ventana", "close window", "tanca"):
-                ac = [(k, _accion_norm(a)) for k, a in enumerate(x.acciones()) if _accion_norm(a) in ("press", "click", "activate")]
-                if ac:
-                    boton = (x, ac[0][0])
             if d < 4:
                 for i in range(min(x.n_hijos(), 60)):
                     c = x.hijo(i)
                     if c is not None:
                         pila.append((c, d + 1))
+        # vía 3: el botón «Cerrar» de la BARRA DE TÍTULO (GTK 3: el marco no tiene acciones), nunca uno cualquiera del
+        # contenido (en un cuadro de diálogo, sí su único «Cerrar»)
+        boton = _boton_cerrar(v["nodo"], v["papel"] in _DIALOGOS)
         if boton is not None:
             return ("hecho" if boton[0].accion(boton[1]) else "fallo"), "boton"
         return "sin_via", v
@@ -2074,6 +2920,34 @@ def _hacer_cerrar(ctx, args):
         if ESCRITORIO.reloj() >= fin or ctx.parar():
             return B.resultado("fallo", _t("no_cierra", idioma, app=ventrada["vista"]),
                                f"fallo: {vref} sigue abierta tras pedir que se cierre.")
+
+
+def _boton_cerrar(ventana, es_dialogo):
+    """(botón, índice de acción) del «Cerrar» de la barra de título: un botón que se llama Cerrar y tiene al lado
+    Minimizar o Maximizar, o cuya descripción es «Cerrar la ventana», o que está en una «title bar». En un cuadro de
+    diálogo sin barra, su único botón «Cerrar». None si no hay."""
+    pila, vistos = [(ventana, 0, False)], 0
+    de_barra, sueltos = [], []
+    while pila and vistos < 400:
+        x, d, en_barra = pila.pop(0)
+        vistos += 1
+        barra_h = en_barra or x.papel() == "title bar" or _botones_de_barra(x)
+        for i in range(min(x.n_hijos(), 60)):
+            c = x.hijo(i)
+            if c is None:
+                continue
+            if c.papel() == "push button" and _plegar(c.nombre()) in _CERRAR_N:
+                ac = _accion_blanca(c)
+                if ac is not None and ac[1] in ("press", "click", "activate"):
+                    (de_barra if barra_h or _BARRA_DESC.search(_plegar(c.descripcion())) else sueltos).append((c, ac[0]))
+                continue
+            if d < 9:
+                pila.append((c, d + 1, barra_h))
+    if de_barra:
+        return de_barra[0]
+    if es_dialogo and len(sueltos) == 1:
+        return sueltos[0]
+    return None
 
 
 _GUARDAR = _R(r"guard(?:ar|as)", "save", r"des(?:ar|es)", "cambios", "changes", "canvis", "sin guardar", "unsaved")
@@ -2148,7 +3022,7 @@ def _hacer_esperar(ctx, args):
             if x["clave"] in antes or x["sistema"]:
                 continue
             ver = not B.app_vedada(x["app_id"], "ver") and B.permiso_app(x["app_id"], "ver", ctx) == "si"
-            donde = x["app"] + " " + (x["titulo"] if ver else "")
+            donde = x["app"] + " " + (_titulo_visible(x["titulo"]) if ver else "")    # (el título tapado: no sirve para adivinar)
             if not q or q in _plegar(donde):
                 return ("nueva", x, None)
         return (None, None, None)
@@ -2165,8 +3039,7 @@ def _hacer_esperar(ctx, args):
                                f"esperar (ok): la ventana {vref} se ha cerrado.", comprobado=True)
         if que == "contrasena":
             ctx.refs.olvidar("e", padre=vref)
-            return B.resultado("necesita_alumno", _t("contrasena", idioma, app=v["app"]),
-                               f"necesita-alumno: la ventana {vref} pide una contraseña.")
+            return _no_leo_contrasena(ctx, vref, v, "No se ha mirado nada más.")
         if que in ("texto", "cambio"):
             params = dict(ventrada.get("params") or {"zona": None, "buscar": "", "via": "accesibilidad"})
             params.update(zona=None, buscar="", via="accesibilidad", zona_ref=None)
@@ -2175,7 +3048,7 @@ def _hacer_esperar(ctx, args):
             o = _obs_lectura(ctx, vref, v, lineas, mostrados, total, siguiente, L, cab, params)
             dicho = f"«{_limpio(texto, 30)}» en «{B.marcado(v['app'], 60)}»" if que == "texto" else f"«{B.marcado(v['app'], 60)}» ha cambiado"
             return B.resultado("hecho", _t("esperado", idioma, que=dicho), o,
-                               refs={vref: v["app"], **{e: B._plano(it["nombre"], 40) for e, it in mostrados}}, comprobado=True)
+                               refs={vref: v["app"], **{e: _vista_ref(it) for e, it in mostrados}}, comprobado=True)
         if que == "nueva":
             r = _ref_ventana(ctx, v)
             return B.resultado("hecho", _t("esperado", idioma, que=v["app"]), f"esperar (ok): ventana nueva {r} ({B.marcado(v['app'], 60)}).",
@@ -2248,6 +3121,12 @@ def _teclas_ok(ctx, vref, teclas):
         return None, "teclas: nada de Ctrl+Alt (son del sistema)"
     if "alt" in partes and re.fullmatch(r"f[0-9]{1,2}", partes[-1]):
         return None, "teclas: nada de Alt+F (son del sistema)"
+    # Una letra, cifra o símbolo suelto (o con Mayúsculas o AltGr) ESCRIBE: eso va por «escribir», que no deja escribir
+    # contraseñas, tarjetas ni documentos. Con «tecla», solo atajos (Ctrl+…, Alt+letra) y teclas que no escriben.
+    mods = set(partes[:-1])
+    if len(partes[-1]) == 1 and partes[-1] != " " and ("altgr" in mods or not mods & {"ctrl", "control", "alt"}):
+        return None, ("teclas: una letra, cifra o símbolo suelto escribe; para escribir texto usa «escribir». Con "
+                      "«tecla», atajos (ctrl+s, alt+a) o teclas como Return, Tab, Escape, flechas o F5")
     ventrada = ctx.refs.ver(vref, "v") or {}
     if partes[-1] in ("q", "w") and ("ctrl" in partes or "control" in partes) and not ventrada.get("propia"):
         return None, "teclas: Ctrl+Q y Ctrl+W cierran el programa; solo en ventanas que abrió el Asistente (usa «cerrar»)"
@@ -2444,8 +3323,10 @@ def _ejecutar_accion(ctx, op, args):
             q = p["que"]
             if q == "pulsar":
                 e, it = _elemento(ctx, prep, p["elemento"])
+                prep.pop("via_pulsar", None)
                 textos.append(_hacer_pulsar(ctx, prep, p["elemento"], e, it))
-                primeras.append(f"pulsar {p['elemento']} «{_limpio(it['nombre'], 30)}»")
+                primeras.append(f"pulsar {p['elemento']} «{_limpio(it['nombre'], 30)}»"
+                                + (f" {prep['via_pulsar']}" if prep.get("via_pulsar") else ""))
             elif q == "escribir":
                 e, it = _elemento(ctx, prep, p["elemento"])
                 ok, via, nombre = _hacer_escribir(ctx, prep, p["elemento"], e, it, p["texto"], p.get("sustituir", True))
@@ -2456,9 +3337,14 @@ def _ejecutar_accion(ctx, op, args):
                 primeras.append(f"escribir {p['elemento']} ({len(p['texto'])} letras, por {via}) COMPROBADO el valor")
             elif q == "elegir":
                 e, it = _elemento(ctx, prep, p["elemento"])
+                antes_sin = prep.get("sin_comprobar")
+                prep["sin_comprobar"] = False
                 tx, hn = _hacer_elegir(ctx, prep, p["elemento"], e, it, p["opcion"])
                 textos.append(tx)
-                primeras.append(f"elegir «{_limpio(hn, 30)}» en {p['elemento']}")
+                primeras.append(f"elegir «{_limpio(hn, 30)}» en {p['elemento']} "
+                                + ("SIN COMPROBAR (el programa no dice qué opción tiene; mira la lectura nueva o pregunta "
+                                   "al alumno)" if prep["sin_comprobar"] else "COMPROBADO"))
+                prep["sin_comprobar"] = prep["sin_comprobar"] or bool(antes_sin)
             elif q == "tecla":
                 textos.append(_hacer_tecla(ctx, prep, p["teclas"]))
                 primeras.append(f"tecla {p['teclas']}")
@@ -2484,8 +3370,10 @@ def _ejecutar_accion(ctx, op, args):
         texto_ok = _t("secuencia_hecha", idioma, n=len(pasos), app=v["app"])
     else:
         texto_ok = textos[0]
+    comprobado = all(p["que"] in ("escribir", "elegir") for p in pasos) and not prep.get("sin_comprobar")
+    # (los dos se comprueban al hacerlos; una elección que el programa no deja ver, no)
     return _resultado_accion(ctx, prep, texto_ok, "; ".join(primeras), rec, cambios, nuevas,
-                             comprobado=True if escrito else None)
+                             comprobado=True if comprobado else None)
 
 
 def _disponible(ctx):
