@@ -662,9 +662,10 @@ class Run(TermSteps, GuiSteps, PcSteps, Recovery, Review, Rectify):
         except Exception:  # noqa: BLE001
             return text
 
-    def fail_step(self, msg):
-        """El paso no se puede hacer: lanza su error con este mensaje (lo trata el bucle: rescate, plan B…)."""
-        raise vmlib.VMError(msg)
+    def fail_step(self, msg, motivo="", **detalle):
+        """El paso no se puede hacer: lanza su error con este mensaje (lo trata el bucle: rescate, plan B…). Con `motivo`
+        (uno de `core.MOTIVOS`) y `detalle`, el fallo dice además por qué no ha salido y qué se veía."""
+        raise core.con_motivo(vmlib.VMError(msg), motivo, **detalle)
 
     # ---------------------------------------------------------------- máquinas
 

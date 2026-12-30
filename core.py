@@ -23,6 +23,42 @@ class Stopped(Exception):
     pass
 
 
+# Por qué no ha salido un paso, cuando el motor lo sabe nombrar. Lo lleva apuntado el propio fallo (`e.motivo`), para que
+# quien lo vaya a desatascar ataque cada causa por su lado en vez de adivinarla por la frase:
+#   sin_terminal      no se consigue una terminal lista en la máquina
+#   terminal_ocupada  la terminal está con un programa que no devuelve el indicador
+#   tapado            algo (un aviso, un cuadro, otra ventana) tapa lo que hace falta
+#   sin_foco          la ventana del paso no está delante, o lo tecleado no llega a ella
+#   no_responde       un programa no responde
+#   colgada           la máquina entera no responde
+#   negra             la pantalla está en negro o no da imagen
+#   vbox              hace falta cambiar algo en VirtualBox (un ajuste de la máquina, la red…)
+#   no_encuentro      no está en pantalla lo que el paso busca (un texto, un icono, un campo)
+#   orden_fallida     la orden se ha ejecutado y ha dado error
+#   de_alumno         de verdad hace falta la persona (una contraseña, la sesión, un permiso, una decisión suya)
+MOTIVOS = ("sin_terminal", "terminal_ocupada", "tapado", "sin_foco", "no_responde", "colgada", "negra", "vbox",
+           "no_encuentro", "orden_fallida", "de_alumno")
+
+
+def con_motivo(e, motivo, **detalle):
+    """Apunta en el fallo `e` (cualquier error del motor) por qué no ha salido el paso —uno de `MOTIVOS`; otro valor se
+    queda en ""— y lo que se ha visto (`detalle`: datos sueltos y llanos, p. ej. visto="PS C:\\…>", ventanas=2).
+    Devuelve el mismo `e`, para lanzarlo: `raise core.con_motivo(core.NoRetry("…"), "sin_terminal", visto=…)`."""
+    e.motivo = motivo if motivo in MOTIVOS else ""
+    e.detalle = dict(getattr(e, "detalle", None) or {}, **detalle)
+    return e
+
+
+def motivo_de(e):
+    """El motivo apuntado en un fallo ("" si no lleva ninguno)."""
+    return getattr(e, "motivo", "") or ""
+
+
+def detalle_de(e):
+    """Lo que se apuntó que se veía al fallar ({} si nada)."""
+    return dict(getattr(e, "detalle", None) or {})
+
+
 class NoRetry(vmlib.VMError):
     """Un fallo que repetir no arregla (por ejemplo, el programa no está instalado en esa máquina)."""
 
