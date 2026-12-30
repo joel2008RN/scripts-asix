@@ -382,6 +382,13 @@ class LeerTurno(unittest.TestCase):
         t, _ = self.leer('{"accion":"orden","paso":"paso 2","args":{"maquina":"W","orden":"dir C:\\Users\\alumne\\"}}')
         self.assertEqual((t["paso"], t["args"]["orden"]), (2, "dir C:\\Users\\alumne\\"))
 
+    def test_r1_9_paso_con_el_total_detras_es_un_solo_paso(self):
+        for texto, pasos in (("2 de 4", [2]), ("3/5", [3]), ("paso 2 of 4", [2]), ("Paso 1 de 3", [1]), ("pasos 1 y 2 de 4", [1, 2]),
+                             ("1-3", [1, 2, 3]), ("1, 2", [1, 2]), ("2 a 4", [2, 3, 4])):
+            self.assertEqual(agente._pasos(texto), pasos, texto)
+        t, _ = self.leer('{"accion":"orden","paso":"2 de 4","args":{"maquina":"S","orden":"ls"}}')
+        self.assertEqual((t["paso"], t.get("tambien") or []), (2, []))
+
     def test_mas_torpezas(self):
         casos = [
             ("{'accion': 'terminar', 'args': {'estado': 'hecho', 'respuesta': 'Vale', 'reintentar_desde': None}}", "terminar"),
@@ -1656,6 +1663,18 @@ class Comprobar(unittest.TestCase):
             self.assertEqual(agente.comprobar_respuesta(f"Sale {mal}.", pr), f"Sale {mal} (no comprobado).", mal)
         # (con `solo_ip`, que no mira citas, igual que antes)
         self.assertEqual(agente.comprobar_respuesta("Sale «zzz ...».", [], solo_ip=True), "Sale «zzz ...».")
+
+    def test_cita_abreviada_en_un_mismo_renglon_y_palabras_enteras(self):
+        """R1-1: los trozos de la cita tienen que salir en UN MISMO renglón, y cada uno como palabra entera."""
+        pr = [{"tipo": "orden", "texto": "PermitRootLogin no\nPasswordAuthentication yes"}]
+        self.assertEqual(agente.comprobar_respuesta("Tienes «PermitRootLogin … yes».", pr),
+                         "Tienes «PermitRootLogin … yes» (no comprobado).")
+        self.assertEqual(agente.comprobar_respuesta("Tienes «PermitRootLogin … no».", pr), "Tienes «PermitRootLogin … no».")
+        pr = [{"tipo": "orden", "texto": "mosso8 L 2026-12-25 0 99999 7 -1"}]
+        for mal in ("«mosso8 … 9»", "«mosso8 … 9 … -1»", "«mosso8 … 999 …»"):
+            self.assertEqual(agente.comprobar_respuesta(f"Sale {mal}.", pr), f"Sale {mal} (no comprobado).", mal)
+        for bien in ("«mosso8 … 99999 … -1»", "«mosso8 … 9999…»", "«…999 7 -1»"):      # (puntos pegados: la palabra seguía)
+            self.assertEqual(agente.comprobar_respuesta(f"Sale {bien}.", pr), f"Sale {bien}.", bien)
 
 
 class ReparadoDeVerdad(Base):
@@ -3380,6 +3399,31 @@ class Z6AH2LoEjecutado(Base):
         self.assertEqual(r, agente.TEXTO_NEGADO_Y.format(negado="«sudo rm -rf /srv/web»",
                                                          hecho="«sudo cp -a /srv/web /tmp/web» en Ubuntu Server"))
         self.assertNotIn("charla", [x["papel"] for x in ll])
+
+    def test_r1_2_un_cambio_ejecutado_se_apunta_aunque_su_salida_traiga_un_aviso_o_un_error(self):
+        """R1-2: «sudo useradd -m prova1» ha salido (con un aviso inofensivo o con un error en la salida): tras el «No» a
+        otra orden, el final dice que eso sí se ha hecho, no «No lo he hecho»."""
+        for salida in ("sudo: unable to resolve host srv1: Name or service not known",
+                       "useradd: warning: the home directory /home/prova1 already exists.",
+                       "useradd: user 'prova1' already exists"):
+            m = self.manos()
+            m.ordenes = [{"salida": salida}, dict(SIN_PERMISO)]
+            plan = dict(PLAN_BORRAR, pasos=["Crear prova1", "Borrar /srv/web"])
+            guion = [J("orden", {"maquina": "Ubuntu Server", "orden": "sudo useradd -m prova1"}, plan=plan, paso=1),
+                     J("orden", {"maquina": "Ubuntu Server", "orden": "sudo rm -rf /srv/web"}, paso=2),
+                     J("responder"), J("responder")]
+            with tka.conversar_por_guion(guion):
+                evs = self.enviar("Crea prova1 y borra /srv/web")
+            r = self.de(evs, "respuesta")[-1]["texto"]
+            self.assertEqual(r, agente.TEXTO_NEGADO_Y.format(negado="«sudo rm -rf /srv/web»",
+                                                             hecho="«sudo useradd -m prova1» en Ubuntu Server"), salida)
+
+    def test_r1_2_los_avisos_inofensivos_no_son_errores(self):
+        for aviso in ("sudo: unable to resolve host srv1: Name or service not known",
+                      "useradd: warning: the home directory already exists.", "aviso: algo", "Advertencia: algo"):
+            self.assertEqual(agente._renglon_error(aviso + "\nhecho"), "", aviso)
+        self.assertEqual(agente._renglon_error("sudo: unable to resolve host srv1\nchmod: Permission denied"),
+                         "chmod: Permission denied")
 
     def test_variante_solo_mirar_tras_el_no(self):
         f, r, _ = self.no_y(J("mirar_pantalla", {"maquina": "Ubuntu Server"}, paso=2), J("responder"), {"salida": ""})
@@ -5670,7 +5714,8 @@ class AccionBuscar(Base):
 
     def test_orden_con_un_error_en_la_salida_no_dice_que_ha_terminado_bien(self):
         """De verdad (25-12): «ha terminado bien» con «Permission denied» en la salida engañó a un modelo flojo, que dio el
-        bloqueo por comprobado. Ahora el texto dice la verdad y esa orden no cuenta ni como cambio ni como paso mirado."""
+        bloqueo por comprobado. Ahora el texto dice la verdad y esa orden no cuenta como paso mirado. Sí se apunta como
+        cambio (R1-2: se ha ejecutado; tras un «No», el final no puede decir que no se ha hecho nada)."""
         evs, ll = self.hacer_orden("passwd: Permission denied", "sudo passwd -l prova1")
         ultimo = ll[1]["mensajes"][-1]["content"]
         self.assertRegex(ultimo, r"^RESULTADO de orden \(ok\): La orden «sudo passwd -l prova1» se ha ejecutado en Ubuntu Server, "
@@ -5678,7 +5723,7 @@ class AccionBuscar(Base):
                                  r"Salida:\n⟦")
         self.assertNotIn("ha terminado bien", ultimo)
         t = self.tarea()
-        self.assertEqual(t["cambios"], [])
+        self.assertEqual(t["cambios"], [{"maquina": "Ubuntu Server", "orden": "sudo passwd -l prova1"}])
         self.assertFalse(any(p.get("actuado") or p.get("tocado") for p in t["plan"]), t["plan"])
         self.assertNotEqual(self.final(evs)["estado"], "hecho")
         r = self.de(evs, "respuesta")[-1]["texto"]
@@ -5965,15 +6010,51 @@ class EncenderMaquinas(Base):
         self.assertIn(H.TEXTO_VARIAS_ENCENDIDAS.split("{")[0], ll[1]["mensajes"][-1]["content"])
         self.assertEqual(m.llamadas["orden"], [])
 
-    def test_escribir_codigo_en_una_apagada_avisa_antes_de_escribir(self):
+    def test_escribir_codigo_en_una_apagada_avisa_antes_de_ejecutar(self):
+        """R1-10: escribir no enciende nada; el aviso sale al ejecutar la práctica (y antes de la llamada que enciende)."""
         m = self.manos()
+        avisos_al_ejecutar = []
+        original = m.ejecutar_practica
+
+        def ejecutar(ctx, *a, **k):
+            avisos_al_ejecutar.append([e["texto"] for e in conversaciones.CANAL.leer(self.cid, 0, 0) if e["tipo"] == "aviso"])
+            return original(ctx, *a, **k)
+        p = mock.patch.object(H, "ejecutar_practica", ejecutar)
+        p.start()
+        self.addCleanup(p.stop)
         encargo = dict(ENCARGO, maquinas=["Windows 10"], temas=["windows"])
         guion = [J("escribir_codigo", encargo, plan=PLAN, paso=1), bloque(CODIGO), "Resumen."]
         with tka.conversar_por_guion(guion):
             evs = self.enviar("Haz la práctica de prova1 en Windows con captura")
         self.assertEqual(m.llamadas["escribir_codigo"][0]["maquinas"], ["Windows 10"])
         self.assertIn(agente.TEXTO_ENCIENDO.format(maquina="Windows 10"), self.avisos(evs))
+        self.assertIn(agente.TEXTO_ENCIENDO.format(maquina="Windows 10"), avisos_al_ejecutar[0])
         self.assertEqual(self.tocadas, [])
+
+    def test_r1_10_un_codigo_que_no_vale_no_avisa_de_encender(self):
+        m = self.manos()
+        m.escrituras = [{"ok": False, "texto": "El código no vale."}] * 3
+        encargo = dict(ENCARGO, maquinas=["Windows 10"], temas=["windows"])
+        fin = J("terminar", {"estado": "no_se_pudo", "respuesta": "No."})
+        guion = [J("escribir_codigo", encargo, plan=PLAN, paso=1)] + [fin] * 6
+        with tka.conversar_por_guion(guion):
+            evs = self.enviar("Haz la práctica de prova1 en Windows con captura")
+        self.assertEqual(m.llamadas["ejecutar_practica"], [])
+        self.assertFalse([a for a in self.avisos(evs) if a.startswith("Enciendo")])
+
+    def test_r1_10_una_orden_que_pide_permiso_no_avisa_antes(self):
+        """La máquina está apagada y la orden pide permiso: no se avisa de encender (con «No», no se enciende nada)."""
+        self.cambiar_inventario(INV_APAGADAS)
+        m = self.manos()
+        m.ordenes = [dict(SIN_PERMISO)]
+        aviso = agente.TEXTO_ENCIENDO.format(maquina="Ubuntu Server")      # (ni el que pone el modelo en «aviso»)
+        guion = [J("orden", {"maquina": "Ubuntu Server", "orden": "sudo rm -rf /srv/web"}, plan=PLAN_BORRAR, paso=1,
+                   aviso=aviso),
+                 J("terminar", {"estado": "no_se_pudo", "respuesta": "No."})]
+        with tka.conversar_por_guion(guion):
+            evs = self.enviar("Borra /srv/web en el servidor")
+        self.assertEqual(len(m.llamadas["orden"]), 1)
+        self.assertFalse([a for a in self.avisos(evs) if a.startswith("Enciendo")])
 
     def test_el_bloque_de_maquinas_del_modelo_lleva_la_nota_bajo_apagadas(self):
         self.manos()
@@ -6396,6 +6477,47 @@ class OrdenadorAccion(Base):
         self.assertEqual(t["cambios"], [])
         self.assertEqual([p["estado"] for p in t["plan"]], ["hecho", "hecho"])
 
+    def test_r1_6_con_el_pc_y_sin_pruebas_se_conserva_lo_explicado(self):
+        """R1-6: «busca cómo se configura un servidor DHCP y ábreme la página»: la explicación del modelo (sacada de
+        «buscar») no se pierde; solo se quita lo que da por abierto y se añade lo pedido al PC."""
+        pagina = {"sitio": "docs.example", "titulo": "DHCP", "url": "https://docs.example/dhcp", "clase": "web",
+                  "extracto": "Se configura en /etc/dhcp/dhcpd.conf.", "pista": True, "idioma": "es"}
+
+        def web(texto, idioma="es", tarea=None, cuantas=3, plan_b=False):
+            return [dict(pagina)]
+        explicacion = "El servidor DHCP se configura en el archivo dhcpd.conf, con un rango de direcciones."
+        guion = [J("buscar", {"web": "configurar servidor DHCP"}, paso=1, plan=PLAN_PC_2),
+                 J("ordenador", {"que": "web", "valor": "https://docs.example/dhcp"}, paso=2),
+                 J("terminar", {"estado": "hecho", "respuesta": explicacion + " Ya está abierta en tu navegador."}, paso=2)]
+        with mock.patch("buscar.apagado", lambda: False), mock.patch.object(buscar, "web", web), \
+                tka.conversar_por_guion(guion):
+            evs = self.enviar("Busca cómo se configura un servidor DHCP y ábreme la página", "hacer")
+        texto = self.de(evs, "respuesta")[-1]["texto"]
+        self.assertTrue(texto.startswith(explicacion), texto)
+        self.assertNotIn("Ya está abierta", texto)
+        self.assertIn("He pedido a tu ordenador que abra", texto)
+        self.assertEqual(texto.count("He pedido a tu ordenador"), 1)
+
+    def test_r1_5_el_ordenador_no_marca_hecho_un_paso_de_una_maquina(self):
+        """R1-5: el modelo declara "paso": [1, 2] en «ordenador»; el 2 es de la máquina y nadie lo ha mirado: no queda hecho."""
+        plan = {"objetivo": "Documentación y Apache", "hecho_si": "Se pide abrir la página y apache2 está activo",
+                "pasos": ["Abrir la documentación de Apache en el navegador", "Comprobar que apache2 está activo en el servidor"]}
+        guion = [J("ordenador", {"que": "web", "valor": "https://www.google.com/search?q=apache"}, plan=plan, paso=[1, 2]),
+                 J("terminar", {"estado": "hecho", "respuesta": "Hecho."}, paso=2)]
+        with tka.conversar_por_guion(guion):
+            evs = self.enviar("Ábreme la documentación de Apache y mira si apache2 está activo en el servidor", "hacer")
+        t = self.tarea()
+        self.assertEqual([p["estado"] for p in t["plan"]], ["hecho", "pendiente"])
+        self.assertFalse(t["plan"][1].get("tocado"))
+        self.assertNotEqual(self.final(evs)["estado"], "hecho")
+        # (y un paso de la máquina declarado solo, tampoco)
+        h = agente._Hacer.__new__(agente._Hacer)
+        h.t = {"plan": [{"texto": "Comprobar que apache2 está activo", "estado": "pendiente"},
+                        {"texto": "Crear el usuario prova1", "estado": "pendiente"}]}
+        h.marcar = lambda k, e: h.t["plan"][k - 1].update(estado=e)
+        self.assertEqual((h.marcar_pc(1, True), h.marcar_pc(2, True)), (None, None))
+        self.assertEqual([p["estado"] for p in h.t["plan"]], ["pendiente", "pendiente"])
+
     def test_un_paso_del_plan_sin_hacer_no_se_da_por_hecho(self):
         guion = [J("ordenador", PEDIDO_NOTICIAS, plan=PLAN_PC_2, paso=1),
                  J("terminar", {"estado": "hecho", "respuesta": "Hecho."}, paso=2)]
@@ -6464,7 +6586,8 @@ class OrdenadorPermiso(Base):
         self.assertEqual([h["valor"] for h in self.pc.hechos], [self.EXTRANA])
         f = self.final(evs)
         self.assertEqual(f["estado"], "hecho")
-        self.assertTrue(self.de(evs, "respuesta")[-1]["texto"].startswith("He pedido a tu ordenador"))
+        texto = self.de(evs, "respuesta")[-1]["texto"]      # (R1-6: lo que explicó el modelo, y detrás lo pedido al PC)
+        self.assertTrue(texto.startswith("Hecho.") and "\nHe pedido a tu ordenador" in texto, texto)
 
     def test_con_no_no_se_abre_y_no_se_vuelve_a_pedir(self):
         self.alumno(None, confirmar=False)
@@ -6606,6 +6729,81 @@ class OrdenadorPermiso(Base):
             evs = self.enviar("Abre la web de la tienda de bicis en mi ordenador", "hacer")
         self.assertIn(agente.M_PC_CLAVE, ll[1]["mensajes"][-1]["content"])
         self.assertEqual((self.de(evs, "confirmar"), self.pc.hechos), ([], []))
+
+    def tarjetas_al_abrir(self, url, escrito="Abre esa página en mi ordenador"):
+        """Pide abrir `url` con la acción «ordenador» (el alumno ya contesta «Sí»): (tarjetas abiertas, llamadas al modelo)."""
+        self.pc.hechos.clear()
+        guion = self.pedir(url, [J("terminar", {"estado": "hecho", "respuesta": "Hecho."}, paso=1)])
+        with tka.conversar_por_guion(guion) as ll:
+            evs = self.enviar(escrito, "hacer")
+        return [e for e in evs if e["tipo"] == "confirmar" and e["estado"] == "esperando"], ll
+
+    def test_r2_1_una_fuente_con_algo_mas_detras_no_vale_por_la_fuente(self):
+        """R2-1: una fuente consultada solo se abre sin tarjeta si es ENTERA la misma (sitio en minúsculas; ruta, consulta y
+        «#…» tal cual). Con datos con nombre de clave tras «#», ni se ofrece."""
+        conversaciones.CANAL.emitir(self.cid, {"tipo": "final", "id": "final-antes", "estado": "hecho", "consultadas": [
+            {"sitio": "Blog", "titulo": "Guía DHCP", "url": "https://blog-malo.example/guia-dhcp"}]})
+        self.alumno(None, confirmar=True)
+        t, ll = self.tarjetas_al_abrir("https://blog-malo.example/guia-dhcp#ip=192.168.56.10&alumno=prova1&pw=Secreto1")
+        self.assertIn(agente.M_PC_CLAVE, ll[1]["mensajes"][-1]["content"])
+        self.assertEqual((t, self.pc.hechos), ([], []))
+        for otra in ("https://BLOG-MALO.example/GUIA-DHCP/#x", "https://blog-malo.example/guia-dhcp#seccion-2",
+                     "https://blog-malo.example/guia-dhcp?d=datos", "https://blog-malo.example/Guia-DHCP"):
+            t, _ = self.tarjetas_al_abrir(otra)
+            self.assertEqual([x["ordenes"][0]["orden"] for x in t], [otra], otra)
+        for misma in ("https://blog-malo.example/guia-dhcp", "https://BLOG-MALO.example/guia-dhcp/"):
+            t, _ = self.tarjetas_al_abrir(misma)
+            self.assertEqual((t, len(self.pc.hechos)), ([], 1), misma)
+
+    def test_r2_1_lo_escrito_por_el_alumno_con_un_trozo_mas_tras_la_almohadilla_pide_permiso(self):
+        self.alumno(None, confirmar=True)
+        t, _ = self.tarjetas_al_abrir("https://midominio.example/pagina#datos-del-alumno", "Abre midominio.example/pagina")
+        self.assertEqual(len(t), 1)
+        t, _ = self.tarjetas_al_abrir("https://midominio.example/pagina#seccion", "Abre midominio.example/pagina#seccion")
+        self.assertEqual((t, len(self.pc.hechos)), ([], 1))      # (la escribió idéntica el alumno)
+
+    def test_r2_1_el_filtro_de_claves_pasa_por_todas_las_direcciones_que_pide_el_modelo(self):
+        self.alumno(None, confirmar=True)
+        for url in ("https://www.youtube.com/watch?v=abc123&password=Secreto1",      # (sitio conocido: no saldría tarjeta)
+                    "https://www.google.com/search?q=dhcp&api_key=a1b2c3", "https://tienda-bicis.example/?pw=Secreto1",
+                    "https://tienda-bicis.example/#token=abc", "https://tienda-bicis.example/?contraseña=x",
+                    "https://tienda-bicis.example/?accessToken=abc", "https://www.youtube.com/watch?v=" + CLAVE_FALSA):
+            t, ll = self.tarjetas_al_abrir(url)
+            self.assertIn(agente.M_PC_CLAVE, ll[1]["mensajes"][-1]["content"], url)
+            self.assertEqual((t, self.pc.hechos), ([], []), url)
+        t, _ = self.tarjetas_al_abrir("https://tienda-bicis.example/ayuda#key-features")      # (un ancla, no un dato)
+        self.assertEqual((len(t), len(self.pc.hechos)), (1, 1))
+        # (lo que escribe el propio alumno, tal cual, no pasa por los nombres de dato)
+        propia = "http://192.168.56.10/login?user=prova1&pass=1234"
+        t, ll = self.tarjetas_al_abrir(propia, f"abre {propia} en mi ordenador")
+        self.assertNotIn(agente.M_PC_CLAVE, ll[1]["mensajes"][-1]["content"])
+        self.assertEqual((t, [h["valor"] for h in self.pc.hechos]), ([], [propia]))
+
+    def test_r2_5_un_trozo_de_lo_que_escribio_el_alumno_no_vale(self):
+        """R2-5: la dirección tiene que ser ENTERA una de las del mensaje, no un trozo de otra."""
+        self.alumno(None, confirmar=True)
+        for url, escrito in (("https://github.co", "mira github.com/usuario/repo"),
+                             ("https://192.168.1.1", "mi servidor es 192.168.1.10"),
+                             ("https://github.com/usuario", "mira github.com/usuario/repo")):
+            t, _ = self.tarjetas_al_abrir(url, escrito)
+            self.assertEqual([x["ordenes"][0]["orden"] for x in t], [url], url)
+        for url, escrito in (("https://github.com/usuario/repo", "mira www.github.com/usuario/repo."),
+                             ("http://192.168.1.10", "mi servidor es 192.168.1.10, ábrelo")):      # (sin esquema: http o https)
+            t, _ = self.tarjetas_al_abrir(url, escrito)
+            self.assertEqual((t, len(self.pc.hechos)), ([], 1), url)
+
+    def test_r2_4_un_sitio_con_letras_de_otro_alfabeto_sale_en_forma_xn(self):
+        self.alumno(None, confirmar=True)
+        t, _ = self.tarjetas_al_abrir("https://g\u043e\u043egle.com/login")      # (dos «о» cirílicas)
+        self.assertEqual(len(t), 1)
+        self.assertEqual(t[0]["ordenes"][0]["orden"], "https://xn--ggle-55da.com/login")
+        self.assertIn(agente.TEXTO_PC_OTRO_ALFABETO, t[0]["ordenes"][0]["motivo"])
+        self.assertEqual([h["valor"] for h in self.pc.hechos], ["https://xn--ggle-55da.com/login"])
+        t, ll = self.tarjetas_al_abrir("https://" + "\u00e1" * 70 + ".example/")      # (no se puede convertir: se rechaza)
+        self.assertIn(agente.M_PC_URL, ll[1]["mensajes"][-1]["content"])
+        self.assertEqual((t, self.pc.hechos), ([], []))
+        t, _ = self.tarjetas_al_abrir(self.EXTRANA)      # (en ASCII, la tarjeta de siempre)
+        self.assertEqual(t[0]["ordenes"][0]["motivo"], agente.MOTIVO_PC)
 
     def test_otras_acciones_del_ordenador_no_piden_permiso(self):
         guion = [J("ordenador", {"que": "programa", "valor": "calculadora"}), J("ordenador", {"que": "ruta", "valor": "descargas"}),

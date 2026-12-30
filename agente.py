@@ -190,11 +190,13 @@ TEXTO_SIN_RESPUESTA = "No lo he hecho: no has contestado a la pregunta de permis
 TEXTO_MAQUINA_UNICA = "Lo hago en «{maquina}»: es la única de esas máquinas que está encendida."          # (R11)
 # el programa enciende solo las máquinas apagadas que hacen falta (engine.Run.prepare); al alumno solo le queda iniciar sesión
 TEXTO_ENCIENDO = "Enciendo «{maquina}»: cuando arranque, inicia sesión y sigo sola."
+_AVISO_ENCIENDO = re.compile(r"\s*(?:enciendo|encenc|engego)\b", re.I)
 # lo que se hace en el PC del alumno (acción «ordenador» y camino directo): sin darlo por visto, el programa no ve su pantalla
 TEXTO_PC_EN_MARCHA = "▸ Pidiendo a tu ordenador que abra {que}…"
 TEXTO_PC_ERROR = "No he podido pedirle eso a tu ordenador."
 TEXTO_PC_NO_PERMISO = "El alumno ha dicho que no a abrir esa dirección: busca otra forma o termina."
 MOTIVO_PC = "abrir esta dirección en tu ordenador"
+TEXTO_PC_OTRO_ALFABETO = "el nombre de este sitio lleva letras de otro alfabeto"
 TEXTO_CLAVE_CHAT = "Las contraseñas no me las des: cuando la máquina la pida, escríbela tú allí."
 TEXTO_CLAVE_QUITADA = "(contraseña quitada)"
 TEXTO_DUDA_CORREGIR = ("El paso {n} se ha dado por bueno sin poder comprobarlo ({texto}). Hazlo de forma que el programa "
@@ -672,10 +674,12 @@ def _entero(v):
 
 def _pasos(v):
     """Los pasos del plan que declara una acción en «paso»: un número («3»), una lista ([1, 2]) o un texto («1 y 2»,
-    «1, 2», «1-3»). Sin repetir, en el orden dicho y como mucho 8; [] si no hay ninguno."""
+    «1, 2», «1-3»). Sin repetir, en el orden dicho y como mucho 8; [] si no hay ninguno. «2 de 4», «3/5» o «paso 2 of 4»
+    son UN paso, el de delante (R1-9: el de detrás es el total, no un paso hecho)."""
     if isinstance(v, (list, tuple)):
         crudos = [_entero(x) for x in v]
     elif isinstance(v, str):
+        v = re.split(r"/|\b(?:de|of)\b", v, maxsplit=1, flags=re.I)[0]
         crudos = []
         for a, b in re.findall(r"(\d+)(?:\s*(?:-|–|a|al|hasta)\s*(\d+))?", v):
             crudos += list(range(int(a), min(int(b), int(a) + 7) + 1)) if b and int(b) > int(a) else [int(a)]
@@ -1766,29 +1770,34 @@ _PUNTOS = re.compile(r"\.{3,}|…")
 
 def _sale_abreviado(dentro, pruebas):
     """¿Una cita abreviada con puntos suspensivos («mosso8 L ...», «… 99999 7 -1», «mosso8 … -1») sale en alguna salida real?
-    Cada trozo entre los puntos tiene que salir, EN ESE ORDEN, dentro de UNA misma prueba (no repartido entre varias). Los
-    trozos son palabras enteras salvo por el lado en que hay puntos (ahí el texto seguía: «…2026-12-2…» vale). Los huecos
-    de la cita valen por cualquier hueco de la salida. Una cita de solo puntos no cita nada: se da por buena."""
+    Cada trozo entre los puntos tiene que salir, EN ESE ORDEN, dentro de UN MISMO renglón de una prueba (R1-1: ni repartido
+    entre varias pruebas ni entre renglones: «PermitRootLogin … yes» no vale por «PermitRootLogin no» y, más abajo,
+    «PasswordAuthentication yes»). Cada trozo es palabra entera («mosso8 … 9» no vale por «99999»); solo si los puntos van
+    PEGADOS al trozo, sin espacio, el texto seguía por ese lado («…2026-12-2…» vale). Los huecos de la cita valen por
+    cualquier hueco de la salida. Una cita de solo puntos no cita nada: se da por buena."""
     trozos = _PUNTOS.split(dentro)
     rx = []
-    for k, t in enumerate(trozos):
-        t = " ".join(t.split()).lower()
+    for k, crudo in enumerate(trozos):
+        t = " ".join(crudo.split()).lower()
         if not t:
             continue
-        ini = "" if k > 0 else (r"(?<![\w.])" if re.match(r"\w", t) else "")
-        fin = "" if k < len(trozos) - 1 else (r"(?![\w-]|\.\w)" if re.search(r"\w$", t) else "")
-        rx.append(ini + r"\s+".join(re.escape(x) for x in t.split()) + fin)
+        pegado_ini = k > 0 and not crudo[:1].isspace()                     # («…2026»: los puntos pegados por delante)
+        pegado_fin = k < len(trozos) - 1 and not crudo[-1:].isspace()      # («2026-12-2…»: pegados por detrás)
+        ini = "" if pegado_ini else (r"(?<![\w.])" if re.match(r"\w", t) else "")
+        fin = "" if pegado_fin else (r"(?![\w-]|\.\w)" if re.search(r"\w$", t) else "")
+        rx.append(re.compile(ini + r"[ \t]+".join(re.escape(x) for x in t.split()) + fin))
     if not rx:
         return True
     for texto in pruebas:
-        pos = 0
-        for r in rx:
-            m = re.compile(r).search(texto, pos)
-            if not m:
-                break
-            pos = m.end()
-        else:
-            return True
+        for renglon in str(texto).splitlines():
+            pos = 0
+            for r in rx:
+                m = r.search(renglon, pos)
+                if not m:
+                    break
+                pos = m.end()
+            else:
+                return True
     return False
 
 
@@ -1898,6 +1907,21 @@ _PASO_DE_BUSCAR = re.compile(
 
 def _paso_de_buscar(texto):
     return bool(_PASO_DE_BUSCAR.search(_comparable(texto)))
+
+
+# pasos del plan que se hacen en el ORDENADOR del alumno (acción «ordenador»): nombran el navegador, una página, un programa
+# o una carpeta del PC, o empiezan por abrir o buscar. Uno que nombra una máquina virtual no lo es (R1-5).
+_PASO_PC = re.compile(
+    r"\b(?:ordenador|ordinador|computer|pc|navegador|browser|chrome|firefox|google|youtube|wikipedia|viquipedia"
+    r"|pagina|paginas|page|website|enlace|enllac|link|url|direccion|adreca|noticias|noticies|news|video|videos"
+    r"|carpeta|folder|descargas|baixades|downloads|documentos|documents|escritorio|escriptori|desktop|calculadora"
+    r"|calculator)\b"
+    r"|^(?:\d+[.)]\s*)?(?:abrir|abre|obrir|obre|open|buscar|busca|cercar|cerca|search)\b")
+
+
+def _paso_del_pc(texto):
+    """¿El paso del plan es del ordenador del alumno (no de una máquina virtual)?"""
+    return not nombra_maquina(texto) and bool(_PASO_PC.search(_comparable(texto)))
 
 
 def _hecho_de_verdad(p):
@@ -2091,11 +2115,19 @@ _TECNICA_CON_CIFRA = re.compile(
     r"|^(?:enp|wlp|nvme)\w+$|^(?:mke2fs|e2fsck|resize2fs|tune2fs|e2label|x86_64)$|^-?\d+(?:\.\d+)*[a-z]{0,2}$")
 
 
+_AVISO_INOFENSIVO = re.compile(r"^\s*(?:sudo: unable to resolve host\b|sudo: no se puede resolver el (?:host|anfitri)"
+                               r"|(?:[\w.\-]+:\s*)?(?:warning|aviso|advertencia):)", re.I)
+
+
 def _renglon_error(texto):
     """El primer renglón de una salida con un error conocido (`term.errors_in`, como `recover._error_row`) o con «orden no
-    encontrada» (también en catalán, que no está en term). Es lo único de la salida que se busca en internet. "" si no hay."""
+    encontrada» (también en catalán, que no está en term). Es lo único de la salida que se busca en internet. "" si no hay.
+    Los avisos inofensivos conocidos no son errores (R1-2): «sudo: unable to resolve host…» y los renglones «warning:»,
+    «aviso:» o «advertencia:» («useradd: warning: the home directory already exists»)."""
     import term
     for linea in str(texto or "").splitlines():
+        if _AVISO_INOFENSIVO.match(linea):
+            continue
         if linea.strip() and (term.errors_in(linea) or _NO_ENCONTRADA.search(_sin_tildes(linea.lower()).replace("’", "'"))):
             return linea.strip()[:300]
     return ""
@@ -2611,26 +2643,105 @@ def _clave_url(url):
     return k.rstrip("/")
 
 
+def _url_exacta(url):
+    """Una dirección para compararla ENTERA (R2-1): el esquema y el sitio en minúsculas (sin «www.»), y la ruta, la consulta
+    y el «#…» tal cual. Solo una «/» sola al final de la ruta no cuenta (ahí no caben datos). "" si no se entiende."""
+    try:
+        p = urllib.parse.urlsplit(str(url or "").strip())
+    except ValueError:
+        return ""
+    if not p.scheme or not p.netloc:
+        return ""
+    sitio = re.sub(r"^www\.", "", p.netloc.lower())
+    ruta = re.sub(r"/$", "", p.path)
+    return (f"{p.scheme.lower()}://{sitio}{ruta}" + (f"?{p.query}" if p.query else "")
+            + (f"#{p.fragment}" if p.fragment else ""))
+
+
+def _url_ascii(url):
+    """R2-4: la dirección con el nombre del sitio en ASCII, la forma «xn--…» (hostname.encode("idna")), si lleva letras de
+    otro alfabeto («gооgle.com» con «о» cirílicas parece google.com a la vista). "" si no se puede convertir."""
+    try:
+        p = urllib.parse.urlsplit(str(url or ""))
+        netloc = p.netloc
+        if netloc.isascii():
+            return url
+        host, puerto = (netloc.rsplit(":", 1) if re.search(r":\d+$", netloc) else (netloc, ""))
+        h = host.encode("idna").decode("ascii").lower()
+    except (UnicodeError, ValueError):
+        return ""
+    return urllib.parse.urlunsplit((p.scheme, h + (f":{puerto}" if puerto else ""), p.path, p.query, p.fragment))
+
+
+def _sitio_otro_alfabeto(url):
+    """¿El nombre del sitio va en la forma «xn--…» (letras de otro alfabeto)?"""
+    try:
+        host = urllib.parse.urlsplit(str(url or "")).hostname or ""
+    except ValueError:
+        return False
+    return any(e.startswith("xn--") for e in host.split("."))
+
+
+_TROZO_URL = re.compile(r"[^\s«»\"'<>()\[\]{}]+")
+
+
 def _escrita_por_alumno(url, textos):
-    """¿La dirección ENTERA está en alguno de los mensajes del alumno? (con o sin http(s):// y www.)"""
-    k = _clave_url(url)
-    if len(k) < 4:
+    """¿La dirección es, ENTERA, una de las direcciones que el alumno escribió en sus mensajes? (R2-5: se compara con cada
+    dirección sacada del mensaje, no con un trozo: «github.co» no vale por «github.com/usuario/repo», ni «192.168.1.1» por
+    «192.168.1.10»). Si el alumno no escribió el esquema, vale con http o con https; el «www.» no cuenta."""
+    k = _url_exacta(url)
+    if not k:
         return False
     for t in textos:
-        plano = re.sub(r"https?://(?:www\.)?|(?<![\w.])www\.", "", str(t or "").lower())
-        if k in plano:
-            return True
+        for m in _TROZO_URL.finditer(str(t or "")):
+            trozo = m.group(0).strip("¿¡").rstrip(".,;:!?…")
+            if len(trozo) < 4 or ("." not in trozo and ":" not in trozo):
+                continue
+            try:
+                u = pc.url_valida(trozo)
+            except Exception:  # noqa: BLE001
+                u = ""
+            ku = _url_exacta(_url_ascii(u)) if u else ""
+            if not ku:
+                continue
+            if ku == k or (not re.match(r"(?i)https?://", trozo) and ku.split("://", 1)[1] == k.split("://", 1)[1]):
+                return True
+    return False
+
+
+_DATOS_SENSIBLES = frozenset(("password", "passwd", "pass", "pw", "pwd", "clave", "contrasena", "contrasenya", "token",
+                              "secret", "apikey", "api_key", "key"))
+
+
+def _lleva_dato_sensible(url):
+    """R2-1: ¿la consulta o el «#…» de la dirección lleva un dato con nombre de clave? («?password=…», «#pw=…»,
+    «?api_key=…», «?access_token=…»). Solo cuenta un nombre con valor detrás («#key-features» es un ancla, no un dato)."""
+    try:
+        p = urllib.parse.urlsplit(str(url or ""))
+    except ValueError:
+        return True
+    for trozo in (p.query, p.fragment):
+        for par in re.split(r"[&;?#/]", urllib.parse.unquote(trozo)):
+            nombre, igual, valor = par.partition("=")
+            if not igual or not valor.strip():
+                continue
+            nombre = unicodedata.normalize("NFKD", nombre.strip().lower()).encode("ascii", "ignore").decode()
+            palabras = [x for x in re.split(r"[^a-z0-9]+", nombre) if x]
+            if (nombre in _DATOS_SENSIBLES or any(x in _DATOS_SENSIBLES for x in palabras)
+                    or any(nombre.endswith(x) for x in ("password", "passwd", "token", "secret", "apikey"))):
+                return True
     return False
 
 
 def _fuentes_urls(conv, tarea):
     """Las direcciones de las fuentes que el programa ha consultado de verdad en esta conversación: las de la tarea y las de
-    los finales y las respuestas ya guardados (`consultadas`, siempre hechas por el programa, nunca por el modelo)."""
+    los finales y las respuestas ya guardados (`consultadas`, siempre hechas por el programa, nunca por el modelo). Van en
+    la forma de `_url_exacta`, para compararlas enteras."""
     claves = set()
 
     def sumar(f):
         if isinstance(f, dict) and f.get("url"):
-            k = _clave_url(f["url"])
+            k = _url_exacta(_url_ascii(str(f["url"])))
             if k:
                 claves.add(k)
     for f in consultado(tarea or {}):
@@ -3106,7 +3217,7 @@ class _Hacer(_Turno):
         self.guardar()
         r = self.pc_hacer(pedido, idioma_resumen(texto) or "es")
         if r["ok"]:
-            self.marcar_pc(1, True)
+            self.marcar_pc(1, False)      # (el único paso, el que ha escrito el programa: es del PC)
         self.final(estado_modelo="hecho" if r["ok"] else "no_se_pudo", respuesta=r["texto"], terminar=True)
 
     def seguir(self, texto, nuevos=()):
@@ -3490,7 +3601,8 @@ class _Hacer(_Turno):
 
     def validar_pc(self, a):
         """La acción «ordenador»: el tope de la tarea, que no sea la terminal de una máquina virtual y, si es una página, que
-        la dirección valga (`pc.url_valida`, ya normalizada) y no lleve nada que parezca una clave si va a pedir permiso."""
+        la dirección valga (`pc.url_valida`, ya normalizada y con el sitio en la forma «xn--…» si lleva letras de otro
+        alfabeto, R2-4) y no lleve nada que parezca una clave (R2-1: en TODAS, salga tarjeta o no)."""
         t, c = self.t, self.t["contadores"]
         if int(c.get("ordenador") or 0) >= TOPE_ORDENADOR:
             raise Rechazo(M_PC_TOPE.format(n=TOPE_ORDENADOR), "tope")
@@ -3499,19 +3611,31 @@ class _Hacer(_Turno):
         if a["que"] == "web":
             try:
                 url = pc.url_valida(a["valor"])
+                url = pc.url_valida(_url_ascii(url)) if url else ""      # (R2-4: si no se puede convertir, no vale)
             except Exception:  # noqa: BLE001
                 url = ""
             if not url:
                 raise Rechazo(M_PC_URL)
             a["valor"] = url
-            if self.pc_pide_permiso(url) and (self.ctx.limpiar(url) != url
-                                              or peligro.quitar_claves(peligro.quitar_contrasenas(url)) != url):
-                raise Rechazo(M_PC_CLAVE)      # (la tarjeta enseña la dirección entera: no puede llevar una clave dentro)
+            # (R2-1: a todas las que pide el modelo; los nombres de dato sensibles, no si la escribió así el propio alumno)
+            if (self.ctx.limpiar(url) != url or peligro.quitar_claves(peligro.quitar_contrasenas(url)) != url
+                    or (_lleva_dato_sensible(url) and not _escrita_por_alumno(url, self.textos_alumno()))):
+                raise Rechazo(M_PC_CLAVE)
+
+    def textos_alumno(self, conv=None):
+        """Lo que ha escrito el alumno en esta conversación (sus mensajes y la petición de la tarea)."""
+        if conv is None:
+            try:
+                conv = conversaciones.cargar(self.cid)
+            except (OSError, ValueError):
+                conv = {}
+        textos = [m.get("texto") for m in conv.get("mensajes") or [] if isinstance(m, dict) and m.get("tipo") == "alumno"]
+        return textos + [self.t.get("peticion")]
 
     def pc_pide_permiso(self, url):
         """¿Abrir esta dirección pide permiso al alumno? Sí, salvo que sea de un sitio conocido (`pc.sitio_conocido`), la
-        escribiera el alumno entera en alguno de sus mensajes de esta conversación, o esté entre las fuentes que el
-        programa ha consultado en ella."""
+        escribiera el alumno ENTERA en alguno de sus mensajes de esta conversación, o sea ENTERA una de las fuentes que el
+        programa ha consultado en ella (R2-1: con un «#…», solo sin tarjeta si la escribió así el alumno)."""
         try:
             if pc.sitio_conocido(url):
                 return False
@@ -3521,10 +3645,11 @@ class _Hacer(_Turno):
             conv = conversaciones.cargar(self.cid)
         except (OSError, ValueError):
             conv = {}
-        textos = [m.get("texto") for m in conv.get("mensajes") or [] if isinstance(m, dict) and m.get("tipo") == "alumno"]
-        if _escrita_por_alumno(url, textos + [self.t.get("peticion")]):
+        if _escrita_por_alumno(url, self.textos_alumno(conv)):
             return False
-        return _clave_url(url) not in _fuentes_urls(conv, self.t)
+        if "#" in str(url):
+            return True
+        return _url_exacta(url) not in _fuentes_urls(conv, self.t)
 
     def falta_entrega(self, turno):
         """¿Este turno acabaría la tarea «hecho» sin ninguna práctica, y el alumno pidió una captura o un documento
@@ -3580,7 +3705,9 @@ class _Hacer(_Turno):
         """Hace la acción y apunta el turno. Devuelve True si el turno del alumno se acaba aquí."""
         accion, a = turno["accion"], turno["args"]
         self.esperada = None
-        if turno["aviso"] and turno["aviso"] != self.ultimo_aviso:
+        # (R1-10: «Enciendo «X»…» lo dice el programa justo antes de encender de verdad; el del modelo saldría antes de
+        # saber si se enciende, p. ej. antes de una tarjeta de permiso)
+        if turno["aviso"] and turno["aviso"] != self.ultimo_aviso and not _AVISO_ENCIENDO.match(turno["aviso"]):
             self.ultimo_aviso = turno["aviso"]
             self.ev("aviso", texto=self.ctx.limpiar(turno["aviso"]), nivel="info")
         for maquina, nota in dict(getattr(self, "avisos_maquina", None) or []).items():      # (R11: se dice cuál)
@@ -3634,14 +3761,17 @@ class _Hacer(_Turno):
         if accion == "orden":
             if self.orden_negada(a["maquina"], a["orden"]):
                 return self.insiste(apuntar)
-            self.avisar_encendido(a["maquina"])
+            if not self.orden_pide_permiso(a["maquina"], a["orden"]):
+                # (R1-10: el aviso va ANTES de la espera, para que el alumno sepa que tiene que iniciar sesión; con una
+                # orden que pide permiso no se avisa: si dice «No», no se enciende nada)
+                self.avisar_encendido(a["maquina"])
             return self.orden(a, paso, apuntar, explicito=bool(turno.get("paso")), tambien=tambien)
         if accion == "buscar":
             return self.buscar(a, apuntar)
         if accion == "ordenador":
             return self.ordenador(a, paso, apuntar, explicito=bool(turno.get("paso")), tambien=tambien)
         if accion == "escribir_codigo":
-            self.avisar_encendido(*a["maquinas"])
+            # (R1-10: escribir no enciende nada; lo avisa `ejecutar`, justo antes de ejecutar la práctica)
             return self.escribir(a, paso, apuntar)
         if accion == "ejecutar_practica":
             if self.ya_negada(clave_practica(self.t["doc_id"], a["desde"])):
@@ -3885,6 +4015,18 @@ class _Hacer(_Turno):
         """¿Esa máquina está ahora apagada (también guardada o abortada: el programa la enciende al usarla)?"""
         return any(m.get("name") == maquina and m.get("state") in ("poweroff", "saved", "aborted") for m in _inventario())
 
+    def orden_pide_permiso(self, maquina, orden):
+        """¿Esa orden va a sacar la tarjeta de permiso (o ni se va a ejecutar, por llevar una clave)? Lo mismo que mira
+        `herramientas.orden` antes de ejecutar. Ante la duda, sí (entonces no se avisa de un encendido que puede no pasar)."""
+        try:
+            if peligro.clave_en_orden(str(orden)):
+                return True
+            sesion = herramientas.cuenta_sesion([maquina])
+            return bool(peligro.peligrosa(str(orden), cuenta_sesion=sesion,
+                                          cuentas_nuevas=herramientas.cuentas_nuevas(self.ctx, None, sesion)))
+        except Exception:  # noqa: BLE001
+            return True
+
     def avisar_encendido(self, *maquinas):
         """«Enciendo «X»: cuando arranque, inicia sesión y sigo sola.» Una vez por máquina y tarea, y solo si está apagada. Lo
         que enciende es el motor (engine.Run.prepare) al usarla; el alumno solo tiene que iniciar sesión, y la contraseña la
@@ -3965,8 +4107,10 @@ class _Hacer(_Turno):
             self.tocar(paso, explicito, r, actua=cambia)
             for x in tambien:
                 self.tocar(x, True, r, actua=cambia)
-        if cambia:
-            # una orden que cambia algo y sale bien: si hay un «No», el final lo dice (H2; mirar no cuenta)
+        if r.get("ok") and r.get("ejecutada", True) and not peligro.solo_lectura(a["orden"]):
+            # una orden que puede cambiar algo y que el motor ha dado por terminada: si hay un «No», el final lo dice (H2;
+            # mirar no cuenta). SIEMPRE, aunque su salida traiga un error y el paso no cuente como comprobado (R1-2: lo que
+            # se ha ejecutado, ejecutado está). Una que el motor da por fallida no se apunta (no ha hecho nada)
             self.apuntar_cambio({"maquina": a["maquina"], "orden": a["orden"]})
         if r.get("estado") == "sin_permiso":
             self.anotar_negada(clave_orden(a["maquina"], a["orden"]), paso)
@@ -4007,7 +4151,8 @@ class _Hacer(_Turno):
         if clave and self.ya_negada(clave):
             return self.insiste(apuntar)
         if url and self.pc_pide_permiso(url):
-            permiso = herramientas.pedir_permiso(self.ctx, [{"paso": None, "orden": url, "motivo": MOTIVO_PC}])
+            motivo = MOTIVO_PC + (f" ({TEXTO_PC_OTRO_ALFABETO})" if _sitio_otro_alfabeto(url) else "")      # (R2-4)
+            permiso = herramientas.pedir_permiso(self.ctx, [{"paso": None, "orden": url, "motivo": motivo}])
             if permiso == "parado" or self.ctx.parar.is_set():
                 apuntar(False, "Parado antes de contestar: no lo he abierto.")
                 raise herramientas.Parado()
@@ -4025,9 +4170,9 @@ class _Hacer(_Turno):
         pedido = {k: a.get(k) or "" for k in ("que", "valor", "donde", "navegador")}
         r = self.pc_hacer(pedido, idioma_resumen(self.t.get("peticion") or "") or "es")
         if r["ok"]:
-            self.marcar_pc(paso, explicito, tambien)
+            k = self.marcar_pc(paso, explicito)      # (R1-5: sin `tambien`: una acción del PC hace UNA cosa)
             plan = self.t["plan"]
-            if plan and max([paso or 0, *tambien]) == len(plan):
+            if plan and k == len(plan):
                 self.esperada = "terminar"
         if c["ordenador"] >= TOPE_ORDENADOR:
             self.esperada = "terminar"
@@ -4037,18 +4182,23 @@ class _Hacer(_Turno):
         apuntar(r["ok"], texto)
         return False
 
-    def marcar_pc(self, paso, explicito, tambien=()):
-        """El pedido al PC ha sido aceptado (estado «pedido»): el paso del plan que la acción declara queda hecho (también
-        los de `tambien`). Sin declarar, solo si el plan tiene un único paso sin hacer. No es una prueba de nada visto en una
-        máquina (`pruebas`) ni un cambio en ninguna (`cambios`)."""
+    def marcar_pc(self, paso, explicito):
+        """El pedido al PC ha sido aceptado (estado «pedido»): el paso del plan que la acción declara queda hecho, solo si
+        es un paso del PC (R1-5: «Comprobar que apache2 está activo en el servidor» no lo hace abrir una página; ese se queda
+        como estaba). Sin declarar, solo si el plan tiene un único paso sin hacer. No es una prueba de nada visto en una
+        máquina (`pruebas`) ni un cambio en ninguna (`cambios`). Devuelve el número del paso marcado, o None."""
         plan = self.t["plan"] or []
-        ks = ([paso] if explicito and paso else []) + [x for x in tambien if isinstance(x, int)]
-        if not ks and len(plan) == 1 and plan[0]["estado"] in ("pendiente", "en_marcha"):
-            ks = [1]
-        for k in ks:
-            if 1 <= k <= len(plan):
-                plan[k - 1].update(tocado="paso", actuado=True)
-                self.marcar(k, "hecho")
+        if explicito and paso:
+            if not (1 <= paso <= len(plan)) or not _paso_del_pc(plan[paso - 1]["texto"]):
+                return None
+            k = paso
+        elif len(plan) == 1 and plan[0]["estado"] in ("pendiente", "en_marcha"):
+            k = 1
+        else:
+            return None
+        plan[k - 1].update(tocado="paso", actuado=True)
+        self.marcar(k, "hecho")
+        return k
 
     def pc_bien(self):
         """¿Algún pedido al PC ha sido aceptado (estado «pedido»)?"""
@@ -4067,10 +4217,10 @@ class _Hacer(_Turno):
     def con_pc(self, texto):
         """El texto con lo del PC detrás, dicho por el programa: sin las frases que den por abierto o visto algo del
         ordenador (no se ve su pantalla) y con las frases de pc («He pedido a tu ordenador que abra…»)."""
-        lineas = self.pc_lineas()
-        if not lineas:
-            return texto
         base = sin_afirmar_abierto(texto)
+        lineas = [x for x in self.pc_lineas() if x not in base]      # (sin repetir la que ya lleva el texto)
+        if not lineas:
+            return texto if not self.pc_lineas() else base
         return (base.rstrip() + "\n\n" if base.strip() else "") + "\n".join(lineas)
 
     # ---------------------------------------------------------------- buscar en internet en el modo trabajo (ACCION-BUSCAR)
@@ -4693,6 +4843,8 @@ class _Hacer(_Turno):
         c["ejecuciones"] += 1
         if paso:
             self.avanzar(paso)
+        encargo = self.t.get("encargo") if isinstance(self.t.get("encargo"), dict) else {}
+        self.avisar_encendido(*[str(m) for m in encargo.get("maquinas") or []])      # (R1-10: justo antes de encender)
         r = herramientas.ejecutar_practica(self.ctx, desde, ronda=0, cuenta=cuenta)
         que = self.despues_cuenta(r)
         if not r.get("ejecutada"):
@@ -5320,8 +5472,10 @@ class _Hacer(_Turno):
             if estado == "no_se_pudo" and forzado == "no_se_pudo":
                 texto = TEXTO_MALAS
             else:
-                if pc_usado and not t["pruebas"]:      # (solo el PC: el texto lo pone el programa, no afirma lo que no ve)
-                    texto = "\n".join(self.pc_lineas())
+                if pc_usado and not t["pruebas"]:
+                    # (solo el PC: se conserva lo que el modelo ha explicado, p. ej. lo sacado de «buscar» (R1-6), sin las
+                    # frases que afirman que algo «ya está abierto» y con lo pedido al PC dicho por el programa)
+                    texto = self.con_pc(comprobar_respuesta(texto, [], solo_ip=True))
                 else:
                     texto = comprobar_respuesta(texto, t["pruebas"])
                 if faltan or mirados or sin_entrega:      # (H1: lo que no se ha mirado ni hecho se dice, venga el final
