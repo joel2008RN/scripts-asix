@@ -1183,6 +1183,8 @@ class ServidorGuion(BaseHTTPRequestHandler):
             return self.manda(200, {"ok": True, "estado": g.get("ia_local")})
         if ruta == "/api/asistente/probar" and (cuerpo or {}).get("servicio") == "local":
             return self.manda(200, {"ok": True, "segundos": 3.2, "modelo": "Nemotron 3.5 Bolt", "por_que": ""})
+        if ruta == "/api/asistente/claves" and g.get("rechaza_clave") and "clave" in (cuerpo or {}):
+            return self.manda(200, {"ok": False, "estado": self.estado_falso(g), "aviso": g["rechaza_clave"]})
         if ruta == "/api/asistente/claves" and (cuerpo or {}).get("servicio") == "buscador":
             if "clave" in cuerpo:
                 g["buscador"] = {"puesta": True, "final": "…" + cuerpo["clave"][-4:], "no_vale": False, "por_que": ""}
@@ -1424,6 +1426,34 @@ class PaginaConGuion(unittest.TestCase):
         c = self.ch.esperar("(() => { const c = " + leer_aj + "; return !c.quitar && c; })()")
         self.assertEqual(self.posts("/api/asistente/claves")[-1], {"servicio": "buscador", "quitar": True})
         self.assertEqual(c["estado"], "Sin clave (es opcional)")
+
+    def test_r1_11_clave_rechazada_no_dice_guardada(self):
+        """El servidor contesta ok=false con un aviso: se ve en rojo, sin «Clave guardada», y la caja no se vacía
+        (en la clave del buscador y en las de los motores)."""
+        aviso = "La clave tiene que tener entre 16 y 200 letras."
+        self.abrir({"rechaza_clave": aviso})
+        self.ch.js("document.getElementById('btn-ajustes').click(); 1")
+        self.ch.esperar("document.getElementById('ajustes').open")
+        for serv, clave in (("buscador", "corta-1234"), ("gemini", "corta-5678"), ("nvidia", "corta-9012")):
+            self.ch.js("(() => { document.getElementById('aj-%s-clave').value = %s; return 1; })()" % (serv, json.dumps(clave)))
+            self.ch.js("document.getElementById('aj-%s-guardar').click(); 1" % serv)
+            c = self.ch.esperar("(() => { const r = document.querySelector('#ajustes [data-servicio=%s] .aj-res');"
+                                " return r.textContent && {t: r.textContent, c: r.className,"
+                                " v: document.getElementById('aj-%s-clave').value}; })()" % (serv, serv))
+            self.assertIn(aviso, c["t"])
+            self.assertNotIn("Clave guardada", c["t"])
+            self.assertIn("mal", c["c"])
+            self.assertEqual(c["v"], clave)
+
+    def test_bienvenida_tiene_seis_sugerencias(self):
+        self.abrir({})
+        n = self.ch.esperar("(() => { const n = document.querySelectorAll('#a-vacio .a-ejemplo').length; return n && n; })()")
+        self.assertEqual(n, 6)
+        t = self.ch.js("Array.from(document.querySelectorAll('#a-vacio .a-ejemplo-t')).map(x => x.textContent)")
+        self.assertIn("Abre Chrome y busca las noticias de hoy", t)
+        self.assertIn("Enciende el servidor y dime cuánto disco le queda", t)
+        modos = self.ch.js("Array.from(document.querySelectorAll('#a-vacio .a-ejemplo-modo')).slice(-2).map(x => x.textContent)")
+        self.assertEqual(modos, ["Hacer", "Hacer"])
 
     def test_r1_mot11_archivo_de_claves_estropeado(self):
         for marca in ("con_marca", "sin_marca"):       # con `roto: true` (acuerdo A↔D1) y sin él (solo los motivos)

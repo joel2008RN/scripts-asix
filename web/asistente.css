@@ -174,6 +174,8 @@
 #tab-asistente .a-ejemplo:nth-child(2) { animation-delay: 260ms; }
 #tab-asistente .a-ejemplo:nth-child(3) { animation-delay: 320ms; }
 #tab-asistente .a-ejemplo:nth-child(4) { animation-delay: 380ms; }
+#tab-asistente .a-ejemplo:nth-child(5) { animation-delay: 440ms; }
+#tab-asistente .a-ejemplo:nth-child(6) { animation-delay: 500ms; }
 /* al pasar por encima: sube un poco y aparece un filo de acento arriba */
 #tab-asistente .a-ejemplo::before { content: ""; position: absolute; left: 14px; right: 14px; top: 0; height: 2px; border-radius: 0 0 2px 2px;
                                     background: var(--acc); transform: scaleX(0); transition: transform var(--t2) var(--c-sale); }

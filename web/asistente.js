@@ -426,6 +426,12 @@
         guardarB.disabled = true;
         try {
           const r = await pedir("/api/asistente/claves", { servicio: serv, clave });
+          if (!r.ok) {      // el servidor no la ha guardado: se enseña su aviso en rojo y se deja el campo como está
+            res.textContent = "⚠ " + (r.aviso || "La clave no vale.");
+            res.className = "a-sk-res mal";
+            guardarB.disabled = false;
+            return;
+          }
           inp.value = "";
           const fin = r.estado && r.estado.servicios && r.estado.servicios[serv] ? r.estado.servicios[serv].final : "";
           res.textContent = `✓ Clave guardada${fin ? " (" + fin + ")" : ""}` + (r.aviso ? ". " + r.aviso : "");
@@ -1710,6 +1716,7 @@
         caja.append(boton("Guardarla como clave", "a-mini primary", async () => {
           try {
             const r = await pedir("/api/asistente/claves", { servicio: serv, clave });
+            if (!r.ok) { avisoEnvio("No he podido guardarla: " + (r.aviso || "la clave no vale."), "error"); return; }
             quitar();
             const fin = r.estado && r.estado.servicios && r.estado.servicios[serv] ? r.estado.servicios[serv].final : "";
             avisoEnvio(`✓ Clave guardada${fin ? " (" + fin + ")" : ""}. La he quitado del mensaje.` + (r.aviso ? " " + r.aviso : ""), "ok");
@@ -1867,6 +1874,8 @@
     { texto: "¿Qué IP tiene el servidor?", modo: "hacer" },
     { texto: "Mira qué hay ahora en la pantalla de Windows", modo: "hacer" },
     { texto: "Haz la práctica de este enunciado: ", modo: "hacer", adjuntar: true },
+    { texto: "Abre Chrome y busca las noticias de hoy", modo: "hacer" },
+    { texto: "Enciende el servidor y dime cuánto disco le queda", modo: "hacer" },
   ];
   const caja = document.querySelector("#a-vacio .a-ejemplos");
   for (const ej of EJEMPLOS) {
@@ -2308,6 +2317,7 @@
       if (!clave) { inp.focus(); return; }
       try {
         const r = await pedir("/api/asistente/claves", { servicio: serv, clave });
+        if (!r.ok) { ponerRes(serv, "⚠ " + (r.aviso || "La clave no vale."), "mal"); return; }
         inp.value = "";
         const fin = r.estado && r.estado.servicios && r.estado.servicios[serv] ? r.estado.servicios[serv].final : "";
         ponerRes(serv, `✓ Clave guardada${fin ? " (" + fin + ")" : ""}` + (r.aviso ? ". " + r.aviso : ""), "bien");
@@ -2356,6 +2366,7 @@
     if (!clave) { clavBus.focus(); return; }
     try {
       const r = await pedir("/api/asistente/claves", { servicio: "buscador", clave });
+      if (!r.ok) { ponerRes("buscador", "⚠ " + (r.aviso || "La clave no vale."), "mal"); return; }
       clavBus.value = "";
       const fin = r.estado && r.estado.buscador ? r.estado.buscador.final : "";
       ponerRes("buscador", `✓ Clave guardada${fin ? " (" + fin + ")" : ""}` + (r.aviso ? ". " + r.aviso : ""), "bien");

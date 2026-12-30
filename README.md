@@ -32,6 +32,14 @@ Scripts ASIX es una aplicación para tu ordenador, pensada para 1.º de ASIX. Ti
   5. Si un paso falla, lo vuelve a intentar por otro camino él solo (como mucho dos vueltas), sin preguntarte nada.
   6. Al final te da el Word y un resumen honrado: qué ha salido y qué no, y qué puedes hacer tú.
 
+Además:
+
+- **Elige y enciende la máquina.** El Asistente escoge la máquina que necesita y, si está apagada, la **enciende**. Si la máquina pide usuario y contraseña, sale la tarjeta «Inicia sesión»: tú solo escribes la contraseña y él sigue solo. Al acabar no apaga nada.
+- **Maneja tu ordenador (primera etapa).** Puede abrir una web, una búsqueda (Google, noticias, YouTube, imágenes, mapas o Wikipedia), un programa instalado o una carpeta o documento tuyos. Es una lista cerrada: no ejecuta órdenes en tu ordenador y no ve tu pantalla, así que no puede comprobar que se abrió. Antes de abrir una dirección que tú no has escrito, te pide permiso con una tarjeta.
+- **Una práctica, ejercicio a ejercicio.** Con NVIDIA o Gemini, una práctica de varios ejercicios se escribe y se ejecuta de uno en uno, y cada ejercicio se escribe sabiendo lo que ha pasado de verdad en el anterior. Sale un solo Word.
+- **La ayuda de la propia máquina.** Antes de una orden dudosa, o tras un error de uso, mira el manual que está instalado en esa máquina (solo lectura).
+- **Interfaz nueva.** La pantalla de bienvenida trae seis ejemplos para empezar con un clic.
+
 El botón **Parar** (o la tecla Esc) corta lo que esté haciendo en cualquier momento. La tarjeta dice entonces «Parado por ti en el paso N de M» (no lo cuenta como un fallo) y trae el botón «Seguir desde el paso N».
 
 Cómo te cuenta el final:
@@ -118,7 +126,7 @@ Dicho con honradez:
 
 ### Lo que no hace
 
-- No toca tu ordenador: solo trabaja **dentro de las máquinas virtuales** (y en las ventanas de Packet Tracer, como la pestaña «Código»).
+- En tu ordenador solo hace lo de la lista cerrada de arriba (abrir una web, una búsqueda, un programa, una carpeta o un documento). Lo demás lo hace **dentro de las máquinas virtuales** (y en las ventanas de Packet Tracer, como la pestaña «Código»).
 - No escribe tus contraseñas ni te las pide.
 - No hace dos tareas a la vez.
 - No lo resuelve todo. Si algo no sale, lo dice y te cuenta qué ha intentado. No da por hecho lo que no ha visto.
