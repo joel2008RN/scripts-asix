@@ -1591,7 +1591,10 @@ class GuiSteps:
     def do_ressalta(self, a, st):
         self.marks.append(a[0])
 
-    def shot(self, png, text):
+    def shot(self, png, text, tty=None):
+        """Guarda la captura y la apunta en el documento. `tty` ({"png", "lines", "boxes"}): la pantalla de una consola de
+        texto sin ventanas, sus renglones y sus recuadros; con eso se guarda recortada a lo escrito (las comparaciones
+        se siguen haciendo con la pantalla entera)."""
         self.snap_cut()      # lo capturado ya está en el documento: no se deshace nada de antes
         if vmlib.is_blank(png):
             self.note(f"La captura {self.n + 1} ha salido en negro o vacía.")
@@ -1602,7 +1605,13 @@ class GuiSteps:
                 self.say(f"La captura {self.n + 1} repite la anterior.")
         self.outdir.mkdir(parents=True, exist_ok=True)
         path = self.outdir / f"captura-{self.n + 1}.png"
-        path.write_bytes(png)      # (si no se puede guardar, ni se numera ni cuenta como la anterior)
+        saved = png
+        if tty:
+            try:
+                saved = report.tidy_console(tty["png"], tty["lines"], tty["boxes"])
+            except Exception:      # dejarla bonita nunca puede costar la captura
+                saved = png
+        path.write_bytes(saved)      # (si no se puede guardar, ni se numera ni cuenta como la anterior)
         self.last_png, self._shot_at = png, self.i
         self.n += 1
         self.add("p", text)
@@ -1635,6 +1644,9 @@ class GuiSteps:
                 boxes.append(_box(hit))
             else:
                 self.note(f"No he encontrado «{text}» para recuadrarlo en la captura {self.n + 1}.")
+        tty = None if self.on_pc() else glyphs.console_text(lk["png"])
+        if not self.marks:      # nadie ha pedido recuadro: se recuadra lo que han comprobado los `ha_de_sortir`
+            boxes = self._evidence_boxes(lk, items, zone, tty)
         if boxes:
             png = report.highlight(png, boxes)
         box = None
@@ -1649,8 +1661,30 @@ class GuiSteps:
             box = self.ts().get("box") or self._scan(lk["png"])[0]      # (sin órdenes antes: se busca en la captura)
             if not box:
                 self.note("No sé dónde está la terminal: capturo la pantalla entera.")
+        # una consola de texto sin ventanas (un servidor) y nada que recortar: al documento irá lo escrito, no la pantalla
+        # entera en negro con cuatro renglones arriba (salvo que se pida «tot»). Se apunta aquí y lo hace `shot`.
+        self._console_shot = {"png": lk["png"], "lines": tty, "boxes": boxes} if tty is not None and crop != "tot" else None
         # la ventana, justa (con margen se ve una tira de lo de detrás); la terminal, con un poco de su propio fondo
         return (report.crop(png, box, pad=0 if crop == "finestra" else 4) if box else png), items, lk
+
+    def _evidence_boxes(self, lk, items, zone, tty):
+        """Los recuadros que nadie ha pedido: el dato que comprobó cada `ha_de_sortir` desde la captura anterior (lo que
+        demuestra el apartado), hasta tres, del más reciente al más antiguo. En una consola de texto (`tty`: sus
+        renglones) se busca exacto en lo que contesta la máquina; en una ventana, solo si el texto se ve tal cual: un
+        recuadro en mal sitio es peor que ninguno. Lo que ya no está en la pantalla no se recuadra ni se avisa."""
+        out = []
+        rows = report.console_rows(tty) if tty is not None else None
+        for text in reversed(self.__dict__.get("evidence") or []):
+            if tty is not None:
+                box = report.console_find(tty, text, rows)
+            else:
+                hits = [h for h in self._hits(lk, items, text, True, zone) if h["rank"] <= 2 and not h.get("loose")]
+                box = _box(max(hits, key=lambda h: h["top"])) if hits else None
+            if box and box not in out:
+                out.append(box)
+            if len(out) >= 3:
+                break
+        return out
 
     def _clear_view(self, crop):
         """(R14) Antes de la captura limpia, el ratón fuera de lo que se va a capturar (la ventana de delante con
@@ -1716,7 +1750,7 @@ class GuiSteps:
             if again or ask:
                 answer, conf = self._sees(a[0], png, items, lk)
         finally:
-            self.marks = []
+            self.marks, self.evidence = [], []
         if answer == "no" and conf >= 0.9:      # (un aviso que asusta: solo si la IA está muy segura)
             if getattr(self, "hazlo_tu", True):
                 self.note(f"La captura {self.n + 1} no parece enseñar «{a[0][:80]}»: repásala.")      # (se guarda: el alumno decide)
@@ -1725,7 +1759,7 @@ class GuiSteps:
                 # nadie la va a repasar a mano, así que queda como paso sin comprobar; el final lo dice y una ronda la repite
                 self.doubt(f"La captura {self.n + 1} no enseña «{a[0][:80]}»: en la pantalla no se ve. Hay que hacer antes "
                            "la orden que lo enseña y repetir la captura.")
-        self.shot(png, a[1])
+        self.shot(png, a[1], tty=getattr(self, "_console_shot", None))
 
     def do_captura(self, a, st):
         self.machine()

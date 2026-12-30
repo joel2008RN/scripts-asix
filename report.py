@@ -152,6 +152,83 @@ def crop(png, box, pad=8):
     return _png(im.crop(area)) if area[0] < area[2] and area[1] < area[3] else png
 
 
+TTY_CELL = (8, 16)                      # la celda (ancho, alto) de una consola de texto de Linux
+TTY_MIN = (80, 4)                       # lo menos que se enseña de ella: columnas y renglones
+TTY_AIR = 12                            # píxeles de fondo alrededor de lo escrito
+_KLOG = re.compile(r"^\[\s*\d+\.\d{3,}\]\s")             # un aviso del núcleo: «[ 3724.459649] rcu: …»
+_KLOG_GLUED = re.compile(r"[$#>]\s*\[\s*\d+\.\d{3,}\]\s")   # …pegado al indicador, que estaba esperando una orden
+
+
+def console_rows(lines):
+    """Cuántos renglones de una consola de texto hay que enseñar: hasta el último escrito, sin los avisos del núcleo que
+    el sistema ha soltado por su cuenta encima del indicador mientras esperaba una orden (no son de la práctica). Un
+    «dmesg» pedido a propósito sí se enseña: sus renglones van detrás de la orden, no pegados a un indicador vacío."""
+    last = max((i for i, t in enumerate(lines) if t.strip()), default=-1)
+    k = last
+    while k >= 0 and (not lines[k].strip() or _KLOG.match(lines[k].strip())):
+        k -= 1
+    if k > 0 and _KLOG_GLUED.search(lines[k]):
+        return k
+    return last + 1
+
+
+# el indicador de una consola («alumne@servidor:~$ », «root@servidor:/etc# »): lo que le sigue lo ha tecleado alguien
+_TTY_PROMPT = re.compile(r"^\s*(?:\([\w.-]+\)\s*)?[\w.-]+@[\w.-]+:[^$#]*[$#](?:\s|$)")
+
+
+def console_find(lines, wanted, rows=None):
+    """Dónde está, en una consola de texto, el dato que comprobó un `ha_de_sortir` (`wanted`, con sus alternativas
+    «A|B» y sus «.*»): (x0, y0, x1, y1) en píxeles, o None. Se busca en lo que CONTESTA la máquina (no en las órdenes
+    tecleadas, que también lo llevan) y de abajo arriba: lo último que ha salido es lo que se acaba de comprobar. Un
+    dato muy corto («30», «L») se recuadra con su renglón entero: suelto no dice nada. `rows`: solo los primeros."""
+    n = len(lines) if rows is None else min(rows, len(lines))
+    cw, ch = TTY_CELL
+    for alt in (a.strip() for a in (wanted or "").split("|")):
+        parts = [p for p in re.split(r"\.\*", alt) if p.strip()]
+        if not parts:
+            continue
+        body = ".*?".join(r"\s+".join(re.escape(w) for w in p.split()) for p in parts)
+        for pat, flags in ((rf"(?<!\w){body}(?!\w)", 0), (rf"(?<!\w){body}(?!\w)", re.I), (body, 0), (body, re.I)):
+            for r in range(n - 1, -1, -1):       # mejor como palabra entera («UP» no es «LOWER_UP») y con sus mayúsculas
+                line = lines[r]
+                if not line.strip() or _TTY_PROMPT.match(line):
+                    continue
+                m = re.search(pat, line, flags)
+                if m:
+                    a, b = m.span()
+                    if b - a < 6:
+                        a, b = len(line) - len(line.lstrip()), len(line.rstrip())
+                    return a * cw, r * ch, b * cw, (r + 1) * ch
+    return None
+
+
+def tidy_console(png, lines, boxes=()):
+    """La captura de una consola de texto sin ventanas (un servidor), lista para el documento: recortada a lo escrito
+    —con un mínimo de 80 columnas y 4 renglones y un poco de fondo alrededor— en vez de la pantalla entera, que sale
+    casi toda en negro y con la letra muy pequeña. `lines` son sus renglones (`glyphs.console_text`) y `boxes`, los
+    recuadros rojos que lleva (en píxeles de la pantalla entera). Si lo escrito ya llena la pantalla, no se recorta."""
+    n = console_rows(lines)
+    if n <= 0:
+        return highlight(png, boxes) if boxes else png
+    im = Image.open(io.BytesIO(png)).convert("RGB")
+    cw, ch = TTY_CELL
+    cut = n < max((i for i, t in enumerate(lines) if t.strip()), default=-1) + 1      # se han quitado avisos del final
+    cols = max(len(t.rstrip()) for t in lines[:n])
+    # una celda de más a la derecha y media abajo: el cursor y el recuadro rojo de «ressalta» caben enteros
+    w, h = (max(cols, TTY_MIN[0]) + 1) * cw, max(n, TTY_MIN[1]) * ch + ch // 2
+    if w + TTY_AIR >= im.width and h + TTY_AIR >= im.height:
+        return highlight(png, boxes) if boxes else png
+    w, h = min(w, im.width), min(h, im.height)
+    back = im.getpixel((im.width - 1, im.height - 1)) if n * ch < im.height else (0, 0, 0)
+    part = im.crop((0, 0, w, h))
+    if cut:
+        ImageDraw.Draw(part).rectangle((0, n * ch, w, h), fill=back)
+    out = Image.new("RGB", (w + TTY_AIR + cw // 2, h + TTY_AIR + cw // 2), back)
+    out.paste(part, (TTY_AIR, TTY_AIR))
+    inside = [tuple(v + TTY_AIR for v in b) for b in boxes if b[1] < n * ch and b[0] < w]      # (los de lo quitado, no)
+    return highlight(_png(out), inside) if inside else _png(out)
+
+
 def _png(im):
     out = io.BytesIO()
     im.save(out, "PNG")

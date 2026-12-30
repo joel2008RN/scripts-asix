@@ -203,7 +203,7 @@ def ready(code, cons, vid="vm", student=None):
         run.cards_seen = []
         run.cur, run.vms[vid], run.vm_os[vid] = vid, cons, "linux"
         run.shots = []
-        run.shot = lambda png, text: run.shots.append(text)
+        run.shot = lambda png, text, tty=None: run.shots.append(text)      # (`tty`: la consola, para recortarla)
 
         def go():
             errors = []
@@ -1176,6 +1176,8 @@ class OtrosPasos(unittest.TestCase):
             errors = go()
             self.assertEqual(len(errors), 1)
             self.assertIn("inactive", str(errors[0]))
+            # lo comprobado se apunta para recuadrarlo en la captura siguiente; lo que no ha salido, no
+            self.assertEqual(run.evidence, ["active|activo"])
 
     def test_llegeix_cerca_del_ancla_y_nunca_inventa(self):
         cons = Consola(answers={"ip -4 -br addr": (["lo  UNKNOWN  127.0.0.1/8", "enp0s3  UP  22.22.22.80/24"], "anna@pc:~$")})

@@ -1571,6 +1571,7 @@ class TermSteps:
         if self.last_kind != "orden":      # tras una acción: en la ventana de delante
             if not self.find(a[0], 1, secs):
                 self.fail_step(f"No veo «{a[0]}» en la pantalla.")
+            self._evidence(a[0])
             return
         out, end = self.last_out, time.time() + secs
         while not (out and term.expected(out, a[0])):
@@ -1580,6 +1581,15 @@ class TermSteps:
             self.sleep(1)      # la salida puede seguir llegando: se vuelve a leer la terminal
             png = self.machine().screenshot()
             out = self.last_out = dict(out, **self._read(out.get("sent"), png, out["cmd"]), png=png)
+        self._evidence(a[0])
+
+    def _evidence(self, text):
+        """Lo que acaba de comprobar un `ha_de_sortir` es lo que demuestra el apartado: se apunta, y la captura
+        siguiente lo recuadra en rojo si nadie ha pedido otro recuadro con `ressalta` (`steps_gui._evidence_boxes`)."""
+        proofs = self.__dict__.setdefault("evidence", [])
+        if text and text not in proofs:
+            proofs.append(text)
+        del proofs[:-6]
 
     def _got(self, out):
         """(HR-15, punto 3) Lo que salió de verdad, para el motivo de un `ha_de_sortir` que no se cumple: «; ha salido:

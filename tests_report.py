@@ -455,6 +455,102 @@ class Capturas(unittest.TestCase):
         self.assertEqual(report.crop(self.png, (50, 50, 50, 50), pad=0), self.png)
 
 
+def consola(lines, size=(1280, 800)):
+    """Una consola de texto inventada: cada letra, un bloque gris en su celda de 8×16 (el recorte solo mira dónde hay
+    tinta y qué renglones se le dan)."""
+    im = Image.new("RGB", size, (0, 0, 0))
+    draw = ImageDraw.Draw(im)
+    for r, line in enumerate(lines):
+        for c, ch in enumerate(line):
+            if ch != " ":
+                draw.rectangle((c * 8 + 1, r * 16 + 3, c * 8 + 6, r * 16 + 12), fill=(170, 170, 170))
+    out = io.BytesIO()
+    im.save(out, "PNG")
+    return out.getvalue()
+
+
+def rojos(im):
+    return sum(1 for p in im.getdata() if p == report.RED)
+
+
+class Consola(unittest.TestCase):
+    """La captura de una consola de texto (un servidor sin ventanas): recortada a lo escrito y con el dato en rojo."""
+    L = ["alumne@servidor:~$ id daw1", "uid=1003(daw1) gid=1004(DAW) groups=1004(DAW),1005(taller)", "alumne@servidor:~$"]
+    AVISOS = ["alumne@servidor:~$ id daw1", "uid=1003(daw1) gid=1004(DAW)",
+              "alumne@servidor:~$ [ 3724.459649] rcu: INFO: rcu_preempt detected stalls on CPUs/tasks:",
+              "[ 3724.459713] rcu:     4-...!: (2 ticks this GP) idle=1db0/0/0x0", "[ 3724.460916] rcu: RCU grace-period kthread stack dump:"]
+
+    def abrir(self, png):
+        return Image.open(io.BytesIO(png)).convert("RGB")
+
+    def test_recortada_a_lo_escrito_con_un_minimo_y_aire(self):
+        out = self.abrir(report.tidy_console(consola(self.L), self.L))
+        self.assertEqual(out.size, (81 * 8 + 12 + 4, 4 * 16 + 8 + 12 + 4))        # como poco 80 columnas y 4 renglones
+        self.assertEqual(out.getpixel((5, 5)), (0, 0, 0))                           # aire arriba a la izquierda
+        self.assertEqual(out.getpixel((12 + 1, 12 + 3)), (170, 170, 170))           # la primera letra, en su sitio
+        self.assertEqual(out.getpixel((12 + 8 + 1, 12 + 16 + 3)), (170, 170, 170))  # y el segundo renglón
+        ancha = ["alumne@servidor:~$ " + "x" * 101, "ok"]
+        self.assertEqual(self.abrir(report.tidy_console(consola(ancha), ancha)).size, (121 * 8 + 16, 4 * 16 + 8 + 16))
+
+    def test_la_que_ya_llena_la_pantalla_no_se_toca(self):
+        llena = ["x" * 160] * 50
+        png = consola(llena)
+        self.assertEqual(report.tidy_console(png, llena), png)
+        self.assertEqual(report.tidy_console(png, []), png)                         # sin nada escrito, tampoco
+
+    def test_sin_los_avisos_del_nucleo_pegados_al_indicador(self):
+        """(Prueba de verdad: la máquina soltó avisos «rcu: …» encima del indicador y salieron en el documento.)"""
+        self.assertEqual(report.console_rows(self.AVISOS), 2)
+        out = self.abrir(report.tidy_console(consola(self.AVISOS), self.AVISOS))
+        self.assertEqual(out.size, (664, 88))
+        self.assertEqual(out.getpixel((12 + 1, 12 + 16 + 3)), (170, 170, 170))      # lo de la práctica sigue
+        for fila in (2, 3):                                                         # los avisos, no
+            self.assertEqual(out.getpixel((12 + 1, 12 + 16 * fila + 3)), (0, 0, 0), fila)
+
+    def test_un_dmesg_pedido_a_proposito_si_se_ensena(self):
+        pedido = ["alumne@servidor:~$ sudo dmesg | tail -2", "[ 3724.459649] rcu: INFO: x", "[ 3724.459713] rcu: y"]
+        self.assertEqual(report.console_rows(pedido), 3)
+        self.assertEqual(report.console_rows(pedido + ["alumne@servidor:~$"]), 4)
+        self.assertEqual(report.console_rows(["alumne@servidor:~$ [   12.345678] audit: x"]), 1)      # no hay más que eso
+        self.assertEqual(report.console_rows(["", "  "]), 0)
+
+    def test_donde_esta_el_dato_comprobado(self):
+        f = report.console_find
+        a = self.L[1].index("taller")
+        self.assertEqual(f(self.L, "taller"), (a * 8, 16, (a + 6) * 8, 32))
+        # la orden tecleada también lo lleva: se recuadra lo que CONTESTA la máquina
+        self.assertEqual(f(["alumne@servidor:~$ getent group taller", "taller:x:1005:", "alumne@servidor:~$"], "taller"),
+                         (0, 16, 48, 32))
+        self.assertIsNone(f(["alumne@servidor:~$ echo hola"], "hola"))              # solo está en lo tecleado
+        self.assertIsNone(f(["root@servidor:/etc# cat hola.txt", "adeu"], "hola"))
+        self.assertIsNone(f(self.L, "no-esta"))
+        self.assertIsNone(f(self.L, ""))
+        # un dato muy corto, con su renglón entero
+        corto = ["alumne@servidor:~$ sudo passwd -S daw1", "daw1 L 2026-12-29 0 99999 7 -1"]
+        self.assertEqual(f(corto, "L"), (0, 16, len(corto[1]) * 8, 32))
+        # de abajo arriba, y como palabra entera antes que como trozo
+        self.assertEqual(f(["eth0 UP", "eth1 LOWER_UP"], "UP"), (0, 0, 7 * 8, 16))
+        self.assertEqual(f(["drwxr-xr-x 2 root taller 4096", "drwxrws--- 2 root taller 4096"], "drwxrws---"), (0, 16, 80, 32))
+        # alternativas, «.*» y mayúsculas
+        self.assertEqual(f(["x", "active"], "activo|active"), (0, 16, 48, 32))
+        self.assertEqual(f(["     1  tornavisos 12"], "1.*tornavisos 12"), (5 * 8, 0, 21 * 8, 16))
+        self.assertEqual(f(["Active: active (running)"], "ACTIVE (RUNNING)"), (8 * 8, 0, 24 * 8, 16))
+        # solo en los renglones que se van a enseñar
+        self.assertIsNone(f(self.AVISOS, "rcu", report.console_rows(self.AVISOS)))
+
+    def test_el_recuadro_va_sobre_la_captura_recortada(self):
+        caja = report.console_find(self.L, "taller")
+        out = self.abrir(report.tidy_console(consola(self.L), self.L, [caja]))
+        self.assertEqual(out.size, (664, 88))
+        self.assertGreater(rojos(out), 100)
+        self.assertEqual(out.getpixel((12 + caja[0] + 1, 12 + 16 + 3)), (170, 170, 170))      # el dato, sin tachar
+        self.assertEqual(rojos(out.crop((0, 0, 664, 12 + 8))), 0)                             # nada rojo en el renglón de la orden
+        # un recuadro de un renglón que se ha quitado no se dibuja; y sin recorte, se dibuja sobre la pantalla entera
+        self.assertEqual(rojos(self.abrir(report.tidy_console(consola(self.AVISOS), self.AVISOS, [(0, 48, 100, 64)]))), 0)
+        llena = ["x" * 160] * 50
+        self.assertGreater(rojos(self.abrir(report.tidy_console(consola(llena), llena, [(80, 160, 160, 176)]))), 50)
+
+
 class Idioma(unittest.TestCase):
     """Los rótulos fijos del documento propio, en el idioma de `meta["idioma"]` (catalán si no se dice o no se entiende)."""
     ROWS = {"ca": ["Curs", "Mòdul", "RA", "Activitat", "Alumne", "Professor", "Data"],

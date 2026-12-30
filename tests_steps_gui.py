@@ -19,6 +19,7 @@ import core
 import glyphs
 import gui
 import ocr
+import report
 import steps_gui
 import term
 import vm
@@ -1710,6 +1711,67 @@ class VentanaSobreTerminal(unittest.TestCase):
             self.assertIsNotNone(err)
             self.assertIn("Delante está la terminal", str(err))
             self.assertNotIn(("key", "alt+f4"), m.sent())
+
+
+def rojos(im):
+    return sum(1 for p in im.getdata() if p == report.RED)
+
+
+class CapturaDeConsola(unittest.TestCase):
+    """Una consola de texto sin ventanas (un servidor): al documento va lo escrito, no la pantalla entera en negro, y con
+    el dato que comprobó el `ha_de_sortir` de antes recuadrado en rojo aunque nadie haya puesto `ressalta`."""
+    LINEAS = ["alumne@servidor:~$ id daw1", "uid=1003(daw1) gid=1004(DAW) groups=1004(DAW),1005(taller)", "alumne@servidor:~$"]
+
+    def capturar(self, codigo, proofs=(), consola=True):
+        if consola:
+            escena = Escena(size=(1280, 800), back=(0, 0, 0))
+            for n, t in enumerate(self.LINEAS):
+                escena.text(t, (0, 16 * n), fill=(170, 170, 170))
+        else:
+            escena = Escena().text("Servicio de impresión", (100, 60)).text("Estado: activo", (100, 100))
+        m = Maquina({"a": escena}, "a")
+        with correr(codigo, m) as run:
+            if consola:
+                glyphs.console_text = lambda png: list(self.LINEAS)      # (al salir, `correr` lo deja como estaba)
+            run.evidence = list(proofs)
+            for k in range(len(run.steps)):
+                paso(run, k)
+            with Image.open(Path(testkit.TMP) / "caps" / f"captura-{run.n}.png") as got:
+                return run, got.convert("RGB").copy(), escena
+
+    def test_se_guarda_recortada_y_con_el_dato_en_rojo(self):
+        run, got, _ = self.capturar('captura_vm "La salida de id" "Compruebo el grupo"', ["taller"])
+        self.assertEqual(got.size, (664, 88))                    # 80 columnas y 4 renglones, no 1280×800
+        self.assertGreater(rojos(got), 100)
+        a = self.LINEAS[1].index("taller")
+        self.assertGreater(rojos(got.crop((12 + a * 8 - 8, 12 + 8, 12 + (a + 6) * 8 + 8, 12 + 40))), 100)      # y está en su sitio
+        self.assertEqual(run.evidence, [])                         # ya está recuadrado: no pasa a la captura siguiente
+        self.assertEqual([n["msg"] for n in run.notes], [])
+
+    def test_sin_nada_comprobado_no_hay_recuadro_y_lo_que_no_esta_no_se_avisa(self):
+        for proofs in ([], ["no-sale-en-pantalla"]):
+            run, got, _ = self.capturar('captura_vm "La salida de id" "Compruebo el grupo"', proofs)
+            self.assertEqual((got.size, rojos(got)), ((664, 88), 0), proofs)
+            self.assertEqual([n["msg"] for n in run.notes], [], proofs)
+
+    def test_con_tot_va_la_pantalla_entera(self):
+        run, got, escena = self.capturar('captura_vm "La salida de id" "Compruebo el grupo" "tot"', ["taller"])
+        self.assertEqual(got.size, escena.img.size)
+        self.assertGreater(rojos(got), 100)
+
+    def test_un_ressalta_escrito_manda_sobre_lo_comprobado(self):
+        run, got, _ = self.capturar('ressalta "daw1"\ncaptura_vm "La salida de id" "Compruebo el grupo"', ["taller"])
+        a = self.LINEAS[1].index("taller")
+        self.assertGreater(rojos(got), 50)
+        self.assertEqual(rojos(got.crop((12 + a * 8, 12 + 16, 12 + (a + 6) * 8, 12 + 32))), 0)      # «taller» no se recuadra
+
+    def test_en_una_ventana_solo_si_el_texto_se_ve_tal_cual(self):
+        run, got, escena = self.capturar('captura_vm "El servicio" "Estado del servicio"', ["Estado: activo"], consola=False)
+        self.assertEqual(got.size, escena.img.size)              # una ventana no se recorta
+        self.assertGreater(rojos(got), 50)
+        run, got, _ = self.capturar('captura_vm "El servicio" "Estado del servicio"', ["Estado: parado"], consola=False)
+        self.assertEqual(rojos(got), 0)
+        self.assertEqual([n["msg"] for n in run.notes], [])
 
 
 if __name__ == "__main__":

@@ -1403,6 +1403,7 @@ class Run(TermSteps, GuiSteps, PcSteps, Recovery, Review, Rectify):
 
     def do_titol(self, a, st):
         self.ctx_part, self._fails_part = "", 0
+        self.evidence = []      # lo comprobado en el apartado de antes no se recuadra en las capturas de este
         self.add("h", a[0].count(".") + 1, f"{a[0]} {a[1]}")
 
     def do_text(self, a, st):
