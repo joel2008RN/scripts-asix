@@ -145,6 +145,8 @@ class Desatasco:
         mot = mot if mot is not None else motivo(self, e)
         if not mot or mot == DE_ALUMNO or d.get("_desatascando") or self.on_pc():
             return ""
+        if e is not None and 0 <= i < len(self.steps) and self.ya_tecleo_a_ciegas(i, mot):
+            return ""      # (una respuesta o una tecla ya tecleadas: ninguna receta puede acabar en «repite el paso»)
         # (solo mirar, desde una tarjeta que espera, no gasta la receta de verdad de ese paso y motivo)
         key = (i, mot, d.get("_vuelta") or 0, mirar is not None)
         done = d.setdefault("_desatascados", set())
@@ -432,6 +434,8 @@ class Desatasco:
         retry = isinstance(e, vmlib.VMError) and not isinstance(e, core.NoRetry)
         if not (retry or mot in DE_MAQUINA):
             return False
+        if self.ya_tecleo_a_ciegas(i, mot):      # (no se promete una segunda vez que no se va a dar)
+            return False
         part, vid = self._mapa()[i]
         self.__dict__.setdefault("_aparcados", []).append({"i": i, "msg": msg, "motivo": mot, "part": part, "vid": vid})
         return True
@@ -536,10 +540,18 @@ class Desatasco:
                 self.fallo_resuelto(p["i"])
         self.pasos(start, end, todo)
 
+    def ya_tecleo_a_ciegas(self, i, mot):
+        """¿El paso `i` teclea a ciegas (`A_CIEGAS`: una respuesta, una tecla) y su fallo llegó DESPUÉS de teclear? Entonces
+        no se repite nunca, ni ahora ni al final: lo tecleado caería en lo que haya en ese momento en la pantalla (una
+        contraseña escrita en otra pregunta, a la vista). Con las causas de `NADA_ENVIADO` no llegó a teclearse."""
+        return self.steps[i]["fn"] in A_CIEGAS and mot not in NADA_ENVIADO
+
     def _repetir(self, q):
         """¿Se puede volver a hacer al final el paso aparcado `q`? Una orden ya tecleada que no se puede repetir sin miedo,
-        no (con las causas de `NADA_ENVIADO` no llegó a teclearse)."""
+        no (con las causas de `NADA_ENVIADO` no llegó a teclearse); una respuesta o una tecla ya tecleadas, tampoco."""
         st = self.steps[q["i"]]
+        if self.ya_tecleo_a_ciegas(q["i"], q["motivo"]):
+            return False
         return st["fn"] not in ORDENES or q["motivo"] in NADA_ENVIADO or _repetible(st)
 
     def no_hecho(self, i, msg, mot):

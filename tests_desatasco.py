@@ -256,6 +256,22 @@ class Recetas(unittest.TestCase):
         self.assertEqual([e["msg"] for e in said], ["No he podido desatascarlo: sigo con lo de siempre."])
         self.assertTrue(any("KeyError" in e["msg"] and e["kind"] == "ia" for e in run.log))      # (el detalle, interno)
 
+    def test_ninguna_receta_manda_repetir_una_respuesta_ya_tecleada(self):
+        # aunque la receta diga «repite el paso» (la pantalla ha cambiado), un `escriu` o una tecla que ya han tecleado no
+        # se repiten: caerían en otra pregunta. Una orden sí puede repetirse, y lo que no llegó a teclearse, también.
+        for line, mot, want in (('escriu "Secreta-99"', "terminal_ocupada", ""), ('tecla "Return"', "terminal_ocupada", ""),
+                                ('tecleja "hola"', "no_responde", ""), ('escriu "Secreta-99"', "sin_foco", "retry"),
+                                ('executa "ls"', "terminal_ocupada", "retry")):
+            run, m = self.run_(line)
+            for name in ("terminal_ocupada", "no_responde", "sin_foco"):
+                setattr(run, "_receta_" + name, lambda i, e, mirar: "retry")
+            e = core.con_motivo(core.NoRetry("Pregunta otra cosa y el guion no contesta."), mot)
+            self.assertEqual(run.desatascar(0, e, []), want, (line, mot))
+        # desde una tarjeta de espera (antes de que el paso teclee nada: sin fallo del paso) la receta sigue valiendo
+        run, m = self.run_('tecla "Return"')
+        run._receta_no_responde = lambda i, e, mirar: "retry"
+        self.assertEqual(run.desatascar(0, None, [], "no_responde"), "retry")
+
     def test_virtualbox_es_un_enganche_que_no_hace_nada(self):
         run, m = self.run_()
         self.assertEqual(run.desatascar(0, None, [], "colgada"), "")
@@ -378,6 +394,28 @@ class Aparcar(unittest.TestCase):
         self.assertNotIn(("Return", 2), calls)
         self.assertEqual([(f["i"], f.get("por")) for f in run.failed], [(1, None), (2, 1), (3, 1)])
         self.assertTrue(any("han salido 0 de 3" in e["msg"] for e in run.log))
+
+    def test_una_respuesta_ya_tecleada_ni_se_deja_para_el_final_ni_se_repite(self):
+        # Un `escriu` que YA ha tecleado y falla después (la orden pregunta otra cosa): repetirlo al final escribiría la
+        # respuesta (una contraseña) en lo que hubiera entonces en la pantalla, a la vista. Ni se aparca ni se repite.
+        # Si no llegó a teclearse (el teclado no llegaba a la ventana), sí se deja para el final, como cualquier otro.
+        for mot, vueltas, aparcado in (("terminal_ocupada", [0], False), ("sin_foco", [0, 2], True)):
+            calls = []
+            code = 'titol "Uno"\nescriu "Secreta-99"\ntitol "Dos"\ntext "fin"'
+            with fake_screen({"a": DESK}), loop(code, {"Kali": kali()}, ["Ana Pi"]) as run:
+                def escriu(a, st, mot=mot, run=run, calls=calls):
+                    calls.append(run.vuelta())
+                    raise core.con_motivo(core.NoRetry("Pregunta otra cosa y el guion no contesta."), mot)
+                run.do_escriu = escriu
+                run.desatascar = lambda *a, **k: ""      # (aquí no se prueban las recetas)
+                run.ai_help = lambda *a: False
+                run.ai_last = lambda *a: False
+                run._main()
+            self.assertEqual(sorted(set(calls)), vueltas, mot)
+            self.assertEqual([f["i"] for f in run.failed], [1], mot)
+            dejado = any("Lo dejo para el final" in str(x.get("msg")) for x in run.log)
+            self.assertEqual(dejado, aparcado, mot)
+            self.assertEqual(bool(run.failed[0].get("otra_vez")), aparcado, mot)
 
     def test_si_el_pendiente_no_se_puede_repetir_lo_de_detras_no_teclea_a_ciegas(self):
         calls = []
