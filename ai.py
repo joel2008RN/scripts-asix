@@ -1412,7 +1412,8 @@ tecla "Return": solo Return, Escape, Tab, space, Up, Down, Left, Right, Page_Up,
 espera "5": segundos (1 a 60), si algo aún carga o la orden no ha terminado.
 reintenta: repetir el paso tal cual (solo si algo ha cambiado desde el último intento). Si el error dice que la terminal \
 «sigue ocupada» o «no había terminado» y ves su indicador libre, pon en arg ese indicador tal cual (reintenta "C:\\Users\\alumne>").
-ya_esta: lo que el paso quería ya se ve hecho en la pantalla.
+ya_esta: lo que el paso quería ya se ve hecho en la pantalla (lo VES tú). No vale para pasar de largo un paso que no ha \
+salido: si el texto que se comprueba no está, contesta no_se.
 pide_alumno "motivo": lo que hay en pantalla lo tiene que hacer el alumno; di en una frase qué.
 no_se: no ves una salida segura.
 Reglas que no se pueden saltar:
@@ -1727,7 +1728,9 @@ manual, pregunta, captura ni iconos.
 2. Nada que borre, formatee, apague, reinicie, bloquee, cierre la sesión o cambie algo que la práctica no pide. No cierres \
 ventanas (ni alt+F4) ni cortes órdenes (ni ctrl+c).
 3. Si el paso comprueba algo (ha_de_sortir, espera_text, captura_vm…), tu último renglón es ESE mismo paso, igual: tienes \
-que conseguir que se cumpla, no cambiar lo que se comprueba.
+que conseguir que se cumpla DE VERDAD, no cambiar lo que se comprueba. El texto que se comprueba tiene que salir de la \
+máquina: nunca lo escribas tú (ni con echo o printf, ni tecleándolo, ni metiéndolo en un archivo). Eso es hacer trampa: el \
+programa lo rechaza. Si lo que se comprueba no puede salir, contesta con la lista de pasos vacía.
 4. Si corriges la orden que ha fallado, que sea la misma orden corregida (sudo delante, otra opción, la ruta bien); si usas \
 otro programa, que haga lo mismo y nada más.
 5. No repitas lo ya probado ni una orden que ya se tecleó y no se puede repetir (useradd, >>, tee -a…).

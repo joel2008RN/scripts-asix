@@ -1,4 +1,5 @@
 """Qué hace el ejecutor cuando un paso no sale: lo recordado de otra vez, el rescate por su cuenta y la ayuda de la IA."""
+import unicodedata
 import difflib
 import json
 import os
@@ -68,6 +69,7 @@ RETYPE_HINT = ("si el error de la orden se ve en la pantalla y se arregla tecle�
 MUST_DO = "ese paso hay que hacerlo de verdad: no vale darlo por hecho; si la terminal está ocupada, libérala (Intro) y vuelve a intentarlo"
 STILL_SEEN = "no lo doy por hecho: «{0}» sigue a la vista en la pantalla"
 UNCHECKED = "No he podido comprobar «{0}»: la IA dice que ya está."
+NOT_THERE = "no lo doy por hecho: he leído la salida de la orden y «{0}» no está (sale: «{1}»)"
 ROLL_HINT = ('si está más arriba o más abajo en una lista, prueba roda_n "N amunt" o roda_n "N avall" (N, un elemento de '
              'esa lista)')
 LIST_TIME = 15      # segundos como mucho girando una lista en un sentido (el rescate entero, 75): que las demás se prueben
@@ -133,6 +135,48 @@ def _banned(text):
     """Lo que la IA no pulsa nunca: un botón de riesgo (`ai.risky`) o el que fuerza la salida de un programa que no
     responde (`ai.force_quit`, M82c)."""
     return ai.risky(text) or ai.force_quit(text)
+
+
+def _plain(text):
+    """En minúsculas, sin acentos, signos ni espacios: para comparar dos textos se lean como se lean."""
+    t = unicodedata.normalize("NFKD", str(text or "")).encode("ascii", "ignore").decode().lower()
+    return re.sub(r"[^a-z0-9]+", "", t)
+
+
+def _alike(wanted, lines, least=0.65):
+    """¿Sale en algún renglón algo PARECIDO a `wanted` (un trozo con casi las mismas letras seguidas)? Un «.*» en medio
+    es «lo que sea»: tienen que parecerse todos sus trozos. Sirve para separar «el lector lo ha leído regular» de «eso
+    no está»; no para dar nada por bueno."""
+    plain = [p for p in (_plain(x) for x in lines) if p]
+    for part in re.split(r"\.\*", str(wanted)):
+        want = _plain(part)
+        if want and not any(_alike_piece(want, have, least) for have in plain):
+            return False
+    return True
+
+
+def _alike_piece(want, have, least):
+    """¿Hay en `have` un trozo del tamaño de `want` que se le parezca? Las letras, más o menos; las cifras, exactas, en
+    su sitio y enteras, como las pide el programa: «0% packet loss» no se parece a «100% packet loss»."""
+    n, numbers = len(want), [(m.start(), m.end()) for m in re.finditer(r"\d+", want)]
+    for size in (n, n + 2):
+        for at in range(0, max(1, len(have) - size + 1)):
+            sm = difflib.SequenceMatcher(None, want, have[at:at + size], autojunk=False)
+            if not (sm.real_quick_ratio() >= least and sm.quick_ratio() >= least and sm.ratio() >= least):
+                continue
+            blocks = sm.get_matching_blocks()
+            if all(_same_number(have, at, blocks, a, b) for a, b in numbers):
+                return True
+    return False
+
+
+def _same_number(have, at, blocks, a, b):
+    """¿El número de `want[a:b]` cae entero en un trozo igual de `have`, y allí también es un número entero?"""
+    for i, j, size in blocks:
+        if i <= a and b <= i + size:
+            start = at + j + (a - i)
+            return not (start and have[start - 1].isdigit()) and not have[start + b - a:start + b - a + 1].isdigit()
+    return False
 
 
 class _Blocked(Exception):
@@ -1871,9 +1915,27 @@ class Recovery:
             return (False, STILL_SEEN.format(text[:80])) if seen else (True, "")
         if seen:
             return True, ""
+        read = self._read_without(st, text)
+        if read:      # (prueba real del 30-12) la salida se leyó y ese texto no está ni se le parece: no es el lector
+            return False, NOT_THERE.format(text[:80], read[:100])
         self.__dict__.setdefault("skip", set()).add(i)
         getattr(self, "doubt", self.note)(UNCHECKED.format(text[:80]), i=i)
         return True, ""
+
+    def _read_without(self, st, text):
+        """Para un `ha_de_sortir` justo después de una orden: lo que el programa leyó de su salida, si leyó algo y NADA de
+        eso se parece al texto esperado (ni contando lo que confunde el lector). "" si no leyó nada, si algo se le parece
+        (ahí sí puede ser el lector) o si el paso mira la pantalla y no la salida de una orden. Con eso un `ya_esta` de la
+        IA no vale: la IA no puede dar por visto lo que el programa ha leído que no está."""
+        if st["fn"] != "ha_de_sortir" or self.last_kind != "orden" or not self.last_out:
+            return ""
+        try:
+            lines = [x for x in term._out_lines(self.last_out) if str(x).strip()][-60:]
+        except Exception:  # noqa: BLE001  (sin poder leerla, como si no se hubiera leído)
+            return ""
+        if not lines or any(_alike(alt, lines) for alt in text.split("|") if alt.strip()):
+            return ""
+        return " / ".join(" ".join(str(x).split()) for x in lines[-3:])
 
     def _done_seen(self, st, text):
         """¿Se ve ahora el texto de un paso que comprueba? En la salida de la última orden (`ha_de_sortir` tras un

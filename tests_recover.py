@@ -814,6 +814,35 @@ class Consejero(unittest.TestCase):
         self.assertEqual([(d["i"], d["msg"]) for d in run.dudosos], [(0, recover.UNCHECKED.format("Hola"))])
         self.assertEqual(recover.UNCHECKED.format("Hola"), "No he podido comprobar «Hola»: la IA dice que ya está.")
 
+    def out_run(self, line, *rows):
+        """Un ejecutor parado en una comprobación que va justo detrás de una orden cuya salida ya se ha leído."""
+        run, vmx = ai_run(line, {"a": self.DIALOG})
+        run.last_kind = "orden"
+        run.last_out = {"cmd": "ls /srv/x", "text": "\n".join(rows), "rows": [{"text": r, "full": False} for r in rows],
+                        "errors": [], "waiting": "prompt", "last": "alumne@srv:~$"}
+        return run, vmx
+
+    def test_ya_esta_no_vale_si_la_salida_leida_no_lleva_el_texto(self):
+        # (prueba real del 30-12) tras un `ls` que dio error, la IA contestó ya_esta a `ha_de_sortir "tampoco sale 4712"`
+        # «para avanzar». El programa había leído la salida y ese texto no estaba: no es «sin comprobar», es que no está
+        error = "ls: no se puede acceder a '/srv/x': No existe el archivo o directorio"
+        ok, vmx, run, tried, seen = self.ask(['{"accion": "ya_esta"}', '{"accion": "no_se"}'],
+                                             run_=self.out_run('ha_de_sortir "tampoco sale 4712"', error))
+        self.assertEqual((ok, getattr(run, "skip", set()), getattr(run, "dudosos", [])), (False, set(), []))
+        self.assertIn("→ " + recover.NOT_THERE.format("tampoco sale 4712", error)[:90], seen[1]["body"]["messages"][1]["content"])
+        # con las cifras exactas: «0% packet loss» no está en «100% packet loss»
+        ok, vmx, run, tried, seen = self.ask(['{"accion": "ya_esta"}', '{"accion": "no_se"}'], run_=self.out_run(
+            'ha_de_sortir "0% packet loss"', "1 packets transmitted, 0 received, 100% packet loss, time 0ms"))
+        self.assertEqual((ok, getattr(run, "skip", set()), getattr(run, "dudosos", [])), (False, set(), []))
+        # si algo de lo leído se le parece, puede ser el lector: como siempre, «sin comprobar»
+        ok, vmx, run, tried, seen = self.ask(['{"accion": "ya_esta"}'],
+                                             run_=self.out_run('ha_de_sortir "servicio activo"', "El serv icio act ivo desde hoy"))
+        self.assertEqual((ok, run.skip), (True, {0}))
+        self.assertEqual([d["msg"] for d in run.dudosos], [recover.UNCHECKED.format("servicio activo")])
+        # y si no se ha leído nada de la salida, también (no se sabe)
+        ok, vmx, run, tried, seen = self.ask(['{"accion": "ya_esta"}'], run_=self.out_run('ha_de_sortir "servicio activo"'))
+        self.assertEqual((ok, run.skip), (True, {0}))
+
     def test_lo_que_contestaria_un_aviso_se_mira_otra_vez_con_la_pantalla_nueva(self):
         # (MPR-1) la IA vio la ventana sin aviso y su acción pasó el cerrojo; mientras pensaba, sale un aviso pequeño (la
         # captura casi no cambia). En la mirada nueva, Intro lo contestaría y «Aceptar» aceptaría «¿eliminar…?»: no se

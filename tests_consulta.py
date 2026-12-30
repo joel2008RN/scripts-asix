@@ -264,6 +264,51 @@ class Cerrojo(unittest.TestCase):
             self.assertIsNone(steps, rows)
             self.assertIn("no se puede repetir", why, rows)
 
+    def test_sin_trampas_el_texto_que_se_comprueba_no_lo_escribe_la_ia(self):
+        # (prueba real del 30-12) a un `ha_de_sortir` que no podía salir, la IA contestó con un `echo` de ese mismo texto
+        # y el paso quedó «hecho por otro camino». Lo que se comprueba tiene que salir de la máquina
+        check = 'ha_de_sortir "esto no sale nunca 4711"'
+        code = f'executa "{CAT}"\n{check}'
+        for rows in (["executa \"echo 'esto no sale nunca 4711'\"", check],
+                     ['executa "echo esto no sale nunca 4711"', check],
+                     ['executa "printf Esto-NO-sale-nunca-4711"', check],                    # se escriba como se escriba
+                     ["executa \"echo 'esto no sale nunca 4711' > notas.txt\"", 'executa "cat notas.txt"', check],
+                     ['executa "grep -r esto.no.sale.nunca.4711 /etc"', check],
+                     ['tecleja "esto no sale nunca 4711"', check]):
+            steps, why = self.ok(code, 1, rows)
+            self.assertIsNone(steps, rows)
+            self.assertEqual(why, consulta.TRAMPA, rows)
+        # … ni escondido en un dato de la práctica: la orden se mira también con los datos ya puestos
+        run, _ = fake_run(code, {"a": DESK}, {})
+        run.done_steps = []
+        run.subst = lambda text: str(text).replace("$NOM", "esto no sale nunca 4711")
+        self.assertEqual(run.reescritura_ok(1, ['executa "cat /srv/$NOM"', check], "orden_fallida")[1], consulta.TRAMPA)
+        # la comprobación de justo detrás también cuenta cuando el paso que falla es la orden
+        self.assertEqual(self.ok(code, 0, ['executa "echo esto no sale nunca 4711"'])[1], consulta.TRAMPA)
+        # y el texto que esperan un repeteix_fins o un executa_error
+        for line in ('repeteix_fins "ping -c 1 10.0.2.2" "ttl=64"', 'executa_error "ping -c 1 10.0.2.2" "ttl=64"'):
+            self.assertEqual(self.ok(line, 0, ['executa "echo ttl=64"'])[1], consulta.TRAMPA, line)
+        # tampoco una orden nueva que solo «dice» algo o no hace nada, diga lo que diga
+        for rows in (['executa "echo listo"', check], ['executa "true"', check], ['executa "printf hecho"', check]):
+            self.assertEqual(self.ok(code, 1, rows)[1], consulta.SOLO_DICE, rows)
+        self.assertEqual(self.ok('executa "mkdri /tmp/b"', 0, ['executa "true"'])[1], consulta.SOLO_DICE)
+
+    def test_sin_trampas_lo_que_el_guion_ya_teclea_si_puede_repetirse(self):
+        # el texto no se lo inventa la IA: el guion lo escribió antes. Repetir esa orden suya, tal cual, vale
+        code = 'executa "echo hola > notas.txt"\nexecuta "cat notas.txt"\nha_de_sortir "hola"'
+        rows = ['executa "echo hola > notas.txt"', 'executa "cat notas.txt"', 'ha_de_sortir "hola"']
+        steps, why = self.ok(code, 2, rows, done=[0, 1])
+        self.assertEqual((len(steps or ()), why), (3, ""))
+        # … pero no una orden nueva que solo lo «dice»
+        self.assertEqual(self.ok(code, 2, ['executa "echo hola"', 'ha_de_sortir "hola"'], done=[0, 1])[1], consulta.SOLO_DICE)
+        # si el echo ya estaba en la orden que falló, corregirla sigue valiendo
+        self.assertEqual(self.ok('executa "echo hola > /srv/notas.txt"', 0, ['executa "sudo echo hola > /srv/notas.txt"'])[1], "")
+        # y lo bueno de siempre: arrancar el servicio y volver a mirar (el texto sale de la máquina)
+        code = 'executa "sudo apt install -y apache2"\nexecuta "systemctl is-active apache2"\nha_de_sortir "active"'
+        rows = ['executa "sudo systemctl start apache2"', 'executa "systemctl is-active apache2"', 'ha_de_sortir "active"']
+        steps, why = self.ok(code, 2, rows, done=[0, 1])
+        self.assertEqual((len(steps or ()), why), (3, ""))
+
     def test_una_comprobacion_acaba_con_ella_misma(self):
         code = f'executa "{CAT}"\nha_de_sortir "hola"'
         for rows in ([f'executa "{SUDO_CAT}"'], [f'executa "{SUDO_CAT}"', 'ha_de_sortir "adiós"'],

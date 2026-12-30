@@ -19,6 +19,7 @@ una IA lista: sin IA esta parte no existe y todo lo del desatasco sin IA sigue v
 """
 import json
 import re
+import unicodedata
 
 import ai
 import core
@@ -173,6 +174,20 @@ SIN_REESCRIBIR = (desatasco.DE_ALUMNO, "vbox", "colgada", "negra", "no_responde"
 NO_SOLA = {"exit", "logout", "login", "su", "passwd", "chpasswd", "ufw", "iptables", "ip6tables", "nft", "firewall-cmd",
            "pkill", "killall", "kill", "loginctl", "gnome-session-quit", "xfce4-session-logout", "shutdown", "reboot",
            "poweroff", "halt"}
+# (sin trampas, prueba real del 30-12: a un `ha_de_sortir` que no podía salir, la IA contestó con un `echo` de ese mismo
+# texto y el paso quedó «hecho por otro camino») Lo que un paso comprueba tiene que salir de la MÁQUINA, no de la IA.
+# Programas que solo «dicen» (o no hacen nada): la IA no los añade; solo valen si ya estaban en la orden que falló o si
+# el renglón es, tal cual, una orden que el guion ya hizo antes.
+SOLO_DICEN = {"echo", "printf", "print", "write-output", "write-host", "write", "yes", "banner", "figlet", "toilet",
+              "cowsay", "true", "false", ":"}
+MIRAN = ("ha_de_sortir", "espera_text", "captura_vm")      # comprueban que un texto SE VE (su primer dato, con «A|B»)
+ESPERAN_TEXTO = ("executa_error", "repeteix_fins")           # su segundo dato es el texto que tiene que salir
+TECLEAN = CON_ORDEN + ("tecleja", "omple")                  # con ellos la IA puede poner un texto en la pantalla
+# los pasos con los que el guion escribe por su cuenta en la máquina (su texto sí puede repetirlo la IA)
+GUION_ESCRIBE = CON_ORDEN + ("executa_tot", "neteja", "escriu", "tecleja", "omple", "fitxer", "linia", "obre")
+TRAMPA = ("no escribas tú el texto que el paso comprueba: tiene que salir de la máquina, no de ti. Si de verdad no puede "
+          "salir, no hay otro camino")
+SOLO_DICE = "esa orden solo escribe un texto en la pantalla (o no hace nada): no hace lo que pide el paso"
 VAR_ERR = re.compile(r"la variable \$(\w+) no s'ha omplert")
 
 
@@ -183,6 +198,12 @@ def topes_reescribir():
 
 def _plana(cmd):
     return " ".join(str(cmd or "").split())
+
+
+def _llano(texto):
+    """En minúsculas, sin acentos, signos ni espacios: para ver si un texto va dentro de otro se escriba como se escriba."""
+    t = unicodedata.normalize("NFKD", str(texto or "")).encode("ascii", "ignore").decode().lower()
+    return re.sub(r"[^a-z0-9]+", "", t)
 
 
 def _mismo_paso(a, b):
@@ -354,7 +375,10 @@ class Consulta:
           si no llegó a teclearse o se puede repetir. Una orden ya tecleada en la práctica que no se puede repetir, nunca;
           `repeteix_fins` solo con una orden que se puede repetir; y, si no es la orden que falló, nada que cierre la sesión,
           pida una contraseña, corte la red o cierre programas (`NO_SOLA`).
-        - Si el paso comprueba algo, el último renglón es ese mismo paso; y nunca el mismo paso solo, tal cual."""
+        - Si el paso comprueba algo, el último renglón es ese mismo paso; y nunca el mismo paso solo, tal cual.
+        - Sin trampas: el texto que el paso comprueba (o el que comprueban los pasos de justo detrás) no va en nada de lo
+          que la IA teclea, salvo que ya fuera texto del guion (`_esperados`, `_del_guion`); y ninguna orden nueva que solo
+          «diga» un texto o no haga nada (`SOLO_DICEN`), salvo que sea tal cual una orden que el guion ya hizo."""
         import recover      # (dentro: recover se carga antes que este archivo)
         lines = [str(x).strip() for x in lines or () if str(x or "").strip()]
         if not 1 <= len(lines) <= ai.REWRITE_LINES:
@@ -382,10 +406,21 @@ class Consulta:
         from review import FIELD_PASS_RE
         before = next((s for s in reversed(self.steps[:i]) if s["fn"] not in ("titol", "text", "context", "espera")), None)
         prev = str((before or {}).get("a", [""])[0] if before and before.get("a") else "")
+        # (sin trampas) lo que el paso comprueba no lo escribe la IA en nada de lo que teclea, salvo que ya fuera texto
+        # del guion (la orden que falló o lo que el guion tecleó hasta aquí)
+        esperado = self._esperados(i)
+        propio, propias = self._del_guion(i, old)
+
+        def trampa(texto):
+            dicho = _llano(texto)
+            return any(x in dicho and not any(x in t for t in propio) for x in esperado)
+
         for st in steps:
             fn, a = st["fn"], st.get("a") or [""]
             if fn not in PERMITIDOS:
                 return None, f"«{fn}» no vale aquí"
+            if fn in TECLEAN and trampa(a[0] if fn in CON_ORDEN else " ".join(str(x) for x in a)):
+                return None, TRAMPA
             if st.get("c"):
                 return None, "sin condiciones (si_falla, si_veu…): cada renglón se hace siempre"
             if fn == "captura_vm" and not (orig["fn"] == "captura_vm" and _mismo_paso(st, orig)):
@@ -409,6 +444,8 @@ class Consulta:
                 cmd = str(a[0]).strip()
             if peligro.clave_en_orden(cmd) or peligro.peligrosa(cmd) or peligro.peligrosa(str(a[0])):
                 return None, "esa orden no la tecleo sola: lleva una contraseña o puede estropear algo"
+            if trampa(cmd):      # (con los datos ya puestos)
+                return None, TRAMPA
             if (set(_programas_de(cmd)) - set(_programas_de(old))) & NO_SOLA:
                 return None, "esa orden cierra la sesión, pide una contraseña, corta la red o cierra programas: no la tecleo sola"
             if fn == "repeteix_fins" and not _repetible_orden(cmd):      # (la teclea una y otra vez hasta que sale el texto)
@@ -423,11 +460,57 @@ class Consulta:
                         return None, why
             if _plana(cmd) in typed and not _repetible_orden(cmd):
                 return None, "esa orden ya se tecleó en la práctica y no se puede repetir sin miedo"
+            if (set(_programas_de(cmd)) - set(_programas_de(old))) & SOLO_DICEN and _plana(cmd) not in propias:
+                return None, SOLO_DICE
         if orig["fn"] in COMPRUEBAN and not _mismo_paso(steps[-1], orig):
             return None, "el último renglón tiene que ser la misma comprobación del paso, igual"
         if len(steps) == 1 and _mismo_paso(steps[0], orig):
             return None, "es el mismo paso que ya ha fallado"
         return steps, ""
+
+    def _esperados(self, i):
+        """Los textos que tienen que VERSE para que el paso `i` salga bien: los que comprueba él y las comprobaciones que
+        lleva justo detrás (hasta la siguiente acción), en llano y de 3 letras o más. Tienen que salir de la máquina: si
+        los escribe la IA (`echo "active (running)"`), el paso saldría bien sin haberse hecho."""
+        out = []
+
+        def suma(texto):
+            try:
+                puesto = str(self.subst(texto))      # (con los datos puestos, como lo comprueba el paso)
+            except Exception:  # noqa: BLE001
+                puesto = str(texto)
+            out.extend(str(texto).split("|") + puesto.split("|"))
+
+        for k in range(max(0, i), len(self.steps)):
+            st = self.steps[k]
+            fn, a = st["fn"], st.get("a") or [""]
+            if fn in MIRAN:
+                suma(a[0])
+            elif k == i and fn in ESPERAN_TEXTO and len(a) > 1:
+                suma(a[1])
+            elif k > i and fn not in ("text", "context", "espera", "espera_calma", "espera_no_text", "ressalta"):
+                break
+        return sorted({x for x in (_llano(v) for v in out) if len(x) >= 3})
+
+    def _del_guion(self, i, old=""):
+        """Lo que el guion escribe por su cuenta en la máquina hasta el paso `i`, él incluido (`GUION_ESCRIBE`; ni sus
+        comprobaciones ni sus textos del documento): (cada texto en llano, sus órdenes tal cual). `old` es la orden que
+        falló, tal como se tecleó. Eso sí puede repetirlo la IA: no se lo inventa ella."""
+        textos, ordenes = [_llano(old)], set()
+        for k in range(0, min(i, len(self.steps) - 1) + 1):
+            st = self.steps[k]
+            fn, a = st["fn"], [str(x) for x in (st.get("a") or ())]
+            if fn not in GUION_ESCRIBE:
+                continue
+            for n, x in enumerate(a[:1] if fn in ESPERAN_TEXTO else a):
+                try:
+                    puesto = str(self.subst(x))      # (con los datos puestos, como se teclea)
+                except Exception:  # noqa: BLE001
+                    puesto = x
+                textos += [_llano(x), _llano(puesto)]
+                if n == 0 and fn in CON_ORDEN + ("executa_tot", "neteja"):
+                    ordenes.add(_plana(self.swap.get(k) or puesto))
+        return [t for t in textos if t], ordenes
 
     def _ya_tecleadas(self):
         """Las órdenes que la app ya ha tecleado en esta práctica (los pasos hechos y lo último de cada terminal)."""
