@@ -6,6 +6,13 @@ verdad, donde los discos son archivos pequeños. Entiende SOLO las órdenes de l
 VBoxManage 7.2 (`showvminfo --machinereadable` con las claves que da esa versión, «0%...100%» en las largas). Una orden
 o una opción que no entienda hace FALLAR la prueba (AssertionError), igual que una con «--delete-all».
 
+Rechaza, con los mismos mensajes, lo que rechazó el VirtualBox 7.2.22 de verdad en la primera prueba real: `storagectl`
+con menos de 4 argumentos tras la orden («Too few parameters»: «--name=SATA --portcount=2» no llega, «--name SATA
+--portcount 2» sí), `natnetwork` con uno solo tras la acción («Not enough parameters»: «remove --netname=N»),
+`dhcpserver modify` sobre una red NAT («DHCP server does not exist») y `--medium=additions` en un puerto sin lector
+(«Could not find file for the medium '<carpeta actual>/additions'»). Los errores de forma salen con la cabecera
+«Oracle VirtualBox Command Line Management Interface…» delante, como en el de verdad.
+
 Se le pueden meter fallos: `fallo(("createmedium",), "VBoxManage: error: …")`, `mentira(("modifyvm", "--memory=4096"))`
 (dice que sí y no cambia nada), `sin_contestar(("clonevm",))` (tiempo agotado), `no_se_apaga = True`, y
 `bloquear(nombre)` (la máquina abierta en otra ventana de VirtualBox).
@@ -25,7 +32,6 @@ DESC = {"Ubuntu_64": "Ubuntu (64-bit)", "Ubuntu24_LTS_64": "Ubuntu 24.04 LTS (No
         "Debian_64": "Debian (64-bit)", "Windows11_64": "Windows 11 (64-bit)", "Windows10_64": "Windows 10 (64-bit)",
         "Windows2022_64": "Windows Server 2022 (64-bit)", "Other_64": "Other/Unknown (64-bit)"}
 ARM = {"Windows11_arm64": "Windows 11 on ARM (64-bit)", "Ubuntu_arm64": "Ubuntu (ARM 64-bit)"}
-ADDITIONS = "/usr/share/virtualbox/VBoxGuestAdditions.iso"
 _NICS = ("none", "null", "nat", "bridged", "intnet", "hostonly", "natnetwork")
 
 
@@ -59,6 +65,11 @@ class VirtualBoxFalsa:
         self._fallos, self._mentiras, self._sin_contestar = [], [], []
         self.no_se_apaga = False                          # el botón de apagado (ACPI) y «shutdown» no hacen nada
         self.sin_red_nueva = False                        # «hostonlyif create» falla (sin permisos en el PC)
+        # la ISO de las Guest Additions («Default Guest Additions ISO»): un archivo pequeño de verdad; "" = no hay
+        self.additions_iso = os.path.join(os.path.dirname(self.carpeta), "virtualbox", "VBoxGuestAdditions.iso")
+        os.makedirs(os.path.dirname(self.additions_iso), exist_ok=True)
+        with open(self.additions_iso, "wb") as f:
+            f.write(b"iso de mentira")
 
     # ---------------------------------------------------------------- montar el escenario
 
@@ -140,9 +151,10 @@ class VirtualBoxFalsa:
     def bloquear(self, nombre):
         self.por_nombre(nombre)["bloqueada"] = True
 
-    def fallo(self, patron, mensaje="VBoxManage: error: algo ha ido mal", veces=1):
-        """La próxima orden que lleve todas las palabras de `patron` falla con `mensaje` (`veces` veces)."""
-        self._fallos.append([tuple(patron), mensaje, veces])
+    def fallo(self, patron, mensaje="VBoxManage: error: algo ha ido mal", veces=1, efecto=None):
+        """La próxima orden que lleve todas las palabras de `patron` falla con `mensaje` (`veces` veces). `efecto`: lo
+        que deja hecho al fallar (para fingir una orden que falla a medias)."""
+        self._fallos.append([tuple(patron), mensaje, veces, efecto])
 
     def mentira(self, patron):
         """Las órdenes con todas las palabras de `patron` dicen que sí pero no cambian nada."""
@@ -171,6 +183,8 @@ class VirtualBoxFalsa:
         for f in self._fallos:
             if f[2] > 0 and all(p in a for p in f[0]):
                 f[2] -= 1
+                if f[3]:
+                    f[3]()
                 return False, "", f[1]
         if any(all(p in a for p in pat) for pat in self._sin_contestar):
             import vbox
@@ -218,6 +232,35 @@ class VirtualBoxFalsa:
             out[k[2:]] = v if sep else True
         return out
 
+    @staticmethod
+    def _opciones_dos_formas(resto, sueltas=()):
+        """{opción: valor} de «--opcion=valor» y de «--opcion valor», que el de verdad entiende las dos (`sueltas`: las
+        que no llevan valor). None si falta un valor (el de verdad da un error de forma)."""
+        out, k = {}, 0
+        while k < len(resto):
+            x = resto[k]
+            if not x.startswith("--"):
+                raise _NoEntiendo
+            nombre, sep, v = x[2:].partition("=")
+            if sep:
+                out[nombre] = v
+            elif nombre in sueltas:
+                out[nombre] = True
+            elif k + 1 < len(resto):
+                k += 1
+                out[nombre] = resto[k]
+            else:
+                return None
+            k += 1
+        return out
+
+    @staticmethod
+    def _sintaxis(orden, motivo):
+        """Un error de forma como lo da VBoxManage 7.2: la cabecera delante, luego el renglón «error:» y la ayuda."""
+        return False, "", ("Oracle VirtualBox Command Line Management Interface Version 7.2.22\n"
+                           "Copyright (C) 2005-2025 Oracle and/or its affiliates\n\n"
+                           f"VBoxManage: error: {motivo}\nUsage:\n\nVBoxManage {orden} <opciones…>\n")
+
     def _encendida(self, m):
         return m["estado"] in ("running", "paused")
 
@@ -235,7 +278,8 @@ class VirtualBoxFalsa:
             return "".join(f'"{m["nombre"]}" {{{m["uuid"]}}}\n' for m in self.maquinas.values() if self._encendida(m))
         if que == "systemproperties":
             return (f"API version:                     7_2\nMinimum guest RAM size:          4 Megabytes\n"
-                    f"Maximum video RAM size:          256 Megabytes\nDefault machine folder:          {self.carpeta}\n")
+                    f"Maximum video RAM size:          256 Megabytes\nDefault machine folder:          {self.carpeta}\n"
+                    f"Default Guest Additions ISO:     {self.additions_iso}\n")
         if que == "ostypes":
             out = "Supported guest OS types:\n\n"
             for ident, desc in DESC.items():
@@ -424,17 +468,32 @@ class VirtualBoxFalsa:
         return None
 
     def _o_storagectl(self, a):
+        # (el de verdad cuenta los argumentos antes de leerlos: menos de 4 tras «storagectl», contando la máquina, es
+        # «Too few parameters». Así «VM --name=SATA --portcount=2» falla y «VM --name SATA --portcount 2» va)
+        if len(a) - 1 < 4:
+            return self._sintaxis("storagectl", "Too few parameters")
         m = self._m(a[1])
         if not m:
             return self._no_esta(a[1])
-        o = self._opciones(a[2:])
-        if set(o) == {"name", "add", "controller", "portcount", "bootable"} and o["add"] == "sata":
-            m["ctls"].append({"nombre": o["name"], "tipo": o["controller"], "puertos": int(o["portcount"]), "max": 30})
-        elif set(o) == {"name", "portcount"}:
+        o = self._opciones_dos_formas(a[2:], sueltas=("remove",))
+        if o is None or any(v == "" for v in o.values()):
+            return self._sintaxis("storagectl", "Missing value")
+        if m["bloqueada"] or self._encendida(m):
+            return self._bloqueo(m)
+        if "add" in o and set(o) <= {"name", "add", "controller", "portcount", "bootable"} and o["add"] in ("sata", "ide"):
+            if any(c["nombre"] == o["name"] for c in m["ctls"]):
+                return False, "", "VBoxManage: error: Storage controller named already exists"
+            tipo = o.get("controller", "IntelAhci" if o["add"] == "sata" else "PIIX4")
+            m["ctls"].append({"nombre": o["name"], "tipo": tipo, "max": 30 if o["add"] == "sata" else 2,
+                              "puertos": int(o.get("portcount", 30 if o["add"] == "sata" else 2))})
+        elif set(o) == {"name", "portcount"} and str(o["portcount"]).isdigit():
             c = next((c for c in m["ctls"] if c["nombre"] == o["name"]), None)
             if not c:
                 return False, "", "VBoxManage: error: Could not find a storage controller named"
-            c["puertos"] = int(o["portcount"])
+            n = int(o["portcount"])
+            if not 1 <= n <= c["max"] or any(s[0] == c["nombre"] and s[1] >= n for s in m["ranuras"]):
+                return False, "", "VBoxManage: error: Invalid port count (a port in use or out of range)"
+            c["puertos"] = n
         else:
             raise _NoEntiendo
         return None
@@ -471,10 +530,18 @@ class VirtualBoxFalsa:
             m["ranuras"].pop(sitio, None)
             return None
         if o.get("type") == "dvddrive":
-            ruta = ADDITIONS if medio == "additions" else medio
-            if medio not in ("emptydrive", "additions") and not os.path.isfile(medio):
+            if medio == "additions":
+                # (el de verdad: si en ese puerto no hay ya un lector, toma «additions» por un archivo de la carpeta
+                # actual; con lector, pone su ISO. Sin ISO en el PC el mensaje no se ha visto: este es inventado)
+                if not (actual and actual["clase"] == "dvd"):
+                    ruta = os.path.join(os.getcwd(), "additions")
+                    return False, "", f"VBoxManage: error: Could not find file for the medium '{ruta}' (VERR_FILE_NOT_FOUND)"
+                if not self.additions_iso or not os.path.isfile(self.additions_iso):
+                    return False, "", "VBoxManage: error: Could not find the Guest Additions ISO (VERR_FILE_NOT_FOUND)"
+                medio = self.additions_iso
+            elif medio != "emptydrive" and not os.path.isfile(medio):
                 return False, "", f"VBoxManage: error: Could not find file for the medium '{medio}' (VERR_FILE_NOT_FOUND)"
-            m["ranuras"][sitio] = {"clase": "dvd", "medio": ruta, "uuid": ""}
+            m["ranuras"][sitio] = {"clase": "dvd", "medio": medio, "uuid": ""}
             return None
         if o.get("type") == "hdd":
             disco = next((u for u, d in self.medios.items() if d["ruta"] == medio or u == medio), None)
@@ -699,19 +766,25 @@ class VirtualBoxFalsa:
 
     # ---- redes del anfitrión
     def _o_natnetwork(self, a):
+        # (el de verdad: con un solo argumento tras la acción, «Not enough parameters»; así «remove --netname=N» falla
+        # y «remove --netname N» va. «add» y «modify» con «=» llevan más de uno y van)
         accion = a[1] if len(a) > 1 else ""
-        o = self._opciones(a[2:])
+        if len(a) - 2 <= 1:
+            return self._sintaxis("natnetwork", "Not enough parameters")
+        o = self._opciones_dos_formas(a[2:], sueltas=("enable", "disable"))
+        if o is None:
+            return self._sintaxis("natnetwork", "Missing value")
         nombre = o.get("netname")
-        if accion == "add" and set(o) == {"netname", "network", "enable", "dhcp"} and o["dhcp"] == "on":
+        if accion == "add" and set(o) == {"netname", "network", "enable", "dhcp"} and o["dhcp"] in ("on", "off"):
             if nombre in self.natnets:
                 return False, "", "VBoxManage: error: NATNetwork server already exists"
-            self.natnet(nombre, o["network"])
-        elif accion == "modify" and set(o) == {"netname", "dhcp"} and nombre in self.natnets:
+            self.natnet(nombre, o["network"], dhcp=o["dhcp"] == "on")
+        elif accion == "modify" and set(o) == {"netname", "dhcp"} and o["dhcp"] in ("on", "off") and nombre in self.natnets:
             self.natnets[nombre]["dhcp"] = o["dhcp"] == "on"
-        elif accion == "remove" and set(o) == {"netname"} and nombre in self.natnets:
+        elif accion == "remove" and set(o) == {"netname"}:
+            if nombre not in self.natnets:
+                return False, "", f"VBoxManage: error: Failed to find the NAT network '{nombre}'"
             del self.natnets[nombre]
-        elif accion in ("start", "stop") and set(o) == {"netname"} and nombre in self.natnets:
-            self.natnets[nombre]["activa"] = accion == "start"
         else:
             raise _NoEntiendo
         return None
@@ -719,9 +792,9 @@ class VirtualBoxFalsa:
     def _o_dhcpserver(self, a):
         accion = a[1] if len(a) > 1 else ""
         o = self._opciones(a[2:])
-        if accion == "modify" and set(o) == {"network", "lower-ip", "upper-ip"} and o["network"] in self.natnets:
-            self.natnets[o["network"]].update(de=o["lower-ip"], a=o["upper-ip"])
-        elif accion == "add" and set(o) == {"interface", "server-ip", "netmask", "lower-ip", "upper-ip", "enable"} \
+        if accion == "modify" and o.get("network") in self.natnets:      # (la red NAT lleva su DHCP: no hay otro)
+            return False, "", "VBoxManage: error: DHCP server does not exist"
+        if accion == "add" and set(o) == {"interface", "server-ip", "netmask", "lower-ip", "upper-ip", "enable"} \
                 and o["interface"] in self.hostonly:
             self.hostonly[o["interface"]]["dhcp"] = True
         else:

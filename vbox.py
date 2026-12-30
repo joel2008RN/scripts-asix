@@ -4,7 +4,11 @@ El modelo nunca escribe una orden de VBoxManage: pide una operación («memoria�
 este módulo monta la orden con sus propias reglas. Solo biblioteca estándar. Las reglas, en corto:
   · Todo pasa por UNA sola función, `_vbox`, la única que llama a VBoxManage. Bajo las pruebas revienta si alguien
     llega a la de verdad (como host.py). A VBoxManage no le llegan las variables de Qt que deja opencv.
-  · La máquina se nombra por su UUID; cada opción va con «=»; ningún nombre nuevo puede empezar por «-».
+  · La máquina se nombra por su UUID; cada opción va con «=»; ningún nombre nuevo puede empezar por «-». Salvo en
+    `storagectl` y `natnetwork remove`: esas cuentan los argumentos y con «=» no llegan al mínimo (lo vio la prueba
+    real con VirtualBox 7.2), así que van como «--opción valor» y el valor nunca puede ir vacío ni empezar por «-».
+  · Si una operación de varias órdenes falla a medias, se deshace lo que ya había hecho; si algo no se puede deshacer,
+    el resultado dice exactamente qué ha quedado.
   · Tras cada cambio se vuelve a leer la configuración: solo es «hecho» si se ve el valor nuevo («no_comprobado» si
     VirtualBox dice que sí pero no se ve).
   · Una máquina encendida no se toca en lo que necesita apagarla: se devuelve «necesita_apagada» y quien llama puede
@@ -151,6 +155,9 @@ T = {
                        "I can't find VirtualBox on this computer."),
     "dice_que_no": ("VirtualBox no lo ha dejado hacer: {dice}", "VirtualBox no ho ha deixat fer: {dice}",
                     "VirtualBox did not allow it: {dice}"),
+    "orden_mal": ("VirtualBox no ha entendido la orden que le he mandado ({dice}): es un fallo de esta app, no tuyo.",
+                  "VirtualBox no ha entès l'ordre que li he enviat ({dice}): és un error d'aquesta app, no teu.",
+                  "VirtualBox did not understand the command I sent ({dice}): it is a bug in this app, not your fault."),
     "inesperado": ("Ha habido un fallo inesperado y no puedo asegurar qué ha cambiado en VirtualBox.",
                    "Hi ha hagut un error inesperat i no puc assegurar què ha canviat a VirtualBox.",
                    "Something unexpected failed and I can't be sure what changed in VirtualBox."),
@@ -162,6 +169,9 @@ T = {
     "dato_raro": ("«{v}» no vale para {que}: tiene letras de control o es demasiado largo.",
                   "«{v}» no val per a {que}: té lletres de control o és massa llarg.",
                   "«{v}» is not valid for {que}: it has control characters or is too long."),
+    "valor_guion": ("«{v}» no vale aquí: no puede estar vacío ni empezar por «-» (VirtualBox lo tomaría por otra opción).",
+                    "«{v}» no val aquí: no pot ser buit ni començar per «-» (VirtualBox ho prendria per una altra opció).",
+                    "«{v}» is not valid here: it can't be empty or start with «-» (VirtualBox would take it for an option)."),
     "nombre_mal": ("«{n}» no vale como nombre: empieza por una letra o un número y usa solo letras sin acentos, números, "
                    "espacios, guiones, puntos y paréntesis (hasta 63).",
                    "«{n}» no val com a nom: comença per una lletra o un número i fes servir només lletres sense accents, "
@@ -377,6 +387,27 @@ T = {
                  " I undid what I had created: nothing was left half-done."),
     "no_deshecho": (" No he podido deshacerlo todo: revisa «{r}».", " No ho he pogut desfer tot: revisa «{r}».",
                     " I couldn't undo everything: check «{r}»."),
+    "quedado": (" No he podido deshacerlo todo; ha quedado: {lista}.", " No ho he pogut desfer tot; ha quedat: {lista}.",
+                " I couldn't undo everything; this is left: {lista}."),
+    "queda_disco": ("el disco «{r}», sin conectar a ninguna máquina", "el disc «{r}», sense connectar a cap màquina",
+                    "the disk «{r}», not attached to any machine"),
+    "queda_puertos": ("la controladora «{ctl}» de «{m}» con {n} puertos (antes {antes}; no molesta)",
+                      "la controladora «{ctl}» de «{m}» amb {n} ports (abans {antes}; no molesta)",
+                      "controller «{ctl}» of «{m}» with {n} ports (it had {antes}; it does no harm)"),
+    "queda_red_ho": ("la red solo anfitrión «{n}»", "la xarxa només amfitrió «{n}»", "the host-only network «{n}»"),
+    "queda_adaptador": ("el adaptador {n} de «{m}» en {red}", "l'adaptador {n} de «{m}» en {red}",
+                        "adapter {n} of «{m}» on {red}"),
+    "queda_cable": ("el cable del adaptador {n} de «{m}» desconectado", "el cable de l'adaptador {n} de «{m}» desconnectat",
+                    "the cable of adapter {n} of «{m}» unplugged"),
+    "queda_portapapeles": ("el portapapeles de «{m}» en «{modo}»", "el porta-retalls de «{m}» en «{modo}»",
+                           "the clipboard of «{m}» set to «{modo}»"),
+    "queda_archivo": ("el archivo «{r}», a medio escribir", "el fitxer «{r}», a mig escriure", "the half-written file «{r}»"),
+    "sin_iso_additions": ("En este ordenador no está la ISO de las Guest Additions: hay que instalar el paquete de VirtualBox "
+                          "que la trae (en Ubuntu, «virtualbox-guest-additions-iso»).",
+                          "En aquest ordinador no hi ha la ISO de les Guest Additions: cal instal·lar el paquet de VirtualBox "
+                          "que la porta (a Ubuntu, «virtualbox-guest-additions-iso»).",
+                          "The Guest Additions ISO is not on this computer: install the VirtualBox package that brings it "
+                          "(on Ubuntu, «virtualbox-guest-additions-iso»)."),
     "importar_no_leo": ("VirtualBox no ha sabido leer «{r}»: {dice}", "VirtualBox no ha sabut llegir «{r}»: {dice}",
                         "VirtualBox could not read «{r}»: {dice}"),
     "macs_iguales": (" Ojo: el clon tiene la misma dirección MAC que «{m}»; hay que cambiársela si van a estar en la "
@@ -483,11 +514,21 @@ T = {
     "c_importar": ("Importar «{r}» como la máquina «{n}» (memoria: {mem}; {cpus}; discos: {discos})",
                    "Importar «{r}» com la màquina «{n}» (memòria: {mem}; {cpus}; discos: {discos})",
                    "Import «{r}» as the machine «{n}» (memory: {mem}; {cpus}; disks: {discos})"),
-    "c_red_nat": ("Red NAT nueva «{n}» ({red}) con DHCP de la {de} a la {a}",
-                  "Xarxa NAT nova «{n}» ({red}) amb DHCP de la {de} a la {a}",
-                  "New NAT network «{n}» ({red}) with DHCP from {de} to {a}"),
+    # (a una red NAT no se le puede poner rango de DHCP: lo reparte VirtualBox; aquí no se promete ninguno)
+    "c_red_nat": ("Red NAT nueva «{n}» ({red}) con DHCP: las direcciones las reparte VirtualBox",
+                  "Xarxa NAT nova «{n}» ({red}) amb DHCP: les adreces les reparteix VirtualBox",
+                  "New NAT network «{n}» ({red}) with DHCP: VirtualBox hands out the addresses"),
+    "c_red_nat_sin": ("Red NAT nueva «{n}» ({red}) sin DHCP: cada máquina lleva su dirección puesta a mano",
+                      "Xarxa NAT nova «{n}» ({red}) sense DHCP: cada màquina porta la seva adreça posada a mà",
+                      "New NAT network «{n}» ({red}) without DHCP: each machine gets its address set by hand"),
     "c_red_nat_dhcp": ("La red NAT «{n}» ({red}) ya existe: le activo el DHCP", "La xarxa NAT «{n}» ({red}) ja existeix: li activo el DHCP",
                        "The NAT network «{n}» ({red}) exists: I turn its DHCP on"),
+    "c_red_nat_sin_dhcp": ("La red NAT «{n}» ({red}) ya existe: le apago el DHCP",
+                           "La xarxa NAT «{n}» ({red}) ja existeix: li apago el DHCP",
+                           "The NAT network «{n}» ({red}) exists: I turn its DHCP off"),
+    "v_con_dhcp": ("{red}, con DHCP", "{red}, amb DHCP", "{red}, with DHCP"),
+    "v_sin_dhcp": ("{red}, sin DHCP", "{red}, sense DHCP", "{red}, without DHCP"),
+    "q_dhcp": ("el DHCP", "el DHCP", "the DHCP"),
     "c_quitar_red": ("Quitar la red «{n}» de VirtualBox", "Treure la xarxa «{n}» de VirtualBox", "Remove network «{n}» from VirtualBox"),
     "c_hostonly": ("Red solo anfitrión nueva ({ip}/24) con DHCP de la {de} a la {a}",
                    "Xarxa només amfitrió nova ({ip}/24) amb DHCP de la {de} a la {a}",
@@ -792,6 +833,16 @@ def _carpeta_maquinas():
     return os.path.realpath(m.group(1)) if m and os.path.isabs(m.group(1)) else ""
 
 
+def _iso_additions():
+    """La ISO de las Guest Additions que dice VirtualBox («Default Guest Additions ISO» de list systemproperties), o ""
+    si no la dice o no está en el ordenador. Se monta por su ruta entera: la palabra «additions» de storageattach solo
+    vale si en ese puerto ya hay un lector (lo vio la prueba real)."""
+    ok, out, _err = _vbox(["list", "systemproperties"], 20)
+    m = re.search(r"^Default Guest Additions ISO:[ \t]*(.*?)\s*$", out if ok else "", re.M)
+    ruta = m.group(1) if m else ""
+    return ruta if ruta and os.path.isabs(ruta) and os.path.isfile(ruta) else ""
+
+
 def _memoria_pc():
     """(total, disponible) en MB según /proc/meminfo; None donde no se sepa."""
     try:
@@ -951,6 +1002,10 @@ _PROMISC = {"deny": "deny", "denegar": "deny", "no": "deny", "off": "deny", "all
 _CABLE = {"on": True, "si": True, "sí": True, "conectado": True, "connectat": True, "connected": True, "true": True,
           "1": True, "off": False, "no": False, "desconectado": False, "desconnectat": False, "disconnected": False,
           "false": False, "0": False}
+_DHCP = {"on": True, "si": True, "dhcp": True, "condhcp": True, "ambdhcp": True, "withdhcp": True, "encendido": True,
+         "activado": True, "activat": True, "true": True, "1": True,
+         "off": False, "no": False, "sindhcp": False, "sensedhcp": False, "withoutdhcp": False, "nodhcp": False,
+         "apagado": False, "desactivado": False, "desactivat": False, "false": False, "0": False}
 # Palabras con las que el alumno pide escritura en una carpeta compartida (solo las claras: «cambiar» o «guardar»
 # sueltos pueden hablar de otra cosa) y las que dicen lo contrario («sin escritura», «solo lectura»)
 _ESCRITURA = re.compile(r"(?i)\b(escritura|escribir|escriba|escriure|escrigui|escriptura|write|writable|writing)\b")
@@ -984,6 +1039,7 @@ class _Op:
         self.nombres = {}      # uuid → nombre, para enseñar la orden con el nombre
         self.nivel = OPS[op].nivel
         self._carpeta = None
+        self.deshacer = []     # lo que deshace cada orden ya hecha de esta operación (si una posterior falla)
 
     # ---- textos y resultado
     def t(self, clave, **kw):
@@ -1200,31 +1256,66 @@ class _Op:
                           "no_cabe")
         return libre
 
+    def par(self, opcion, valor):
+        """«--opción valor» en dos argumentos (lo que piden storagectl y natnetwork remove). El valor no puede estar vacío
+        ni empezar por «-»: VirtualBox lo leería como otra opción. Si no vale, sale con «no_permitido» sin mandar nada."""
+        v = str(valor if valor is not None else "")
+        if not v.strip() or v.startswith("-") or any(ord(ch) < 32 or ord(ch) == 127 for ch in v):
+            raise _NoVale(self.t("valor_guion", v=v[:40]))
+        return [opcion, v]
+
     # ---- mandar y comprobar
-    def mandar(self, args, tope=None, largo=False):
-        """Una orden de cambio: se apunta para enseñarla y se manda. Si VirtualBox dice que no, sale con su motivo."""
+    def mandar(self, args, tope=None, largo=False, deshacer=None):
+        """Una orden de cambio: se apunta para enseñarla y se manda. Si VirtualBox dice que no, sale con su motivo.
+        `deshacer`: la función que la deshace si luego falla otra orden de la misma operación (ver `a_medias`)."""
         self.vistas.append(self.ver(args))
         ok, out, err = _vbox(args, tope or OPS[self.op].tope, self.avance if largo else None)
         if not ok:
             estado, texto = _traducir(err or out, self.idioma, self.nombre)
             raise _NoVale(texto, estado)
+        if deshacer:
+            self.deshacer.append(deshacer)
         return out
 
+    def a_medias(self, e):
+        """Ha fallado una orden (`e`, un _NoVale) después de otras que sí se hicieron: se deshace lo apuntado en
+        `self.deshacer`, de la última a la primera. Cada función devuelve None (no había nada que deshacer), "" (deshecho)
+        o la frase de lo que ha quedado. Devuelve el _NoVale con el texto que dice cómo ha quedado todo."""
+        quedan, deshecho = [], False
+        for f in reversed(self.deshacer):
+            try:
+                q = f()
+            except Exception:  # noqa: BLE001  (si deshacer revienta, se dice que no se sabe)
+                q = self.t("inesperado")
+            if q:
+                quedan.append(q.rstrip("."))
+            deshecho = deshecho or q == ""
+        self.deshacer = []
+        texto = e.texto + (self.t("quedado", lista="; ".join(quedan)) if quedan else self.t("deshecho") if deshecho else "")
+        return _NoVale(texto, e.estado, e.necesita)
+
     def prever(self, ordenes):
-        self.vistas.extend(self.ver(o) for o in ordenes if not callable(o))
+        self.vistas.extend(self.ver(o[0] if isinstance(o, tuple) else o) for o in ordenes if not callable(o))
 
     def cambiar(self, ordenes, comprobar, cambio, antes="", ahora="", aviso="", aviso_previo="", en_marcha=False,
                 largo=False, datos=None):
         """Lo de casi todas: enseñar lo previsto, o mandar las órdenes, volver a leer y comprobar que se ve el cambio.
-        `comprobar` es {clave de showvminfo: valor esperado} o una función que recibe la ficha nueva."""
+        `comprobar` es {clave de showvminfo: valor esperado} o una función que recibe la ficha nueva. Cada orden es una
+        lista de argumentos, una función, o (lista, función que la deshace): si una falla, se deshacen las de antes."""
         if self.modo != "hacer":
             self.prever(ordenes)
             return self.res("previsto", cambio + aviso_previo + aviso, antes, ahora, datos=datos)
-        for o in ordenes:
-            if callable(o):
-                o()
-            else:
-                self.mandar(o, largo=largo)
+        try:
+            for o in ordenes:
+                if callable(o):
+                    o()
+                elif isinstance(o, tuple):
+                    self.mandar(o[0], largo=largo, deshacer=o[1])
+                else:
+                    self.mandar(o, largo=largo)
+        except _NoVale as e:
+            raise self.a_medias(e) from None
+        self.deshacer = []
         if self.uuid:      # (al borrarla ya no está: la ficha vacía, y lo dice la comprobación)
             self.i = _info(self.uuid) or {}
         bien = comprobar(self.i) if callable(comprobar) else all(
@@ -1259,8 +1350,24 @@ def _traducir(err, idioma, nombre=""):
         return "error", _t("ya_existe_vb", idioma)
     if re.search(r"(?i)could not find a registered machine|VBOX_E_OBJECT_NOT_FOUND", e):
         return "no_encontrado", _t("no_existe", idioma, m=nombre or "?")
-    primera = next((ln for ln in e.splitlines() if ln.strip()), "").replace("VBoxManage: error: ", "").strip()
-    return "error", _t("dice_que_no", idioma, dice=pc._ocultar(primera)[:200] or "?")
+    dice = _renglon_error(e)
+    if re.search(r"(?i)too few parameters|not enough parameters|syntax error|unknown option|invalid (parameter|option)|"
+                 r"missing (the )?(argument|value)", dice):
+        return "error", _t("orden_mal", idioma, dice=pc._ocultar(dice)[:200])
+    return "error", _t("dice_que_no", idioma, dice=pc._ocultar(dice)[:200] or "?")
+
+
+_CABECERA = re.compile(r"(?i)^(Oracle (VM )?VirtualBox Command Line Management Interface|Copyright \(C\)|\(C\) \d|Usage:)")
+
+
+def _renglon_error(e):
+    """El renglón que cuenta de lo que dice VBoxManage: el primero que lleva «error:» (sin «VBoxManage: error:» delante
+    ni los de «Details:»), nunca la cabecera «Oracle VirtualBox Command Line Management Interface…». Si no hay ninguno
+    con «error:», el primero que no sea cabecera."""
+    lineas = [ln.strip() for ln in str(e or "").splitlines() if ln.strip()]
+    con_error = [ln for ln in lineas if re.search(r"(?i)\berror:", ln) and not re.search(r"(?i)\berror:\s*Details:", ln)]
+    elegida = con_error[0] if con_error else next((ln for ln in lineas if not _CABECERA.match(ln)), "")
+    return re.sub(r"(?i)^(VBoxManage(\.exe)?:\s*)?error:\s*", "", elegida).strip()
 
 
 # ---------------------------------------------------------------- mirar (nivel 0)
@@ -1449,15 +1556,31 @@ def _elige_ctl(i, para):
     return sorted(ctls, key=orden)[0] if ctls else None
 
 
+def _puertos(c, nombre, cuantos):
+    """La orden que deja la controladora `nombre` con `cuantos` puertos. storagectl cuenta los argumentos: con
+    «--name=SATA --portcount=3» no llega al mínimo («Too few parameters»), así que va como «--opción valor»."""
+    return ["storagectl", c.uuid, *c.par("--name", nombre), *c.par("--portcount", cuantos)]
+
+
+def _volver_puertos(c, nombre, antes):
+    """Para deshacer: deja la controladora como estaba (`antes` puertos). "" si ha quedado así; si no, lo que queda."""
+    _vbox(_puertos(c, nombre, antes), 60)
+    ahora = next((x["puertos"] for x in _controladoras(_info(c.uuid)) if x["nombre"] == nombre), None)
+    return "" if ahora == antes else c.t("queda_puertos", ctl=nombre, m=c.nombre, n=ahora if ahora is not None else "?",
+                                         antes=antes)
+
+
 def _hueco(c, i, ctl):
-    """(puerto, dispositivo, orden para ampliar la controladora o None) del primer sitio libre; None si no hay."""
+    """(puerto, dispositivo, (orden para ampliar la controladora, lo que la deshace) o None) del primer sitio libre;
+    None si no hay."""
     ocupados = {(r["puerto"], r["disp"]) for r in _ranuras(i) if r["ctl"] == ctl["nombre"] and r["clase"] != "vacia"}
     sitios = [(p, d) for p in range(2) for d in range(2)] if ctl["tipo"] in _IDE else [(p, 0) for p in range(ctl["puertos"])]
     for p, d in sitios:
         if (p, d) not in ocupados:
             return p, d, None
     if ctl["tipo"] not in _IDE and ctl["puertos"] < (ctl["max"] or 30):
-        return ctl["puertos"], 0, ["storagectl", c.uuid, f"--name={ctl['nombre']}", f"--portcount={ctl['puertos'] + 1}"]
+        antes = ctl["puertos"]
+        return antes, 0, (_puertos(c, ctl["nombre"], antes + 1), lambda: _volver_puertos(c, ctl["nombre"], antes))
     return None
 
 
@@ -1517,9 +1640,9 @@ def _crear(c):
                 c.mandar(["modifynvram", c.uuid, *paso])
         c.leer()
         ctl = _elige_ctl(c.i, "hdd")
-        if not ctl:
-            c.mandar(["storagectl", c.uuid, "--name=SATA", "--add=sata", "--controller=IntelAhci", "--portcount=2",
-                      "--bootable=on"])
+        if not ctl:      # (storagectl va como «--opción valor»: con «=» cuenta mal los argumentos)
+            c.mandar(["storagectl", c.uuid, *c.par("--name", "SATA"), "--add", "sata", "--controller", "IntelAhci",
+                      "--portcount", "2", "--bootable", "on"])
             c.leer()
             ctl = _elige_ctl(c.i, "hdd")
         # 2. el disco, dentro de la carpeta de la máquina
@@ -1531,7 +1654,7 @@ def _crear(c):
         if not sitio:
             raise _NoVale(c.t("sin_hueco", m=nombre, cosa="disco"))
         if sitio[2]:
-            c.mandar(sitio[2])
+            c.mandar(sitio[2][0])      # (si luego falla algo, se borra la máquina entera: no hace falta deshacerlo)
         c.mandar(["storageattach", c.uuid, f"--storagectl={ctl['nombre']}", f"--port={sitio[0]}", f"--device={sitio[1]}",
                   "--type=hdd", f"--medium={archivo}"])
         # 3. la ISO, en el lector que haya puesto VirtualBox (o en uno nuevo) y arrancando desde el DVD
@@ -1541,6 +1664,7 @@ def _crear(c):
             c.mandar(["modifyvm", c.uuid, "--boot1=dvd", "--boot2=disk", "--boot3=none", "--boot4=none"])
         c.leer()
     except Exception as e:  # noqa: BLE001  (a medias: se deshace lo creado y se dice qué falló)
+        c.deshacer = []      # (aquí se deshace todo de golpe: se borra la máquina recién nacida)
         resto = _deshacer_creada(c, archivo)
         if isinstance(e, AssertionError):
             raise
@@ -1663,8 +1787,9 @@ def _portapapeles(c):
         return c.ya_estaba(etiqueta, llano(modo))
     aviso = "" if _additions(c.i) else c.t("sin_additions", m=c.nombre)
     encendida = c.clase in ("encendida", "pausada")
-    if encendida:
-        ordenes = [["controlvm", c.uuid, "clipboard", "mode", modo], ["controlvm", c.uuid, "draganddrop", modo]]
+    if encendida:      # (dos órdenes: si falla la segunda, el portapapeles vuelve a como estaba)
+        ordenes = [(["controlvm", c.uuid, "clipboard", "mode", modo], lambda: _volver_portapapeles(c, antes[0])),
+                   ["controlvm", c.uuid, "draganddrop", modo]]
     else:
         falta = c.exige_apagada()
         if falta:
@@ -1673,6 +1798,14 @@ def _portapapeles(c):
     antes_ll = llano(antes[0]) if antes[0] == antes[1] else f"{llano(antes[0])} / {llano(antes[1])}"
     return c.cambiar(ordenes, {"clipboard": modo, "draganddrop": modo}, _cambio(c, etiqueta, antes_ll, llano(modo)),
                      antes_ll, llano(modo), aviso=aviso, en_marcha=encendida)
+
+
+def _volver_portapapeles(c, antes):
+    """Para deshacer: el portapapeles de la máquina encendida, otra vez en `antes`."""
+    _vbox(["controlvm", c.uuid, "clipboard", "mode", antes], 30)
+    ahora = _info(c.uuid).get("clipboard", "")
+    llano = c.t("c_" + ahora) if "c_" + ahora in T else "?"
+    return "" if ahora == antes else c.t("queda_portapapeles", m=c.nombre, modo=llano)
 
 
 def _raton(c):
@@ -1753,10 +1886,12 @@ def _red(c):
     comprobar = {f"nic{n}": vb, **({clave_red: red} if clave_red else {})}
     encendida = c.clase in ("encendida", "pausada")
     if encendida and "none" not in (tipo, a["tipo"]):
-        ordenes = [["controlvm", c.uuid, f"nic{n}", vb] + ([red] if red else [])]
-        if c.clase == "encendida":      # desenchufar y enchufar el cable: la máquina pide dirección ya
-            ordenes += [["controlvm", c.uuid, f"setlinkstate{n}", "off"], lambda: time.sleep(PASO),
-                        ["controlvm", c.uuid, f"setlinkstate{n}", "on"]]
+        # si falla una orden de después, el adaptador vuelve a su red y el cable a como estaba
+        ordenes = [(["controlvm", c.uuid, f"nic{n}", vb] + ([red] if red else []),
+                    lambda: _volver_red(c, n, a["tipo"], a["red"]))]
+        if c.clase == "encendida" and a["cable"]:      # desenchufar y enchufar el cable: la máquina pide dirección ya
+            ordenes += [(["controlvm", c.uuid, f"setlinkstate{n}", "off"], lambda: _volver_cable(c, n)),
+                        lambda: time.sleep(PASO), ["controlvm", c.uuid, f"setlinkstate{n}", "on"]]
     else:
         falta = c.exige_apagada()
         if falta:
@@ -1766,6 +1901,21 @@ def _red(c):
         ordenes = [["modifyvm", c.uuid, f"--nic{n}={vb}"] + ([f"{opcion}={red}"] if opcion else [])]
     return c.cambiar(ordenes, comprobar, _cambio(c, etiqueta, antes, ahora), antes, ahora, aviso=aviso,
                      en_marcha=encendida)
+
+
+def _volver_red(c, n, tipo, red):
+    """Para deshacer: el adaptador `n` de la máquina encendida, otra vez en su red de antes."""
+    _vbox(["controlvm", c.uuid, f"nic{n}", tipo] + ([red] if red and tipo not in ("nat", "none", "null") else []), 30)
+    a = _adaptador(_info(c.uuid), n)
+    if a["tipo"] == tipo and (a["red"] == red or tipo in ("nat", "none", "null")):
+        return ""
+    return c.t("queda_adaptador", n=n, m=c.nombre, red=_red_llana(a["tipo"], a["red"], c.idioma))
+
+
+def _volver_cable(c, n):
+    """Para deshacer: el cable del adaptador `n`, otra vez conectado (solo se desenchufa si lo estaba)."""
+    _vbox(["controlvm", c.uuid, f"setlinkstate{n}", "on"], 30)
+    return "" if _adaptador(_info(c.uuid), n)["cable"] else c.t("queda_cable", n=n, m=c.nombre)
 
 
 def _adaptador_activo(c, n):
@@ -1975,42 +2125,54 @@ def _disco_nuevo(c):
         raise _NoVale(c.t("sin_hueco", m=c.nombre, cosa="disco"))
     aviso = c.t("aviso_disco", gb=gb, libre=_gb(libre, c.idioma)) if libre is not None and libre < gb else ""
     cambio = c.t("c_disco_nuevo", gb=gb, m=c.nombre, r=c.corta(archivo))
+    # si falla a medias: el disco recién creado no queda suelto y la controladora vuelve a los puertos que tenía
     ordenes = ([sitio[2]] if sitio[2] else []) + [
-        ["createmedium", "disk", f"--filename={archivo}", f"--size={gb * 1024}", "--format=VDI", "--variant=Standard"],
+        (["createmedium", "disk", f"--filename={archivo}", f"--size={gb * 1024}", "--format=VDI", "--variant=Standard"],
+         lambda: _quitar_disco_suelto(c, archivo)),
         ["storageattach", c.uuid, f"--storagectl={ctl['nombre']}", f"--port={sitio[0]}", f"--device={sitio[1]}",
          "--type=hdd", f"--medium={archivo}"]]
-    if c.modo != "hacer":
-        return c.cambiar(ordenes, {}, cambio, "", c.corta(archivo), aviso=aviso)
-    try:
-        for o in ordenes:
-            c.mandar(o)
-    except _NoVale:
-        if os.path.exists(archivo) and not any(os.path.realpath(r["medio"]) == archivo for r in _ranuras(_info(c.uuid))):
-            _vbox(["closemedium", "disk", archivo, "--delete"], 60)      # el disco recién creado no queda suelto
-        raise
-    return c.cambiar([], lambda i: any(r["clase"] == "hdd" and os.path.realpath(r["medio"]) == archivo for r in _ranuras(i)),
-                     cambio, "", c.corta(archivo), aviso=aviso)
+    return c.cambiar(ordenes, lambda i: any(r["clase"] == "hdd" and os.path.realpath(r["medio"]) == archivo
+                                            for r in _ranuras(i)), cambio, "", c.corta(archivo), aviso=aviso)
+
+
+def _quitar_disco_suelto(c, archivo):
+    """Para deshacer: el disco recién creado, si no lo tiene puesto la máquina, se cierra y se borra."""
+    if not os.path.exists(archivo):
+        return None
+    if not any(os.path.realpath(r["medio"]) == archivo for r in _ranuras(_info(c.uuid))):
+        _vbox(["closemedium", "disk", archivo, "--delete"], 60)
+    return "" if not os.path.exists(archivo) else c.t("queda_disco", r=c.corta(archivo))
 
 
 def _dvds(i):
     return [r for r in _ranuras(i) if r["clase"] == "dvd"]
 
 
-def _poner_dvd(c, medio):
-    """Pone `medio` (una ISO, "additions" o "emptydrive") en el primer lector; si no hay lector, añade uno (apagada)."""
+def _ordenes_dvd(c, medio):
+    """Las órdenes para poner `medio` (la ruta entera de una ISO, o "emptydrive") en el primer lector; si no hay lector,
+    en un sitio libre (ampliando la controladora si hace falta, con lo que lo deshace). Nunca «additions»: esa palabra
+    solo la entiende VirtualBox si en el puerto ya hay un lector."""
     lectores = _dvds(c.i)
     if lectores:
         r = lectores[0]
-        return c.mandar(["storageattach", c.uuid, f"--storagectl={r['ctl']}", f"--port={r['puerto']}",
-                         f"--device={r['disp']}", "--type=dvddrive", f"--medium={medio}"])
+        return [["storageattach", c.uuid, f"--storagectl={r['ctl']}", f"--port={r['puerto']}", f"--device={r['disp']}",
+                 "--type=dvddrive", f"--medium={medio}"]]
     ctl = _elige_ctl(c.i, "dvd")
     sitio = _hueco(c, c.i, ctl) if ctl else None
     if not sitio:
         raise _NoVale(c.t("sin_hueco", m=c.nombre, cosa="DVD"))
-    if sitio[2]:
-        c.mandar(sitio[2])
-    return c.mandar(["storageattach", c.uuid, f"--storagectl={ctl['nombre']}", f"--port={sitio[0]}", f"--device={sitio[1]}",
-                     "--type=dvddrive", f"--medium={medio}"])
+    return ([sitio[2]] if sitio[2] else []) + [
+        ["storageattach", c.uuid, f"--storagectl={ctl['nombre']}", f"--port={sitio[0]}", f"--device={sitio[1]}",
+         "--type=dvddrive", f"--medium={medio}"]]
+
+
+def _poner_dvd(c, medio):
+    """Pone `medio` en el primer lector, o añade uno (apagada). Lo que deshace cada orden queda en `c.deshacer`."""
+    for o in _ordenes_dvd(c, medio):
+        if isinstance(o, tuple):
+            c.mandar(o[0], deshacer=o[1])
+        else:
+            c.mandar(o)
 
 
 def _dvd(c, medio, ahora, comprobar):
@@ -2029,12 +2191,7 @@ def _dvd(c, medio, ahora, comprobar):
         falta = c.exige_apagada()
         if falta:
             return falta
-    if c.modo != "hacer":
-        r = lectores[0] if lectores else {"ctl": "…", "puerto": "…", "disp": "…"}
-        return c.cambiar([["storageattach", c.uuid, f"--storagectl={r['ctl']}", f"--port={r['puerto']}",
-                           f"--device={r['disp']}", "--type=dvddrive", f"--medium={medio}"]], {},
-                         _cambio(c, etiqueta, antes, ahora), antes, ahora)
-    return c.cambiar([lambda: _poner_dvd(c, medio)], lambda i: any(comprobar(r["medio"]) for r in _dvds(i)[:1]),
+    return c.cambiar(_ordenes_dvd(c, medio), lambda i: any(comprobar(r["medio"]) for r in _dvds(i)[:1]),
                      _cambio(c, etiqueta, antes, ahora), antes, ahora, en_marcha=encendida)
 
 
@@ -2051,10 +2208,17 @@ def _sacar_iso(c):
     return _dvd(c, "emptydrive", c.t("v_vacio"), lambda m: m in ("", "emptydrive"))
 
 
+def _mismo_archivo(a, b):
+    return bool(a) and bool(b) and os.path.isabs(a) and os.path.realpath(a) == os.path.realpath(b)
+
+
 def _guest_additions(c):
     c.maquina()
+    iso = _iso_additions()      # (por su ruta entera: «additions» falla si en el puerto no hay ya un lector)
+    if not iso:
+        raise _NoVale(c.t("sin_iso_additions"), "no_encontrado")
     c.listo()
-    return _dvd(c, "additions", c.t("v_additions"), lambda m: m.endswith("VBoxGuestAdditions.iso"))
+    return _dvd(c, iso, c.t("v_additions"), lambda m: _mismo_archivo(m, iso))
 
 
 def _disco_de(c, nombre):
@@ -2310,10 +2474,35 @@ def _exportar(c):
     c.cabe(gb, carpeta if os.path.isdir(carpeta) else raiz)
     cambio = c.t("c_exportar", m=c.nombre, r=c.corta(archivo), gb=_gb(gb, c.idioma))
     ordenes = [["export", c.uuid, f"--output={archivo}", "--ovf20", "--manifest"]]
-    if c.modo == "hacer":
-        os.makedirs(carpeta, exist_ok=True)
+    if c.modo == "hacer":      # si la exportación falla: fuera el archivo a medio escribir y la carpeta si la he creado yo
+        if not os.path.isdir(carpeta):
+            os.makedirs(carpeta)
+            c.deshacer.append(lambda: _quitar_carpeta_vacia(carpeta))
+        c.deshacer.append(lambda: _quitar_a_medias(c, archivo))
     return c.cambiar(ordenes, lambda i: os.path.isfile(archivo) and _tamano(archivo) > 0, cambio, "", c.corta(archivo),
                      aviso_previo=c.t("largo"), largo=True, datos={"archivo": c.corta(archivo)})
+
+
+def _quitar_a_medias(c, archivo):
+    """Para deshacer una exportación que ha fallado: el archivo que no existía antes y ha quedado a medio escribir."""
+    if not os.path.lexists(archivo):
+        return None
+    try:
+        os.remove(archivo)
+        return ""
+    except OSError:
+        return c.t("queda_archivo", r=c.corta(archivo))
+
+
+def _quitar_carpeta_vacia(carpeta):
+    """Para deshacer: la carpeta que se acaba de crear, si sigue vacía (si no lo está, se deja: no se toca nada suyo)."""
+    try:
+        if os.path.isdir(carpeta) and not os.listdir(carpeta):
+            os.rmdir(carpeta)
+            return ""
+    except OSError:
+        pass
+    return None
 
 
 def _leer_importacion(c, archivo):
@@ -2404,33 +2593,37 @@ def _red_nat(c):
             raise ValueError
     except ValueError:
         raise _NoVale(c.t("cidr_mal", v=v[:40])) from None
+    # el DHCP de la red NAT solo se enciende o se apaga (por defecto, encendido): VirtualBox no deja ponerle rango con
+    # «dhcpserver modify» («DHCP server does not exist», lo vio la prueba real), así que no se promete ninguno
+    dhcp = c.elegir(("dhcp", "modo"), _DHCP, "q_dhcp", "on, off") if any(
+        c.d.get(k) not in (None, "") for k in ("dhcp", "modo")) else True
     c.listo()
     c.nivel = 1
-    base, cuantas = int(red.network_address), red.num_addresses
-    de, a = (base + 100, base + 200) if cuantas >= 256 else (base + 4, base + cuantas - 2)
-    de, a = str(ipaddress.ip_address(de)), str(ipaddress.ip_address(a))
     hay = _natnets().get(nombre)
     etiqueta = c.t("l_red_nat", n=nombre)
+    llano = lambda d: c.t("v_con_dhcp" if d else "v_sin_dhcp", red=red)  # noqa: E731
+    onoff = "on" if dhcp else "off"
     if hay:
         if hay["red"] != str(red):
             raise _NoVale(c.t("red_existe_otra", n=nombre, tiene=hay["red"], pide=red))
-        if hay["dhcp"]:
-            return c.ya_estaba(etiqueta, f"{red}, DHCP")
-        return c.cambiar([["natnetwork", "modify", f"--netname={nombre}", "--dhcp=on"]],
-                         lambda i: _natnets().get(nombre, {}).get("dhcp"), c.t("c_red_nat_dhcp", n=nombre, red=red),
-                         str(red), f"{red}, DHCP")
-    ordenes = [["natnetwork", "add", f"--netname={nombre}", f"--network={red}", "--enable", "--dhcp=on"]]
-    if cuantas >= 16:      # VirtualBox reparte desde la .3, que es suya: se reparte de la .100 a la .200 (como vm.py)
-        ordenes += [["dhcpserver", "modify", f"--network={nombre}", f"--lower-ip={de}", f"--upper-ip={a}"],
-                    ["natnetwork", "stop", f"--netname={nombre}"], ["natnetwork", "start", f"--netname={nombre}"]]
-    return c.cambiar(ordenes, lambda i: _natnets().get(nombre, {}).get("red") == str(red),
-                     c.t("c_red_nat", n=nombre, red=red, de=de, a=a), c.t("v_no_habia"), f"{red}, DHCP")
+        if hay["dhcp"] == dhcp:
+            return c.ya_estaba(etiqueta, llano(dhcp))
+        return c.cambiar([["natnetwork", "modify", f"--netname={nombre}", f"--dhcp={onoff}"]],
+                         lambda i: _natnets().get(nombre, {}).get("dhcp") == dhcp,
+                         c.t("c_red_nat_dhcp" if dhcp else "c_red_nat_sin_dhcp", n=nombre, red=red), llano(hay["dhcp"]),
+                         llano(dhcp))
+    ordenes = [["natnetwork", "add", f"--netname={nombre}", f"--network={red}", "--enable", f"--dhcp={onoff}"]]
+    return c.cambiar(ordenes, lambda i: _natnets().get(nombre, {}).get("red") == str(red)
+                     and _natnets().get(nombre, {}).get("dhcp") == dhcp,
+                     c.t("c_red_nat" if dhcp else "c_red_nat_sin", n=nombre, red=red), c.t("v_no_habia"), llano(dhcp))
 
 
 def _quitar_red(c, tipo):
     nombre = c.texto("nombre", "q_red") if c.d.get("nombre") else c.texto("red", "q_red")
     if tipo == "hostonly" and not re.fullmatch(r"vboxnet\d{1,3}", nombre):
         raise _NoVale(c.t("hostonly_mal", v=nombre[:40]))
+    # «natnetwork remove» cuenta los argumentos: con «--netname=N» no llega («Not enough parameters»); va en dos
+    netname = c.par("--netname", nombre) if tipo == "natnetwork" else []
     c.listo()
     if nombre not in (_natnets() if tipo == "natnetwork" else _hostonlys()):
         raise _NoVale(c.t("red_no_existe", n=nombre), "no_encontrado")
@@ -2439,7 +2632,7 @@ def _quitar_red(c, tipo):
     for m in usan:
         if clases.get(m) in ("encendida", "pausada", "colgada", "cambiando"):
             raise _NoVale(c.t("red_en_marcha", n=nombre, m2=m), "ocupado")
-    ordenes = [["natnetwork", "remove", f"--netname={nombre}"]] if tipo == "natnetwork" else \
+    ordenes = [["natnetwork", "remove", *netname]] if tipo == "natnetwork" else \
         [["hostonlyif", "remove", nombre]]
     comprobar = lambda i: nombre not in (_natnets() if tipo == "natnetwork" else _hostonlys())  # noqa: E731
     cambio = c.t("c_quitar_red", n=nombre)
@@ -2486,15 +2679,23 @@ def _red_solo_anfitrion(c):
     nueva = m.group(1) if m else next(iter(set(_hostonlys()) - set(hay)), "")
     if not nueva:
         return c.res("no_comprobado", c.t("no_comprobado", cambio=cambio), "", ip)
+    c.deshacer.append(lambda: _quitar_red_ho(c, nueva))      # que no quede una red a medias
     try:
         c.mandar(["hostonlyif", "ipconfig", nueva, f"--ip={ip}", "--netmask=255.255.255.0"])
         c.mandar(["dhcpserver", "add", f"--interface={nueva}", f"--server-ip={servidor}", "--netmask=255.255.255.0",
                   f"--lower-ip={de}", f"--upper-ip={a}", "--enable"])
     except _NoVale as e:
-        _vbox(["hostonlyif", "remove", nueva], 60)      # que no quede una red a medias
-        return c.res(e.estado, e.texto + c.t("deshecho"), "", "")
+        e = c.a_medias(e)
+        return c.res(e.estado, e.texto, "", "")
+    c.deshacer = []
     return c.cambiar([], lambda i: _hostonlys().get(nueva, {}).get("ip") == ip, cambio + f" («{nueva}»)", c.t("v_no_habia"),
                      f"{nueva} {ip}", datos={"nombre": nueva})
+
+
+def _quitar_red_ho(c, nombre):
+    """Para deshacer: la red solo anfitrión recién creada. "" si ya no está; si sigue, lo que ha quedado."""
+    _vbox(["hostonlyif", "remove", nombre], 60)
+    return "" if nombre not in _hostonlys() else c.t("queda_red_ho", n=nombre)
 
 
 # ---------------------------------------------------------------- encender y apagar

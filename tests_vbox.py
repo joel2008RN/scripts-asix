@@ -219,7 +219,7 @@ class Ordenes(Base):
         carpeta = os.path.realpath(self.casa / "VirtualBox VMs" / "UbuntuSrv")
         archivo = os.path.join(carpeta, "UbuntuSrv-disco2.vdi")
         self.assertEqual(self.vb.cambios(), [
-            ("storagectl", self.u, "--name=SATA", "--portcount=3"),
+            ("storagectl", self.u, "--name", "SATA", "--portcount", "3"),      # (storagectl: «--opción valor»)
             ("createmedium", "disk", f"--filename={archivo}", "--size=10240", "--format=VDI", "--variant=Standard"),
             ("storageattach", self.u, "--storagectl=SATA", "--port=2", "--device=0", "--type=hdd", f"--medium={archivo}")])
         self.assertIn("~/VirtualBox VMs/UbuntuSrv/UbuntuSrv-disco2.vdi", r["texto"])
@@ -232,7 +232,8 @@ class Ordenes(Base):
         self.assertEqual(self.vb.cambios(), [
             ("storageattach", self.u, "--storagectl=SATA", "--port=1", "--device=0", "--type=dvddrive", f"--medium={iso}"),
             ("storageattach", self.u, "--storagectl=SATA", "--port=1", "--device=0", "--type=dvddrive", "--medium=emptydrive"),
-            ("storageattach", self.u, "--storagectl=SATA", "--port=1", "--device=0", "--type=dvddrive", "--medium=additions")])
+            ("storageattach", self.u, "--storagectl=SATA", "--port=1", "--device=0", "--type=dvddrive",
+             f"--medium={self.vb.additions_iso}")])      # (por su ruta entera, la de «Default Guest Additions ISO»)
 
     def test_iso_con_la_ruta_corta_del_alumno(self):
         iso = self.iso()
@@ -351,15 +352,15 @@ class Ordenes(Base):
     def test_red_nat_nueva_y_quitarla(self):
         r = vbox.hacer("red_nat", {"nombre": "RedClase", "valor": "10.0.10.0/24"})
         self.assertHecho(r)
-        self.assertEqual(self.vb.cambios(), [
-            ("natnetwork", "add", "--netname=RedClase", "--network=10.0.10.0/24", "--enable", "--dhcp=on"),
-            ("dhcpserver", "modify", "--network=RedClase", "--lower-ip=10.0.10.100", "--upper-ip=10.0.10.200"),
-            ("natnetwork", "stop", "--netname=RedClase"), ("natnetwork", "start", "--netname=RedClase")])
+        self.assertEqual(self.vb.cambios(), [      # (sin «dhcpserver modify»: a una red NAT no se le pone rango)
+            ("natnetwork", "add", "--netname=RedClase", "--network=10.0.10.0/24", "--enable", "--dhcp=on")])
+        self.assertNotRegex(r["texto"], r"\.100|\.200")      # no promete un rango que no pone
         self.assertEqual(vbox.hacer("red_nat", {"nombre": "RedClase", "red": "10.0.10.0/24"})["estado"], "ya_estaba")
         r = vbox.hacer("quitar_red_nat", {"nombre": "RedClase"})
         self.assertHecho(r)
         self.assertEqual(r["nivel"], 1)                       # nadie la usa
-        self.assertEqual(self.vb.cambios()[-1], ("natnetwork", "remove", "--netname=RedClase"))
+        self.assertEqual(self.vb.cambios()[-1], ("natnetwork", "remove", "--netname", "RedClase"))
+        self.assertEqual(self.vb.natnets, {})
 
     def test_red_solo_anfitrion_nueva_y_quitarla(self):
         self.vb.red_solo_anfitrion("vboxnet0", "192.168.56.1")
@@ -441,9 +442,17 @@ class Ordenes(Base):
                           ("disco_nuevo", {"gb": 2}), ("instantanea", {"nombre": "uno"}), ("clonar", {"nombre": "Copia"}),
                           ("exportar", {}), ("encender", {}), ("apagar", {})):
             self.assertHecho(self.hacer(op, textos=textos, **datos))
+        self.assertTrue(self.vb.ordenes("storagectl"))
         for c in self.vb.cambios():
             if c[0] in ("modifyvm", "storageattach", "snapshot", "clonevm", "export", "startvm", "controlvm", "storagectl"):
                 self.assertRegex(c[1], UUID, c)
+            if c[0] == "storagectl" or c[:2] == ("natnetwork", "remove"):      # cuentan argumentos: «--opción valor»
+                resto = list(c[2:])
+                while resto:
+                    self.assertTrue(resto[0].startswith("--") and "=" not in resto[0], c)
+                    self.assertTrue(len(resto) > 1 and resto[1] and not resto[1].startswith("-"), c)
+                    resto = resto[2:]
+                continue
             for a in c:
                 if a.startswith("--"):
                     self.assertTrue("=" in a or a in SIN_IGUAL, c)
@@ -902,8 +911,11 @@ class Comprobar(Base):
         self.vb.fallo(("storageattach",), "VBoxManage: error: algo")
         r = self.hacer("disco_nuevo", gb=1)
         self.assertEqual(r["estado"], "error")
-        self.assertEqual(self.vb.cambios()[-1][:2], ("closemedium", "disk"))
+        self.assertEqual(self.vb.cambios()[-2][:2], ("closemedium", "disk"))
+        self.assertEqual(self.vb.cambios()[-1], ("storagectl", self.u, "--name", "SATA", "--portcount", "2"))
         self.assertFalse(any(d["ruta"].endswith("disco2.vdi") for d in self.vb.medios.values()))
+        self.assertEqual(self.m["ctls"][0]["puertos"], 2)                   # la controladora, como estaba
+        self.assertIn("no ha quedado nada a medias", r["texto"])
 
     def test_espacio(self):
         self.vb.libre_gb = 4.9
@@ -1009,6 +1021,12 @@ class Textos(Base):
             self.assertTrue(all(isinstance(t, str) and t for t in trio), clave)
             huecos = [sorted(re.findall(r"\{(\w+)\}", t)) for t in trio]
             self.assertTrue(huecos[0] == huecos[1] == huecos[2], clave)
+
+    def test_ningun_texto_repetido_en_la_tabla(self):      # (una clave repetida tapa a la otra sin avisar)
+        tabla = next(n.value for n in ast.walk(ast.parse(Path(vbox.__file__).read_text(encoding="utf-8")))
+                     if isinstance(n, ast.Assign) and getattr(n.targets[0], "id", "") == "T")
+        claves = [k.value for k in tabla.keys]
+        self.assertEqual(sorted({k for k in claves if claves.count(k) > 1}), [])
 
     def test_cada_texto_que_se_usa_existe(self):
         fuente = Path(vbox.__file__).read_text(encoding="utf-8")
@@ -1127,6 +1145,230 @@ class ReglasSueltas(Base):
         self.assertEqual((r["ok"], r["estado"]), (False, "no_permitido"))
         self.assertIn("con otros datos", r["texto"])
         self.sin_cambios()
+
+
+# ---------------------------------------------------------------- lo que vio la primera prueba con el VirtualBox de verdad
+
+
+class PruebaReal(Base):
+    """Lo que rechazó VirtualBox 7.2.22 en la primera prueba real (y la falsa aceptaba): ahora la falsa lo rechaza igual
+    y vbox.py manda la forma que sí funciona."""
+
+    def test_la_falsa_rechaza_las_formas_que_rechaza_el_de_verdad(self):
+        vb, u = self.vb, self.u
+        for args in (["storagectl", u, "--name=SATA", "--portcount=3"], ["storagectl", u, "--name=IDE", "--add=ide"],
+                     ["storagectl", u, "--name=IDE", "--remove"]):
+            ok, _out, err = vb(args)
+            self.assertFalse(ok, args)
+            self.assertTrue(err.startswith("Oracle VirtualBox Command Line Management Interface"), err)
+            self.assertIn("error: Too few parameters", err)
+        self.assertTrue(vb(["storagectl", u, "--name", "SATA", "--portcount", "3"])[0])
+        self.assertEqual(self.m["ctls"][0]["puertos"], 3)
+        self.assertTrue(vb(["storagectl", u, "--name=SATA2", "--add=sata", "--controller=IntelAhci"])[0])      # 4: llega
+        vb.natnet("RedClase", "10.0.10.0/24")
+        ok, _out, err = vb(["natnetwork", "remove", "--netname=RedClase"])
+        self.assertEqual((ok, "error: Not enough parameters" in err), (False, True))
+        self.assertIn("RedClase", vb.natnets)
+        ok, _out, err = vb(["dhcpserver", "modify", "--network=RedClase", "--lower-ip=10.0.10.100", "--upper-ip=10.0.10.200"])
+        self.assertEqual((ok, err), (False, "VBoxManage: error: DHCP server does not exist"))
+        self.assertTrue(vb(["natnetwork", "remove", "--netname", "RedClase"])[0])
+        self.assertEqual(vb.natnets, {})
+        # «additions» en un puerto sin lector: VirtualBox lo toma por un archivo de la carpeta actual
+        ok, _out, err = vb(["storageattach", u, "--storagectl=SATA", "--port=2", "--device=0", "--type=dvddrive",
+                            "--medium=additions"])
+        self.assertFalse(ok)
+        self.assertIn(f"Could not find file for the medium '{os.path.join(os.getcwd(), 'additions')}'", err)
+        self.assertTrue(vb(["storageattach", u, "--storagectl=SATA", "--port=1", "--device=0", "--type=dvddrive",
+                            "--medium=additions"])[0])      # con un lector ya puesto, sí
+        self.assertEqual(self.m["ranuras"][("SATA", 1, 0)]["medio"], vb.additions_iso)
+        vb.additions_iso = ""
+        self.assertFalse(vb(["storageattach", u, "--storagectl=SATA", "--port=1", "--device=0", "--type=dvddrive",
+                             "--medium=additions"])[0])      # sin ISO en el PC, tampoco
+        self.assertEqual(vb.desconocidas, [])
+
+    def test_el_error_es_el_renglon_de_error_y_nunca_la_cabecera(self):
+        sintaxis = ("Oracle VirtualBox Command Line Management Interface Version 7.2.22\nCopyright (C) 2005-2025 Oracle\n\n"
+                    "VBoxManage: error: Too few parameters\nUsage:\n\nVBoxManage storagectl <uuid|vmname> --name=<name>\n")
+        estado, texto = vbox._traducir(sintaxis, "es")
+        self.assertEqual(estado, "error")
+        self.assertNotIn("Oracle", texto)
+        self.assertIn("no ha entendido la orden", texto)
+        self.assertIn("Too few parameters", texto)
+        self.assertIn("fallo de esta app", texto)
+        self.assertEqual(vbox._traducir("VBoxManage: error: DHCP server does not exist", "es")[1],
+                         "VirtualBox no lo ha dejado hacer: DHCP server does not exist")
+        self.assertEqual(vbox._traducir("Oracle VirtualBox Command Line Management Interface Version 7.2.22\n\n"
+                                        "VBoxManage: error: Algo raro\nVBoxManage: error: Details: code E_FAIL", "es")[1],
+                         "VirtualBox no lo ha dejado hacer: Algo raro")
+        self.vb.fallo(("modifyvm",), sintaxis)
+        r = self.hacer("cpus", cpus=2)
+        self.assertNotIn("Oracle", r["texto"])
+        self.assertIn("Too few parameters", r["texto"])
+
+    def test_el_valor_suelto_nunca_vacio_ni_con_guion(self):
+        c = vbox._Op("quitar_red_nat", {}, "es", None, "hacer", None)
+        for malo in ("", "  ", "-x", "--help", "a\x07b", None):
+            with self.assertRaises(vbox._NoVale, msg=repr(malo)):
+                c.par("--netname", malo)
+        self.assertEqual(c.par("--netname", "RedClase"), ["--netname", "RedClase"])
+        # una red NAT que alguien llamó «-x» fuera de la app: no se manda «natnetwork remove --netname -x»
+        self.vb.natnet("-x", "10.3.3.0/24")
+        self.assertIn("empezar por «-»", vbox.validar("quitar_red_nat", {"nombre": "-x"}))
+        self.assertEqual(vbox.hacer("quitar_red_nat", {"nombre": "-x"})["estado"], "no_permitido")
+        # una controladora llamada «-SATA» y llena: no se manda «storagectl … --name -SATA»
+        u2 = self.vb.maquina("Rara", disco=False, dvd=False)
+        m = self.vb.maquinas[u2]
+        m["ctls"] = [{"nombre": "-SATA", "tipo": "IntelAhci", "puertos": 1, "max": 30}]
+        m["ranuras"][("-SATA", 0, 0)] = {"clase": "hdd", "medio": "x.vdi", "uuid": ""}
+        for r in (vbox.previsto("disco_nuevo", {"maquina": "Rara", "gb": 1}), self.hacer("disco_nuevo", maquina="Rara", gb=1)):
+            self.assertEqual(r["estado"], "no_permitido", r["texto"])
+            self.assertIn("«-SATA»", r["texto"])
+        self.sin_cambios()
+
+    def test_guest_additions_sin_la_iso_en_el_ordenador(self):
+        for quitar in (lambda: os.remove(self.vb.additions_iso), lambda: setattr(self.vb, "additions_iso", "")):
+            quitar()
+            r = self.hacer("guest_additions")
+            self.assertEqual(r["estado"], "no_encontrado")
+            self.assertIn("no está la ISO de las Guest Additions", r["texto"])
+            self.assertIn("virtualbox-guest-additions-iso", r["texto"])
+            self.assertNotIn("VERR_", r["texto"])
+            self.assertIn("Guest Additions", vbox.validar("guest_additions", {"maquina": "UbuntuSrv"}))
+        self.assertIn("Les Guest Additions".lower(), self.hacer("guest_additions", "ca")["texto"].lower())
+        self.sin_cambios()
+
+    def test_guest_additions_sin_lector_por_la_ruta_entera(self):
+        u2 = self.vb.maquina("SinLector", dvd=False)          # SATA de 2 puertos: el 0 con el disco, el 1 libre
+        self.assertHecho(self.hacer("guest_additions", maquina="SinLector"))
+        self.assertEqual(self.vb.cambios(), [("storageattach", u2, "--storagectl=SATA", "--port=1", "--device=0",
+                                              "--type=dvddrive", f"--medium={self.vb.additions_iso}")])
+        self.assertEqual(self.hacer("guest_additions", maquina="SinLector")["estado"], "ya_estaba")
+        u3 = self.vb.maquina("Llena", dvd=False)
+        self.vb.maquinas[u3]["ctls"][0]["puertos"] = 1         # sin sitio: hay que ampliar la controladora
+        r = vbox.previsto("guest_additions", {"maquina": "Llena"})
+        self.assertIn("storagectl Llena --name SATA --portcount 2", r["orden"])
+        self.assertHecho(self.hacer("guest_additions", maquina="Llena"))
+        self.assertEqual(self.vb.cambios()[-2:], [
+            ("storagectl", u3, "--name", "SATA", "--portcount", "2"),
+            ("storageattach", u3, "--storagectl=SATA", "--port=1", "--device=0", "--type=dvddrive",
+             f"--medium={self.vb.additions_iso}")])
+
+    def test_lector_nuevo_que_no_se_pone_deja_la_controladora_como_estaba(self):
+        u3 = self.vb.maquina("Llena", dvd=False)
+        self.vb.maquinas[u3]["ctls"][0]["puertos"] = 1
+        self.vb.fallo(("storageattach",), "VBoxManage: error: algo")
+        r = self.hacer("guest_additions", maquina="Llena")
+        self.assertEqual(r["estado"], "error")
+        self.assertIn("no ha quedado nada a medias", r["texto"])
+        self.assertEqual(self.vb.maquinas[u3]["ctls"][0]["puertos"], 1)
+        self.assertEqual(self.vb.cambios()[-1], ("storagectl", u3, "--name", "SATA", "--portcount", "1"))
+
+    def test_disco_nuevo_a_medias(self):
+        # falla al crear el disco: la controladora vuelve a 2 puertos
+        self.vb.fallo(("createmedium",), "VBoxManage: error: algo")
+        r = self.hacer("disco_nuevo", gb=1)
+        self.assertEqual(r["estado"], "error")
+        self.assertIn("no ha quedado nada a medias", r["texto"])
+        self.assertEqual(self.m["ctls"][0]["puertos"], 2)
+        # falla lo primero (ampliar la controladora): no se ha creado nada y no dice que haya deshecho nada
+        self.vb.fallo(("storagectl",), "VBoxManage: error: algo")
+        r = self.hacer("disco_nuevo", gb=1)
+        self.assertEqual(r["texto"], "VirtualBox no lo ha dejado hacer: algo")
+        # falla al conectarlo y tampoco se puede deshacer: dice exactamente qué ha quedado
+        self.vb.fallo(("storageattach",), "VBoxManage: error: algo")
+        self.vb.fallo(("closemedium",), "VBoxManage: error: no")
+        self.vb.fallo(("--portcount", "2"), "VBoxManage: error: no")
+        r = self.hacer("disco_nuevo", gb=1)
+        self.assertEqual(r["estado"], "error")
+        self.assertNotIn("no ha quedado nada a medias", r["texto"])
+        self.assertIn("ha quedado: el disco «~/VirtualBox VMs/UbuntuSrv/UbuntuSrv-disco2.vdi», sin conectar", r["texto"])
+        self.assertIn("la controladora «SATA» de «UbuntuSrv» con 3 puertos (antes 2", r["texto"])
+
+    def test_red_nat_solo_enciende_o_apaga_su_dhcp(self):
+        r = vbox.previsto("red_nat", {"nombre": "RedClase", "valor": "10.0.10.0/24"})
+        self.assertEqual(r["texto"], "Red NAT nueva «RedClase» (10.0.10.0/24) con DHCP: las direcciones las reparte VirtualBox")
+        self.assertNotIn("dhcpserver", r["orden"])
+        self.assertHecho(vbox.hacer("red_nat", {"nombre": "RedClase", "valor": "10.0.10.0/24", "modo": "sin DHCP"}))
+        self.assertEqual(self.vb.natnets["RedClase"]["dhcp"], False)
+        r = vbox.hacer("red_nat", {"nombre": "RedClase", "valor": "10.0.10.0/24"})      # sin decir nada: con DHCP
+        self.assertHecho(r)
+        self.assertIn("le activo el DHCP", r["texto"])
+        self.assertEqual(vbox.hacer("red_nat", {"nombre": "RedClase", "valor": "10.0.10.0/24", "dhcp": True})["estado"],
+                         "ya_estaba")
+        self.assertHecho(vbox.hacer("red_nat", {"nombre": "RedClase", "valor": "10.0.10.0/24", "dhcp": "off"}))
+        self.assertEqual(self.vb.cambios(), [
+            ("natnetwork", "add", "--netname=RedClase", "--network=10.0.10.0/24", "--enable", "--dhcp=off"),
+            ("natnetwork", "modify", "--netname=RedClase", "--dhcp=on"),
+            ("natnetwork", "modify", "--netname=RedClase", "--dhcp=off")])
+        self.assertEqual(vbox.hacer("red_nat", {"nombre": "Otra", "valor": "10.0.11.0/24", "modo": "rango"})["estado"],
+                         "no_permitido")
+
+    def test_portapapeles_en_marcha_a_medias(self):
+        self.vb.maquina("PC-W11", estado="running", additions=True)
+        self.vb.fallo(("draganddrop",), "VBoxManage: error: algo")
+        r = self.hacer("portapapeles", maquina="PC-W11", modo="bidireccional")
+        self.assertEqual(r["estado"], "error")
+        self.assertIn("no ha quedado nada a medias", r["texto"])
+        self.assertEqual(self.vb.por_nombre("PC-W11")["clipboard"], "disabled")
+        self.vb.fallo(("draganddrop",), "VBoxManage: error: algo")
+        self.vb.fallo(("clipboard", "mode", "disabled"), "VBoxManage: error: no")
+        r = self.hacer("portapapeles", maquina="PC-W11", modo="bidireccional")
+        self.assertIn("ha quedado: el portapapeles de «PC-W11» en «en los dos sentidos»", r["texto"])
+
+    def test_red_en_marcha_a_medias_vuelve_a_su_red_y_al_cable(self):
+        self.vb.maquina("PC-W11", estado="running", nics={1: ("nat", ""), 2: ("nat", "")})
+        self.vb.fallo(("setlinkstate2", "on"), "VBoxManage: error: algo")
+        r = self.hacer("red", maquina="PC-W11", adaptador=2, tipo="intnet", red="RedClase")
+        self.assertEqual(r["estado"], "error")
+        self.assertIn("no ha quedado nada a medias", r["texto"])
+        nic = self.vb.por_nombre("PC-W11")["nics"][2]
+        self.assertEqual((nic["tipo"], nic["cable"]), ("nat", True))
+
+    def test_red_en_marcha_con_el_cable_quitado_no_lo_enchufa(self):
+        u2 = self.vb.maquina("PC-W11", estado="running", nics={1: ("nat", ""), 2: ("nat", "")})
+        self.vb.por_nombre("PC-W11")["nics"][2]["cable"] = False
+        self.assertHecho(self.hacer("red", maquina="PC-W11", adaptador=2, tipo="intnet", red="RedClase"))
+        self.assertEqual(self.vb.cambios(), [("controlvm", u2, "nic2", "intnet", "RedClase")])
+        self.assertFalse(self.vb.por_nombre("PC-W11")["nics"][2]["cable"])
+
+    def test_red_solo_anfitrion_que_no_se_puede_quitar_lo_dice(self):
+        self.vb.fallo(("dhcpserver",))
+        self.vb.fallo(("hostonlyif", "remove"), "VBoxManage: error: no")
+        r = vbox.hacer("red_solo_anfitrion", {})
+        self.assertEqual(r["estado"], "error")
+        self.assertNotIn("no ha quedado nada a medias", r["texto"])
+        self.assertIn("ha quedado: la red solo anfitrión «vboxnet0»", r["texto"])
+
+    def test_exportar_a_medias_no_deja_el_archivo_ni_la_carpeta(self):
+        exportadas = self.casa / "VirtualBox VMs" / "Exportadas"
+        ova = exportadas / "UbuntuSrv.ova"
+        self.vb.fallo(("export",), "VBoxManage: error: Appliance write failed", efecto=lambda: ova.write_bytes(b"a medias"))
+        r = self.hacer("exportar")
+        self.assertEqual(r["estado"], "error")
+        self.assertIn("no ha quedado nada a medias", r["texto"])
+        self.assertFalse(exportadas.exists())
+        exportadas.mkdir()                                      # la carpeta ya estaba (con algo dentro): se queda
+        (exportadas / "otra.ova").write_bytes(b"suya")
+        self.vb.fallo(("export",), "VBoxManage: error: Appliance write failed", efecto=lambda: ova.write_bytes(b"a medias"))
+        self.hacer("exportar")
+        self.assertEqual(sorted(os.listdir(exportadas)), ["otra.ova"])
+        self.vb.fallo(("export",), "VBoxManage: error: Appliance write failed")      # no deja nada: no dice que deshace
+        self.assertEqual(self.hacer("exportar")["texto"], "VirtualBox no lo ha dejado hacer: Appliance write failed")
+
+    def test_crear_sin_controladora_la_anade_con_opcion_valor(self):
+        crear = self.vb._o_createvm
+
+        def sin_controladora(a):
+            out = crear(a)
+            m = self.vb.por_nombre("Nueva")
+            m["ctls"], m["ranuras"] = [], {}
+            return out
+
+        with mock.patch.object(self.vb, "_o_createvm", sin_controladora):
+            self.assertHecho(vbox.hacer("crear", {"nombre": "Nueva", "sistema": "Ubuntu_64", "gb": 2}))
+        u = self.vb.por_nombre("Nueva")["uuid"]
+        self.assertIn(("storagectl", u, "--name", "SATA", "--add", "sata", "--controller", "IntelAhci", "--portcount", "2",
+                       "--bootable", "on"), self.vb.cambios())
 
 
 # ---------------------------------------------------------------- la puerta, el cerrojo y el entorno
