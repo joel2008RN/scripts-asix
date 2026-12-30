@@ -492,6 +492,7 @@ _PS = r"[Pp][Ss5]\s*"
 _WIN = r"[A-Za-z]: ?\\[^>]*>"
 _WIN_BARE = r"[A-Za-z]:\s?(?:[^\w\s>]|[1lIi])?>"      # «C:\>» leído sin la barra o con otro signo en su sitio (HR-19)
 _PS_PROMPT = re.compile(r"^" + _PS + _WIN)
+_WIN_PROMPT = re.compile(r"^(?:" + _PS + r")?(?:" + _WIN + r"|" + _WIN_BARE + r")")
 # los indicadores que se reconocen al principio de un renglón (el grupo 1 es el indicador; lo de detrás, lo tecleado)
 _PROMPTS = [re.compile(p) for p in (
     r"^((?:\([\w.-]+\)\s?)?[\w.@-]+(?: [\w.@-]+)?:[~/][^\s$#]*\s?[$#])(?=\s|$)",      # usuario@equipo:ruta$
@@ -560,6 +561,12 @@ def powershell(text):
     """¿El renglón empieza por el indicador de PowerShell («PS C:\\…>», también leído pegado, «PSC:\\…>», o con espacios
     de más) y no por el de la consola cmd («C:\\…>»)? La única regla para distinguirlas (HR-5)."""
     return bool(_PS_PROMPT.match(unicodedata.normalize("NFKC", _bare(text)).strip()))
+
+
+def windows_prompt(text):
+    """¿El renglón empieza por un indicador de Windows (el de cmd, «C:\\…>», o el de PowerShell, «PS C:\\…>»)? Dentro de
+    una sesión abierta desde esa terminal (ssh a otra máquina) el indicador es el de la otra y esto dice que no."""
+    return bool(_WIN_PROMPT.match(unicodedata.normalize("NFKC", _bare(text or "")).strip()))
 
 
 def indicador(text):
@@ -719,7 +726,7 @@ class Photo:
         x0, y0, x1, y1 = box
         g = _img(png)[1][y0:y1, x0:x1]
         ph, pw = self.pic.shape
-        ink = _unbar(np.abs(g.astype(np.int16) - self.bg) > INK)
+        ink = _unbar(_uncorner(np.abs(g.astype(np.int16) - self.bg) > INK))      # (como `_bands`: las esquinas no son renglón)
         runs = _runs(ink.sum(axis=1) >= 2, gap=0)
         while runs:                                     # un renglón que solo es el cursor no cuenta
             a, b = runs[-1]

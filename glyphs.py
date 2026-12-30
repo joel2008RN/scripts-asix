@@ -687,7 +687,8 @@ class Reader:
     def check_typed(self, before, after, area, text):
         """¿Lo que se ve tecleado en `after` (y no estaba en `before`) es exactamente `text`?
         {"ok": True|False|None, "seen", "why", "left", "y", "front", "cells", "unsure", "lost"}. ok=False SOLO si es seguro
-        (celdas de más o de menos, o una letra ya aprendida que muestra otra letra aprendida); None si no se puede saber.
+        (celdas de más o de menos, o una letra ya aprendida que muestra otra letra aprendida, y con la celda medida, no
+        supuesta); None si no se puede saber.
         «lost»: las posiciones de los «_» que un subrayado deja sin tinta (en esa celda no hay más que la raya)."""
         res = {"ok": None, "seen": "", "why": "", "left": None, "y": None, "front": "", "cells": 0}
         g, ink, sure = self._grid(after, area)
@@ -708,7 +709,14 @@ class Reader:
         rgb_a, _ = _load(after, area)
         if rgb_a.shape != rgb_b.shape:
             return dict(res, why="las dos capturas no son del mismo tamaño")
-        return self._check(rgb_b, rgb_a, ink_b, ink, g, area, text, res)
+        out = self._check(rgb_b, rgb_a, ink_b, ink, g, area, text, res)
+        if out["ok"] is False and g.get("guess"):
+            # Con pocos renglones a la vista (una terminal recién abierta, con su cabecera y renglones en blanco, o tras
+            # un «cls») el alto de la celda es una suposición, y un «no» sacado de ella no es seguro: en el Terminal de
+            # Windows 11 daba por mal tecleadas órdenes bien tecleadas («sobra alguna tecla»: la barrita del cursor).
+            # Sin esa opinión decide el lector de pantalla, como cuando aún no se conoce la letra.
+            out = dict(out, ok=None, unsure=None, why="no estoy segura del tamaño de la celda: " + out["why"])
+        return out
 
     def _changed(self, rgb_b, rgb_a, g, area):
         """(celdas que han cambiado [filas, columnas], filas que ha subido la pantalla)."""

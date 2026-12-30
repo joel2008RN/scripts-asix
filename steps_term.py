@@ -400,8 +400,13 @@ class TermSteps:
     def _wrong_kind(self, png, box, mode):
         """¿La terminal de delante no es la que pide `terminal "mode"`? (powershell: su indicador empieza por «PS»;
         admin sin powershell, una cmd: al revés; admin: su título dice «Administrador»). Si no lo es, se olvida su
-        foto: ningún paso la puede dar por buena sin volver a mirarla."""
+        foto: ningún paso la puede dar por buena sin volver a mirarla.
+        Dentro de una sesión abierta desde esa terminal (ssh a otra máquina, visto en Windows 11: el indicador es el de
+        la otra máquina, «usuario@equipo:~$») la ventana sigue siendo la misma y no se juzga: darla por «equivocada»
+        abría OTRA terminal encima y las órdenes siguientes se tecleaban fuera de la sesión."""
         ts = self.ts()
+        if ts.get("hops") or not term.windows_prompt(ts["prompt"]):
+            return False
         ps = term.powershell(ts["prompt"])      # (nota 4 de RP: la única regla, también «PSC:\…>» pegado)
         wrong = not ps if "powershell" in mode else (ps and "admin" in mode and self.os_kind() == "windows")
         if not wrong and "admin" in mode and self.os_kind() == "windows":

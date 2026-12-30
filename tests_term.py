@@ -735,6 +735,26 @@ class TestTerminalDeWindows11(unittest.TestCase):
             self.assertTrue((term._uncorner(other) == other).all())
         self.assertIs(term._uncorner(letra), letra)                           # sin motas, la misma tinta
 
+    def test_la_foto_del_indicador_vuelve_a_verse(self):
+        """`Photo.seen` es el atajo de cada paso («el indicador ha vuelto», sin leer): con las esquinas redondeadas contadas
+        como un renglón más no lo veía NUNCA en Windows 11, cada orden iba por el camino lento y, con una sesión ssh
+        dentro, el camino lento daba la ventana por «equivocada» y abría otra."""
+        png = _wt(WT_NEW)
+        box = term.area(png)
+        photo = term.Photo()
+        self.assertTrue(photo.take(png, term.prompt_row(term.tail(png, box, 2)), box))
+        self.assertIsNotNone(photo.seen(png, box))
+        self.assertIsNotNone(photo.seen(_wt(WT_NEW, cursor=False), box))            # el cursor parpadea
+        self.assertIsNone(photo.seen(_wt(WT_NEW[:-1] + [WT_NEW[-1] + "dir"]), box))  # algo tecleado: aún no ha vuelto
+        back = _wt(WT_NEW[:-1] + [WT_NEW[-1] + "hostname", "PC-W11", WT_NEW[-1]])
+        self.assertIsNotNone(photo.seen(back, box))                                 # la orden ha acabado
+
+    def test_que_es_un_indicador_de_windows(self):
+        for text in ("PS C:\\Users\\alumne>", "PSC:\\Users\\anna> dir", "C:\\Users\\anna>", "C:\\>", "C:>"):
+            self.assertTrue(term.windows_prompt(text), text)
+        for text in ("alumne@srv01:~$", "root@srv01:/etc# ls", "[alumne@srv01 ~]$", "└─$", "Router#", "", None):
+            self.assertFalse(term.windows_prompt(text), text)
+
 
 class TestMarcaDeAgua(unittest.TestCase):
     """Windows sin activar pinta «Activar Windows / Ve a Configuración…» encima de todo: no es texto de la consola."""

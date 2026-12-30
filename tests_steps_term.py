@@ -2292,6 +2292,32 @@ class IndicadorPowerShellPegadoNotaRP4(unittest.TestCase):
                 self.assertTrue(steps_term.TermSteps._wrong_kind(Fake(prompt), None, (0, 50, 10, 60), "admin"), prompt)
             self.assertTrue(steps_term.TermSteps._wrong_kind(Fake("C:\\Users\\anna>"), None, (0, 0, 10, 10), "powershell"))
 
+    def test_dentro_de_una_sesion_ssh_la_ventana_no_se_juzga(self):
+        """(visto en Windows 11) Con un `ssh` abierto dentro de la PowerShell pedida, el indicador es el de la otra
+        máquina: la ventana es la misma. Darla por «equivocada» abría otra terminal encima y las órdenes siguientes se
+        tecleaban fuera de la sesión."""
+        class Fake:
+            def __init__(self, prompt, hops=0):
+                self.t = {"prompt": prompt, "photo": "algo", "hops": hops}
+
+            def ts(self):
+                return self.t
+
+            def os_kind(self):
+                return "windows"
+        wrong = steps_term.TermSteps._wrong_kind
+        with mock.patch.object(steps_term.ocr, "read", lambda *a, **k: [{"text": "Windows PowerShell"}]):
+            for mode in ("powershell", "powershell admin", "admin"):
+                for prompt, hops in (("alumne@srv01:~$", 1), ("alumne@srv01:~$", 0), ("root@srv01:/etc#", 2),
+                                     ("PS C:\\Users\\alumne>", 1), ("C:\\Users\\alumne>", 1)):
+                    fake = Fake(prompt, hops)
+                    self.assertFalse(wrong(fake, None, (0, 50, 10, 60), mode), (mode, prompt, hops))
+                    self.assertEqual(fake.t["photo"], "algo")                  # y su foto no se olvida
+            fake = Fake("C:\\Users\\alumne>")                               # fuera de una sesión se juzga como siempre
+            self.assertTrue(wrong(fake, None, (0, 0, 10, 10), "powershell"))
+            self.assertIsNone(fake.t["photo"])
+            self.assertTrue(wrong(Fake("PS C:\\Users\\alumne>"), None, (0, 50, 10, 60), "powershell admin"))
+
 
 class PermisoDenegadoConSudoM1(unittest.TestCase):
     """(M1) En el Asistente (`hazlo_tu` False), una orden de Linux que acaba con «Permission denied» (o lo mismo en

@@ -479,5 +479,36 @@ class TestConsolaDeTexto(unittest.TestCase):
         self.assertIsNone(glyphs.console_text(png(Image.new("RGB", (640, 160)))))
 
 
+class TestCeldaAdivinada(unittest.TestCase):
+    """Una PowerShell recién abierta en el Terminal de Windows 11: la cabecera con sus renglones en blanco, el indicador
+    y el cursor de barra. Con tan pocos renglones el alto de la celda no se puede medir y se supone (sale 16 por 18): un
+    «no» sacado de esa suposición no es seguro. Antes daba por mal tecleadas órdenes bien tecleadas («falta tinta en la
+    posición 8», «sobra alguna tecla»), el motor las reescribía tres veces y dejaba el paso sin hacer."""
+    TOP = ["Windows PowerShell", "Copyright (C) Microsoft Corporation. Todos los derechos reservados.", "",
+           "Instale la versión más reciente de PowerShell para obtener nuevas características", ""]
+    P = "PS C:\\Users\\alumne> "
+
+    def shot(self, typed):
+        cols, rows, m = 80, 12, 8
+        img = Image.new("RGB", (m + cols * CW + 3, m + rows * CH + 3), (12, 12, 12))
+        d, f = ImageDraw.Draw(img), ImageFont.truetype(MONO, 13)
+        lines = self.TOP + [self.P + typed]
+        for r, line in enumerate(lines):
+            for c, ch in enumerate(line):
+                d.text((m + c * CW, m + r * CH), ch, font=f, fill=(204, 204, 204))
+        r, c = len(lines) - 1, len(lines[-1])                # el cursor: una barra fina de todo el alto de la celda
+        d.rectangle([m + c * CW, m + r * CH, m + c * CW, m + (r + 1) * CH - 1], fill=(204, 204, 204))
+        return png(img)
+
+    def test_una_orden_bien_tecleada_no_es_un_no_seguro(self):
+        before = self.shot("")
+        for text in ("ping 10.0.0.1 -n 2", "ssh alumne@192.168.56.10", "hostname", "dir C:\\Users"):
+            rd, after = glyphs.Reader(), self.shot(text)
+            self.assertTrue(rd._grid(after, area(after))[0]["guess"], "la prueba ya no fabrica una celda adivinada")
+            r = rd.check_typed(before, after, area(after), text)
+            self.assertIsNot(r["ok"], False, (text, r["why"]))
+            self.assertIsNone(r.get("unsure"))               # sin celda segura tampoco hay letras «comprobadas»
+
+
 if __name__ == "__main__":
     unittest.main()
