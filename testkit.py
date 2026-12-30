@@ -474,7 +474,7 @@ class Clock:
         return getattr(self.real, name)
 
 
-TIMED = ("engine", "steps_term", "steps_gui", "recover", "review", "rectify", "fleet", "testkit")      # módulos que miran la hora
+TIMED = ("engine", "steps_term", "steps_gui", "recover", "review", "rectify", "fleet", "desatasco", "testkit")      # módulos que miran la hora
 
 
 @contextlib.contextmanager

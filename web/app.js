@@ -382,6 +382,7 @@ function markRun() {
     const i = Number(r.dataset.i);
     r.classList.toggle("cur", mine && busy() && run.i === i);
     r.classList.toggle("ok", mine && (run.done || []).includes(i));
+    r.classList.toggle("parked", mine && (run.pendientes || []).some((p) => p.i === i));      // (lo dejado para el final)
     const v = mine && run.ai ? run.ai[i] : null;      // lo que ha dicho la IA de este paso
     const m = r.querySelector(".aimark");
     m.className = "aimark" + (v ? " v-" + v[0].toLowerCase() : "");
@@ -433,6 +434,18 @@ function stepsText(list) {
 // que fallaron por sí mismos); los pasos que se dieron por buenos solo porque lo dijo la IA («sin comprobar»: la cabecera
 // ya no es verde); los avisos sin repetir (mismo paso y mismo texto) y sin lo que ya dice el fallo de su paso; en
 // positivo, los pasos que salieron con ayuda de la IA; y lo interno del registro, plegado en «Ver detalles»
+// (desatasco) lo que se ha dejado para el final, en una línea («Lo dejo para el final: pasos 3, 4»), o la segunda vuelta
+// mientras se hace; "" si no hay nada
+function parkedText(run) {
+  const p = run.pendientes || [];
+  if (!p.length) return "";
+  const nums = p.map((x) => x.i + 1).sort((a, b) => a - b);
+  const list = nums.length === 1 ? `al paso ${nums[0]}, que había` : `a los pasos ${nums.join(", ")}, que había`;
+  if (run.vuelta >= 2) return `Segunda vuelta: vuelvo ${list} dejado para el final.`;
+  return `Lo dejo para el final: ${nums.length === 1 ? "paso" : "pasos"} ${nums.join(", ")}. Sigo con lo que no depende `
+    + "de ellos y, al acabar, les doy otra vuelta.";
+}
+
 function finalCard(box, run) {
   const NOTES_MAX = 12;
   const pasos = (n) => (n === 1 ? "1 paso" : `${n} pasos`);
@@ -458,10 +471,14 @@ function finalCard(box, run) {
   const head = !dud.length ? (roots.length ? `✅ Práctica terminada, con ${fails}` : "✅ Práctica terminada")
     : `◐ Terminada, con ${roots.length ? `${fails} y ` : ""}${pasos(dud.length)} sin comprobar`;
   box.append(el("div", "q", head), el("div", "sub", run.result));
+  // (desatasco) si se ha dado la segunda vuelta, se dice; y cada paso no hecho, con su porqué en llano
+  if (run.vuelta >= 3) box.append(el("div", "sub", "He dado una segunda vuelta a lo que había dejado para el final."));
   for (const x of roots) {
     const title = sectionOf(x.i);
     const also = deps.has(x.i) ? `, y por eso tampoco ${stepsText(deps.get(x.i))}` : "";
-    box.append(el("div", "sub", `Paso ${x.i + 1}${title ? ` (${title})` : ""}: ${x.msg}${also}`));
+    const why = x.porque ? ` (por qué: ${x.porque})` : "";
+    const again = x.otra_vez ? "; lo he vuelto a intentar al final" : "";
+    box.append(el("div", "sub", `Paso ${x.i + 1}${title ? ` (${title})` : ""}: ${x.msg}${why}${also}${again}`));
   }
   for (const x of dud) box.append(el("div", "sub", `Paso ${x.i + 1}: ${x.msg}`));
   if (f.length || dud.length) box.append(el("div", "sub", "Revisa esos pasos en la VM y las capturas del documento."));
@@ -608,7 +625,9 @@ function renderNow() {
   const head = (n ? `Paso ${run.i + 1} de ${n}` : "Trabajando") + (run.vm ? ` · en «${run.vm}»` : "");
   const what = st ? info(st.fn).nombre + (st.a[0] ? `: ${clip(st.a[0])}` : "") : "";
   const lastLog = (run.log || []).slice(-1)[0];
+  const parked = mine ? parkedText(run) : "";      // (desatasco) lo dejado para el final, o la segunda vuelta
   box.replaceChildren(el("div", "q", head), ...(what ? [el("div", "sub", what)] : []),
+    ...(parked ? [el("div", "sub parked", parked)] : []),
     ...(lastLog && run.status === "running" ? [el("div", "sub soft", clip(lastLog.msg))] : []));
 }
 

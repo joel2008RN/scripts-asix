@@ -746,7 +746,10 @@ class ConLaIA(unittest.TestCase):
         self.assertIn("He cerrado un menú sin aceptar nada (con Escape): la pantalla vuelve a estar como antes.", said(run))
         self.assertIn('tu acción anterior (clic_n "2") abrió un menú, que no tocaba; el programa lo ha cerrado',
                       bodies(fake_ai)[1])
-        self.assertEqual((run._rect_n, len(fake_ai.seen), fake.now), (0, 2, "base"))      # no gasta de RECT_RUN
+        self.assertEqual((run._rect_n, len(fake_ai.seen), fake.now), (0, 3, "base"))      # no gasta de RECT_RUN
+        # (la tercera, el último recurso antes de dejarlo para el final: otro camino para el paso, consulta.py; su
+        # respuesta no vale y no se hace nada más)
+        self.assertEqual(fake_ai.seen[2]["body"]["messages"][0]["content"], ai.REWRITE)
 
     def test_atras_lo_hace_el_programa_y_sin_nada_abierto_lo_dice(self):
         run, fake = fake_run('clic_text "Red"', {"a": BASE}, {})
@@ -831,7 +834,9 @@ class Dependientes(unittest.TestCase):
             # dos fallos seguidos antes de este (solo la primera vez)
             run.rect_rung = lambda *a: (once or setattr(run, "_fails_row", 2), once.append(1), rung(*a))[2]
             real = run.give_up
-            run.give_up = lambda i, e, png=None: (lambda n: (calls.append((i, n)), n)[1])(real(i, e, png))
+            # (desatasco) el FRENO solo sale para lo que es de la persona: aquí se hace pasar por eso
+            run.give_up = lambda i, e, png=None: (lambda n: (calls.append((i, n)), n)[1])(
+                real(i, core.con_motivo(e, "de_alumno"), png))
         run, fake, cards = self.run_it(("Ana Pi", "retry"), setup)
         self.assertEqual(calls[:2], [(0, 0), (0, 1)])      # «Reintentar»: el paso 1 otra vez, ya sin la rectificación
         self.assertIn("error", [a[0] for a in run.asked])

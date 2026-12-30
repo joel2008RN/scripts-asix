@@ -175,13 +175,14 @@ class Mirar(unittest.TestCase):
         self.assertEqual((fs.seen, m.did, run.asked), (4, ["despierta"], []))
         run, m = self.run_({"a": DESK})
         with fake_screen({"a": DESK}), fixed_state("off", "off", "off", "off", "desktop"):
-            # sigue en negro tras 3 barridos: detrás puede haber un bloqueo, así que nada de teclear a ciegas: el alumno
+            # sigue en negro tras 3 barridos: detrás puede haber un bloqueo, así que nada de teclear a ciegas; antes de la
+            # tarjeta, el desatasco: UNA Mayúsculas (no escribe nada) y otro barrido, y la pantalla vuelve: ni tarjeta
             self.assertEqual(run.guard()["state"]["kind"], "desktop")
-        self.assertEqual((m.did, run.asked), (["despierta"] * 3 + ["alumno"], ["espera"]))
+        self.assertEqual((m.did, run.asked), (["despierta"] * 3 + ["tecla shift", "despierta"], []))
         run, m = self.run_({"a": DESK})
         with fake_screen({"a": DESK}), fixed_state("off"):
             self.assertEqual(run.guard()["state"]["kind"], "off")      # el alumno pulsa «Continuar» en negro: él manda
-        self.assertEqual((m.did, run.asked), (["despierta"] * 3 + ["alumno"], ["espera"]))
+        self.assertEqual((m.did, run.asked), (["despierta"] * 3 + ["tecla shift", "despierta", "alumno"], ["espera"]))
 
     def test_aviso_de_administrador_solo_si_se_cumple_todo(self):
         def try_(setup=lambda run, m: None, states=(UAC, "desktop")):
@@ -620,14 +621,27 @@ class Bucle(unittest.TestCase):
         self.assertEqual((seen, run.win), (["Bloc de notas", None], None))
 
     def test_freno_tras_tres_fallos_seguidos(self):
+        # (desatasco) el FRENO solo para lo que es de la persona (motivo «de_alumno»)
         with fake_screen({"a": DESK}), loop('tecla "a"\ntecla "b"\ntecla "c"\ntecla "d"', {"Kali": FakeVM({"a": DESK}, {})},
                                             ["Ana Pi", "stop"]) as run:
             def tecla(a, st):
-                raise core.NoRetry("no va")
+                raise core.con_motivo(core.NoRetry("no va"), "de_alumno")
             run.do_tecla = tecla
             run._main()
             self.assertEqual((run.status, [f["i"] for f in run.failed]), ("stopped", [0, 1, 2]))
             self.assertIn("3 pasos seguidos", run.asked[-1][1])
+
+    def test_sin_freno_si_no_es_de_la_persona(self):
+        # lo mismo con un fallo que no es de la persona: ni tarjeta ni parada; los cuatro, sin hacer y con su porqué
+        with fake_screen({"a": DESK}), loop('tecla "a"\ntecla "b"\ntecla "c"\ntecla "d"', {"Kali": FakeVM({"a": DESK}, {})},
+                                            ["Ana Pi", "stop"]) as run:
+            def tecla(a, st):
+                raise core.con_motivo(core.NoRetry("no va"), "orden_fallida")
+            run.do_tecla = tecla
+            run._main()
+            self.assertEqual((run.status, [f["i"] for f in run.failed]), ("done", [0, 1, 2, 3]))
+            self.assertEqual([a for a in run.asked if a[0] == "error"], [])
+            self.assertEqual(run.failed[0]["porque"], "la orden ha dado error")
 
     def test_primero_segunda_mirada_y_plan_b_antes_que_ia(self):
         tries = []
@@ -652,7 +666,8 @@ class Bucle(unittest.TestCase):
             if p["text"] not in cards:
                 cards.append(p["text"])
                 cons.drop, cons.lines = 0, ["(reiniciada)"]
-        with loop('executa "ls"\ntecla "Return"', {"Srv": cons}, ["Ana Pi"], onfail="ia", student=student) as run:
+        # (con «ask» el alumno ha pedido que se le pregunte: la tarjeta de siempre)
+        with loop('executa "ls"\ntecla "Return"', {"Srv": cons}, ["Ana Pi"], onfail="ask", student=student) as run:
             run.ai_help = lambda *a: self.fail("la IA no puede arreglar una máquina colgada")
             run._main()
             self.assertEqual(run.status, "done")
@@ -660,6 +675,18 @@ class Bucle(unittest.TestCase):
         self.assertIn("Lo que tecleo en la terminal de «Srv» no sale", cards[0])      # lo que se ha visto, sin afirmar más
         self.assertIn("reiníciala", cards[0])
         self.assertEqual((cons.ran, run.failed), (["ls"], []))      # al volver, el paso se repite y sale
+
+    def test_maquina_colgada_con_ia_no_deja_a_nadie_esperando(self):
+        from tests_steps_term import Consola
+        cons = Consola("alumne@srv01:~$", {"ls": (["a.txt"], "alumne@srv01:~$")})
+        cons.drop = 99
+        with loop('executa "ls"\ntecla "Return"', {"Srv": cons}, ["Ana Pi"], onfail="ia",
+                  student=lambda run, p: run.stop()) as run:
+            run.ai_help = lambda *a: self.fail("la IA no puede arreglar una máquina colgada")
+            run._main()
+        self.assertEqual((run.status, [a for a in run.asked if a[0] in ("espera", "error")]), ("done", []))
+        self.assertEqual([(f["i"], f.get("motivo"), f.get("por")) for f in run.failed], [(0, "colgada", None), (1, None, 0)])
+        self.assertIn("parece colgada", run.failed[0]["msg"])
 
     def _quiet_vm(self):
         """Una máquina de mentira con un rótulo («Cableado») que no reacciona a nada: ni a clics ni a teclas."""
@@ -1047,7 +1074,7 @@ class PasosSueltos(unittest.TestCase):
         def tecla(a, st):
             tries.append(a[0])
             if tries.count(a[0]) == 1 and a[0] in "abc":      # a, b y c fallan la primera vez; c sale al repetirla
-                raise core.NoRetry("no va")
+                raise core.con_motivo(core.NoRetry("no va"), "de_alumno")
         code = 'tecla "a"\ntecla "b"\ntecla "c"\ntecla "d"\ntecla "e"\ntecla "f"'
         with fake_screen({"a": DESK}), loop(code, {"Kali": self.kali()}, ["Ana Pi", "retry"]) as run:
             run.do_tecla = tecla
@@ -1063,7 +1090,7 @@ class PasosSueltos(unittest.TestCase):
         def siempre(a, st):      # al repetirlo vuelve a fallar: cuenta como un fallo nuevo, sin otra pregunta enseguida
             tries.append(a[0])
             if a[0] in "abc":
-                raise core.NoRetry("no va")
+                raise core.con_motivo(core.NoRetry("no va"), "de_alumno")
         with fake_screen({"a": DESK}), loop(code, {"Kali": self.kali()}, ["Ana Pi", "retry"]) as run:
             run.do_tecla = siempre
             run._main()
@@ -1413,12 +1440,15 @@ class SinAlumno(unittest.TestCase):
     def test_pantalla_negra(self):
         run, m, got, secs = self.guard(False, "off")
         self.plain(got, "sigue en negro", f"{engine.SOLO_OFF_SECS} s")
-        self.assertEqual((m.did, run.asked), (["despierta"] * 3, []))      # ni tarjeta ni teclas a ciegas
+        # ni tarjeta ni teclas a ciegas: solo el desatasco, UNA Mayúsculas (no escribe nada) y otro barrido
+        self.assertEqual((m.did, run.asked), (["despierta"] * 3 + ["tecla shift", "despierta"], []))
         self.assertTrue(engine.SOLO_OFF_SECS <= secs < engine.SOLO_OFF_SECS + 15, secs)
         run, m, got, secs = self.guard(False, "off", "off", "off", "off", "off", "desktop")      # vuelve sola: sigue
         self.assertEqual((got["state"]["kind"], run.asked), ("desktop", []))
-        run, m, got, secs = self.guard(True, "off", "off", "off", "off", "desktop")      # «Código»: la tarjeta de siempre
-        self.assertEqual((got["state"]["kind"], run.asked), ("desktop", ["espera"]))
+        run, m, got, secs = self.guard(True, "off", "off", "off", "off", "desktop")      # «Código»: la despierta el desatasco
+        self.assertEqual((got["state"]["kind"], run.asked), ("desktop", []))
+        run, m, got, secs = self.guard(True, *("off",) * 9, "desktop")      # y si no, la tarjeta de siempre
+        self.assertEqual(run.asked, ["espera"])
 
     def test_al_repetir_el_paso_no_se_vuelve_a_esperar(self):
         run, m = fake_run('tecla "Return"', {"a": DESK}, {})
@@ -1465,15 +1495,15 @@ class SinAlumno(unittest.TestCase):
         self.assertEqual(run.asked, ["espera"])
 
     def test_terminal_colgada(self):
-        for flow in (False, True):
-            run, m = fake_run('tecla "Return"', {"a": DESK}, {})
+        for flow, onfail in ((False, "auto"), (True, "ask"), (True, "auto"), (True, "ia")):
+            run, m = fake_run('tecla "Return"', {"a": DESK}, {}, onfail=onfail)
             if not flow:
                 run.__class__ = SinAlumnoRun
             run._felt_at = {"i": 0, "vid": "vm", "typed": 2, "live": False, "png": b"x"}
             with testkit.clock() as c, mock.patch.object(engine, "_moved", lambda a, b, box=None: False):
                 run.sleep = c.sleep
                 t0 = c.now
-                if flow:
+                if onfail == "ask":      # (en «Código», y el alumno ha pedido que se le pregunte)
                     run.hung()
                     self.assertEqual(run.asked, ["espera"])
                     continue

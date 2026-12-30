@@ -950,12 +950,24 @@ class OrdenCorregidaM2(unittest.TestCase):
             self.assertTrue(any(t.startswith("(ia rechazada: orden: ") for t in tried), (bad, tried))
             self.assertEqual(len(calls), 2, bad)      # se le dice por qué y se le pregunta otra vez
 
-    def test_en_la_pestana_codigo_como_siempre(self):
+    def test_en_la_pestana_codigo_tambien(self):
+        """(Parte 2 del desatasco) La orden corregida vale también en «Código», con los mismos cerrojos."""
+        run, fake, got, calls, tried = ask_retype(M2, 1, [("orden", SUDO_CAT, "Gemini")], flow=True)
+        self.assertEqual((got, run.typed_m2, run.asked), (True, [SUDO_CAT], []))
+        self.assertTrue(calls[0].get("ordenes"))
+        self.assertEqual(run.swap.get(0), SUDO_CAT)
+        # si pide al alumno algo que se arregla tecleando, se le devuelve con la pista; si insiste, un paso que solo mira
+        # falla sin tarjeta, como antes
         run, fake, got, calls, tried = ask_retype(M2, 1, [("pide_alumno", CAT_SAID, "Gemini")], flow=True)
-        self.assertEqual((got, len(calls), run.asked), (False, 1, []))      # el paso que solo mira falla, como antes
-        self.assertNotIn("ordenes", calls[0])
-        run, fake, got, calls, tried = ask_retype(M2, 1, [("orden", SUDO_CAT, "Mía"), ("no_se", "", "Mía")], flow=True)
-        self.assertEqual((got, run.typed_m2), (False, []))      # ni existe la acción: no se teclea nada
+        self.assertEqual((got, len(calls), run.asked, run.typed_m2), (False, 2, [], []))
+        self.assertTrue(any(recover.RETYPE_HINT in h for h in calls[1]["historia"]), calls[1]["historia"])
+
+    def test_en_la_pestana_codigo_el_mismo_cerrojo(self):
+        for bad in ("chmod 777 /srv/projecte5", "sudo rm -rf /srv/projecte5", "cat /srv/projecte5/notes.txt",
+                    "sudo cat /srv/•••/notes.txt", "sudo -S cat /srv/projecte5/notes.txt"):
+            run, fake, got, calls, tried = ask_retype(M2, 1, [("orden", bad, "Mía"), ("no_se", "", "Mía")], flow=True)
+            self.assertEqual((got, run.typed_m2, run.asked), (False, [], []), bad)
+            self.assertTrue(any(t.startswith("(ia rechazada: orden: ") for t in tried), (bad, tried))
 
 
 class CerrojoDeLaOrdenREV(unittest.TestCase):
@@ -1189,6 +1201,8 @@ class PistasDeForosPENSARM(unittest.TestCase):
         self.assertNotIn("pistas", base[0])
         quiet = dict(LS_OUT, text="total 0", rows=[], errors=[])
         for kw in ({"found": []}, {"found": OSError("sin red")}, {"out": quiet}):
+            if "out" in kw:      # (la consulta lleva la salida de la orden, que puede corregirse: la de siempre con ESA salida)
+                base_run, base_got, base, _ = self.ask(off=True, **kw)
             run, got, calls, sent = self.ask(**kw)
             self.assertEqual(calls, base, kw)
             self.assertEqual(got, base_got, kw)

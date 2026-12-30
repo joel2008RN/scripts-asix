@@ -56,6 +56,29 @@ LABELS = {
 }
 
 
+# (desatasco) el aviso en gris de un paso que no se ha podido hacer, en su sitio del documento: el rótulo, en el idioma
+# del documento; el porqué, tal como lo dice la app
+UNDONE = {"ca": "Pas {n} sense fer", "es": "Paso {n} sin hacer", "en": "Step {n} not done"}
+
+
+def undone_text(lang, n, why=""):
+    """«Paso 12 sin hacer: la terminal no se abre.» en el idioma del documento ("ca" si no se sabe)."""
+    head = UNDONE.get(lang if lang in UNDONE else "ca").format(n=n)
+    why = str(why or "").strip().rstrip(".")
+    return f"{head}: {why}." if why else f"{head}."
+
+
+# (desatasco) el aviso en gris de un paso que ha salido por otro camino (lo escribió la IA, no la práctica tal cual)
+OTHER_WAY = {"ca": "Pas {n} fet per un altre camí: no tal com ho diu el guió, sinó d'una altra manera que ha proposat la IA.",
+             "es": "Paso {n} hecho por otro camino: no tal como lo dice el guion, sino de otra manera que ha propuesto la IA.",
+             "en": "Step {n} done another way: not exactly as the script says, but in another way the AI suggested."}
+
+
+def other_way_text(lang, n):
+    """«Paso 12 hecho por otro camino…» en el idioma del documento ("ca" si no se sabe)."""
+    return OTHER_WAY.get(lang if lang in OTHER_WAY else "ca").format(n=n)
+
+
 def build(meta, entries, out_path, template=None):
     """Escribe el documento y devuelve la ruta donde ha quedado.
 

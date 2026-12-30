@@ -711,12 +711,18 @@ class Rectify:
                 return False
         return True
 
-    def _wait_card(self, msg, check, solo=False):
+    def _wait_card(self, msg, check, solo=False, decide=False):
         """Una tarjeta para el alumno (`wait_student`): sigue sola cuando `check()` da dos síes. Devuelve lo que ha esperado.
         Lo esperado tampoco cuenta para el tope de tiempo de la IA (MPR-9: `recover.PAUSED`). `solo`: la tarjeta no es de
-        una contraseña; en el Asistente (`hazlo_tu` False) no se enseña: se espera sin ella, como mucho `SOLO_RECT_SECS`."""
+        una contraseña; en el Asistente (`hazlo_tu` False) no se enseña: se espera sin ella, como mucho `SOLO_RECT_SECS`.
+        `decide`: la tarjeta pide una decisión del alumno (guardar o no los cambios, C3)."""
         t = time.time()
         try:
+            # (desatasco) en «Código», antes de una tarjeta que no es de contraseña ni de una decisión del alumno (C3,
+            # guardar o no): otra mirada con paciencia, sin tocar nada; si ya se ha arreglado, ni tarjeta ni espera (en el
+            # Asistente no hay tarjeta: esa mirada ya es la espera acotada de abajo)
+            if solo and not decide and getattr(self, "hazlo_tu", True) and self.desatascar_aqui("tapado", check):
+                return time.time() - t
             if solo and not getattr(self, "hazlo_tu", True):
                 self.wait_solo("rect", check, SOLO_RECT_SECS)
                 return time.time() - t
@@ -1052,7 +1058,7 @@ class Rectify:
                 else:
                     msg = self._card(s, dict(eff, kind="closed") if closed else eff)
                 if msg:
-                    waited += self._wait_card(msg, lambda: self.back(s, eff), solo=True)
+                    waited += self._wait_card(msg, lambda: self.back(s, eff), solo=True, decide=layer is not None)
                     ok = self.back(s, eff)
                     if ok:
                         how.append("a mano (lo has hecho tú)" if getattr(self, "hazlo_tu", True) else ALREADY)
@@ -1344,7 +1350,8 @@ class Rectify:
         if any(h.get("rank", 9) < 2 for h in self.__dict__.get("vetoed_seen") or ()):
             r = self.__dict__.get("_rect") or {}
             que = (r.get("first") or {}).get("what") or "algo que no tocaba"
-            raise core.Vetoed(f"El único «{text}» que veo es el que ya pulsé y abrió {que}: no lo vuelvo a pulsar.")
+            raise core.con_motivo(core.Vetoed(f"El único «{text}» que veo es el que ya pulsé y abrió {que}: no lo vuelvo a "
+                                              "pulsar."), "no_encuentro")
 
     # ---------------------------------------------------------------- rectificar
 
@@ -1595,8 +1602,8 @@ class Rectify:
         return r["k"], r["tried"]
 
     def _back_to(self, k, last):
-        """Para repetir desde el paso `k`: lo de los pasos k…last ya no cuenta como hecho (se va a repetir). Lo que sumaron
-        sus `context` se quita: al repetirlos se vuelve a sumar (si no, la IA lo recibiría dos veces)."""
+        """Para repetir desde el paso `k`: lo de los pasos k…last ya no cuenta como hecho (se va a repetir); lo de después,
+        sí. Lo que sumaron sus `context` se quita: al repetirlos se vuelve a sumar (si no, la IA lo recibiría dos veces)."""
         for j in sorted((j for j in self.done_steps if k <= j <= last and self.steps[j]["fn"] == "context"), reverse=True):
             text = self.subst(self.steps[j]["a"][0]) if self.steps[j]["a"] else ""
             for name in ("ctx_part", "ctx_all"):
@@ -1605,12 +1612,14 @@ class Rectify:
                 if at >= 0:
                     setattr(self, name, f"{cur[:at].rstrip()} {cur[at + len(text):].lstrip()}".strip())
                     break
-        self.done_steps[:] = [j for j in self.done_steps if j < k]
+        # (solo k…last: en la segunda vuelta del desatasco, lo de los apartados de después ya está hecho y en el documento)
+        self.done_steps[:] = [j for j in self.done_steps if not k <= j <= last]
         skip = self.__dict__.get("skip")
         if skip:
             skip.difference_update(range(k + 1, last + 1))
-        self.failed[:] = [f for f in self.failed if f["i"] < k]
-        self.entries[:] = [e for e in self.entries if e[0] < k]      # (no hay capturas: una captura en medio corta la foto)
+        self.failed[:] = [f for f in self.failed if not k <= f["i"] <= last]
+        # (no hay capturas: una captura en medio corta la foto)
+        self.entries[:] = [e for e in self.entries if not k <= e[0] <= last]
         self._checked = None
 
     def rect_step_ok(self, i, tried):
@@ -1661,8 +1670,10 @@ class Rectify:
                 msg = (f"El paso {k + 1} ({first['desc']}) se ha hecho, pero después no aparece «{first['want']}»: puede que "
                        "en esta máquina se llame de otra manera o haga falta otro paso antes. He dejado la pantalla como "
                        "estaba. Al acabar, repásalo tú.")
+            # (desatasco) ya ha tenido su segunda vez (vuelta atrás y repetición): no se deja para el final
+            err = core.con_motivo(vmlib.VMError(msg), "no_encuentro", rectificado=True)
             with self.at(k):
-                nxt = self.give_up(k, vmlib.VMError(msg), png=(r.get("last") or first).get("after"))
+                nxt = self.give_up(k, err, png=(r.get("last") or first).get("after"))
             if nxt <= k:      # «Reintentar» en el FRENO: el paso empieza de cero
                 self._back_to(k, last)
                 return k

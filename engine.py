@@ -7,7 +7,8 @@ Para las preguntas de verdad deja una pregunta en `prompt` y espera la respuesta
 
 Aquí está el flujo general. Lo demás se mezcla en `Run` desde otros archivos: los pasos de terminal
 (`steps_term.py`), los de ventana (`steps_gui.py`), los de Packet Tracer (`steps_pc.py`), el rescate
-(`recover.py`) y la revisión con IA (`review.py`).
+(`recover.py`), el desatasco sin IA con la segunda vuelta (`desatasco.py`), investigar y reescribir un paso con IA
+(`consulta.py`) y la revisión con IA (`review.py`).
 """
 import contextlib
 import datetime
@@ -23,6 +24,7 @@ import numpy as np
 
 import ai
 import core
+import desatasco
 import dsl
 import fleet
 import glyphs
@@ -37,6 +39,8 @@ import vm as vmlib
 # lo que antes estaba aquí se sigue pudiendo pedir como engine.X (así lo usan server.py y las pruebas)
 from core import (CONF, MEM, STUDENT_ASK, STUDENT_VARS, VAR_RE, NoRetry, Stopped, icon_file, kb_load, kb_save,  # noqa: F401
                   load_student, mem_load, mem_save, save_student)
+from consulta import Consulta
+from desatasco import Desatasco
 from recover import Recovery
 from rectify import WINDOW_ACTIONS, Rectify
 from review import Review, Verifier
@@ -76,7 +80,7 @@ SOLO_OFF_SECS = 90        # pantalla en negro tras 3 barridos del ratón: lo que
 SOLO_CURTAIN_SECS = 60    # la cortina de bloqueo que no se quita con el clic (suele irse sola en segundos)
 SOLO_UAC_SECS = 60        # el aviso de administrador que no se acepta solo: a veces lo cierra el propio programa
 SOLO_BUSY_SECS = 75       # «no responde», además de los 45 s de `wait_busy`: unos 2 min en total
-SOLO_HUNG_SECS = 120      # la terminal no responde: una máquina lenta puede tardar un par de minutos en volver
+SOLO_HUNG_SECS = 120      # la terminal no responde (también en «Código» con «auto» o «ia»): puede tardar un par de minutos
 PC_OK = "permiso-packet-tracer"       # archivo de la memoria: el alumno ya dejó manejar Packet Tracer en este ordenador
 NO_ROOM = "apagada: no cabe en la memoria"      # el alumno eligió seguir sin ella: sus pasos se saltan sin el freno
 NOT_HAVE = "me has dicho que no la tienes en VirtualBox"      # ídem: ninguna encajaba y el alumno dijo «No la tengo»
@@ -173,7 +177,7 @@ class Look(dict):
         return self["items"]
 
 
-class Run(TermSteps, GuiSteps, PcSteps, Recovery, Review, Rectify):
+class Run(TermSteps, GuiSteps, PcSteps, Recovery, Review, Rectify, Desatasco, Consulta):
     verify, verifier = False, None      # la revisión con IA es opcional: sin ella, nada cambia
     autostart = True                    # las pruebas del bucle principal lo ponen a False y llaman a _main() ellas
 
@@ -281,7 +285,8 @@ class Run(TermSteps, GuiSteps, PcSteps, Recovery, Review, Rectify):
                 "ayudados": self.helped(), "dudosos": self.doubts(), "internos": self.inside(),
                 "ai": dict(self.verifier.marks) if self.verifier else {}, "ai_summary": self.verifier.summary() if self.verifier else "",
                 "vm": self.vms[self.cur].name if self.cur in self.vms else None,
-                "machines": self.machines(), "ia": self.ia_use()}
+                "machines": self.machines(), "ia": self.ia_use(),
+                "pendientes": self.pendientes(), "vuelta": self.vuelta()}
 
     def helped(self):
         """(P3) Los pasos hechos (contando desde 0) que necesitaron alguna consulta de rescate a la IA y han salido bien: la
@@ -697,7 +702,8 @@ class Run(TermSteps, GuiSteps, PcSteps, Recovery, Review, Rectify):
             self.prepare([self.cur])
             if self.cur not in self.vms:
                 label = self.vm_names.get(self.cur, self.cur)
-                raise NoRetry(f"No tengo {label} lista: {self._mstate.get(self.cur, 'no la encuentro en VirtualBox')}.")
+                raise core.con_motivo(NoRetry(f"No tengo {label} lista: "
+                                              f"{self._mstate.get(self.cur, 'no la encuentro en VirtualBox')}."), "vbox")
             self.refresh(force=True)
         return self.vms[self.cur]
 
@@ -1093,11 +1099,13 @@ class Run(TermSteps, GuiSteps, PcSteps, Recovery, Review, Rectify):
                     continue
                 if woke == 3:      # teclear a ciegas no: detrás puede haber un bloqueo con su campo de contraseña
                     woke += 1
+                    if self.desatascar_aqui("negra", lambda: self.look(fresh=True)["state"]["kind"] != "off"):
+                        continue      # (desatasco: Mayúsculas, que no escribe nada, y otra mirada)
                     if not getattr(self, "hazlo_tu", True):      # (sin alumno) el Asistente espera acotado y, si no, falla
                         if not self.wait_solo("off", lambda: self.look(fresh=True)["state"]["kind"] != "off", SOLO_OFF_SECS):
-                            raise core.Stuck("La pantalla de la máquina sigue en negro: le he movido el ratón tres veces "
-                                             f"y he esperado {SOLO_OFF_SECS} s, y no se ve nada (puede estar apagada, "
-                                             "dormida o colgada).")
+                            raise core.con_motivo(core.Stuck(
+                                "La pantalla de la máquina sigue en negro: le he movido el ratón tres veces y he esperado "
+                                f"{SOLO_OFF_SECS} s, y no se ve nada (puede estar apagada, dormida o colgada)."), "negra")
                         continue
                     self.wait_student("La pantalla de la máquina sigue en negro aunque he movido el ratón: puede estar "
                                       "dormida, bloqueada o apagada. Muévele el ratón tú (si pide la contraseña, escríbela) "
@@ -1119,9 +1127,10 @@ class Run(TermSteps, GuiSteps, PcSteps, Recovery, Review, Rectify):
                 # (sin alumno) el «Sí» solo lo pulsa `can_accept_uac` (no se rebaja esa comprobación): si no toca, se
                 # espera acotado por si lo cierra el propio programa y, si no, el paso falla para replantearlo
                 if not self.wait_solo("uac", lambda: self.look(fresh=True)["state"]["kind"] != "uac_consent", SOLO_UAC_SECS):
-                    raise core.Stuck("Windows pide permiso de administrador y no lo acepto sola (no lo ha provocado el "
-                                     f"guion justo antes, o el ajuste de aceptarlo está apagado); he esperado {SOLO_UAC_SECS} s "
-                                     "y el aviso sigue ahí.")
+                    raise core.con_motivo(core.Stuck(
+                        "Windows pide permiso de administrador y no lo acepto sola (no lo ha provocado el guion justo "
+                        f"antes, o el ajuste de aceptarlo está apagado); he esperado {SOLO_UAC_SECS} s y el aviso sigue ahí."),
+                        "de_alumno")
                 continue
             if kind == "uac_consent":
                 # (no vale su «why»: dice que la app lo acepta, y aquí justo no se acepta solo)
@@ -1132,8 +1141,9 @@ class Run(TermSteps, GuiSteps, PcSteps, Recovery, Review, Rectify):
                 # (sin alumno) la cortina no es contraseña: si el clic no la ha quitado, se espera acotado y, si no, falla
                 if not self.wait_solo("curtain", lambda: self.look(fresh=True)["state"]["kind"] != "curtain",
                                       SOLO_CURTAIN_SECS):
-                    raise core.Stuck("La pantalla de la máquina sigue con la cortina de bloqueo: he hecho clic en ella y "
-                                     f"he esperado {SOLO_CURTAIN_SECS} s, y no se quita.")
+                    raise core.con_motivo(core.Stuck(
+                        "La pantalla de la máquina sigue con la cortina de bloqueo: he hecho clic en ella y he esperado "
+                        f"{SOLO_CURTAIN_SECS} s, y no se quita."), "tapado")
                 continue
             if st.get("who") == "student":      # (lo demás es contraseña, bloqueo o inicio de sesión: siempre el alumno)
                 self.wait_student(st.get("why") or "La máquina necesita que hagas algo en ella.")
@@ -1162,7 +1172,7 @@ class Run(TermSteps, GuiSteps, PcSteps, Recovery, Review, Rectify):
         program = str((st.get("detail") or {}).get("program") or "").strip()
         solo = not getattr(self, "hazlo_tu", True)
         if solo and self.solo_done("busy"):      # (sin alumno) ya se esperó en este paso: no se repite la espera entera
-            raise core.Stuck(self._busy_msg(program, False))
+            raise core.con_motivo(core.Stuck(self._busy_msg(program, False)), "no_responde")
         self.say(st.get("why") or (f"«{program}» no responde" if program else "Un programa no responde") + ": espero a que vuelva.")
         start, clicked = time.time(), False
         while time.time() - start < BUSY_SECS:
@@ -1178,10 +1188,14 @@ class Run(TermSteps, GuiSteps, PcSteps, Recovery, Review, Rectify):
                 m.click(int(wait[0]), int(wait[1]))
                 self.snap_keep(sent)      # (M85) «Esperar» no abre nada: lo que salga después sigue siendo de la última acción
                 self.after_input(limit=2.0)
+        # (desatasco) en «Código», antes de la tarjeta: un poco más de espera y otra mirada, nunca «Forzar la salida» (en el
+        # Asistente esa espera ya es la de `wait_solo`, acotada)
+        if not solo and self.desatascar_aqui("no_responde", lambda: self.look(fresh=True)["state"].get("kind") != "busy"):
+            return False
         if solo:      # (sin alumno) un rato más sin tarjeta (unos 2 min en total) y, si sigue, el paso falla
             if self.wait_solo("busy", lambda: self.look(fresh=True)["state"].get("kind") != "busy", SOLO_BUSY_SECS):
                 return False
-            raise core.Stuck(self._busy_msg(program, clicked))
+            raise core.con_motivo(core.Stuck(self._busy_msg(program, clicked)), "no_responde")
         who = f"El programa «{program}» de la máquina" if program else "Un programa de la máquina"
         self.wait_student(f"{who} no responde. Espera a que vuelva o ciérralo tú; sigo sola en cuanto el aviso se vaya.",
                           lambda: self.look(fresh=True)["state"].get("kind") != "busy")
@@ -1237,8 +1251,8 @@ class Run(TermSteps, GuiSteps, PcSteps, Recovery, Review, Rectify):
             self.sleep(1)
         if not getattr(self, "hazlo_tu", True):      # (sin alumno) nunca un segundo clic: espera acotada y, si no, falla
             if not self.wait_solo("uac", lambda: self.look(fresh=True)["state"]["kind"] != "uac_consent", SOLO_UAC_SECS):
-                raise core.Stuck("Windows sigue pidiendo permiso de administrador: he pulsado «Sí» una vez, he esperado "
-                                 f"{SOLO_UAC_SECS} s y el aviso sigue ahí.")
+                raise core.con_motivo(core.Stuck("Windows sigue pidiendo permiso de administrador: he pulsado «Sí» una "
+                                                 f"vez, he esperado {SOLO_UAC_SECS} s y el aviso sigue ahí."), "de_alumno")
             return
         self.wait_student("Windows sigue preguntando si permites el cambio y mi clic no ha servido: contesta tú en la máquina.",
                           lambda: self.look(fresh=True)["state"]["kind"] != "uac_consent")
@@ -1294,8 +1308,10 @@ class Run(TermSteps, GuiSteps, PcSteps, Recovery, Review, Rectify):
 
     def hung(self):
         """Lo tecleado en la terminal no sale y nada cambia la pantalla: la IA no puede arreglarlo y seguir con otros pasos
-        solo suma fallos. Se le dice al alumno lo que se ha visto (sin afirmar más) y que, si de verdad no responde, la
-        reinicie; se sigue sola cuando la pantalla cambie (con «Continuar», también)."""
+        solo suma fallos. Primero el desatasco (el enganche con VirtualBox). Con «ask» en «Código», se le dice al alumno lo
+        que se ha visto (sin afirmar más) y que, si de verdad no responde, la reinicie; se sigue sola cuando la pantalla
+        cambie (con «Continuar», también). Con «auto» o «ia», y en el Asistente, nadie espera a nadie: la espera acotada
+        (`wait_solo`) y, si no vuelve, el paso falla con una frase llana (`core.Stuck`) y se deja para el final."""
         self.snap_cut(student=True)      # tras reiniciarla no hay nada que deshacer
         m, f = self.vms.get(self.cur), self._felt_at
         name = getattr(m, "name", None) or self.vm_names.get(self.cur, self.cur)
@@ -1305,11 +1321,14 @@ class Run(TermSteps, GuiSteps, PcSteps, Recovery, Review, Rectify):
                 return _moved(f["png"], m.screenshot())
             except Exception:  # noqa: BLE001  (mientras se reinicia, la captura puede fallar)
                 return False
-        if not getattr(self, "hazlo_tu", True) and not self.wait_solo("hung", back, SOLO_HUNG_SECS):
-            # (sin alumno) nadie la va a reiniciar: el paso falla con lo que se ve (lo recoge el bucle de `run`)
-            raise core.Stuck(f"La máquina «{name}» parece colgada: lo que tecleo en su terminal no sale y nada de lo que "
-                             f"le mando cambia su pantalla; he esperado {SOLO_HUNG_SECS} s y sigue igual.")
-        if getattr(self, "hazlo_tu", True):
+        fixed = self.desatascar_aqui("colgada", back)      # (desatasco: el enganche con VirtualBox; hoy no hace nada)
+        ask = getattr(self, "hazlo_tu", True) and getattr(self, "onfail", "ask") not in ("auto", "ia")
+        if not fixed and not ask and not self.wait_solo("hung", back, SOLO_HUNG_SECS):
+            # (sin tarjeta) nadie la va a reiniciar: el paso falla con lo que se ve (lo recoge el bucle de `run`)
+            raise core.con_motivo(core.Stuck(f"La máquina «{name}» parece colgada: lo que tecleo en su terminal no sale y "
+                                             f"nada de lo que le mando cambia su pantalla; he esperado {SOLO_HUNG_SECS} s "
+                                             "y sigue igual."), "colgada")
+        if not fixed and ask:
             self.wait_student(f"Lo que tecleo en la terminal de «{name}» no sale y nada de lo que le mando cambia su pantalla: "
                               "parece colgada. Mírala: si de verdad no responde, reiníciala desde VirtualBox (Máquina → "
                               "Reiniciar) y sigo sola cuando vuelva. Si responde, pulsa «Continuar».", back)
@@ -1469,7 +1488,7 @@ class Run(TermSteps, GuiSteps, PcSteps, Recovery, Review, Rectify):
         try:
             self.say(vmlib.nat_network(a[0].strip(), a[1]))
         except vmlib.VMError as e:
-            raise NoRetry(str(e)) from None
+            raise core.con_motivo(NoRetry(str(e)), "vbox") from None
 
     def do_connecta_xarxa(self, a, st):
         if self.on_pc():
@@ -1477,7 +1496,7 @@ class Run(TermSteps, GuiSteps, PcSteps, Recovery, Review, Rectify):
         try:
             done = vmlib.attach_nat(self.machine().name, a[0].strip())
         except vmlib.VMError as e:
-            raise NoRetry(str(e)) from None
+            raise core.con_motivo(NoRetry(str(e)), "vbox") from None
         (self.say if "ya estaba" in done else self.note)(done)
         if "ya estaba" not in done:
             end, ip = time.time() + 60, None      # se espera a que la red le dé dirección (si la máquina la pide)
@@ -1496,7 +1515,7 @@ class Run(TermSteps, GuiSteps, PcSteps, Recovery, Review, Rectify):
         try:
             done = vmlib.attach_bridged(self.machine().name, (a[0] if a else "").strip() or 1)   # comprueba que sea del 1 al 8
         except vmlib.VMError as e:
-            raise NoRetry(str(e)) from None
+            raise core.con_motivo(NoRetry(str(e)), "vbox") from None
         (self.say if "ya estaba" in done else self.note)(done)
         if "ya estaba" not in done:
             self.sleep(8)      # la máquina tarda unos segundos en pedir dirección a la red de verdad
@@ -1539,8 +1558,13 @@ class Run(TermSteps, GuiSteps, PcSteps, Recovery, Review, Rectify):
 
     def rescue_order(self, i, e, tried):
         """Qué hacer con un paso que ha fallado, en este orden: una segunda mirada a los 2 s (la pantalla va con retraso),
-        el plan B escrito si NO es un manual, lo que funcionó otra vez, el rescate, un reintento, la IA (2 veces por paso)
-        y, por último, el plan B manual. Devuelve "retry", "planb", "fail" o "ask"."""
+        el plan B escrito si NO es un manual, desatascar según el motivo del fallo (`desatasco.py`, sin IA), lo que
+        funcionó otra vez, el rescate, un reintento, la IA, otro camino escrito por la IA (`consulta.py`) y, por último, el
+        plan B manual (en la segunda vuelta, un paso que se dejó para el final no repite lo recordado, el rescate ni la IA:
+        ya los tuvo).
+        Devuelve "retry", "hecho" (lo que pedía ya está hecho, o se ha hecho por otro camino), "planb", "fail" o "ask"."""
+        # (el fallo de ahora, con su paso: lo mira el desatasco antes de «esto hazlo tú», recover.ai_last)
+        self.__dict__["_err_now"], self.__dict__["_err_now_i"] = e, i
         end = self.block_end(i)
         nxt = self.steps[end + 1] if end + 1 < len(self.steps) else {}
         plan_b, manual_b = nxt.get("c") == "falla", nxt.get("c") == "falla" and nxt.get("fn") == "manual"
@@ -1568,32 +1592,49 @@ class Run(TermSteps, GuiSteps, PcSteps, Recovery, Review, Rectify):
         # (rectify, J) el único sitio con el texto ya se pulsó y abrió algo que no tocaba: buscarlo de otras maneras o
         # repetirlo no sirve; directo a la IA (o a darlo por perdido)
         vetoed = isinstance(e, core.Vetoed)
+        if not isinstance(e, AppError):      # mirar otra vez y aplicar la receta de su motivo (una vez por paso y motivo)
+            got = self.desatascar(i, e, tried)
+            if got:
+                return got
+        # (desatasco) en la segunda vuelta, lo que se dejó para el final ya tuvo su escalera entera: ni lo recordado, ni
+        # otras maneras, ni la IA otra vez (ni una consulta más por él); sí la segunda mirada, el desatasco y un reintento
+        again = self.ya_tuvo_escalera(i)
+        ia = self.onfail == "ia" and not again
         if not hard:
             self.by_ai = True      # lo recordado salió de la IA otro día: el aviso de administrador que provoque no se acepta solo
             try:
-                fixed = not vetoed and self.remembered(i, tried)
+                fixed = not vetoed and not again and self.remembered(i, tried)
             finally:
                 self.by_ai = False
             if fixed:
                 return "retry"
-            if isinstance(e, vmlib.VMError) and not vetoed and self.try_unstick(i, tried):
+            if isinstance(e, vmlib.VMError) and not vetoed and not again and self.try_unstick(i, tried):
                 return "retry"
             if "(reintento)" not in tried and "(rescate)" not in tried and not vetoed:      # si ya se ha buscado de todas las maneras, repetir no aporta
                 tried.append("(reintento)")
                 self.say(f"{e} Reintento.", "warn")
                 self.sleep(3)
                 return "retry"
-            if self.onfail == "ia" and tried.count("(ia)") < recover.topes()[0]:      # (P1: tantas como consultas por paso)
+            if ia and tried.count("(ia)") < recover.topes()[0]:      # (P1: tantas como consultas por paso)
                 tried.append("(ia)")
                 if self.ai_help(i, str(e), tried):
-                    return "retry"
-            elif self.onfail == "ia" and self.ai_last(i, tried):      # (HR-15) sin más consultas: el «hazlo tú» aplazado
-                return "retry"
+                    return self.after_ai(i)
+            elif ia and self.ai_last(i, tried):      # (HR-15) sin más consultas: el «hazlo tú» aplazado
+                return self.after_ai(i)
         self.rect_ai_left(i, tried)      # (M87) lo que dejó abierto la IA al intentarlo no se queda delante (rectify.py)
+        # (consulta.py) el último recurso antes de dejarlo para el final o de su plan B manual: la IA escribe otro camino
+        # para hacer lo mismo (con el manual de la máquina y los foros), pasa el cerrojo y se hace. Solo en «Código» con «ia»
+        if not isinstance(e, AppError) and self.reescribir(i, e, tried):
+            return "hecho"
         if manual_b:
             self.say(f"{e} Queda el plan B: lo haces tú.", "warn")
             return "planb"
         return "ask" if self.onfail == "ask" else "fail"
+
+    def after_ai(self, i):
+        """Lo que sigue cuando la IA ha hecho algo en el paso `i`: "hecho" si antes de la tarjeta de «esto hazlo tú» el
+        paso ha quedado hecho (lo pedido ya se ve, o se ha hecho por otro camino: `recover.ai_last`); si no, "retry"."""
+        return "hecho" if self.__dict__.pop("_hecho_ya", None) == i else "retry"
 
     def left_off(self):
         """¿El alumno eligió seguir sin la máquina del paso (no cabía en la memoria, o no la tiene)?"""
@@ -1601,14 +1642,25 @@ class Run(TermSteps, GuiSteps, PcSteps, Recovery, Review, Rectify):
                 and self.cur in self.__dict__.get("_no_room", ()) and self._mstate.get(self.cur) in (NO_ROOM, NOT_HAVE))
 
     def give_up(self, i, e, png=None):
-        """El paso se da por fallado y se sigue. FRENO: si fallan 3 pasos de acción seguidos (o 6 en el mismo apartado),
-        se para y se pregunta al alumno qué hacer. Devuelve el paso por el que seguir. `png`: lo que se guarda como foto del
-        fallo en vez de la pantalla de ahora (al rectificar, lo que abrió la acción: la pantalla ya está como antes)."""
+        """El paso se da por fallado y se sigue. Devuelve el paso por el que seguir. `png`: lo que se guarda como foto del
+        fallo en vez de la pantalla de ahora (al rectificar, lo que abrió la acción: la pantalla ya está como antes).
+        - Con «auto» o «ia», si no es cosa de la persona, el paso se deja para el final (`desatasco.aparcar`): lo que va
+          detrás de él en su apartado y su máquina espera con él, y al acabar se le da la segunda vuelta.
+        - FRENO: solo para lo que de verdad es de la persona (motivo «de_alumno») y en la pestaña «Código»: si fallan 3
+          pasos de acción seguidos (o 6 en el mismo apartado), se para y se le pregunta qué hacer. En el Asistente nunca
+          (no hay nadie delante a quien preguntar)."""
         msg = self.fail_msg(i, e)      # (HR-15) con lo que dijo la IA, si pidió al alumno algo que no se aceptó
+        mot = desatasco.motivo(self, e)
+        action = self.steps[i]["fn"] not in NOT_ACTIONS + ("neteja",) and not self.left_off()
+        # (lo que se está rectificando ya ha tenido su segunda vez: vuelta atrás y repetición con su escalera entera)
+        if action and not self.__dict__.get("_rect") and self.aparcar(i, e, msg, mot):
+            self.say(f"{msg} Lo dejo para el final y sigo con lo que no depende de él.", "warn")
+            self.keep_fail(i, png)
+            return i + 1
         self.say(f"{msg} Sigo sin este paso.", "error")
         self.keep_fail(i, png)
-        self.failed.append({"i": i, "msg": msg})
-        if self.steps[i]["fn"] in NOT_ACTIONS + ("neteja",) or self.left_off():
+        self.failed.append(self.no_hecho(i, msg, mot))
+        if not action:
             return i + 1
         self._fails_row += 1
         self._fails_part += 1
@@ -1616,15 +1668,21 @@ class Run(TermSteps, GuiSteps, PcSteps, Recovery, Review, Rectify):
             return i + 1
         many = f"{self._fails_row} pasos seguidos" if self._fails_row >= 3 else f"{self._fails_part} pasos en este apartado"
         self._fails_row = self._fails_part = 0
+        if mot != desatasco.DE_ALUMNO or not getattr(self, "hazlo_tu", True):
+            return i + 1      # (lo que no es de la persona no para la práctica: ni tarjeta ni espera)
         label = "este ordenador" if self.on_pc() else self.vm_names.get(self.cur, self.cur)
-        choice = self.ask("error", f"Han fallado {many} en {label}. El último: {e} Puede que la máquina esté bloqueada, que sea "
-                                   "otra o que se haya quedado colgada: mírala. «Reintentar» repite el paso "
-                                   f"{i + 1}; «Ya lo he hecho yo, seguir» sigue con el siguiente; «Parar» para la práctica.")
+        choice = self.ask("error", f"Han fallado {many} en {label}. El último: {e} Hace falta que lo mires tú en la máquina. "
+                                   f"«Reintentar» repite el paso {i + 1}; «Ya lo he hecho yo, seguir» lo cuenta como hecho "
+                                   "por ti y sigue con el siguiente; «Parar» para la práctica.")
         if choice == "stop":
             raise Stopped()
+        self.failed.pop()
         if choice == "retry":
-            self.failed.pop()
+            self.de_cero(i)      # (la escalera de cero: también el desatasco)
             return i
+        self.done_steps.append(i)      # «Ya lo he hecho yo»: hecho por el alumno, no fallado
+        self.say(f"Cuento el paso {i + 1} como hecho por ti.")
+        self.save_progress()
         return i + 1
 
     def forget_old_fails(self):
@@ -1657,96 +1715,9 @@ class Run(TermSteps, GuiSteps, PcSteps, Recovery, Review, Rectify):
                     raise
                 except Exception as e:  # noqa: BLE001  (cada máquina se vuelve a intentar al llegar a su paso)
                     self.say(f"No he podido preparar las máquinas: {e}", "error")
-            i, prev_failed, tried = self.start, False, []
-            while i < len(self.steps):
-                with self.busy:
-                    self.i = i
-                    if self._stop:
-                        raise Stopped()
-                    self.review_pause()      # si el revisor ha visto un fallo en un paso anterior, se cuenta antes de seguir
-                    st = self.steps[i]
-                    cond = st.get("c") or ""
-                    try:
-                        # pasos con condición: plan B del anterior, o solo si se ve / no se ve / sale un texto
-                        if cond == "falla" and not prev_failed:
-                            i += 1
-                            continue
-                        if cond in ("veu", "noveu", "surt") and not self.cond_ok(st):
-                            prev_failed, i = False, i + 1
-                            continue
-                        self.step(st)
-                        held = self.rect_step_ok(i, tried)      # (el paso de una rectificación abierta: lo guarda ella)
-                        fixes = [] if held else [t for t in tried if not t.startswith(("(", "reintenta", "clic_marca"))]
-                        if fixes and "(memoria)" not in tried:
-                            core.mem_save(self.key(i), fixes)
-                            self.say("Guardo esta solución para la próxima vez.")
-                        prev_failed, tried = False, []
-                        if st["fn"] not in NOT_ACTIONS and not held:
-                            self._fails_row = 0
-                    except Stopped:
-                        raise
-                    except Exception as e:  # noqa: BLE001
-                        if isinstance(e, OSError) and not isinstance(e, vmlib.VMError):
-                            # un archivo que no se puede escribir (¿disco lleno?): repetir no lo arregla, ni la máquina tiene la culpa
-                            e = NoRetry(f"No puedo guardar un archivo de la práctica en «{self.outdir}» (¿disco lleno o sin "
-                                        f"permiso?): {e}")
-                        elif isinstance(e, LookupError):
-                            e = AppError(f"Algo ha fallado dentro de la aplicación ({type(e).__name__}: {e}). {CRASH}")
-                        if isinstance(e, host.Unavailable) or (self.on_pc() and not isinstance(e, (vmlib.VMError, AppError))):
-                            self.pc_lost()       # ya no se puede ver o manejar la pantalla de este ordenador
-                        elif not isinstance(e, (vmlib.VMError, AppError)):
-                            self.reconnect()     # fallo de conexión con VirtualBox: se vuelve a conectar al reintentar
-                        try:
-                            todo = self.rescue_order(i, e, tried)
-                        except core.Stuck as stuck:      # (sin alumno) la espera acotada de la escalera no ha servido
-                            todo, e = "fail", stuck      # (solo con `hazlo_tu` False): el paso falla con esa frase llana
-                        if todo == "retry":
-                            continue
-                        if todo == "rewind":      # rectificar: se repite el paso de la acción con su escalera entera
-                            (i, tried) = self.rect_rewind()
-                            prev_failed = self.steps[i].get("c") == "falla"      # (un plan B repetido tiene que correr)
-                            continue
-                        self.set_kind(st)
-                        if todo == "deps":      # la rectificación no ha salido: el paso de la acción y los que dependían de él
-                            nxt = self.rect_deps(i)
-                            prev_failed, tried, i = nxt > i or self.steps[nxt].get("c") == "falla", [], nxt
-                            continue
-                        if todo == "planb":
-                            self._rect = None      # (un plan B cierra la rectificación abierta: lo ha previsto el autor)
-                            prev_failed, tried, i = True, [], self.block_end(i) + 1      # (los renglones de un fitxer, fuera)
-                            continue
-                        if todo == "fail" and self._rect and i != self._rect["k"]:      # ha fallado lo que la comprobaba
-                            nxt = self.rect_deps(i)      # (el FRENO cuenta UNA vez: el paso de la acción)
-                            prev_failed, tried, i = nxt > i or self.steps[nxt].get("c") == "falla", [], nxt
-                            continue
-                        if todo == "fail":
-                            nxt = self.give_up(i, e)
-                            if self._rect and nxt > i:      # el paso de la acción no ha salido al repetirlo: ya contado
-                                prev_failed, tried, i = True, [], self.rect_deps(i, counted=True)
-                                continue
-                            self._rect = None      # («Reintentar» en el FRENO: el paso empieza de cero)
-                            prev_failed, tried, i = True, [], (self.block_end(i) + 1 if nxt > i else nxt)
-                            continue
-                        self.say(str(e), "error")
-                        choice = self.ask("error", str(e) + self.why_extra(i),
-                                          escape=getattr(self, "_offer_escape", None) == i)
-                        if choice == "escape":      # el alumno ve la pantalla y decide cerrar lo que tapa
-                            self._offer_escape = None      # se ofrece una sola vez por paso
-                            tried.append('tecla "Escape"')
-                            try:
-                                self.run_action('tecla "Escape"')
-                            except vmlib.VMError:
-                                pass
-                            continue
-                        if choice == "retry":
-                            continue
-                        if choice == "stop":
-                            raise Stopped()
-                        prev_failed, tried = False, []      # lo probado en este paso no es del siguiente
-                    self.set_kind(st)
-                    self.done_steps.append(i)
-                    self.save_progress()
-                    i += 1
+            self.pasos(self.start, len(self.steps))
+            self.segunda_vuelta()      # (desatasco.py) UNA vez: lo que se dejó para el final
+            self.cerrar_pendientes()
             self.i = len(self.steps) - 1
             if self.verifier:
                 self.verifier.flush(25)      # los últimos pasos, antes de cerrar
@@ -1760,13 +1731,16 @@ class Run(TermSteps, GuiSteps, PcSteps, Recovery, Review, Rectify):
         except Stopped:
             self.say("Parado.", "warn")
             self.status = "stopped"
+            self.cerrar_pendientes()      # (lo dejado para el final sin volver a él: no hecho, nunca hecho)
             self.partial_docx()
         except vmlib.NoAPI as e:      # no es un fallo de la aplicación: falta instalar algo, y el aviso ya dice qué
             self.say(str(e), "error")
             self.status = "error"
+            self.cerrar_pendientes()
         except Exception as e:  # noqa: BLE001
             self.say(f"Algo ha fallado dentro de la aplicación ({type(e).__name__}: {e}). {CRASH}", "error")
             self.status = "error"
+            self.cerrar_pendientes()
             self.partial_docx()
         finally:
             self.prompt = None
@@ -1778,6 +1752,124 @@ class Run(TermSteps, GuiSteps, PcSteps, Recovery, Review, Rectify):
             for m in self.vms.values():
                 m.close()
             host.stop()      # deja de compartir la pantalla de este ordenador (y GNOME quita su indicador)
+
+    def pasos(self, i, end, cuales=None):
+        """El bucle de los pasos, de `i` hasta antes de `end`: cada paso con su escalera de rescate si falla. `cuales`: en
+        la segunda vuelta, los únicos pasos que se hacen (los demás se saltan). En la primera pasada, lo que va detrás de
+        un paso dejado para el final (mismo apartado y misma máquina) espera con él (`desatasco.detras_de_aparcado`)."""
+        prev_failed, tried = False, []
+        while i < end:
+            with self.busy:
+                self.i = i
+                if self._stop:
+                    raise Stopped()
+                self.review_pause()      # si el revisor ha visto un fallo en un paso anterior, se cuenta antes de seguir
+                st = self.steps[i]
+                cond = st.get("c") or ""
+                if cuales is not None and i not in cuales:      # (segunda vuelta) ni hecho otra vez ni de otra máquina
+                    i += 1
+                    continue
+                behind = self.detras_de_fallado(i) if cuales is not None else None
+                if behind is not None:      # (segunda vuelta) lo de detrás de uno que sigue sin salir no se hace a ciegas
+                    self.sin_hacer_detras(i, behind)
+                    prev_failed, i = False, i + 1
+                    continue
+                parked = self.detras_de_aparcado(i)
+                if parked is not None:      # espera con el paso del que depende a la segunda vuelta
+                    self.dejar_detras(i, parked)
+                    prev_failed, i = False, i + 1
+                    continue
+                try:
+                    # pasos con condición: plan B del anterior, o solo si se ve / no se ve / sale un texto
+                    if cond == "falla" and not prev_failed:
+                        i += 1
+                        continue
+                    if cond in ("veu", "noveu", "surt") and not self.cond_ok(st):
+                        prev_failed, i = False, i + 1
+                        continue
+                    self.step(st)
+                    held = self.rect_step_ok(i, tried)      # (el paso de una rectificación abierta: lo guarda ella)
+                    fixes = [] if held else [t for t in tried if not t.startswith(("(", "reintenta", "clic_marca"))]
+                    if fixes and "(memoria)" not in tried:
+                        core.mem_save(self.key(i), fixes)
+                        self.say("Guardo esta solución para la próxima vez.")
+                    prev_failed, tried = False, []
+                    if st["fn"] not in NOT_ACTIONS and not held:
+                        self._fails_row = 0
+                except Stopped:
+                    raise
+                except Exception as e:  # noqa: BLE001
+                    if isinstance(e, OSError) and not isinstance(e, vmlib.VMError):
+                        # un archivo que no se puede escribir (¿disco lleno?): repetir no lo arregla, ni la máquina tiene la culpa
+                        e = NoRetry(f"No puedo guardar un archivo de la práctica en «{self.outdir}» (¿disco lleno o sin "
+                                    f"permiso?): {e}")
+                    elif isinstance(e, LookupError):
+                        e = AppError(f"Algo ha fallado dentro de la aplicación ({type(e).__name__}: {e}). {CRASH}")
+                    if isinstance(e, host.Unavailable) or (self.on_pc() and not isinstance(e, (vmlib.VMError, AppError))):
+                        self.pc_lost()       # ya no se puede ver o manejar la pantalla de este ordenador
+                    elif not isinstance(e, (vmlib.VMError, AppError)):
+                        self.reconnect()     # fallo de conexión con VirtualBox: se vuelve a conectar al reintentar
+                    try:
+                        todo = self.rescue_order(i, e, tried)
+                    except core.Stuck as stuck:      # (sin alumno) la espera acotada de la escalera no ha servido
+                        todo, e = "fail", stuck      # (solo con `hazlo_tu` False): el paso falla con esa frase llana
+                    if todo == "retry":
+                        continue
+                    if todo == "rewind":      # rectificar: se repite el paso de la acción con su escalera entera
+                        (i, tried) = self.rect_rewind()
+                        prev_failed = self.steps[i].get("c") == "falla"      # (un plan B repetido tiene que correr)
+                        continue
+                    self.set_kind(st)
+                    if todo == "deps":      # la rectificación no ha salido: el paso de la acción y los que dependían de él
+                        nxt = self.rect_deps(i)
+                        prev_failed, tried, i = nxt > i or self.steps[nxt].get("c") == "falla", [], nxt
+                        continue
+                    if todo == "planb":
+                        self._rect = None      # (un plan B cierra la rectificación abierta: lo ha previsto el autor)
+                        prev_failed, tried, i = True, [], self.block_end(i) + 1      # (los renglones de un fitxer, fuera)
+                        continue
+                    if todo == "fail" and self._rect and i != self._rect["k"]:      # ha fallado lo que la comprobaba
+                        nxt = self.rect_deps(i)      # (el FRENO cuenta UNA vez: el paso de la acción)
+                        prev_failed, tried, i = nxt > i or self.steps[nxt].get("c") == "falla", [], nxt
+                        continue
+                    if todo == "fail":
+                        nxt = self.give_up(i, e)
+                        if self._rect and nxt > i:      # el paso de la acción no ha salido al repetirlo: ya contado
+                            prev_failed, tried, i = True, [], self.rect_deps(i, counted=True)
+                            continue
+                        self._rect = None      # («Reintentar» en el FRENO: el paso empieza de cero)
+                        # («Ya lo he hecho yo» en el FRENO: hecho por el alumno; su plan B no corre)
+                        prev_failed, tried, i = i not in self.done_steps, [], (self.block_end(i) + 1 if nxt > i else nxt)
+                        continue
+                    if todo == "hecho":      # (desatasco) lo que pedía el paso ya está hecho
+                        prev_failed, tried = False, []
+                    else:
+                        self.say(str(e), "error")
+                        choice = self.ask("error", str(e) + self.why_extra(i),
+                                          escape=getattr(self, "_offer_escape", None) == i)
+                        if choice == "escape":      # el alumno ve la pantalla y decide cerrar lo que tapa
+                            self._offer_escape = None      # se ofrece una sola vez por paso
+                            tried.append('tecla "Escape"')
+                            try:
+                                self.run_action('tecla "Escape"')
+                            except vmlib.VMError:
+                                pass
+                            continue
+                        if choice == "retry":      # «Reintentar»: la escalera entera otra vez, desde el principio
+                            tried = []
+                            self.de_cero(i)      # (también el desatasco de cada motivo)
+                            continue
+                        if choice == "stop":
+                            raise Stopped()
+                        prev_failed, tried = False, []      # lo probado en este paso no es del siguiente
+                self.set_kind(st)
+                self.done_steps.append(i)
+                self.__dict__.pop("_err_now", None)      # (el fallo de antes ya no es de nadie: no lo usa otro paso)
+                self.__dict__.pop("_hecho_ya", None)
+                if cuales is not None:
+                    self.fallo_resuelto(i)      # (ha salido en la segunda vuelta: fuera la foto del fallo)
+                self.save_progress()
+                i += 1
 
     def set_kind(self, st):
         """De qué tipo fue el último paso hecho: "orden" o "accion" (los de documento no lo cambian)."""
@@ -1810,6 +1902,14 @@ class Run(TermSteps, GuiSteps, PcSteps, Recovery, Review, Rectify):
                     rows.append(f"[{last + 1}] {self.line(self.steps[last])}")
                 rows.append(f"      {KIND_ES.get(e['kind'], e['kind'])}: {e['msg']}")
             rows += ["", "PASOS FALLIDOS: " + (", ".join(str(f["i"] + 1) for f in self.failed) or "ninguno")]
+            for f in sorted(self.failed, key=lambda f: f["i"]):      # (desatasco) cada uno con su porqué, en llano
+                why = f.get("porque") or desatasco.en_llano(f.get("motivo"))
+                rows.append(f"  · paso {f['i'] + 1}: {f['msg']}" + (f" (por qué: {why})" if why else "") +
+                            (" · lo he vuelto a intentar al final" if f.get("otra_vez") else ""))
+            other = self.por_otro_camino()
+            if other:      # (consulta.py) hechos con renglones que escribió la IA; la práctica del alumno no cambia
+                rows.append("PASOS HECHOS POR OTRO CAMINO: " + ", ".join(str(k + 1) for k in sorted(other)))
+                rows += [f"  · paso {k + 1}: " + " · ".join(other[k]) for k in sorted(other)]
             doubt = self.doubts()
             if doubt:      # (A1) dados por buenos solo porque lo dijo la IA
                 rows.append("PASOS SIN COMPROBAR: " + ", ".join(str(d["i"] + 1) for d in doubt))
@@ -1855,4 +1955,18 @@ class Run(TermSteps, GuiSteps, PcSteps, Recovery, Review, Rectify):
         self.outdir.mkdir(parents=True, exist_ok=True)
         cognom = re.sub(r"[^A-Za-z0-9_-]", "", self.vars.get("COGNOM", "")) or "alumne"
         path = self.outdir / f"{self.doc.get('practica') or 'practica'}-{cognom}.docx"
-        return report.build(meta, [tuple(e) for e in self.entries], str(path), template=template)
+        return report.build(meta, self.with_undone(meta["idioma"]), str(path), template=template)
+
+    def with_undone(self, lang):
+        """Las entradas del documento con un aviso en gris, en su sitio, por cada paso que no se ha podido hacer (con su
+        porqué en llano): el documento no finge que está hecho. Y otro por cada paso hecho por otro camino (lo escribió la
+        IA: su captura no es la de la práctica tal cual). `self.entries` no cambia."""
+        out = [tuple(e) for e in self.entries]
+        notes = [(f["i"], report.undone_text(lang, f["i"] + 1, f.get("porque") or desatasco.en_llano(f.get("motivo"))
+                                             or f.get("msg") or "")) for f in self.failed]
+        # (consulta.py) lo hecho por otro camino: la captura es de lo que escribió la IA, no de la práctica tal cual
+        notes += [(k, report.other_way_text(lang, k + 1)) for k in self.por_otro_camino()]
+        for i, text in sorted(notes, key=lambda x: x[0]):
+            k = next((n for n, e in enumerate(out) if e[0] > i), len(out))
+            out.insert(k, (i, "note", text))
+        return out

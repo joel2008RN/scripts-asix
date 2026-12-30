@@ -244,6 +244,8 @@ label.check small { display: block; opacity: .7; font-weight: 400; }
 .iatest { display: grid; gap: 4px; }
 .step.cur { outline: 2px solid var(--acc); background: color-mix(in srgb, var(--acc) 14%, var(--card)); }
 .step.ok { opacity: .55; }
+.step.parked { border-left: 3px dashed var(--warn-ink); }      /* lo dejado para el final (desatasco) */
+#now .parked { color: var(--warn-ink); }
 body.view .step { cursor: pointer; }
 #settings { font-size: 13px; background: var(--card); border: 1px solid var(--line); border-radius: var(--r2); padding: 6px 10px; }
 #settings summary { cursor: pointer; font-weight: 600; }

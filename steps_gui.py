@@ -404,7 +404,7 @@ class GuiSteps:
     def _pick(self, text, nth, timeout, strict=False, warn=False, skip_cmd=None, firm=False, exact=False):
         hits, _lk, lost = self._seek(text, timeout, strict, skip_cmd, firm=firm, exact=exact)
         if lost and not hits:
-            self.fail_step(f"No veo la ventana «{self.win}».")
+            self.fail_step(f"No veo la ventana «{self.win}».", motivo="sin_foco")
         same = sum(h["rank"] == hits[0]["rank"] for h in hits) if hits else 0
         if warn and nth == 1 and same > 1 and "|" not in text:
             self.note(f"«{text}» sale {same} veces en la pantalla; uso la primera.")
@@ -423,11 +423,11 @@ class GuiSteps:
             # (J, MPR-12) lo que queda a la vista es PARECIDO (otro renglón con el texto dentro) y también se pulsó ya: un
             # fallo normal (el bueno puede estar más abajo en la lista: la escalera sigue buscando), pero que diga la verdad
             que = ((self.__dict__.get("_rect") or {}).get("first") or {}).get("what") or "algo que no tocaba"
-            self.fail_step(f"Lo que veo parecido a «{text}» ya lo pulsé y abrió {que}: no lo vuelvo a pulsar.")
+            self.fail_step(f"Lo que veo parecido a «{text}» ya lo pulsé y abrió {que}: no lo vuelvo a pulsar.", motivo="no_encuentro")
         if getattr(self, "loose_seen", None):
             self.fail_step(f"No veo ningún «{text}» suelto; el único sitio donde sale es dentro de «{self.loose_seen[0]['text']}»: "
                            "no hago clic ahí. Puede que esté más arriba o más abajo en la lista; si de verdad es esa frase, "
-                           "pon la frase entera en el paso.")
+                           "pon la frase entera en el paso.", motivo="no_encuentro")
 
     def _first(self, text, timeout, strict=False, watch=True):
         """El mejor sitio del texto o None; con `watch=False` no se espera al alumno (para las pantallas de inicio de sesión)."""
@@ -477,7 +477,7 @@ class GuiSteps:
         programa atascado, el segundo clic se queda en cola y cae DENTRO de lo que salga. Devuelve si ha reaccionado."""
         if any(math.hypot(x - b["x"], y - b["y"]) <= 20 for b in (self.__dict__.get("avoid") or {}).get(self.i, ())
                if b.get("x") is not None):
-            self.fail_step("Ahí ya pulsé antes y salió algo que no tocaba: no vuelvo a pulsar ese sitio.")
+            self.fail_step("Ahí ya pulsé antes y salió algo que no tocaba: no vuelvo a pulsar ese sitio.", motivo="no_encuentro")
         m = self.machine()
         eff, before, after = self._press(x, y, button, double)
         if eff["changed"] or _reacted(before, after, (x, y)):
@@ -778,7 +778,7 @@ class GuiSteps:
         hit = self._pick(text, nth, 15, warn=True, firm=True)
         if not hit:
             self._not_loose(text)
-            self.fail_step(f"No encuentro el texto «{text}» en la pantalla de la VM.")
+            self.fail_step(f"No encuentro el texto «{text}» en la pantalla de la VM.", motivo="no_encuentro")
         again = lambda k=nth: self._pick(text, k, 1.0, firm=True)  # noqa: E731
         if self.click(hit["x"], hit["y"], button, double, quiet=True, refind=again):
             return
@@ -808,7 +808,7 @@ class GuiSteps:
         hit = self._pick(a[0], 1, 15, warn=True, firm=True)
         if not hit:
             self._not_loose(a[0])
-            self.fail_step(f"No encuentro el texto «{a[0]}» en la pantalla de la VM.")
+            self.fail_step(f"No encuentro el texto «{a[0]}» en la pantalla de la VM.", motivo="no_encuentro")
         dist = core.num(_arg(a, 2), 0)
         x, y = gui.near(hit, where, int(dist) if dist else None)
         w, h = self.machine().size()
@@ -835,8 +835,8 @@ class GuiSteps:
         point = self.find_icon(a[0], a[1])
         if not point:
             seen = getattr(self, "icon_seen", [])
-            raise vmlib.VMError(f"No encuentro el icono «{a[0]}»." + (" Rótulos que sí he leído: " + ", ".join(seen[:15]) + "." if seen else
-                                                                     " No he podido leer ningún rótulo en esta pantalla."))
+            raise core.con_motivo(vmlib.VMError(f"No encuentro el icono «{a[0]}»." + (" Rótulos que sí he leído: " + ", ".join(seen[:15]) + "." if seen else
+                                                                     " No he podido leer ningún rótulo en esta pantalla.")), "no_encuentro")
         self.click(point[0], point[1], 2 if fn == "clic_dret_icona" else 1, fn == "doble_clic_icona")
         self.park()
 
@@ -872,7 +872,7 @@ class GuiSteps:
             lk = self.look(fresh=True)
             if self.os_kind() == "windows" and self._error_window(lk):
                 m.key("escape")
-                raise core.NoRetry(f"Windows no encuentra «{prog}»: mira cómo se escribe (o si está instalado).")
+                raise core.con_motivo(core.NoRetry(f"Windows no encuentra «{prog}»: mira cómo se escribe (o si está instalado)."), "orden_fallida")
             return
         end = time.time() + 40
         while True:
@@ -884,11 +884,11 @@ class GuiSteps:
                 self.sleep(0.5)
             if self.os_kind() == "windows" and self._error_window(self.look()):
                 m.key("escape")
-                raise core.NoRetry(f"Windows no encuentra «{prog}»: mira cómo se escribe (o si está instalado).")
+                raise core.con_motivo(core.NoRetry(f"Windows no encuentra «{prog}»: mira cómo se escribe (o si está instalado)."), "orden_fallida")
             if time.time() > end:
                 front = self._front(self.look(fresh=True))
                 if not front or _same_box(front["box"], before):
-                    self.fail_step(f"He abierto «{prog}» pero en 40 s no veo «{expect}».")
+                    self.fail_step(f"He abierto «{prog}» pero en 40 s no veo «{expect}».", motivo="no_encuentro")
                 self._opened = {"i": self.i, "prog": prog, "box": front["box"]}      # el reintento no lo vuelve a lanzar
                 self._aim["ok"] = True      # (su ventana está: lo de dentro se busca ahora)
                 return self._look_inside(prog, expect, front["box"])
@@ -900,7 +900,7 @@ class GuiSteps:
         self.say(f"«{prog}» está abierto pero no veo «{expect}»: lo busco en las listas de su ventana.")
         if self._wheel_find(expect, (-1, 1), self._list_spots(box), turns=20):
             return
-        self.fail_step(f"He abierto «{prog}», pero no veo «{expect}» en su ventana (puede que haya salido en otro apartado).")
+        self.fail_step(f"He abierto «{prog}», pero no veo «{expect}» en su ventana (puede que haya salido en otro apartado).", motivo="no_encuentro")
 
     def _listed(self, items, prog, height):
         """¿Entre los resultados del buscador de GNOME hay un programa? Sale su rótulo (cortado: «Configurac…») empezando por
@@ -948,7 +948,7 @@ class GuiSteps:
             if self.find(boxes, 1, 1.0):      # XFCE: se cierra la ventana del error y queda el buscador
                 m.key("escape")
             if error:
-                raise core.NoRetry(f"No he podido ejecutar «{prog}»: la orden no existe o no está instalada.")
+                raise core.con_motivo(core.NoRetry(f"No he podido ejecutar «{prog}»: la orden no existe o no está instalada."), "orden_fallida")
             self.fail_step(f"He escrito «{prog}» y pulsado Intro dos veces, pero el cuadro «Ejecutar una orden» no lo ha lanzado.")
 
     def _win_enter_lost(self, prog):
@@ -994,7 +994,7 @@ class GuiSteps:
         if self.os_kind() == "windows":
             m.key("super+r")
             if not self.find(RUN_WIN, 1, 6):
-                self.fail_step("No ha salido el cuadro «Ejecutar» de Windows; no escribo nada para no teclear donde no toca.")
+                self.fail_step("No ha salido el cuadro «Ejecutar» de Windows; no escribo nada para no teclear donde no toca.", motivo="sin_foco")
             self.type(prog)
             if admin:
                 m.key("ctrl+shift+enter")
@@ -1007,7 +1007,7 @@ class GuiSteps:
             hit = self.find(boxes, 1, 6)
             if not hit:
                 m.key("escape")
-                self.fail_step("No ha salido el cuadro «Ejecutar una orden» (Alt+F2); no escribo nada para no teclear donde no toca.")
+                self.fail_step("No ha salido el cuadro «Ejecutar una orden» (Alt+F2); no escribo nada para no teclear donde no toca.", motivo="sin_foco")
             self.type(prog)
             self.after_input(limit=2.0)
             if not self._typed_in_box(prog, hit)[0]:      # falta alguna letra: se borra y se teclea otra vez (una sola)
@@ -1025,8 +1025,8 @@ class GuiSteps:
             if not self._listed(lk["items"], prog, m.size()[1]):
                 m.key("escape")
                 m.key("escape")
-                raise core.NoRetry(f"En el buscador no sale ningún programa llamado «{prog}»: no pulso Intro porque buscaría en "
-                                   "internet. Mira el nombre (o usa la orden, como `gnome-control-center`).")
+                raise core.con_motivo(core.NoRetry(f"En el buscador no sale ningún programa llamado «{prog}»: no pulso Intro porque buscaría en "
+                                   "internet. Mira el nombre (o usa la orden, como `gnome-control-center`)."), "no_encuentro")
             m.enter()
         self._launched(prog, expect, admin, before, pre)
         self._aim["ok"] = True
@@ -1071,7 +1071,7 @@ class GuiSteps:
         if self._term_front(lk):
             where = f"la ventana de «{prog}»" if prog else (f"la ventana «{st['w']}»" if st.get("w") else "la ventana del paso "
                                                                                                          f"{j + 1}")
-            self.fail_step(f"Delante está la terminal, no {where}: no tecleo ahí.")
+            self.fail_step(f"Delante está la terminal, no {where}: no tecleo ahí.", motivo="sin_foco")
 
     # ---------------------------------------------------------------- pasos: campos y casillas
 
@@ -1080,10 +1080,10 @@ class GuiSteps:
         self.guard()
         hits, lk, lost = self._seek(label, timeout, firm=True)
         if lost and not hits:
-            self.fail_step(f"No veo la ventana «{self.win}».")
+            self.fail_step(f"No veo la ventana «{self.win}».", motivo="sin_foco")
         if not hits:
             self._not_loose(label)
-            self.fail_step(f"No encuentro la etiqueta «{label}» en la pantalla de la VM.")
+            self.fail_step(f"No encuentro la etiqueta «{label}» en la pantalla de la VM.", motivo="no_encuentro")
         if nth:
             if nth > len(hits):
                 self.fail_step(f"«{label}» sale {len(hits)} veces y se pide la {nth}.ª.")
@@ -1131,7 +1131,7 @@ class GuiSteps:
                 pick = h, point
                 break
         if not pick:
-            self.fail_step(f"No veo dónde escribir junto a «{label}».")
+            self.fail_step(f"No veo dónde escribir junto a «{label}».", motivo="no_encuentro")
         hit, point = pick
         m = self.machine()
         is_ip = self.os_kind() == "windows" and re.fullmatch(r"\d{1,3}(\.\d{1,3}){3}", value.strip()) is not None
@@ -1141,7 +1141,7 @@ class GuiSteps:
         self.snap_aim(field={"point": point, "h": hit["h"], "secret": bool(SECRET.search(label))})
         eff, _before, _after = self._press(point[0], point[1], wait=1.0)
         if eff["changed"] and not eff["near"]:
-            self.fail_step(f"Al hacer clic en el campo de «{label}» ha cambiado otra cosa de la pantalla: no escribo nada.")
+            self.fail_step(f"Al hacer clic en el campo de «{label}» ha cambiado otra cosa de la pantalla: no escribo nada.", motivo="tapado")
         for attempt in (0, 1):
             if control:
                 self._type_ip(value)
@@ -1194,7 +1194,7 @@ class GuiSteps:
         found = [(h, gui.toggle(lk["png"], h)) for h in hits]
         found = [(h, c) for h, c in found if c]
         if not found:
-            self.fail_step(f"No veo ninguna casilla, opción ni interruptor junto a «{label}».")
+            self.fail_step(f"No veo ninguna casilla, opción ni interruptor junto a «{label}».", motivo="no_encuentro")
         if not nth and len(found) > 1 and found[0][0]["rank"] == found[1][0]["rank"]:
             self.note(f"«{label}» sale {len(found)} veces: uso la primera. Para elegir, indica cuál en el paso.")
         self._set_toggle(label, *found[0], want)
@@ -1206,7 +1206,7 @@ class GuiSteps:
         self.guard()
         hrow, hcol = self.find(row, 1, 12), self.find(col, 1, 6)
         if not hrow or not hcol:
-            self.fail_step(f"No encuentro «{row if not hrow else col}» en la pantalla de la VM.")
+            self.fail_step(f"No encuentro «{row if not hrow else col}» en la pantalla de la VM.", motivo="no_encuentro")
         lk = self.look()
         point = gui.cell(lk["items"], hrow, hcol)
         if not point:
@@ -1215,7 +1215,7 @@ class GuiSteps:
         spot = {"x": x, "y": y, "left": x, "right": x, "top": y - 8, "bottom": y + 8, "h": 16}
         ctl = gui.toggle(lk["png"], spot)
         if not ctl:
-            self.fail_step(f"No veo ninguna casilla en el cruce de «{row}» y «{col}».")
+            self.fail_step(f"No veo ninguna casilla en el cruce de «{row}» y «{col}».", motivo="no_encuentro")
         self._set_toggle(f"{row} · {col}", spot, ctl, want)
 
     do_desmarca_cella = do_marca_cella
@@ -1226,7 +1226,7 @@ class GuiSteps:
         hit = hits[0]
         point = gui.field(lk["png"], hit, "auto")
         if not point:
-            self.fail_step(f"No veo el desplegable junto a «{label}».")
+            self.fail_step(f"No veo el desplegable junto a «{label}».", motivo="no_encuentro")
         here = [_spot(h) for h in ocr.find_all(lk["items"], option) if h["rank"] < 5]      # lo que ya se ve elegido
         self._last_hit = hit
         self._press(point[0], point[1], wait=3.0)
@@ -1364,14 +1364,14 @@ class GuiSteps:
         if self._wheel_find(a[0], (way,), spots):
             return
         self.fail_step(f"He llegado al final de la lista y no sale «{a[0]}»" +
-                       (f" (he probado la rueda en {len(spots)} sitios de la ventana)." if len(spots) > 1 else "."))
+                       (f" (he probado la rueda en {len(spots)} sitios de la ventana)." if len(spots) > 1 else "."), motivo="no_encuentro")
 
     def do_espera_text(self, a, st):
         self.guard()
         prev = self.steps[self.i - 1] if 0 < self.i < len(self.steps) else {}
         cmd = (self.last_out or {}).get("cmd") if prev.get("fn") == "executa" else None      # (la orden tecleada no cuenta)
         if not self.locate(a[0], 1, core.num(a[1], 60), skip_cmd=cmd if cmd and len(cmd) > 8 else None):
-            self.fail_step(f"He esperado y no aparece «{a[0]}» en la pantalla de la VM.")
+            self.fail_step(f"He esperado y no aparece «{a[0]}» en la pantalla de la VM.", motivo="no_encuentro")
 
     def do_espera_no_text(self, a, st):
         """Espera a que el texto DEJE de verse: hacen falta dos miradas seguidas (con las dos lecturas) sin verlo, porque
@@ -1438,8 +1438,8 @@ class GuiSteps:
     def _give_up(self, m, why):
         m.key("escape")
         m.key("escape")
-        raise core.NoRetry(f"No he podido cambiar de usuario en esta máquina ({why}); hazlo tú en la máquina y pulsa "
-                           "«Ya lo he hecho yo, seguir».")
+        raise core.con_motivo(core.NoRetry(f"No he podido cambiar de usuario en esta máquina ({why}); hazlo tú en la máquina y pulsa "
+                           "«Ya lo he hecho yo, seguir»."), "no_encuentro")
 
     def _signin(self, m, timeout=40):
         """Espera a la pantalla de inicio de sesión (con la lista de usuarios); si sale la cortina, la quita con un clic."""
@@ -1491,7 +1491,7 @@ class GuiSteps:
                 break
             self.sleep(1)
         else:
-            self.fail_step(f"No sale el campo de la contraseña de «{user}» en la pantalla de inicio; hazlo a mano.")
+            self.fail_step(f"No sale el campo de la contraseña de «{user}» en la pantalla de inicio; hazlo a mano.", motivo="no_encuentro")
         point = lk["state"].get("field")
         if point:
             self._press(point[0], point[1], wait=1.0, guard=False)
@@ -1505,14 +1505,14 @@ class GuiSteps:
             kind = lk["state"]["kind"]
             if kind in ("login", "lock") and time.time() - start > 12:
                 self.fail_step(f"La contraseña de «{user}» no ha servido (hago un solo intento para no bloquear la cuenta). "
-                               "Mira la contraseña y entra a mano.")
+                               "Mira la contraseña y entra a mano.", motivo="de_alumno")
             quiet = not _is_image(lk["png"]) or (prev is not None and not _effect(prev, lk["png"])["changed"])
             still = still + 1 if kind == "desktop" and self._taskbar(lk) and quiet else 0
             prev = lk["png"]
             if still >= 2:
                 return
             self.sleep(2)
-        self.fail_step(f"«{user}» no llega a entrar en 5 minutos; mira la máquina.")
+        self.fail_step(f"«{user}» no llega a entrar en 5 minutos; mira la máquina.", motivo="no_responde")
 
     def do_sessio(self, a, st):
         user, password = a[0], a[1]
@@ -1556,7 +1556,7 @@ class GuiSteps:
         if kind == "windows":
             m.key("super+r")
             if not self.find(RUN_WIN, 1, 6):
-                self.fail_step("No ha salido el cuadro «Ejecutar» de Windows; no escribo nada para no teclear donde no toca.")
+                self.fail_step("No ha salido el cuadro «Ejecutar» de Windows; no escribo nada para no teclear donde no toca.", motivo="sin_foco")
             self.type("logoff" if close else "tsdiscon", enter=True)
             for _ in range(8):
                 self.sleep(1)

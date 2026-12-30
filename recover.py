@@ -423,6 +423,16 @@ def _program(cmd):
 SEARCHES_PER_RUN = 4
 PLAZO_FOROS = 12          # segundos como mucho que el paso espera a los foros (como la charla del Asistente)
 _REAL_ERROR = buscar.error
+_REAL_COMO = buscar.como
+# (desatasco, parte 2) un fallo SIN renglón de error (no se abre la terminal, algo tapa, la ventana está detrás) también se
+# busca en los foros, con una frase corta y fija por motivo y sistema: nunca nada de la pantalla, del alumno ni de sus
+# máquinas. Los motivos que no están aquí no se buscan (la máquina colgada o en negro, lo de VirtualBox, lo de la persona…)
+COMO_POR_MOTIVO = {
+    "sin_terminal": {"windows": "open powershell window keyboard shortcut", "linux": "open terminal emulator keyboard shortcut"},
+    "terminal_ocupada": {"windows": "command hangs does not return prompt", "linux": "command hangs does not return prompt"},
+    "tapado": {"windows": "close popup dialog covering window", "linux": "close popup dialog covering window"},
+    "sin_foco": {"windows": "bring window to front keyboard", "linux": "bring window to front keyboard"},
+}
 
 
 def _error_row(text):
@@ -1257,7 +1267,7 @@ class Recovery:
         undone = self.__dict__.pop("_undone_seen", "")
         if undone and any(t.startswith(("(ia deshecha: ", "(ia atras: ", "(memoria deshecha: ")) for t in tried):      # el título de lo que abrió, DENTRO de la valla
             seen = f"{ai.mask(undone, self.hidden())}\n{seen}".strip()
-        target = self.retype_target(i)      # (M2) en el Asistente, la orden que puede proponer corregida
+        target = self.retype_target(i)      # (M2) la orden que puede proponer corregida (en los dos sitios)
         if target:      # (M3) con su salida entera (el error solo lleva un trozo), DENTRO de la valla: viene de la pantalla
             said = " / ".join(str((self.last_out or {}).get("text") or "").split("\n"))[:1200] \
                 if (self.last_out or {}).get("cmd") == target[1] else ""
@@ -1408,11 +1418,13 @@ class Recovery:
     def forum_hints(self, i):
         """(PENSAR-M) Para que la IA de rescate sepa cómo arreglarlo: si el paso `i` va de una orden de terminal que ha
         dejado un renglón de error conocido, se busca ESE renglón en los foros y se devuelve el bloque de pistas
-        (`buscar.apuntes`) para la consulta. "" si no hay nada que buscar o no se ha encontrado nada.
+        (`buscar.apuntes`) para la consulta. "" si no hay nada que buscar o no se ha encontrado nada. (Desatasco, parte 2)
+        Si no hay renglón de error, se busca «cómo se hace» (`buscar.como`) con la frase fija del motivo del fallo
+        (`COMO_POR_MOTIVO`); lo encontrado sirve también para reescribir el paso (`consulta.py`).
 
-        Lo que sale a internet es solo el renglón del error pasado por `buscar.limpiar` sin el usuario, el equipo, las
-        máquinas ni lo tachado (`_private_words`): nunca la orden entera ni la pantalla. Nunca en este ordenador (solo en
-        las máquinas). Una búsqueda por paso (la segunda consulta del mismo paso reutiliza lo encontrado) y
+        Lo que sale a internet es solo el renglón del error (o esa frase fija) pasado por `buscar.limpiar` sin el usuario,
+        el equipo, las máquinas ni lo tachado (`_private_words`): nunca la orden entera ni la pantalla. Nunca en este
+        ordenador (solo en las máquinas). Una búsqueda por paso (la segunda consulta del mismo paso reutiliza lo encontrado) y
         `SEARCHES_PER_RUN` por ejecución, contando solo las de verdad (`consultas_web` de `buscar`: las de la caché no
         cuentan). Un fallo o un retraso de la red no hace fallar el paso: se pregunta sin pistas."""
         done = self.__dict__.setdefault("_hints_done", {})
@@ -1422,19 +1434,21 @@ class Recovery:
             return ""
         out = self._failed_out(i)
         row = _error_row(out.get("text")) if out else ""
-        if not row:
+        how = "" if row else self._como_buscar(i)      # (desatasco, parte 2) sin renglón de error: la frase de su motivo
+        if not row and not how:
             return ""
+        search, real = (buscar.error, _REAL_ERROR) if row else (buscar.como, _REAL_COMO)
         try:
-            if buscar.apagado() or (os.environ.get("SCRIPTS_ASIX_PRUEBAS") and buscar.error is _REAL_ERROR):
+            if buscar.apagado() or (os.environ.get("SCRIPTS_ASIX_PRUEBAS") and search is real):
                 return ""
             cuenta = self.__dict__.setdefault("busquedas", {})
             if len(cuenta.get("consultas_web") or []) >= SEARCHES_PER_RUN:
                 return ""
-            line = buscar.limpiar(row, quitar=self._private_words())
+            line = buscar.limpiar(row or how, quitar=self._private_words())
             if not line:
                 return ""
             done[i] = ""      # una sola búsqueda por paso, salga lo que salga
-            found = [f for f in (self._con_plazo(PLAZO_FOROS, buscar.error, line, self._system_name(), cuenta) or [])
+            found = [f for f in (self._con_plazo(PLAZO_FOROS, search, line, self._system_name(), cuenta) or [])
                      if isinstance(f, dict)]
             hints = buscar.apuntes(found).strip() if found else ""
         except core.Stopped:
@@ -1444,9 +1458,29 @@ class Recovery:
         if hints:
             site = str(found[0].get("sitio") or "los foros").replace(" (Stack Exchange)", "")
             name = ai.mask(str(found[0].get("titulo") or ""), self.hidden())[:100]
-            self.say(f"He buscado el error en los foros ({site}: «{name}»).", "info")
+            what = "el error" if row else "cómo hacerlo"
+            self.say(f"He buscado {what} en los foros ({site}: «{name}»).", "info")
         done[i] = hints
         return hints
+
+    def _err_de(self, i):
+        """El fallo de ahora, si es del paso `i` (None si no: el de otro paso no vale para este)."""
+        d = self.__dict__
+        return d.get("_err_now") if d.get("_err_now_i", i) == i else None
+
+    def _como_buscar(self, i):
+        """(desatasco, parte 2) La frase fija que se busca en los foros para el fallo de ahora del paso `i`, que no ha dejado
+        ningún renglón de error: la de su motivo y el sistema de la máquina (`COMO_POR_MOTIVO`), o "" si no hay ninguna."""
+        err = self._err_de(i)
+        if err is None:
+            return ""
+        try:
+            import desatasco      # (dentro: desatasco importa este archivo)
+            mot = desatasco.motivo(self, err)
+            kind = self.os_kind()
+        except Exception:  # noqa: BLE001
+            return ""
+        return (COMO_POR_MOTIVO.get(mot) or {}).get(kind, "")
 
     def ai_rest(self, why):
         """La IA no tiene cupo: se dice una sola vez en la práctica (no en cada paso que falla). Devuelve False."""
@@ -1638,7 +1672,7 @@ class Recovery:
         if self.students_screen(items, now.get("state") or {"who": ""}) or ai.needs_student([it["text"] for it in items]):
             return self._ai_student(i, said, lk)
         self.__dict__.setdefault("_ai_said", {})[i] = said
-        retype = self.retype_target(i)      # (M2) en el Asistente, lo que se arregla tecleando no es del alumno
+        retype = self.retype_target(i)      # (M2) lo que se arregla tecleando no es del alumno
         if self.steps[i]["fn"] in LOOK_STEPS and not retype:
             self.note(f"La IA pide que el alumno haga el paso {i + 1}, pero ese paso solo comprueba y en la pantalla no hay "
                       "nada suyo: no hay tarjeta, el paso queda fallado.", i, interno=True)
@@ -1654,9 +1688,10 @@ class Recovery:
 
     def retype_target(self, i):
         """(M2) La orden que la IA puede proponer corregida para el paso `i`: (paso de la orden, orden tal como se tecleó)
-        si el paso es un `executa` o mira la salida de uno (`ha_de_sortir`, la captura…); None si no la hay. Solo en el
-        Asistente (`hazlo_tu` False) y en las máquinas: en la pestaña «Código» todo sigue como siempre."""
-        if getattr(self, "hazlo_tu", True) or self.on_pc() or not 0 <= i < len(self.steps):
+        si el paso es un `executa` o mira la salida de uno (`ha_de_sortir`, la captura…); None si no la hay. En los dos
+        sitios (el Asistente y la pestaña «Código», con los mismos cerrojos de `_ai_retype`), solo en las máquinas: nunca en
+        este ordenador."""
+        if self.on_pc() or not 0 <= i < len(self.steps):
             return None
         st = self.steps[i]
         if st["fn"] == "executa" and st.get("a"):
@@ -1720,12 +1755,28 @@ class Recovery:
             self.note(f"La IA no ha encontrado otro camino para el paso {i + 1}: lo dejo fallado para replantearlo.", i,
                       interno=True)
             return False
+        if self.steps[i]["fn"] in LOOK_STEPS:      # (un paso que solo mira no se le pide al alumno: con la orden corregida
+            return False                           # que se le pudo proponer a la IA, tampoco)
         try:
             lk = lk or self.look(fresh=True)
         except core.Stopped:
             raise
         except Exception:  # noqa: BLE001  (sin mirada no se puede saber cuándo lo ha hecho el alumno)
             return False
+        # (desatasco) antes de «esto tienes que hacerlo tú»: la receta del motivo del fallo, sin IA (si en este paso ya se
+        # aplicó, no se repite); y si no, otro camino escrito por la IA (consulta.py). Lo que deja el paso hecho se apunta
+        # para que la escalera no lo repita (`engine.after_ai`)
+        # (solo con el fallo de ESTE paso; tras una duda del revisor sobre una acción ya hecha, nada: no se repite)
+        err = None if "(acción ya hecha: no se repite)" in tried else self._err_de(i)
+        if err is not None and hasattr(self, "desatascar"):
+            got = self.desatascar(i, err, tried)
+            if got in ("retry", "hecho"):
+                if got == "hecho":
+                    self.__dict__["_hecho_ya"] = i
+                return True
+            if hasattr(self, "reescribir") and self.reescribir(i, err, tried):
+                self.__dict__["_hecho_ya"] = i
+                return True
         return self._ai_student(i, self.__dict__.get("_ai_said", {}).get(i, ""), lk)
 
     def fail_msg(self, i, e):

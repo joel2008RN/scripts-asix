@@ -157,7 +157,7 @@ class PcSteps:
         try:
             host.launch_pt()
         except vmlib.VMError as e:
-            raise core.NoRetry(f"{e} Ábrelo tú con tu práctica y vuelve a empezar este apartado.") from e
+            raise core.con_motivo(core.NoRetry(f"{e} Ábrelo tú con tu práctica y vuelve a empezar este apartado."), "no_encuentro") from e
         self._pt_launched = True
         self.say("Packet Tracer no estaba abierto: lo abro.")
         for n in range(LAUNCH_WAIT):
@@ -165,8 +165,8 @@ class PcSteps:
                 break
             self.sleep(1.0)
         else:
-            raise core.NoRetry(f"He abierto Packet Tracer y en {LAUNCH_WAIT} segundos no ha salido ninguna ventana. Ábrelo "
-                               "tú con tu práctica y vuelve a empezar este apartado.")
+            raise core.con_motivo(core.NoRetry(f"He abierto Packet Tracer y en {LAUNCH_WAIT} segundos no ha salido ninguna ventana. Ábrelo "
+                               "tú con tu práctica y vuelve a empezar este apartado."), "no_encuentro")
         self.ask("manual", "He abierto Packet Tracer. Si te pide iniciar sesión, entra con tu cuenta; abre en él la red de "
                            "la práctica y pulsa «Hecho, continuar».")
 
@@ -180,10 +180,10 @@ class PcSteps:
                 break
             except host.Unavailable as e:      # no es cosa de esta ventana: aquí no se puede ver o manejar la pantalla
                 host.stop()
-                raise core.NoRetry(f"{e} Haz tú este apartado en Packet Tracer.") from e
+                raise core.con_motivo(core.NoRetry(f"{e} Haz tú este apartado en Packet Tracer."), "no_encuentro") from e
             except vmlib.VMError as e:
                 if attempt == 3:
-                    raise core.NoRetry(f"{e} Haz tú este apartado en Packet Tracer.") from e
+                    raise core.con_motivo(core.NoRetry(f"{e} Haz tú este apartado en Packet Tracer."), "no_encuentro") from e
                 try:      # con dos iguales (dos prácticas abiertas) la ventana SÍ está: lo que hay que decir es que sobra una
                     many = len(host.matches(title, host.windows(title)))
                 except host.Unavailable:
@@ -196,9 +196,9 @@ class PcSteps:
                              "cuanto la vea")
                 if not getattr(self, "hazlo_tu", True):      # (sin alumno) espera acotada y, si no, el paso falla en llano
                     if not self.wait_solo(f"pc {title}", lambda: self.pc_window_ready(title), SOLO_PC_SECS):
-                        raise core.Stuck(f"No encuentro lista la ventana «{title}» de Packet Tracer en este ordenador: "
+                        raise core.con_motivo(core.Stuck(f"No encuentro lista la ventana «{title}» de Packet Tracer en este ordenador: "
                                          f"he esperado {SOLO_PC_SECS} s y sigue igual"
-                                         + (f" (hay {many} con ese nombre)." if many > 1 else "."))
+                                         + (f" (hay {many} con ese nombre)." if many > 1 else ".")), "no_encuentro")
                     continue
                 self.wait_student(f"{what}.", check=lambda: self.pc_window_ready(title))
         self.say(f"Manejo la ventana «{title}» de este ordenador.")
@@ -277,21 +277,21 @@ class PcSteps:
             if self.pc_wait_window(dev):
                 return
         if done:
-            raise vmlib.VMError(f"He hecho clic en el icono de «{dev}» y no se ha abierto su ventana.")
+            raise core.con_motivo(vmlib.VMError(f"He hecho clic en el icono de «{dev}» y no se ha abierto su ventana."), "no_encuentro")
         if seen:
-            raise core.NoRetry(f"No veo el aparato «{dev}» en la ventana principal de Packet Tracer. Los nombres que veo "
+            raise core.con_motivo(core.NoRetry(f"No veo el aparato «{dev}» en la ventana principal de Packet Tracer. Los nombres que veo "
                                f"son: {', '.join(seen)}. Revisa el nombre en el guion (o que esté a la vista en el área de "
-                               "trabajo).")
-        raise core.NoRetry(f"No veo el aparato «{dev}» en la ventana principal de Packet Tracer: el área de trabajo "
-                           "está vacía o no se lee. Déjala a la vista, sin ventanas de aparato encima del icono.")
+                               "trabajo)."), "no_encuentro")
+        raise core.con_motivo(core.NoRetry(f"No veo el aparato «{dev}» en la ventana principal de Packet Tracer: el área de trabajo "
+                           "está vacía o no se lee. Déjala a la vista, sin ventanas de aparato encima del icono."), "no_encuentro")
 
     def pc_window(self, dev):
         """Deja delante y lista la ventana de ese aparato (si no está abierta, la abre desde la principal)."""
         self.pc_permit()
         found = len(host.matches(dev, host.windows(dev)))
         if found > 1:
-            raise core.NoRetry(f"Hay {found} ventanas de Packet Tracer llamadas «{dev}»: cierra las que sobren y vuelve a "
-                               "empezar.")
+            raise core.con_motivo(core.NoRetry(f"Hay {found} ventanas de Packet Tracer llamadas «{dev}»: cierra las que sobren y vuelve a "
+                               "empezar."), "tapado")
         if not found:
             self.pc_open_device(dev)
         self.cur = "pc:" + dev
@@ -319,7 +319,7 @@ class PcSteps:
                 self.after_input(limit=3.0)
                 if self.pc_shown(tab):
                     return
-        raise vmlib.VMError(f"No consigo abrir la pestaña «{tab}» de «{dev}»: no la veo o no se abre.")
+        raise core.con_motivo(vmlib.VMError(f"No consigo abrir la pestaña «{tab}» de «{dev}»: no la veo o no se abre."), "no_encuentro")
 
     def pc_cmd_open(self, items):
         """¿Hay un Command Prompt abierto dentro de la pestaña Desktop? (se ve su cabecera o un «C:\\>»)"""
@@ -337,15 +337,15 @@ class PcSteps:
             png, items, zone = self.pc_look(below, union=True)
             hit = label(items, util, zone)
         if not hit:
-            raise vmlib.VMError(f"No veo la utilidad «{util}» en la pestaña Desktop de «{dev}».")
+            raise core.con_motivo(vmlib.VMError(f"No veo la utilidad «{util}» en la pestaña Desktop de «{dev}»."), "no_encuentro")
         m.click(*gui.near(hit, "sobre"))
         after = self.after_input(limit=4.0)
         items, _zone = self.pc_read(after, below)
         if util == "Command Prompt":
             if not self.pc_cmd_open(items):
-                raise vmlib.VMError(f"No se ha abierto el Command Prompt de «{dev}».")
+                raise core.con_motivo(vmlib.VMError(f"No se ha abierto el Command Prompt de «{dev}»."), "no_encuentro")
         elif not gui.effect(png, after)["changed"] and not ocr.find(items, "Terminal Configuration|IP Configuration"):
-            raise vmlib.VMError(f"No se ha abierto «{util}» en «{dev}».")
+            raise core.con_motivo(vmlib.VMError(f"No se ha abierto «{util}» en «{dev}»."), "no_encuentro")
         if util == "Terminal":
             ok = ocr.find(items, "OK")      # el aviso «Terminal Configuration» se acepta tal cual: es el de siempre
             if ok:
@@ -375,7 +375,7 @@ class PcSteps:
         png = self.look(fresh=True)["png"]
         box = self.pc_box(png)
         if box is None:
-            raise vmlib.VMError(f"No veo la zona de texto de la consola de «{self.cur[3:]}».")
+            raise core.con_motivo(vmlib.VMError(f"No veo la zona de texto de la consola de «{self.cur[3:]}»."), "no_encuentro")
         m.click((box[0] + box[2]) // 2, (box[1] + box[3]) // 2)
         m.kind = console
         self.ts().update(photo=None, open=True, prompt="", cisco=None)
@@ -441,5 +441,5 @@ class PcSteps:
             if not turn:
                 self.sleep(1.5)      # la pantalla va con retraso: se vuelve a leer una vez
                 self.last_out = None
-        raise vmlib.VMError(f"«{pc}» no ha quedado con {', '.join(missing)}: en su Command Prompt leo "
-                            f"{', '.join(got) or 'otra cosa'}.")
+        raise core.con_motivo(vmlib.VMError(f"«{pc}» no ha quedado con {', '.join(missing)}: en su Command Prompt leo "
+                            f"{', '.join(got) or 'otra cosa'}."), "orden_fallida")
