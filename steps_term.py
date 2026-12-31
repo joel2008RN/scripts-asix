@@ -32,12 +32,19 @@ import term
 import vm as vmlib
 
 ANSWERS = ("escriu", "tecla", "tecleja")       # pasos con los que el guion contesta a lo que pregunta una orden
+# (encargo «preguntas») los que pueden ir entre la pregunta de una orden y la respuesta del guion sin tocar la terminal
+# (los que la miran: una captura de la pregunta, comprobar que ha salido)
+MIRAN_ANTES = ("text", "context", "captura_vm", "captura", "espera", "ha_de_sortir", "espera_text")
 FIX_TRIES = 2                                  # cada tecla de arreglo (q, Ctrl+U, Ctrl+C, Intro) se prueba como mucho 2 veces
 WAIT_CAP = 90                                  # segundos como mucho esperando una terminal mientras su pantalla cambia
 BG_ROWS = 40                                   # renglones de terminal donde se busca el indicador tapado por un `prog &`
 REWRITES = 2                                   # una orden que no sale bien escrita se borra y se reescribe como mucho 2 veces
 ASK_QUIET = 2.0                                # segundos quieta con una pregunta clara antes de contestarla sola o cancelarla
 ASK_MAX = 8                                    # respuestas solas a una misma orden, como mucho
+# (encargo «preguntas», A) una pregunta que solo puede decidir la persona: su tarjeta, con estos botones (el «sí» y el
+# «no» llevan detrás la tecla que enseña la propia pregunta); como mucho DECIDE_MAX tarjetas por orden y paso
+DECIDE_MAX = 4
+CANCELAR, YA_CONTESTADA = "Cancelar la orden", "Ya la he contestado yo"
 # (integridad, tarea 2) una orden que al pasar su tiempo aún no ha escrito NADA: se espera la mitad de su tiempo más,
 # entre 5 y 20 s, mientras siga sin salir nada
 GRACE_SHARE, GRACE_MIN, GRACE_MAX = 0.5, 5.0, 20.0
@@ -343,6 +350,25 @@ def _logical_lines(out):
     if len(cur) > 1:
         lines += ["".join(cur), " ".join(cur)]
     return lines
+
+
+def _above(out):
+    """Los últimos renglones (como mucho 3) que la orden ha escrito encima de su pregunta: lo que se enseña en la tarjeta
+    de decidir (lo que dicen que se va a perder, si lo dicen)."""
+    rows = list((out or {}).get("rows") or ())
+    rows = rows[:term._ask_start(rows)] if rows else []
+    texts = [str(r.get("text") if isinstance(r, dict) else r or "").strip() for r in rows]
+    return [t for t in texts if t][-3:]
+
+
+# (encargo «preguntas») por qué no se corta sola una pregunta sin riesgo que el guion no contesta
+YA_HIZO = "ya ha escrito cosas y no se puede repetir: si la corto, puede quedar a medias"
+# (encargo «preguntas») una pregunta que enseña lo que vale Intro («Delete filename [vlan.dat]?», «Archivo [a.txt]:»)
+_PROPONE = re.compile(r"\[([^\[\]/]{0,40})\]\s*[?:]$")
+
+
+def _ask_bare(ask):
+    return term._bare(str(ask or "")).strip()
 
 
 def _orden_repetible(cmd):
@@ -670,6 +696,8 @@ class TermSteps:
             last = rows[-1]["text"] if rows else ""
             if w is None and self.os_kind() == "cisco" and self._cisco_like(last):
                 w = "prompt"
+            if w == "question" and term.asks_secret(last):
+                w = "password"      # (pide un secreto: la tarjeta de la contraseña de siempre, nunca la de decidir)
             fix = None
             if w == "prompt":
                 if term.dirty(rows):
@@ -712,13 +740,10 @@ class TermSteps:
                         f"La terminal de «{self._label()}» sigue con «{left['cmd'][:50]}» (del paso {left['i'] + 1}): ya tiene "
                         f"su respuesta y aún no ha terminado. No la corto: ya ha hecho cosas y no se puede repetir."),
                         "terminal_ocupada", visto=last[:80])
-                if left and ocr.same(last.strip(), left["q"]):      # (1 bis) la que se dejó sin cancelar a propósito
-                    raise core.con_motivo(core.NoRetry(
-                        f"La terminal de «{self._label()}» sigue esperando la respuesta a «{left['q'][:80]}» (la pregunta "
-                        f"«{left['cmd'][:50]}», del paso {left['i'] + 1}): no la cancelo, porque esa orden ya ha hecho cosas y "
-                        "no se puede repetir."), "terminal_ocupada", visto=last[:80])
                 if self.os_kind() == "cisco" and "initial configuration dialog" in ocr.norm(last):
                     fix = "no"      # el diálogo inicial de un router nuevo: se contesta «no» (configurar a mano)
+                elif self._pending_card(png, box, last, left):
+                    continue      # (encargo «preguntas», B) la ha decidido la persona en su tarjeta: se vuelve a mirar
                 else:
                     self.note(f"La orden anterior preguntaba «{last[:80]}» y el guion no contestaba: la he cancelado.")
                     fix = "ctrl+c"
@@ -754,6 +779,33 @@ class TermSteps:
                 m.key(fix)
             self.after_input(box)
         self.fail_step(f"La terminal de «{self._label()}» no queda lista para escribir.", motivo="terminal_ocupada")
+
+    def _pending_card(self, png, box, last, left):
+        """(encargo «preguntas», B) Antes de teclear, la terminal espera la respuesta a una pregunta que no ha lanzado este
+        paso: una que se dejó (`dejada`) o una de otra vez que se usó la app. Se decide igual que a mitad de una orden: si
+        es de riesgo, o si su orden ya ha escrito cosas y no se puede repetir, la tarjeta de decidir (True: se vuelve a
+        mirar la terminal; con «Cancelar la orden», antes Ctrl+C). Si no (no ha escrito nada, o se puede repetir), False:
+        se cancela sola con Ctrl+C, como siempre (también la confirmación de antes de empezar, `term.asks_first`). Sin
+        saber si ha escrito algo (su renglón ya no se ve), no se corta sola: como en `_unanswered`, lo que no se sabe no
+        se da por hecho."""
+        ask = last.strip()
+        mine = left if left and ocr.same(ask, left.get("q", "")) else None
+        ctx = term.ask_context(term.tail(png, box, 14))
+        cmd = (mine or {}).get("cmd") or ctx["cmd"]
+        nada = mine["nada"] if mine and "nada" in mine else ctx["nada"]
+        risk = self._risk(cmd, ask, ctx["encima"])
+        if not risk and (nada is True or term.asks_first(ask) or _orden_repetible(cmd)):
+            return False      # (no había hecho nada: la confirmación de antes de empezar tampoco, como en `_unanswered`)
+        k = mine["i"] if mine else None
+        got = self._decide(cmd, ask, ctx["encima"], risk or YA_HIZO, box, owner=k, pending=True)
+        if got == "cancel":
+            self.machine().key("ctrl+c")
+            self.after_input(box)
+            self.note(f"Has cancelado «{(cmd or ask)[:50]}» con Ctrl+C" + (f" (del paso {k + 1})" if k is not None else "") +
+                      ": sigo.")
+        if got != "yo":
+            self.ts().pop("dejada", None)
+        return True
 
     def _tarde(self, ts, png):
         """(integridad, tarea 2) Antes de teclear la orden de este paso: si la de un paso anterior no había terminado a su
@@ -1477,7 +1529,7 @@ class TermSteps:
         end = time.time() + limit
         png = self.after_input(box)
         prev, still, read_at, full_at = png, time.time(), 0.0, time.time()
-        out, said, win, answered = None, set(), None, []
+        out, said, win, answered, told = None, set(), None, [], []
         # (la pregunta que ha contestado el guion con su escriu sigue a la vista, con la respuesta detrás, hasta que la
         # orden escribe algo más: esa no se vuelve a contestar sola)
         asked_before = self.__dict__.pop("_pending_ask", None)
@@ -1500,6 +1552,8 @@ class TermSteps:
                 win = bg and w is None and self._new_window(sent, png, box)
                 if win:
                     break      # lanzada con «&», ha abierto una ventana encima: lo de debajo ya no es la terminal
+                if w == "question" and term.asks_secret(out["last"]):
+                    w = "password"      # (una pregunta que pide un secreto: la tarjeta de la contraseña, nunca la de decidir)
                 mine = w == "password" and self._own_password(out["last"])      # passwd de su propia cuenta
                 if w == "sudo" or mine or (w in ("password", "login") and next_fn != "escriu"):
                     what = "la contraseña de sudo" if w == "sudo" else "una contraseña" if w == "password" else "iniciar sesión"
@@ -1518,7 +1572,8 @@ class TermSteps:
                     if next_fn in ANSWERS:
                         self._pending, self._pending_ask = (cmd, limit, sent), out["last"].strip()
                         break
-                    if cisco and re.search(r"\[[\w.-]*\]\?$|\[confirm\]$", out["last"].strip()) and out["last"] not in said:
+                    cisco_ask = cisco and re.search(r"\[[\w.-]*\]\?$|\[confirm\]$", out["last"].strip())
+                    if cisco_ask and out["last"] not in said and not self._risk(cmd, out["last"].strip(), out.get("rows") or ()):
                         said.add(out["last"])      # «Destination filename [startup-config]?»: vale lo que propone
                         m.enter()
                         png = prev = self.after_input(box)
@@ -1526,13 +1581,19 @@ class TermSteps:
                         continue
                     ask = out["last"].strip()
                     # (la ya contestada sigue en su renglón, con lo tecleado detrás, hasta que la orden escribe algo más:
-                    # esa no se vuelve a contestar, y para darla por no contestada se espera el tiempo entero de la orden)
-                    again = any(ocr.fold(ask).startswith(ocr.fold(a)) for a in answered)
+                    # esa no se vuelve a contestar, y para darla por no contestada se espera el tiempo entero de la orden;
+                    # la que la persona dice que ha contestado ella, solo si se ve algo tecleado detrás)
+                    fa = ocr.fold(ask)
+                    again = any(fa.startswith(ocr.fold(a)) for a in answered) or \
+                        any(fa.startswith(ocr.fold(a)) and len(fa) > len(ocr.fold(a)) for a in told)
                     clear = (w == "yesno" or term.default_enter(ask)) and not again      # (no puede ser otra cosa)
                     if again and now >= end:
                         self._answered_silent(cmd, ask, limit)      # (ya tiene su respuesta: no es «falta un escriu»)
-                    if self._alone() and (now >= end or (clear and now - still >= ASK_QUIET)):
-                        key = "" if again or len(answered) >= ASK_MAX else self._answer_alone(cmd, ask, out)
+                    # (encargo «preguntas», A) la de riesgo es de la persona, en los tres modos: su tarjeta, sin teclear nada
+                    risk = "" if again else self._risk(cmd, ask, out.get("rows") or ())
+                    sure = clear or (bool(risk) and (any(term.answer_keys(ask)) or bool(cisco_ask)))
+                    if not again and (risk or self._alone()) and (now >= end or (sure and now - still >= ASK_QUIET)):
+                        key = "" if risk or len(answered) >= ASK_MAX else self._answer_alone(cmd, ask, out)
                         if key:
                             answered.append(ask)
                             m.release_keys()
@@ -1542,7 +1603,17 @@ class TermSteps:
                             png = prev = self.after_input(box)
                             end, still = time.time() + limit, time.time()      # (la orden sigue: su tiempo, de nuevo)
                             continue
-                        self._unanswered(cmd, ask, first=not answered and not resumed and term.asks_first(ask))
+                        if not risk:      # (B) se cancela si se puede repetir o si aún no ha escrito nada
+                            self._unanswered(cmd, ask, out, first=not answered and not resumed)
+                        got = self._decide(cmd, ask, _above(out), risk or YA_HIZO, box)
+                        if got == "cancel":
+                            self._cancelled(cmd, ask)
+                        if got == "typed":      # (lo ha decidido la persona: si la orden sale mal, ni IA ni otro camino)
+                            self.__dict__.setdefault("_decididos", set()).add(self.i)
+                        (answered if got == "typed" else told).append(ask)
+                        png = prev = self.after_input(box)
+                        end, still = time.time() + limit, time.time()      # (la orden sigue: su tiempo, de nuevo)
+                        continue
                     if now >= end:
                         self.fail_step(f"«{cmd[:50]}» pregunta «{out['last'][:80]}» y el guion no contesta (falta un escriu).",
                                        motivo="terminal_ocupada", visto=out["last"][:80])
@@ -1632,7 +1703,7 @@ class TermSteps:
         - sin IA, Intro solo si la pregunta enseña lo que vale Intro y es lo que la práctica quería («[S/n]», «[]:»);
         - con «ia», la IA elige de una lista cerrada (Intro, sí, no o dejarla: `ai.answer_question`), una consulta dentro
           de los topes de siempre. Lo que se contesta se dice en el registro y en los avisos del final."""
-        why = term.ask_risk(ask, cmd, out.get("rows") or ()) or ("la orden pide permiso" if peligro.peligrosa(cmd) else "")
+        why = self._risk(cmd, ask, out.get("rows") or ())
         if why:
             self.note(f"«{cmd[:50]}» pregunta «{ask[:80]}»: no la contesto sola ({why}).", interno=True)
             return ""
@@ -1668,23 +1739,104 @@ class TermSteps:
         calls[self.i] = calls.get(self.i, 0) + 1
         return True
 
-    def _unanswered(self, cmd, ask, first=False):
-        """La pregunta `ask` de `cmd` se queda sin contestar: el paso falla sin repetirse (el guion seguiría sin traer la
-        respuesta). Para no dejar colgados los pasos de detrás, se cancela con Ctrl+C si la orden se puede repetir o si aún
-        no ha hecho nada (`first`: es la confirmación de antes de empezar y no se le ha contestado nada); si no, se deja
-        esperando, se apunta (`dejada`: el paso siguiente no la corta a ciegas) y se dice claro."""
+    @staticmethod
+    def _risk(cmd, ask, rows=()):
+        """Por qué la pregunta `ask` de `cmd` no se contesta sin la persona (en llano), o "": habla de borrar, sobrescribir
+        o perder algo, pide un secreto, la orden borra, lo de encima avisa de que algo se va a perder (`term.ask_risk`) o la
+        orden pide permiso (`peligro.peligrosa`)."""
+        return term.ask_risk(ask, cmd, rows) or ("la orden pide permiso" if cmd and peligro.peligrosa(cmd) else "")
+
+    def _unanswered(self, cmd, ask, out, first=False):
+        """(encargo «preguntas», B) La pregunta sin riesgo `ask` de `cmd` no se puede contestar sola. Se cancela con Ctrl+C
+        (y el paso falla sin repetirse: el guion seguiría sin traer la respuesta) si la orden se puede repetir o si aún no
+        había hecho nada: `first` (no se le ha contestado nada) y, o bien entre el renglón de la orden y la pregunta no ha
+        salido nada (`term.nothing_before`, con la orden larga en dos renglones contada como orden), o bien es la
+        confirmación de antes de empezar (`term.asks_first`). Si no, vuelve sin hacer nada: lo decide la persona en su
+        tarjeta (`_decide`), nunca se deja la terminal esperando en silencio."""
         ts, m = self.ts(), self.machine()
         rep = _orden_repetible(cmd)
-        if rep or first:
+        if rep or (first and (term.nothing_before(out) or term.asks_first(ask))):
             m.key("ctrl+c")
             self.after_input(ts["box"])
             why = "se puede repetir" if rep else "aún no había hecho nada"
             raise core.con_motivo(core.NoRetry(f"«{cmd[:50]}» pregunta «{ask[:80]}» y el guion no contesta (falta un escriu): "
                                                f"la he cancelado con Ctrl+C ({why})."), "orden_fallida", visto=ask[:80])
-        ts["dejada"] = {"q": ask, "cmd": cmd, "i": self.i}
+
+    def _decide(self, cmd, ask, above, why, box, owner=None, pending=False):
+        """(encargo «preguntas», A) Una pregunta de la terminal que solo puede decidir la persona: su tarjeta (de la clase
+        «decidir», en los tres modos y en el Asistente), con la orden, la pregunta y lo que pone encima. Mientras espera no
+        se teclea nada. Botones: el «sí» y el «no» que enseña la propia pregunta (`term.answer_keys`), o el Intro si lo que
+        enseña es lo que propone («[vlan.dat]?»); si no enseña nada de eso, no salen; y siempre «Cancelar la orden» y «Ya
+        la he contestado yo». Devuelve "typed" (se ha tecleado lo elegido y su Intro), "cancel" (lo corta quien llama: el
+        paso queda sin hacer) o "yo" (se vuelve a mirar la pantalla). Lo elegido (también el Ctrl+C) solo se manda si la
+        terminal `box` sigue igual que cuando salió la tarjeta: si ha cambiado, la ha contestado la persona. `pending`: la
+        pregunta no es de este paso (de `owner`, o de otra vez que se usó la app, None). Como mucho `DECIDE_MAX` tarjetas
+        seguidas con la MISMA pregunta sin que cambie nada (la persona dice que la ha contestado y no es verdad): después,
+        la pregunta se deja dicha y el paso falla; el paso siguiente que necesite la terminal vuelve a sacar la tarjeta."""
+        ts, m = self.ts(), self.machine()
+        k = owner if pending else self.i
+        seen = ts.setdefault("decididas", {})
+        key, q = (self.i, k, cmd), ocr.fold(ask)
+        n = seen[key]["n"] + 1 if key in seen and seen[key]["q"] == q else 1
+        seen[key] = {"q": q, "n": n}
+        if n > DECIDE_MAX:
+            ts["dejada"] = {"q": ask, "cmd": cmd, "i": k}
+            raise core.con_motivo(core.NoRetry(
+                f"La terminal de «{self._label()}» sigue esperando la respuesta a «{ask[:80]}» después de {DECIDE_MAX} "
+                "tarjetas: la dejo sin contestar."), "terminal_ocupada", visto=ask[:80], decidido="sin_respuesta")
+        yes, no = term.answer_keys(ask)
+        keys = {f"Sí ({yes})": yes, f"No ({no})": no} if yes and no else {}
+        prop = None if keys else _PROPONE.search(_ask_bare(ask))
+        if prop:
+            said = prop.group(1).strip()
+            keys = {(f"Aceptar «{said[:30]}» (Intro)" if said and said.lower() != "confirm" else "Aceptar (Intro)"): ""}
+        options = list(keys) + [CANCELAR, YA_CONTESTADA]
+        whose = f"«{cmd[:60]}» pregunta" if cmd else f"La terminal de «{self._label()}» espera la respuesta a"
+        shown = " / ".join(a[:70] for a in above)
+        self.say(f"{whose} «{ask[:80]}» y el guion no trae la respuesta. No la contesto yo ({why}): te toca decidir.", "warn")
+        before = m.screenshot()
+        heart = getattr(self, "heart", None)
+        if heart and not self.on_pc():
+            heart.unwatch(m)      # (mientras decide, a esa máquina no se le toca nada)
+        try:
+            ans = self.ask("vm", f"{whose} «{ask[:100]}» y el guion no trae la respuesta. No la contesto yo: {why}." +
+                           (f" Encima pone: «{shown}»." if shown else "") + " ¿Qué hago?", options=options, decidir=True,
+                           cmd=cmd, pregunta=ask, encima=list(above))
+        finally:
+            if heart and not self.on_pc():
+                heart.watch(m)
+        if ans == CANCELAR or ans in keys:
+            now = m.screenshot()
+            if box is None or not (self._still(before, now, box) and self._tail_text(before, box) == self._tail_text(now, box)):
+                what = "Ctrl+C" if ans == CANCELAR else f"«{keys[ans] or 'Intro'}»"
+                self.note(f"La terminal ha cambiado mientras decidías: no mando {what}; vuelvo a mirarla.", interno=False)
+                return "yo"
+            if ans == CANCELAR:
+                seen.pop(key, None)
+                return "cancel"
+            m.release_keys()
+            if keys[ans]:
+                m.type(keys[ans])
+            m.enter()
+            seen.pop(key, None)      # (contestada: si vuelve a preguntar, es otra vez desde el principio)
+            self.note(f"{whose} «{ask[:80]}»: has elegido «{ans}» y lo he tecleado.", interno=False)
+            return "typed"
+        self.note(f"{whose} «{ask[:80]}»: dices que la has contestado tú. Vuelvo a mirar la terminal.", interno=False)
+        return "yo"
+
+    @staticmethod
+    def _tail_text(png, box):
+        return [r.get("text", "").strip() for r in term.tail(png, box, 2)]
+
+    def _cancelled(self, cmd, ask):
+        """La persona ha elegido «Cancelar la orden»: Ctrl+C, y el paso queda sin hacer con su motivo (no se repite, ni se
+        busca otro camino: lo ha decidido ella)."""
+        m, ts = self.machine(), self.ts()
+        m.key("ctrl+c")
+        self.after_input(ts.get("box"))
         raise core.con_motivo(core.NoRetry(
-            f"«{cmd[:50]}» pregunta «{ask[:80]}» y el guion no contesta (falta un escriu). No la cancelo: ya ha hecho cosas y "
-            "no se puede repetir, así que la terminal se queda esperando esa respuesta."), "terminal_ocupada", visto=ask[:80])
+            f"«{cmd[:50]}» preguntaba «{ask[:80]}» y el guion no contesta: has elegido cancelarla (Ctrl+C). El paso queda "
+            "sin hacer."), "orden_fallida", visto=ask[:80], decidido="cancelar")
 
     def _done(self, cmd, sent, png, out, next_fn, limit, quiet):
         """Lo que se hace con la salida de una orden: guardarla, aprender el indicador nuevo y avisar de errores."""
@@ -1839,7 +1991,15 @@ class TermSteps:
     # ---------------------------------------------------------------- pasos
 
     def _next_fn(self):
-        return self.steps[self.i + 1]["fn"] if self.i + 1 < len(self.steps) else ""
+        """El paso siguiente. Si detrás vienen pasos que solo miran o documentan (una captura de la pregunta, un texto, una
+        espera) y luego la respuesta del guion (escriu, tecla), esa respuesta: la pregunta la contesta el guion."""
+        j = self.i + 1
+        k = j
+        while k < len(self.steps) and self.steps[k]["fn"] in MIRAN_ANTES and not self.steps[k].get("c"):
+            k += 1
+        if k > j and k < len(self.steps) and self.steps[k]["fn"] in ANSWERS and not self.steps[k].get("c"):
+            return self.steps[k]["fn"]
+        return self.steps[j]["fn"] if j < len(self.steps) else ""
 
     def _exec(self, cmd, secs="", quiet=False):
         """Escribe la orden comprobada, Intro y espera a que termine. Devuelve su salida (`self.last_out`)."""
@@ -2159,8 +2319,24 @@ class TermSteps:
     def do_fi_fitxer(self, a, st):
         """El final del bloque lo cierra `fitxer`."""
 
+    def _sin_su_orden(self, what):
+        """(encargo «preguntas», C) Una comprobación que mira la salida de la orden de antes no vale sin esa orden: si no
+        se llegó a teclear o no terminó (falló, se aparcó, se quedó preguntando, se canceló), falla diciendo de qué paso
+        depende (no se mira la pantalla: lo que se viera sería de antes, o el texto de la propia orden o de su pregunta), y
+        espera o se repite junto con él."""
+        p = getattr(self, "orden_sin_hacer", lambda: None)()
+        if not p:
+            return
+        k = p["i"]
+        why = "se ha dado por hecho sin teclear su orden" if p.get("saltada") else \
+            f"no ha terminado (no ha salido la respuesta a su pregunta del paso {p['tras'] + 1})" if p.get("tras") is not None \
+            else "no se ha hecho"
+        raise core.con_motivo(core.NoRetry(f"No compruebo {what}: depende del paso {k + 1} («{p['cmd'][:50]}»), que {why}."),
+                              "sin_orden", depende=k)
+
     def do_ha_de_sortir(self, a, st):
         secs = core.num((a[1:2] or [""])[0], 8)
+        self._sin_su_orden(f"que salga «{a[0][:60]}»")      # (también tras la respuesta fallida a su pregunta)
         if self.last_kind != "orden":      # tras una acción: en la ventana de delante
             if not self.find(a[0], 1, secs):
                 self.fail_step(f"No veo «{a[0]}» en la pantalla.", motivo="no_encuentro")
@@ -2197,6 +2373,7 @@ class TermSteps:
         """Guarda en una variable un dato leído de la salida de la última orden (o de la pantalla). Nunca inventa: si no
         lo encuentra, el paso falla. Con varios candidatos y sin ancla, la IA (si la hay) elige ENTRE ellos."""
         var, kind, near = a[0].strip(), a[1].strip(), (a[2:3] or [""])[0]
+        self._sin_su_orden(f"el dato {var}")
         if self.last_kind == "orden" and self.last_out:
             rows, where, png = self.last_out["rows"], f"la salida de «{self.last_out['cmd'][:50]}»", self.last_out.get("png")
         else:

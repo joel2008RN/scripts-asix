@@ -51,6 +51,8 @@ TERMINAL = ORDENES + ("terminal", "escriu", "llegeix")      # pasos que escriben
 A_CIEGAS = ("tecla", "tecleja", "escriu")
 # pasos que se hacen siempre, también detrás de uno aparcado: el documento (títulos, textos) y el cambio de máquina
 SIEMPRE = ("titol", "text", "context", "final", "vm", "pc")
+# (encargo «preguntas», C) los pasos que comprueban la salida de la orden de antes: esperan con ella si se ha aparcado
+MIRAN_SALIDA = ("ha_de_sortir", "llegeix", "espera_text", "captura_vm")
 NO_REPITO = "No lo repito al final: la orden ya se tecleó y repetirla podría hacer daño."
 NO_LLEGUE = "No he llegado a volver a este paso: la práctica se ha parado antes."
 PAGINADOR = re.compile(r"\(END\)|--More--|^:\s*$|\blines \d+-\d+", re.I)
@@ -75,6 +77,7 @@ EN_LLANO = {
     "no_encuentro": "no salía en la pantalla lo que buscaba el paso",
     "orden_fallida": "la orden ha dado error",
     DE_ALUMNO: "hacía falta que lo hicieras tú (una contraseña, la sesión o un permiso)",
+    "sin_orden": "la orden de la que depende no se ha hecho",
 }
 
 # (una orden que preguntaba algo y se canceló porque el guion no traía la respuesta: su motivo es «orden_fallida», pero
@@ -874,8 +877,16 @@ class Desatasco:
         st = self.steps[i]
         if self.vuelta() or st["fn"] in SIEMPRE or st.get("c") == "falla":
             return None
-        mapa = self._mapa()
-        return next((p["i"] for p in self.__dict__.get("_aparcados") or () if p["i"] < i and mapa[p["i"]] == mapa[i]), None)
+        mapa, parked = self._mapa(), self.__dict__.get("_aparcados") or ()
+        got = next((p["i"] for p in parked if p["i"] < i and mapa[p["i"]] == mapa[i]), None)
+        if got is None and (st["fn"] in MIRAN_SALIDA or st.get("c") == "surt"):
+            # (encargo «preguntas», C) una comprobación de la salida de una orden aparcada (aunque vaya en otro apartado):
+            # espera con ella, para mirar su salida cuando se repita
+            dep = getattr(self, "orden_sin_hacer", lambda: None)()
+            k = dep["i"] if dep else None
+            if k is not None and any(p["i"] == k for p in parked) and mapa[k][1] == mapa[i][1]:
+                got = k
+        return got
 
     def detras_de_fallado(self, i):
         """(segunda vuelta) Si `i` teclea a ciegas (`A_CIEGAS`), el paso de esta vuelta del que depende (mismo apartado,
@@ -949,6 +960,7 @@ class Desatasco:
             return
         start = min(todo)
         end = next((k for k in range(p["i"] + 1, len(self.steps)) if self.steps[k]["fn"] == "titol"), len(self.steps))
+        end = max(end, max(todo) + 1)      # (una comprobación de otro apartado que esperaba la salida de una de estas)
         with self.busy:
             self.cur, self.i = p["vid"], p["i"]
             try:

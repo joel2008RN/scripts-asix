@@ -1371,6 +1371,7 @@ class GuiSteps:
                        (f" (he probado la rueda en {len(spots)} sitios de la ventana)." if len(spots) > 1 else "."), motivo="no_encuentro")
 
     def do_espera_text(self, a, st):
+        self._sin_orden(f"que salga «{a[0][:60]}»")
         self.guard()
         prev = self.steps[self.i - 1] if 0 < self.i < len(self.steps) else {}
         cmd = (self.last_out or {}).get("cmd") if prev.get("fn") == "executa" else None      # (la orden tecleada no cuenta)
@@ -1736,7 +1737,15 @@ class GuiSteps:
                                       "No se ve, o se ve otra cosa", rows, png, self.hidden(), brief=self.review_brief())
         return answer, conf
 
+    def _sin_orden(self, what):
+        """(encargo «preguntas», C) Lo que mira la pantalla justo detrás de una orden que no se ha hecho (no se tecleó, falló,
+        se canceló, se quedó preguntando) no vale: falla diciendo de qué paso depende (`TermSteps._sin_su_orden`)."""
+        check = getattr(self, "_sin_su_orden", None)
+        if check:
+            check(what)
+
     def do_captura_vm(self, a, st):
+        self._sin_orden(f"la captura «{a[1][:60] if len(a) > 1 else a[0][:60]}»")
         crop = _arg(a, 2).strip().lower()
         why = f"la captura no parece enseñar «{a[0][:80]}»"
         try:

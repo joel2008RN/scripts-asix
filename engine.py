@@ -67,6 +67,7 @@ QUIET = ("titol", "text", "context", "espera", "captura_vm", "captura", "espera_
          "connecta_xarxa", "connecta_pont", "ressalta", "ha_de_sortir", "llegeix", "espera_no_text", "espera_calma", "linia",
          "fi_fitxer")
 ORDERS = ("executa", "executa_error", "neteja", "executa_tot", "repeteix_fins", "fitxer", "pc_ip")
+ANSWER_STEPS = ("escriu", "tecla", "tecleja")      # los que contestan a lo que pregunta una orden (steps_term.ANSWERS)
 NOT_ACTIONS = QUIET + ("manual", "vm", "final")       # lo que no cuenta como «acción» para last_kind ni para el freno
 UAC_SECS = 90             # el aviso de administrador solo se acepta si la app ha mandado algo a esa máquina hace menos
 QUICK = 0.12              # parte de la miniatura que puede cambiar sin volver a leer la pantalla entera
@@ -1447,8 +1448,12 @@ class Run(TermSteps, GuiSteps, PcSteps, Recovery, Review, Rectify, Desatasco, Co
 
     def step(self, st):
         fn = st["fn"]
+        self.__dict__.get("_decididos", set()).discard(self.i)      # (lo decidido por la persona, de este intento)
         if self.i in getattr(self, "skip", ()) and st is self.steps[self.i]:      # la IA vio que lo que pedía este paso ya estaba hecho (ver ai_help)
             self.skip.discard(self.i)
+            if fn in ORDERS:      # (C) su orden no se ha tecleado: no hay salida suya que comprobar detrás
+                self.orden_previa = {"i": self.i, "cmd": str(st["a"][0] if st.get("a") else ""), "hecha": False,
+                                     "saltada": True}
             return
         if fn in ("tecleja", "tecla", "escriu"):
             key = st["a"][0].strip().lower()
@@ -1473,12 +1478,26 @@ class Run(TermSteps, GuiSteps, PcSteps, Recovery, Review, Rectify, Desatasco, Co
             a[0] = self.swap[self.i]      # el rescate vio que aquí ese botón se llama de otra manera
         self.win = self.subst(st.get("w") or "") or None
         opened = fn in WINDOW_ACTIONS and self.snap_begin(fn, a)      # la foto de antes, por si hay que volver atrás
+        mark, prev = None, getattr(self, "orden_previa", None)
+        if fn in ORDERS:      # (encargo «preguntas», C) la orden de la que dependen las comprobaciones de detrás
+            mark = self.orden_previa = {"i": self.i, "cmd": str(a[0] if a else ""), "hecha": False}
+        # (la respuesta del guion a la pregunta de esa orden: hasta que no sale bien, la orden no ha terminado)
+        answer = fn in ANSWER_STEPS and prev is not None and prev.get("espera") and getattr(self, "_pending", None)
         try:
             do(a, st)
+        except BaseException:
+            if answer:
+                prev.update(espera=False, tras=self.i)
+            raise
         finally:
             self.win = None
             if opened:
                 self.snap_end()      # (antes de la revisión: si la IA dice que no, ya hay con qué deshacer)
+        waits = bool(getattr(self, "_pending", None))
+        if mark is not None:      # (la orden ha terminado, o espera la respuesta que trae el guion detrás)
+            mark["espera" if waits else "hecha"] = True
+        elif answer and not waits:
+            prev.update(espera=False, hecha=True)
         self.review_action(fn, a)
 
     def do_titol(self, a, st):
@@ -1612,15 +1631,37 @@ class Run(TermSteps, GuiSteps, PcSteps, Recovery, Review, Rectify, Desatasco, Co
     # ---------------------------------------------------------------- el bucle
 
     def cond_ok(self, st):
-        """¿Toca hacer un paso con condición `si_veu`, `si_no_veu` o `si_surt`?"""
+        """¿Toca hacer un paso con condición `si_veu`, `si_no_veu` o `si_surt`? (`si_surt` tras una orden que no se ha
+        hecho: no ha salido nada, aunque el texto estuviera en la pantalla de antes)"""
         c, text = st.get("c"), self.subst(st.get("ct", ""))
         if c == "veu":
             return bool(self.locate(text, 1, 1.5))
         if c == "noveu":
             return not self.locate(text, 1, 1.5)
         if c == "surt":
-            return bool(self.last_out) and term.expected(self.last_out, text)
+            return bool(self.last_out) and not self.orden_sin_hacer() and term.expected(self.last_out, text)
         return True
+
+    def orden_sin_hacer(self):
+        """(encargo «preguntas», C) Si lo último que miró la terminal es una orden que no se llegó a teclear o no terminó
+        (falló, se aparcó, se quedó preguntando, se canceló), el paso de esa orden ({"i", "cmd"}); si no, None. Las
+        comprobaciones que miran «la salida de la orden de antes» no se evalúan entonces contra la pantalla."""
+        p = getattr(self, "orden_previa", None)
+        if not p or p.get("hecha") or p.get("espera"):
+            return None      # (hecha, o esperando la respuesta que trae el guion: su pregunta sí se puede mirar)
+        if self.last_kind == "orden":
+            return p
+        # (tras la respuesta del guion que no salió bien: la orden sigue sin terminar, aunque el último paso fuera esa
+        # respuesta; si detrás ha habido otra acción, lo que se mira ya es lo suyo)
+        k = p.get("tras")
+        if k is not None and k < self.i and all(self.steps[j]["fn"] in NOT_ACTIONS for j in range(k + 1, self.i)):
+            return p
+        return None
+
+    def decidido(self, i, e):
+        """(encargo «preguntas») ¿Lo que ha pasado en el paso `i` lo ha decidido la persona en su tarjeta (cancelar la orden,
+        o contestar ella su pregunta)? Entonces ni se repite, ni la IA, ni otro camino, ni su plan B."""
+        return bool(core.detalle_de(e).get("decidido")) or i in (self.__dict__.get("_decididos") or ())
 
     def rescue_order(self, i, e, tried):
         """Qué hacer con un paso que ha fallado, en este orden: una segunda mirada a los 2 s (la pantalla va con retraso),
@@ -1639,6 +1680,11 @@ class Run(TermSteps, GuiSteps, PcSteps, Recovery, Review, Rectify, Desatasco, Co
         missing = bool(core.detalle_de(e).get("no_existe"))
         if self.left_off():
             return "fail"      # el alumno ya eligió seguir sin esta máquina: ni rescate ni otra pregunta
+        det = core.detalle_de(e)
+        # (encargo «preguntas») lo ha decidido la persona en su tarjeta, o es una comprobación cuya orden no se ha hecho
+        # (C): ni repetirlo, ni la IA, ni otro camino lo arreglan; tampoco otra tarjeta (la persona ya sabe por qué)
+        if self.decidido(i, e) or det.get("depende") is not None:
+            return "fail"
         if (dict.get(self._looks.get(self.cur) or {}, "state") or {}).get("kind") == "busy":
             self.guard()      # (M82) un programa que no responde: primero se le espera; ni rescate ni IA sobre ese aviso
         if self.frozen() and "(colgada)" not in tried:
@@ -1852,6 +1898,8 @@ class Run(TermSteps, GuiSteps, PcSteps, Recovery, Review, Rectify, Desatasco, Co
                     if cond == "falla" and not prev_failed:
                         i += 1
                         continue
+                    if cond == "surt" and self.orden_sin_hacer():      # (C) sin la orden, no hay salida que mirar
+                        self._sin_su_orden(f"si sale «{self.subst(st.get('ct', ''))[:60]}»")
                     if cond in ("veu", "noveu", "surt") and not self.cond_ok(st):
                         prev_failed, i = False, i + 1
                         continue
@@ -1906,8 +1954,13 @@ class Run(TermSteps, GuiSteps, PcSteps, Recovery, Review, Rectify, Desatasco, Co
                             prev_failed, tried, i = True, [], self.rect_deps(i, counted=True)
                             continue
                         self._rect = None      # («Reintentar» en el FRENO: el paso empieza de cero)
-                        # («Ya lo he hecho yo» en el FRENO: hecho por el alumno; su plan B no corre)
-                        prev_failed, tried, i = i not in self.done_steps, [], (self.block_end(i) + 1 if nxt > i else nxt)
+                        # («Ya lo he hecho yo» en el FRENO: hecho por el alumno; su plan B no corre; tampoco si lo ha
+                        # decidido la persona en su tarjeta: el plan B haría lo que acaba de rechazar)
+                        dec, j = i not in self.done_steps and self.decidido(i, e), self.block_end(i) + 1
+                        prev_failed = i not in self.done_steps and not dec
+                        if dec and nxt > i and j < len(self.steps) and self.steps[j].get("c") == "falla":
+                            self.note(f"No hago el plan B del paso {i + 1}: lo has decidido tú en su tarjeta.", i=i)
+                        tried, i = [], (j if nxt > i else nxt)
                         continue
                     if todo == "hecho":      # (desatasco) lo que pedía el paso ya está hecho
                         prev_failed, tried = False, []
@@ -1931,6 +1984,9 @@ class Run(TermSteps, GuiSteps, PcSteps, Recovery, Review, Rectify, Desatasco, Co
                             raise Stopped()
                         prev_failed, tried = False, []      # lo probado en este paso no es del siguiente
                 self.set_kind(st)
+                p = getattr(self, "orden_previa", None)
+                if p and p["i"] == i and not p.get("saltada") and not p.get("espera"):      # (por otro camino, «Ya lo he hecho yo»)
+                    p["hecha"] = True
                 self.done_steps.append(i)
                 self.__dict__.pop("_err_now", None)      # (el fallo de antes ya no es de nadie: no lo usa otro paso)
                 self.__dict__.pop("_hecho_ya", None)

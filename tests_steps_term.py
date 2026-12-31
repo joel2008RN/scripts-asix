@@ -943,15 +943,19 @@ class Despues(unittest.TestCase):
         self.assertFalse(any(r.startswith("Nombre") and "Secreta-99" in r for r in cons.rows()))
 
     def test_pregunta_sin_respuesta_en_el_guion_falla_sin_contestarla(self):
-        # (1 bis) con «auto» o «ia» se cancela con Ctrl+C (borraría, y aún no ha hecho nada); con «ask», como siempre
-        for onfail, keys in (("auto", ["ctrl+c"]), ("ask", [])):
+        # (1 bis, y encargo «preguntas») borraría: en todos los modos es de la persona (su tarjeta); aquí elige «Cancelar
+        # la orden»: Ctrl+C, sin teclear nada más
+        for onfail in ("auto", "ia", "ask"):
             cons = Consola(answers={"apt remove tree": ([], "¿Desea continuar? [S/n]")})
             with ready('executa "apt remove tree"', cons) as (run, go):
                 run.onfail = onfail
+                cards = []
+                run.ask = lambda kind, text, **k: (cards.append(k.get("decidir")), steps_term.CANCELAR)[1]
                 errors = go()
                 self.assertEqual(len(errors), 1)
                 self.assertIn("pregunta", str(errors[0]))
-                self.assertEqual(cons.keys, keys, onfail)
+                self.assertEqual(cards, [True], onfail)
+                self.assertEqual(cons.keys, ["ctrl+c"], onfail)
                 self.assertEqual(cons.ran, ["apt remove tree"], onfail)
 
     def test_comillas_sin_cerrar_se_cancela(self):
@@ -3425,52 +3429,68 @@ class PreguntaSinRespuestaEnElGuion(unittest.TestCase):
             self.assertEqual(cons.ran, ["adduser bob", ""], ask)
 
     def test_nunca_sola_lo_que_borra_ni_lo_que_no_propone_si(self):
-        for cmd, ask in (("apt remove tree", "¿Desea continuar? [S/n]"), ("cp -i a.txt b.txt", "cp: ¿sobrescribir 'b.txt'?"),
-                         ("apt install tree", "¿Desea continuar? [s/N]"), ("adduser bob", "¿Qué grupo quieres?")):
+        # (encargo «preguntas») lo de riesgo, a la tarjeta de decidir (aquí, «Cancelar la orden»); lo que no propone sí y
+        # aún no había escrito nada, cancelado solo con Ctrl+C. En los dos casos, nada tecleado por la app
+        for cmd, ask, card in (("apt remove tree", "¿Desea continuar? [S/n]", True),
+                               ("cp -i a.txt b.txt", "cp: ¿sobrescribir 'b.txt'?", True),
+                               ("apt install tree", "¿Desea continuar? [s/N]", False),
+                               ("adduser bob", "¿Qué grupo quieres?", False)):
             cons = srv({cmd: [([], ask), (["hecho"], "root@srv01:~#")]})
-            run = practica(cons, f'executa "{cmd}"')
+            with loop('vm s "Srv" "linux"\ntitol "1" "Uno"\n' + f'executa "{cmd}"', {"Srv": cons},
+                      answers=("Alumne Prova", steps_term.CANCELAR)) as run:
+                run._main()
             self.assertEqual(cons.ran, [cmd], cmd)      # ni Intro ni nada tecleado
+            self.assertEqual(cons.keys, ["ctrl+c"], cmd)
             self.assertEqual([f["i"] for f in run.failed], [2], cmd)
+            self.assertEqual(len(decisiones(run)), 1 if card else 0, cmd)
 
     def test_sin_contestar_se_cancela_si_no_ha_hecho_nada_o_se_puede_repetir(self):
-        # la confirmación de antes de empezar (aún no ha hecho nada) y una orden de solo mirar: Ctrl+C, y lo de detrás
-        # se hace; lo que ya ha hecho cosas y no se repite se deja esperando, y lo de detrás no lo corta
-        for cmd, ask, cancel in (("apt remove tree", "¿Desea continuar? [S/n]", True),
-                                 ("ls /srv", "¿Mostrar también los ocultos?", True),
-                                 ("adduser bob", "¿Qué grupo quieres?", False)):
-            cons = srv({cmd: [([], ask), (["hecho"], "root@srv01:~#")], "id": (["uid=0(root)"], "root@srv01:~#")})
-            run = practica(cons, f'executa "{cmd}"\nexecuta "id"')
-            self.assertEqual(cons.keys, ["ctrl+c"] if cancel else [], cmd)
-            self.assertEqual(cons.ran, [cmd, "id"] if cancel else [cmd], cmd)
+        # (encargo «preguntas», B) sin riesgo: Ctrl+C si se puede repetir o si entre la orden y la pregunta no ha salido
+        # NADA (también la confirmación de antes de empezar), y lo de detrás se hace; si ya ha escrito cosas y no se
+        # repite, ni se corta sola ni se deja esperando en silencio: la tarjeta de decidir
+        for cmd, out, ask, cancel in (("apt install tree", [], "¿Desea continuar? [s/N]", True),
+                                      ("ls /srv", ["a b"], "¿Mostrar también los ocultos?", True),
+                                      ("adduser bob", [], "¿Qué grupo quieres?", True),
+                                      ("adduser bob", ["Añadiendo el usuario `bob' ..."], "¿Qué grupo quieres?", False)):
+            cons = srv({cmd: [(out, ask), (["hecho"], "root@srv01:~#")], "id": (["uid=0(root)"], "root@srv01:~#")})
+            with loop('vm s "Srv" "linux"\ntitol "1" "Uno"\n' + f'executa "{cmd}"\nexecuta "id"', {"Srv": cons},
+                      answers=("Alumne Prova", steps_term.CANCELAR)) as run:
+                run._main()
+            self.assertEqual(cons.keys, ["ctrl+c"], cmd)
+            self.assertEqual(cons.ran, [cmd, "id"], cmd)
             self.assertEqual(cons.ran.count(cmd), 1, cmd)      # (ni la escalera ni la segunda vuelta la repiten)
             first = next(f for f in run.failed if f["i"] == 2)
-            self.assertIn("cancelado con Ctrl+C" if cancel else "No la cancelo", first["msg"], cmd)
-            if not cancel:
-                self.assertIn("sigue esperando la respuesta", next(f for f in run.failed if f["i"] == 3)["msg"])
+            self.assertIn("cancelado con Ctrl+C" if cancel else "has elegido cancelarla", first["msg"], (cmd, out))
+            self.assertEqual(len(decisiones(run)), 0 if cancel else 1, (cmd, out))
+            if cancel and cmd != "ls /srv":
+                self.assertIn("aún no había hecho nada", first["msg"], cmd)
+            self.assertIn(3, run.done_steps, cmd)
 
     def test_si_el_alumno_la_contesta_a_mano_no_se_vuelve_a_teclear(self):
-        # (REV-UNION 1) la orden que no se repite se queda esperando su respuesta; el alumno la contesta a mano mientras
-        # el desatasco espera, la pantalla cambia y la terminal vuelve: aun así la orden NO se teclea otra vez (ni en la
-        # escalera ni en la segunda vuelta), y lo de detrás sí se hace
-        cons = srv({"adduser bob": [([], "¿Qué grupo quieres?"),
+        # (REV-UNION 1, y encargo «preguntas») la orden que no se repite y ya ha escrito cosas: la tarjeta de decidir; el
+        # alumno la contesta a mano en la máquina y pulsa «Ya la he contestado yo»: la orden NO se teclea otra vez (ni en
+        # la escalera ni en la segunda vuelta), el paso sale hecho y lo de detrás también
+        cons = srv({"adduser bob": [(["Añadiendo el usuario `bob' ..."], "¿Qué grupo quieres?"),
                                     ([f"Hecho. renglón {k} de lo que escribe adduser" for k in range(20)], "root@srv01:~#")],
                     "id bob": (["uid=1001(bob)"], "root@srv01:~#")})
         hecho = []
 
         def alumno(run):
-            real = run._mira_otra_vez
-
-            def mira(mirar, secs=30):
-                if not hecho:      # (contesta a mano en cuanto la app se pone a esperar)
-                    hecho.append(1)
-                    cons.student()
-                return real(mirar, secs)
-            run._mira_otra_vez = mira
+            def ask(kind, text, **extra):
+                run.asked.append((kind, text, dict(extra, kind=kind, text=text)))
+                if not extra.get("decidir"):
+                    return "Alumne Prova"      # (el nombre del alumno)
+                hecho.append(1)
+                cons.type("alumnes")      # (contesta a mano mientras la tarjeta espera)
+                cons.enter()
+                return steps_term.YA_CONTESTADA
+            run.ask = ask
         run = practica(cons, 'executa "adduser bob"\nexecuta "id bob"', setup=alumno)
-        self.assertTrue(hecho)
+        self.assertEqual(len(hecho), 1)
         self.assertEqual(cons.ran.count("adduser bob"), 1, cons.ran)
+        self.assertEqual(typed(cons, "alumnes"), 1)      # (lo suyo; la app no ha tecleado nada más)
         self.assertIn("id bob", cons.ran)
-        self.assertFalse(next(f for f in run.failed if f["i"] == 2).get("otra_vez"))
+        self.assertEqual((run.failed, sorted(run.done_steps)[-2:]), ([], [2, 3]))
 
     def test_lo_que_contesta_el_guion_no_lleva_un_intro_de_mas(self):
         # (REV-UNION 7) el escriu «s» contesta; la orden calla un rato y su pregunta sigue a la vista con la «s» detrás:
@@ -3503,17 +3523,19 @@ class PreguntaSinRespuestaEnElGuion(unittest.TestCase):
         self.assertTrue(any(a[0] == "error" and "falta un escriu" in a[1] for a in run.asked))
 
     def ia(self, ask, got, cmd="adduser bob"):
-        """Con «ia»: la IA (de mentira) elige `got` de la lista cerrada. Devuelve (consola, errores, preguntas a la IA)."""
-        calls = []
+        """Con «ia»: la IA (de mentira) elige `got` de la lista cerrada. Devuelve (consola, errores, preguntas a la IA). Si
+        sale la tarjeta de decidir, se contesta «Cancelar la orden» (apuntada en `self.cards`)."""
+        calls, self.cards = [], []
 
         def answer(q, c, choices=(), **k):
             calls.append((q, c, tuple(choices)))
             return got, "Mía"
-        cons = srv({cmd: [([], ask), (["hecho"], "root@srv01:~#")]})
+        cons = srv({cmd: [(["Añadiendo el usuario `bob' ..."], ask), (["hecho"], "root@srv01:~#")]})
         with mock.patch.object(steps_term.ai, "ready", lambda: [{"name": "Mía"}]), \
                 mock.patch.object(steps_term.ai, "answer_question", answer):
             with ready(f'executa "{cmd}"', cons) as (run, go):
                 run.onfail = "ia"
+                run.ask = lambda kind, text, **k: (self.cards.append(text), steps_term.CANCELAR)[1]
                 errors = go()
         return cons, errors, calls
 
@@ -3530,9 +3552,11 @@ class PreguntaSinRespuestaEnElGuion(unittest.TestCase):
             self.assertEqual((cons.ran, len(errors)), (["adduser bob"], 1), got)
 
     def test_con_ia_lo_de_riesgo_ni_se_le_pregunta(self):
+        # (encargo «preguntas») la IA no la contesta: es de la persona, en su tarjeta de decidir
         for cmd, ask in (("adduser bob", "¿Borrar su carpeta? [s/n]"), ("apt purge tree", "¿Desea seguir? [s/n]")):
             cons, errors, calls = self.ia(ask, "si", cmd)
             self.assertEqual((cons.ran, calls), ([cmd], []), cmd)
+            self.assertEqual(len(self.cards), 1, cmd)
 
 
 # ---------------------------------------------------------------- integridad (tareas 1, 2 y 3) y flecos
@@ -3580,6 +3604,11 @@ def tarjetas(run):
 
 def said(run, text):
     return [x["msg"] for x in run.log if text in str(x["msg"])]
+
+
+def decisiones(run):
+    """(encargo «preguntas») Las tarjetas de decidir que ha visto la persona: [(texto, botones)]."""
+    return [(a[1], a[2].get("options")) for a in run.asked if a[2].get("decidir")]
 
 
 class OrdenQueNoExiste(unittest.TestCase):
@@ -3908,3 +3937,520 @@ class OrdenQueNoExisteRemate(unittest.TestCase):
         self.assertFalse(g("mkdri b", "executa", dict(nada, found=False), False, False))
         self.assertFalse(g("mkdri b", "executa", dict(nada, rows=[{"text": "x"}]), False, False))
         self.assertFalse(g("mkdri b", "executa", dict(nada, waiting="prompt"), False, False))
+
+
+# ---------------------------------------------------------------- encargo «preguntas»: decidir, nunca en silencio, y
+# ninguna comprobación sin su orden
+
+SOBRE = "cp: ¿sobrescribir 'b.txt'? (s/n)"
+
+
+def con_tarjeta(answers, seen=None, act=None, wait=0):
+    """`setup` de `practica`: contesta las tarjetas de decidir por orden con `answers` (y el nombre del alumno con «Alumne
+    Prova»). `seen` apunta (texto, botones, renglones tecleados al salir, renglones tecleados al contestar); `act(run)`
+    hace lo que haría la persona en la máquina antes de contestar; con `wait`, la tarjeta espera tantas vueltas antes de
+    contestarse (para ver que mientras tanto no se teclea nada)."""
+    answers = list(answers)
+
+    def setup(run):
+        real = run.idle
+
+        def idle(secs):
+            p = run.prompt
+            if p and p.get("decidir") and not run._event.is_set():
+                if not run.asked or run.asked[-1][2] is not p:
+                    run.asked.append((p["kind"], p["text"], p))
+                    run._dec_log = len(run.vms["s"].log) if "s" in run.vms else 0
+                    run._dec_wait = wait
+                if run._dec_wait > 0:
+                    run._dec_wait -= 1
+                    run.clock.sleep(secs)
+                    return False
+                if act:
+                    act(run)
+                if seen is not None:
+                    seen.append((p["text"], p.get("options"), run._dec_log, len(run.vms["s"].log)))
+                if answers:
+                    run.answer(answers.pop(0))
+                else:
+                    run.stop()
+                return True
+            return real(secs)
+        run.idle = idle
+    return setup
+
+
+class PreguntaDeRiesgoEsDeLaPersona(unittest.TestCase):
+    """(encargo «preguntas», A) Una pregunta de riesgo que el guion no contesta es una decisión de la persona: su tarjeta,
+    en los tres modos y en el Asistente; nada tecleado mientras espera; se teclea lo que elige."""
+
+    def go(self, answers, onfail="auto", stages=None, code='executa "cp -i a.txt b.txt"\ntitol "2" "Dos"\nexecuta "id"',
+           act=None, wait=0, more=None):
+        cons = srv({"cp -i a.txt b.txt": stages or [(["copiando a.txt"], SOBRE), (["hecho"], ROOT)],
+                    "id": (["uid=0(root)"], ROOT)})
+        seen = []
+        setup = con_tarjeta(answers, seen, act, wait)
+
+        def both(run):
+            setup(run)
+            if more:
+                more(run)
+        run = practica(cons, code, onfail=onfail, setup=both)
+        return run, cons, seen
+
+    def test_sale_en_los_tres_modos_y_mientras_espera_no_se_teclea_nada(self):
+        for onfail in ("ask", "auto", "ia"):
+            for flow in (True, False):      # (False: el Asistente, `hazlo_tu`)
+                with self.subTest(onfail=onfail, codigo=flow), \
+                        mock.patch.object(steps_term.ai, "answer_question", lambda *a, **k: self.fail("la IA no contesta")):
+                    run, cons, seen = self.go(["No (n)"], onfail, wait=3,
+                                              more=None if flow else (lambda r: setattr(r, "hazlo_tu", False)))
+                    self.assertEqual(len(seen), 1)
+                    text, options, at_card, at_answer = seen[0]
+                    self.assertEqual(options, ["Sí (s)", "No (n)", steps_term.CANCELAR, steps_term.YA_CONTESTADA])
+                    self.assertEqual(at_card, at_answer)      # (nada mandado a la máquina mientras la tarjeta espera)
+                    self.assertIn("«cp -i a.txt b.txt»", text)
+                    self.assertIn(SOBRE, text)
+                    self.assertIn("copiando a.txt", text)      # (lo de encima)
+                    self.assertEqual(cons.ran, ["cp -i a.txt b.txt", "n", "id"])
+                    self.assertEqual((run.status, run.failed), ("done", []))
+                    self.assertIn(2, run.done_steps)      # (la orden ha terminado: el paso está hecho)
+                    self.assertEqual([a for a in run.asked if a[0] in ("error", "espera")], [])
+
+    def test_las_teclas_son_las_que_ensena_la_pregunta(self):
+        for ask, label, key in (("Are you sure you want to continue connecting (yes/no)? Overwrite key", "Sí (yes)", "yes"),
+                                ("Sobrescribir el archivo a.txt? [s/N]", "Sí (s)", "s"),
+                                ("Overwrite existing file? [y/N]", "No (n)", "n")):
+            run, cons, seen = self.go([label], stages=[([], ask), (["hecho"], ROOT)])
+            self.assertIn(label, seen[0][1], ask)
+            self.assertEqual(cons.ran[:2], ["cp -i a.txt b.txt", key], ask)
+
+    def test_sin_teclas_a_la_vista_solo_cancelar_o_ya_contestada(self):
+        run, cons, seen = self.go([steps_term.CANCELAR], stages=[([], "cp: ¿sobrescribir 'b.txt'?"), (["hecho"], ROOT)])
+        self.assertEqual(seen[0][1], [steps_term.CANCELAR, steps_term.YA_CONTESTADA])
+
+    def test_cancelar_es_ctrl_c_y_el_paso_queda_sin_hacer_sin_repetirse_ni_otro_camino(self):
+        def no_ia(run):
+            run.reescribir = run.ai_help = lambda *a, **k: self.fail("lo ha decidido la persona: ni IA ni otro camino")
+        for onfail in ("auto", "ia", "ask"):
+            run, cons, seen = self.go([steps_term.CANCELAR], onfail, more=no_ia)
+            self.assertEqual(len(seen), 1, onfail)
+            self.assertEqual((cons.ran, cons.keys), (["cp -i a.txt b.txt", "id"], ["ctrl+c"]), onfail)
+            f = next(f for f in run.failed if f["i"] == 2)
+            self.assertEqual((f["motivo"], f.get("porque"), f.get("otra_vez")),
+                             ("orden_fallida", desatasco.PREGUNTA_SIN_RESPUESTA, None), onfail)
+            self.assertIn("has elegido cancelarla", f["msg"], onfail)
+            self.assertIn(4, run.done_steps, onfail)
+            self.assertEqual([a for a in run.asked if a[0] == "error"], [], onfail)      # (ni otra tarjeta por lo mismo)
+
+    def test_si_pregunta_otra_cosa_se_decide_desde_el_principio(self):
+        # tras el «sí», una pregunta sin riesgo que propone algo (Intro, sola) y otra de riesgo (otra tarjeta)
+        stages = [(["copiando a.txt"], SOBRE), ([], "Comentario del cambio []:"),
+                  (["Quedan copias viejas"], "¿Borrar las copias viejas? [s/N]"), (["hecho"], ROOT)]
+        run, cons, seen = self.go(["Sí (s)", "No (n)"], stages=stages)
+        self.assertEqual(len(seen), 2)
+        self.assertIn("¿Borrar las copias viejas? [s/N]", seen[1][0])
+        self.assertEqual(cons.ran, ["cp -i a.txt b.txt", "s", "", "n", "id"])
+        self.assertEqual(run.failed, [])
+
+    def test_con_un_tope_si_dice_que_la_ha_contestado_y_no_es_verdad(self):
+        # (remate) tras DECIDE_MAX tarjetas con la misma pregunta, el paso falla; el paso siguiente que necesita la
+        # terminal vuelve a sacar la tarjeta (no falla en silencio): aquí la persona la cancela y sigue
+        run, cons, seen = self.go([steps_term.YA_CONTESTADA] * steps_term.DECIDE_MAX + [steps_term.CANCELAR])
+        self.assertEqual(len(seen), steps_term.DECIDE_MAX + 1)
+        self.assertEqual((cons.ran, cons.keys), (["cp -i a.txt b.txt", "id"], ["ctrl+c"]))
+        f = next(f for f in run.failed if f["i"] == 2)
+        self.assertIn("sigue esperando la respuesta", f["msg"])
+        self.assertEqual([f["i"] for f in run.failed], [2])
+        self.assertIn(4, run.done_steps)
+        self.assertEqual(len([n for n in notes(run) if "dices que la has contestado tú" in n]), steps_term.DECIDE_MAX)
+
+    def test_ya_la_he_contestado_yo_vuelve_a_mirar_y_sigue(self):
+        def persona(run):
+            cons = run.vms["s"]
+            cons.type("n")
+            cons.enter()
+        run, cons, seen = self.go([steps_term.YA_CONTESTADA], act=persona)
+        self.assertEqual(len(seen), 1)
+        self.assertEqual((cons.ran, run.failed), (["cp -i a.txt b.txt", "n", "id"], []))
+        self.assertIn(2, run.done_steps)
+
+    def test_si_la_terminal_cambia_mientras_decide_no_se_teclea_encima(self):
+        def persona(run):      # (la contesta en la máquina y, además, pulsa «Sí»)
+            cons = run.vms["s"]
+            cons.type("n")
+            cons.enter()
+        run, cons, seen = self.go(["Sí (s)"], act=persona)
+        self.assertEqual(cons.ran, ["cp -i a.txt b.txt", "n", "id"])
+        self.assertEqual(typed(cons, "s"), 0)
+
+    def test_nunca_para_una_contrasena(self):
+        cons = srv({"gpg --gen-key": [(["Generando"], "Introduzca la frase secreta:"), (["hecho"], ROOT)]})
+        with ready('executa "gpg --gen-key"', cons) as (run, go):
+            run.onfail = "auto"
+            errors = go()
+        self.assertEqual(errors, [])
+        self.assertEqual(decisiones(run), [])
+        self.assertTrue([c for c in run.cards_seen if c["kind"] == "espera" and "contraseña" in c["text"]])
+        self.assertEqual(cons.ran, ["gpg --gen-key"])      # (la escribe el alumno: la app no teclea nada)
+
+    def test_la_sin_riesgo_que_propone_algo_se_sigue_contestando_sola(self):
+        run, cons, seen = self.go([], stages=[(["Copiando"], "¿Quieres continuar? [S/n]"), (["hecho"], ROOT)])
+        self.assertEqual((seen, cons.ran, run.failed), ([], ["cp -i a.txt b.txt", "", "id"], []))
+
+
+class NuncaEsperandoEnSilencio(unittest.TestCase):
+    """(encargo «preguntas», B) Una pregunta pendiente que no ha lanzado el paso de ahora (de un paso de antes o de otra
+    vez que se usó la app) se trata igual: de riesgo, o de una orden que ya ha hecho cosas, su tarjeta; si no, Ctrl+C."""
+
+    def pendiente(self, lines, ask, answers, onfail="auto"):
+        cons = srv({"id": (["uid=0(root)"], ROOT)})
+        cons.lines, cons.prompt = list(lines), ask
+        cons.stages = [(["hecho"], ROOT)]
+        seen = []
+        run = practica(cons, 'terminal\nexecuta "id"', onfail=onfail, setup=con_tarjeta(answers, seen))
+        return run, cons, seen
+
+    def test_la_de_riesgo_de_otra_vez_saca_la_tarjeta_al_empezar(self):
+        for onfail in ("auto", "ask"):
+            run, cons, seen = self.pendiente([f"{ROOT} cp -i a.txt b.txt"], SOBRE, ["No (n)"], onfail)
+            self.assertEqual(len(seen), 1, onfail)
+            self.assertIn("cp -i a.txt b.txt", seen[0][0])
+            self.assertEqual((cons.ran, cons.keys), (["n", "id"], []), onfail)
+            self.assertEqual(run.failed, [], onfail)
+
+    def test_cancelar_desde_la_tarjeta_de_antes_corta_y_sigue(self):
+        run, cons, seen = self.pendiente([f"{ROOT} cp -i a.txt b.txt"], SOBRE, [steps_term.CANCELAR])
+        self.assertEqual((cons.ran, cons.keys), (["id"], ["ctrl+c"]))
+        self.assertEqual(run.failed, [])
+
+    def test_la_sin_riesgo_que_no_habia_hecho_nada_se_corta_sola(self):
+        run, cons, seen = self.pendiente([f"{ROOT} adduser bob"], "¿Qué grupo quieres?", [])
+        self.assertEqual((seen, cons.keys, cons.ran), ([], ["ctrl+c"], ["id"]))
+
+    def test_la_sin_riesgo_de_una_orden_que_ya_hizo_cosas_es_de_la_persona(self):
+        run, cons, seen = self.pendiente([f"{ROOT} adduser bob", "Añadiendo el usuario `bob' ..."], "¿Qué grupo quieres?",
+                                         [steps_term.YA_CONTESTADA, steps_term.CANCELAR])
+        self.assertEqual(len(seen), 2)      # («ya la he contestado» sin hacerlo: la misma tarjeta otra vez)
+        self.assertEqual((cons.keys, cons.ran), (["ctrl+c"], ["id"]))
+
+    def test_la_dejada_saca_la_misma_tarjeta_y_no_una_ristra_de_fallos(self):
+        cons = srv({"id": (["uid=0(root)"], ROOT), "ls": (["a"], ROOT)})
+        seen = []
+        with ready('executa "id"\nexecuta "ls"', cons) as (run, go):
+            run.onfail = "auto"
+            con_tarjeta(["No (n)"], seen)(run)
+            run.vms["s"] = cons
+            run.i = 0
+            run.step(run.steps[0])
+            cons.lines.append(f"{ROOT} cp -i a.txt b.txt")
+            cons.prompt, cons.stages = SOBRE, [(["hecho"], ROOT)]
+            run.ts()["dejada"] = {"q": SOBRE, "cmd": "cp -i a.txt b.txt", "i": 0, "nada": False}
+            run.i = 1
+            run.step(run.steps[1])
+        self.assertEqual(len(seen), 1)
+        self.assertIn("cp -i a.txt b.txt", seen[0][0])
+        self.assertEqual(cons.ran[-2:], ["n", "ls"])
+        self.assertNotIn("dejada", run.ts())
+
+
+class ComprobacionSinSuOrden(unittest.TestCase):
+    """(encargo «preguntas», C y D) Una comprobación de la salida de la orden de antes no vale sin esa orden: si no se
+    tecleó o no terminó, falla diciendo de qué paso depende (y espera o se repite con él); nunca pasa por lo que había
+    en la pantalla de antes. Y el mensaje nombra la orden de la que depende."""
+
+    def test_en_la_segunda_vuelta_no_pasa_por_el_texto_de_la_pantalla_vieja(self):
+        # el caso real: la orden de la comprobación no se llega a teclear (la terminal sigue ocupada) y el texto que
+        # busca está en la pantalla de antes. Antes salía HECHA en la segunda vuelta
+        cons = srv({"echo a.txt; sleep 500": (["a.txt"], ""), "ls -la /tmp/d": (["a.txt"], ROOT)})
+        run = practica(cons, 'executa "echo a.txt; sleep 500"\ntitol "2" "Dos"\nexecuta "ls -la /tmp/d"\n'
+                             'ha_de_sortir "a.txt"')
+        self.assertNotIn("ls -la /tmp/d", cons.ran)
+        self.assertNotIn(5, run.done_steps)
+        f = next(f for f in run.failed if f["i"] == 5)
+        self.assertEqual((f["motivo"], f.get("porque")), ("sin_orden", desatasco.en_llano("sin_orden")))
+        self.assertIn("depende del paso 5 («ls -la /tmp/d»)", f["msg"])
+
+    def test_tras_una_orden_que_falla_nombra_esa_orden_y_no_la_de_antes(self):
+        cons = srv({"mkdir /tmp/d": ([], ROOT), "cp -i a.txt b.txt": [(["copiando"], SOBRE), (["copiado-1"], ROOT)]})
+        run = practica(cons, 'executa "mkdir /tmp/d"\nexecuta "cp -i a.txt b.txt"\nha_de_sortir "copiado-1"\n'
+                             'titol "2" "Dos"\nexecuta "ls"', setup=con_tarjeta([steps_term.CANCELAR]))
+        f = next(f for f in run.failed if f["i"] == 4)
+        self.assertIn("«cp -i a.txt b.txt»", f["msg"])
+        self.assertNotIn("mkdir", f["msg"])
+        self.assertIn(6, run.done_steps)
+
+    def test_llegeix_y_si_surt_tampoco_miran_la_pantalla_vieja(self):
+        cons = srv({"echo 10.0.0.7": (["10.0.0.7"], ROOT), "cp -i a.txt b.txt": [([], SOBRE), (["10.0.0.9"], ROOT)],
+                    "echo surt": (["surt"], ROOT)})
+        run = practica(cons, 'executa "echo 10.0.0.7"\nexecuta "cp -i a.txt b.txt"\nllegeix "IP" "ip"\n'
+                             'si_surt "10.0.0.7" executa "echo surt"', setup=con_tarjeta([steps_term.CANCELAR]))
+        f = next(f for f in run.failed if f["i"] == 4)
+        self.assertEqual(f["motivo"], "sin_orden")
+        self.assertNotIn("IP", run.vars)
+        self.assertNotIn("echo surt", cons.ran)
+
+    def test_detras_de_pasos_que_no_teclean_sigue_valiendo(self):
+        cons = srv({"ls /srv": (["web"], ROOT), "hostname -I": (["10.0.0.5"], ROOT)})
+        run = practica(cons, 'executa "ls /srv"\ntitol "2" "Dos"\ntext "Se ve la carpeta"\nespera "1"\ncontext "x"\n'
+                             'ha_de_sortir "web"\nexecuta "hostname -I"\ncaptura_vm "La IP"\nllegeix "IP" "ip"')
+        self.assertEqual(run.failed, [])
+        self.assertEqual(run.vars.get("IP"), "10.0.0.5")
+
+    def test_la_de_otro_apartado_espera_con_su_orden_aparcada_y_sale_con_ella(self):
+        # la orden no se puede teclear (la terminal sigue ocupada con otra cosa) y se deja para el final; su comprobación,
+        # en el apartado siguiente, se deja con ella (no pasa por el «a.txt» viejo de la pantalla); al final la terminal
+        # ya está libre: salen las dos
+        cons = srv({"echo a.txt; sleep 500": (["a.txt"], ""), "ls -la /tmp/d": (["a.txt"], ROOT)})
+
+        def setup(run):
+            real = run.segunda_vuelta
+
+            def vuelta():
+                cons.lines.append("")      # (el «sleep» termina antes de la segunda vuelta)
+                cons.prompt = ROOT
+                return real()
+            run.segunda_vuelta = vuelta
+        run = practica(cons, 'executa "echo a.txt; sleep 500"\ntitol "2" "Dos"\nexecuta "ls -la /tmp/d"\n'
+                             'titol "3" "Tres"\nha_de_sortir "a.txt"', setup=setup)
+        self.assertTrue(said(run, "Paso 7: lo dejo para el final, junto con el paso 5"), [x["msg"] for x in run.log])
+        self.assertIn("ls -la /tmp/d", cons.ran)
+        self.assertEqual(run.failed, [])
+        self.assertEqual({4, 6} - set(run.done_steps), set())
+
+
+class CasoRealDeLaPreguntaDeRiesgo(unittest.TestCase):
+    """(encargo «preguntas», E) La práctica B de la prueba real del 31-12, con una consola de 80 columnas en la que la
+    orden larga ocupa dos renglones: UNA tarjeta y, tras «No» o «Cancelar», lo de detrás (listar, limpiar) HECHO. Y la A
+    (una pregunta sin riesgo que propone algo): se contesta sola con Intro, sin tarjeta."""
+    D = "/tmp/zz-prueba-1"
+    READ = "read -p 'Sobrescribir el archivo a.txt? [s/N] ' r; echo 1274-odatsetnoc | rev"
+    P = "usuario@servidor:~$"
+
+    def code(self, read, check):
+        d = self.D
+        return (f'terminal\ntitol "1" "Preparar la carpeta"\nexecuta "mkdir -p {d} && echo hola > {d}/a.txt" 10\n'
+                f'titol "2" "Una pregunta"\nexecuta "{read}" 20\nha_de_sortir "{check}" 5\ntitol "3" "Después"\n'
+                f'executa "ls -la {d}" 10\nha_de_sortir "a.txt" 5\ntitol "4" "Limpiar"\n'
+                f'executa "rm -rf {d} && echo limpio-1" 10\nha_de_sortir "limpio-1" 5')
+
+    def cons(self, read, ask, out):
+        d, p = self.D, self.P
+        return Larga(prompt=p, name="Srv", answers={
+            f"mkdir -p {d} && echo hola > {d}/a.txt": ([], p), read: [([], ask), ([out], p)],
+            f"ls -la {d}": (["total 12", "-rw-rw-r-- 1 u u 5 dic 31 a.txt"], p), f"rm -rf {d} && echo limpio-1": (["limpio-1"], p)})
+
+    def test_una_tarjeta_y_lo_de_detras_hecho(self):
+        self.assertGreater(len(self.P + " " + self.READ), 80)
+        for onfail in ("auto", "ia", "ask"):
+            for answer in ("No (n)", steps_term.CANCELAR):
+                with self.subTest(onfail=onfail, answer=answer):
+                    cons, seen = self.cons(self.READ, "Sobrescribir el archivo a.txt? [s/N]", "contestado-4721"), []
+                    with loop('vm s "Srv" "linux"\n' + self.code(self.READ, "contestado-4721"), {"Srv": cons},
+                              answers=("Alumne Prova",), onfail=onfail) as run:
+                        con_tarjeta([answer], seen)(run)
+                        run._main()
+                    self.assertEqual(run.status, "done")
+                    self.assertEqual(len(seen), 1)
+                    self.assertEqual([a for a in run.asked if a[0] in ("error", "espera")], [])
+                    self.assertEqual(cons.ran.count(self.READ), 1)
+                    self.assertEqual({8, 9, 11, 12} - set(run.done_steps), set())      # (listar y limpiar, hechos)
+                    if answer == steps_term.CANCELAR:
+                        self.assertEqual(sorted(f["i"] for f in run.failed), [5, 6])
+                        self.assertIn("depende del paso 6", next(f for f in run.failed if f["i"] == 6)["msg"])
+                    else:
+                        self.assertEqual(run.failed, [])
+                        self.assertIn("n", cons.ran)
+
+    def test_la_pregunta_sin_riesgo_sigue_contestandose_sola(self):
+        read = "read -p 'Quieres continuar? [S/n] ' r; echo 0274-somiuges | rev"
+        cons, seen = self.cons(read, "Quieres continuar? [S/n]", "seguimos-4720"), []
+        with loop('vm s "Srv" "linux"\n' + self.code(read, "seguimos-4720"), {"Srv": cons}, answers=("Alumne Prova",),
+                  onfail="auto") as run:
+            con_tarjeta([], seen)(run)
+            run._main()
+        self.assertEqual((run.status, run.failed, seen), ("done", [], []))
+        self.assertEqual(cons.ran.count(""), 1)      # (un Intro)
+
+
+class RemateDePreguntas(unittest.TestCase):
+    """(encargo «preguntas», remate) Lo que encontraron los revisores: el tope de tarjetas, la pantalla que cambia mientras
+    se decide, lo decidido que no se rehace por otro camino, las comprobaciones con pantalla vieja por otros caminos, la
+    rama de Packet Tracer y las preguntas que el guion sí contesta (detrás de una captura)."""
+
+    def test_muchas_preguntas_distintas_de_una_orden_no_llegan_al_tope(self):
+        stages = [([], f"cp: ¿sobrescribir 'f{k}.txt'? (s/n)") for k in range(7)] + [(["hecho"], ROOT)]
+        cons = srv({"cp -i *.txt dest/": stages, "ls": (["dest"], ROOT), "id": (["uid=0(root)"], ROOT),
+                    "pwd": (["/root"], ROOT)})
+        seen = []
+        run = practica(cons, 'executa "cp -i *.txt dest/"\nexecuta "ls"\nexecuta "id"\nexecuta "pwd"',
+                       setup=con_tarjeta(["No (n)"] * 7, seen))
+        self.assertEqual(len(seen), 7)
+        self.assertEqual(cons.ran, ["cp -i *.txt dest/"] + ["n"] * 7 + ["ls", "id", "pwd"])
+        self.assertEqual(run.failed, [])
+        # (y si las contesta ella en la máquina y pulsa «Ya la he contestado yo»: cada una es otra pregunta)
+        def persona(run):
+            c = run.vms["s"]
+            c.type("n")
+            c.enter()
+        cons = srv({"cp -i *.txt dest/": list(stages), "ls": (["dest"], ROOT)})
+        seen = []
+        run = practica(cons, 'executa "cp -i *.txt dest/"\nexecuta "ls"',
+                       setup=con_tarjeta([steps_term.YA_CONTESTADA] * 7, seen, act=persona))
+        self.assertEqual(len(seen), 7)
+        self.assertEqual((cons.ran[-1], run.failed), ("ls", []))
+
+    def test_pendiente_al_empezar_si_la_contesta_en_la_maquina_no_se_teclea_encima(self):
+        def persona(run):
+            c = run.vms["s"]
+            c.type("n")
+            c.enter()
+        cons = srv({"id": (["uid=0(root)"], ROOT)})
+        cons.lines, cons.prompt, cons.stages = [f"{ROOT} cp -i a.txt b.txt"], SOBRE, [(["hecho"], ROOT)]
+        for answer in ("Sí (s)", steps_term.CANCELAR):
+            with self.subTest(answer=answer):
+                c = srv({"id": (["uid=0(root)"], ROOT)})
+                c.lines, c.prompt, c.stages = list(cons.lines), SOBRE, [(["hecho"], ROOT)]
+                seen = []
+                run = practica(c, 'terminal\nexecuta "id"', setup=con_tarjeta([answer], seen, act=persona))
+                self.assertEqual(len(seen), 1)
+                self.assertEqual((typed(c, "s"), c.keys, c.ran), (0, [], ["n", "id"]))
+                self.assertEqual(run.failed, [])
+
+    def test_cancelar_no_corta_lo_que_ya_corre_si_la_ha_contestado_en_la_maquina(self):
+        def persona(run):
+            c = run.vms["s"]
+            c.type("n")
+            c.enter()
+        run, cons, seen = PreguntaDeRiesgoEsDeLaPersona.go(self, [steps_term.CANCELAR], act=persona)
+        self.assertEqual((cons.keys, cons.ran, run.failed), ([], ["cp -i a.txt b.txt", "n", "id"], []))
+        self.assertTrue([n for n in notes(run) if "La terminal ha cambiado mientras decidías: no mando Ctrl+C" in n])
+
+    def test_lo_decidido_con_si_o_no_ni_la_ia_ni_otro_camino_ni_su_plan_b(self):
+        cons = srv({"cp -i a.txt b.txt": [(["copiando"], SOBRE), (["cp: no se ha copiado"], ROOT)],
+                    "cp -f a.txt b.txt": ([], ROOT), "ls": (["a.txt"], ROOT)})
+        seen = []
+        setup = con_tarjeta(["No (n)"], seen)
+
+        def both(run):
+            setup(run)
+            real = run._done
+
+            def done(cmd, *a, **k):
+                out = real(cmd, *a, **k)
+                if cmd.startswith("cp -i"):      # (la revisora dice que la orden ha salido mal)
+                    run.fail_step("La copia no ha salido.", motivo="orden_fallida")
+                return out
+            run._done = done
+            run.reescribir = run.ai_help = lambda *a, **k: self.fail("lo ha decidido la persona: ni IA ni otro camino")
+        run = practica(cons, 'executa "cp -i a.txt b.txt"\nsi_falla executa "cp -f a.txt b.txt"\nexecuta "ls"', "ia", both)
+        self.assertEqual(len(seen), 1)
+        self.assertEqual(cons.ran, ["cp -i a.txt b.txt", "n", "ls"])
+        self.assertEqual([f["i"] for f in run.failed], [2])
+        self.assertTrue([n for n in notes(run) if "No hago el plan B del paso 3" in n])
+        self.assertTrue([n for n in notes(run) if "has elegido «No (n)» y lo he tecleado" in n])
+
+    def test_tras_cancelar_su_plan_b_no_corre(self):
+        cons = srv({"cp -i a.txt b.txt": [(["copiando"], SOBRE), (["hecho"], ROOT)], "cp -f a.txt b.txt": ([], ROOT),
+                    "ls": (["a.txt"], ROOT)})
+        run = practica(cons, 'executa "cp -i a.txt b.txt"\nsi_falla executa "cp -f a.txt b.txt"\nexecuta "ls"',
+                       setup=con_tarjeta([steps_term.CANCELAR]))
+        self.assertEqual(cons.ran, ["cp -i a.txt b.txt", "ls"])
+        self.assertTrue([n for n in notes(run) if "No hago el plan B del paso 3" in n])
+
+    def test_espera_text_y_captura_vm_tampoco_pasan_por_la_pregunta_de_una_orden_cancelada(self):
+        cons = srv({"cp -i a.txt b.txt": [(["copiando a.txt"], SOBRE), (["hecho"], ROOT)], "id": (["uid=0(root)"], ROOT)})
+        run = practica(cons, 'executa "cp -i a.txt b.txt"\nespera_text "a.txt" 5\ncaptura_vm "a.txt" "Listado"\n'
+                             'titol "2" "Dos"\nexecuta "id"', setup=con_tarjeta([steps_term.CANCELAR]))
+        self.assertEqual(sorted(f["i"] for f in run.failed), [2, 3, 4])
+        for k in (3, 4):
+            f = next(f for f in run.failed if f["i"] == k)
+            self.assertEqual(f["motivo"], "sin_orden")
+            self.assertIn("depende del paso 3 («cp -i a.txt b.txt»)", f["msg"])
+        self.assertIn(6, run.done_steps)
+
+    def test_tras_la_respuesta_del_guion_que_no_sale_la_comprobacion_no_mira_la_pregunta(self):
+        ask = "Sobrescribir el archivo a.txt? [s/N]"
+        cons = srv({"mi-script": [([], ask), ([], ask)]})
+        run = practica(cons, 'executa "mi-script"\nescriu "n"\nha_de_sortir "a.txt"')
+        self.assertNotIn(4, run.done_steps)
+        f = next(f for f in run.failed if f["i"] == 4)
+        self.assertEqual(f["motivo"], "sin_orden")
+        self.assertIn("depende del paso 3 («mi-script»)", f["msg"])
+        self.assertIn("su pregunta del paso 4", f["msg"])
+
+    def test_si_la_respuesta_del_guion_sale_bien_la_comprobacion_vale(self):
+        ask = "Sobrescribir el archivo a.txt? [s/N]"
+        cons = srv({"mi-script": [([], ask), (["a.txt sin tocar"], ROOT)]})
+        run = practica(cons, 'executa "mi-script"\nha_de_sortir "Sobrescribir"\nescriu "n"\nha_de_sortir "sin tocar"')
+        self.assertEqual(run.failed, [])
+        self.assertEqual(cons.ran, ["mi-script", "n"])
+
+    def test_la_pregunta_que_contesta_el_guion_detras_de_una_captura_no_es_de_la_persona(self):
+        cons = srv({"cp -i a.txt b.txt": [([], SOBRE), (["hecho-9"], ROOT)]})
+        seen = []
+        run = practica(cons, 'executa "cp -i a.txt b.txt"\ncaptura_vm "La pregunta" "La pregunta"\nescriu "s"\n'
+                             'ha_de_sortir "hecho-9"', setup=con_tarjeta([], seen))
+        self.assertEqual(seen, [])
+        self.assertEqual((cons.ran, run.failed), (["cp -i a.txt b.txt", "s"], []))
+
+    def test_si_surt_tras_una_orden_cancelada_falla_con_su_motivo(self):
+        cons = srv({"cp -i a.txt b.txt": [(["copiado-1"], SOBRE), (["hecho"], ROOT)], "echo surt": (["surt"], ROOT),
+                    "id": (["uid=0(root)"], ROOT)})
+        run = practica(cons, 'executa "cp -i a.txt b.txt"\nsi_surt "copiado-1" executa "echo surt"\ntitol "2" "Dos"\n'
+                             'executa "id"', setup=con_tarjeta([steps_term.CANCELAR]))
+        self.assertNotIn("echo surt", cons.ran)
+        f = next(f for f in run.failed if f["i"] == 3)
+        self.assertEqual(f["motivo"], "sin_orden")
+        self.assertIn("depende del paso 3", f["msg"])
+        self.assertIn(5, run.done_steps)
+
+    def test_pendiente_sin_ver_su_orden_no_se_corta_sola(self):
+        cons = srv({"id": (["uid=0(root)"], ROOT)})
+        cons.lines = [f"{ROOT} adduser bob"] + [f"Copiando fichero {k} de 40 ..." for k in range(40)]
+        cons.prompt, cons.stages = "¿Qué grupo quieres?", [(["hecho"], ROOT)]
+        seen = []
+        run = practica(cons, 'terminal\nexecuta "id"', setup=con_tarjeta([steps_term.CANCELAR], seen))
+        self.assertEqual(len(seen), 1)
+        self.assertEqual((cons.keys, cons.ran), (["ctrl+c"], ["id"]))
+        self.assertTrue([n for n in notes(run) if n.startswith("Has cancelado")])
+        self.assertEqual(run.failed, [])
+
+    def test_pendiente_que_pide_un_secreto_va_por_la_tarjeta_de_la_contrasena(self):
+        cons = srv({"id": (["uid=0(root)"], ROOT)})
+        cons.lines, cons.prompt = [f"{ROOT} gpg --gen-key", "Generando"], "Introduzca la frase secreta:"
+        cons.stages = [(["hecho"], ROOT)]
+        with ready('terminal\nexecuta "id"', cons) as (run, go):
+            run.onfail = "auto"
+            errors = go()
+        self.assertEqual(errors, [])
+        self.assertEqual(decisiones(run), [])
+        self.assertTrue([c for c in run.cards_seen if c["kind"] == "espera" and "contraseña" in c["text"]])
+
+    def test_lo_dado_por_hecho_sin_teclear_su_orden_lo_dice_la_comprobacion(self):
+        cons = srv({"ls /srv": (["web"], ROOT)})
+        run = practica(cons, 'executa "ls /srv"\nha_de_sortir "web"', setup=lambda r: setattr(r, "skip", {2}))
+        self.assertNotIn("ls /srv", cons.ran)
+        f = next(f for f in run.failed if f["i"] == 3)
+        self.assertIn("se ha dado por hecho sin teclear su orden", f["msg"])
+
+    def test_packet_tracer_lo_que_borra_es_de_la_persona_y_lo_que_guarda_no(self):
+        for onfail in ("ask", "auto", "ia"):
+            cons = Consola(prompt="R1>", answers={
+                "enable": lambda c, line: (setattr(c, "base", "R1#"), ([], "R1#"))[1],
+                "delete flash:vlan.dat": [([], "Delete filename [vlan.dat]?"), (["Deleted"], "R1#")],
+                "copy running-config startup-config": [([], "Destination filename [startup-config]?"),
+                                                       (["Building configuration...", "[OK]"], "R1#")]})
+            cons.host = True
+            with ready('executa "enable"\nexecuta "delete flash:vlan.dat"\nexecuta "copy running-config startup-config"',
+                       cons, vid="pc:R1") as (run, go):
+                run.onfail = onfail
+                cards = []
+                run.ask = lambda kind, text, **k: (cards.append(k.get("options")), "Aceptar «vlan.dat» (Intro)")[1]
+                start = run.clock.time()
+                self.assertEqual(go(), [], onfail)
+                self.assertLess(run.clock.time() - start, 12, onfail)      # (es una pregunta clara: sin esperar su tiempo)
+            self.assertEqual(cards, [["Aceptar «vlan.dat» (Intro)", steps_term.CANCELAR, steps_term.YA_CONTESTADA]], onfail)
+            self.assertEqual(cons.ran, ["enable", "delete flash:vlan.dat", "", "copy running-config startup-config", ""],
+                             onfail)
+

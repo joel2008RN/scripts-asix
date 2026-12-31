@@ -690,7 +690,7 @@ def prompt_row(rows):
 
 _SUDO = re.compile(r"\[sudo|sudo:|password for [\w.-]+\s?:|contrase\w{0,3}[ae] para [\w.-]+\s?:")
 _PASS = re.compile(r"(password|passwort|contrase\w{0,3}[ae]|contrasenya|passphrase|pass phrase|\bclave|\bpin)\b[^:]*:$")
-_YESNO = re.compile(r"\[[syo]/n\]|\((yes|si|s)/no\)|\(yes/no(/\[fingerprint\])?\)|desea continuar|"
+_YESNO = re.compile(r"\[[syo]/n\]|\([syo]/n\)$|\((yes|si|s)/no\)|\(yes/no(/\[fingerprint\])?\)|desea continuar|"
                     r"do you want to continue|voleu continuar")
 _PAGER = re.compile(r"\(end\)$|^:$|\blines? \d+-\d+|manual page .* line \d+|pagina de manual .* linea \d+|"
                     r"press h for help or q to quit")
@@ -805,10 +805,13 @@ def ask_risk(question, cmd="", rows=()):
     q = _ask_text(question)
     if not q:
         return "no se lee la pregunta"
-    if _SECRET_ASK.search(q):
+    secret = _SECRET_ASK.search(q)
+    if secret and asks_secret(question):
         return "pide una contraseña o una clave"
     if _ERASE_ASK.search(q):
         return "la pregunta habla de borrar, sobrescribir o perder algo"
+    if secret:      # (de sí o no, o una ruta, pero sobre una clave o un secreto: «Token expired. Retry? [y/N]»)
+        return "la pregunta habla de una contraseña o una clave"
     c = ocr.norm(str(cmd or ""))
     if _ERASE_CMD.search(c) or _ERASE_ASK.search(c):
         return "la orden borra o cambia algo que no tiene vuelta atrás"
@@ -842,6 +845,61 @@ def asks_first(question):
     """¿Es la confirmación de antes de empezar («¿Desea continuar? [S/n]», «Do you want to continue?», el «(yes/no)» de
     ssh)? Mientras no se contesta, la orden no ha hecho nada todavía: cancelarla con Ctrl+C no deja nada a medias."""
     return bool(_BEFORE.search(_ask_text(question)))
+
+
+_FILE_ASK = re.compile(r"\b(file|archivo|fichero|fitxer)\b")
+
+
+def asks_secret(question):
+    """¿La pregunta pide escribir un secreto (contraseña, clave, PIN) y no es de sí o no? Esa va por la tarjeta de la
+    contraseña de siempre: nunca por la de decidir."""
+    q = _ask_text(question)
+    # (lo que se escribe acaba en «:»; «Replace the 'key.pem' file?» o «Enter file in which to save the key (…):» piden
+    # otra cosa: una decisión o una ruta)
+    return bool(_SECRET_ASK.search(q)) and not any(answer_keys(question)) and q.rstrip().endswith(":") and \
+        not _FILE_ASK.search(q)
+
+
+def _ask_start(rows):
+    """Dónde empieza la pregunta del último renglón: el último, o antes si viene partida desde renglones llenos."""
+    k = len(rows) - 1
+    while k > 0 and isinstance(rows[k - 1], dict) and rows[k - 1].get("full"):
+        k -= 1
+    return max(0, k)
+
+
+def nothing_before(out):
+    """(encargo «preguntas», B) ¿La orden aún no ha escrito NADA antes de su pregunta? Se mira la salida de `output`
+    (`rows`: lo que hay debajo del renglón —o renglones, si es larga— de la orden, con la pregunta al final): solo si se
+    ha encontrado el renglón de la orden y entre él y la pregunta no hay ningún renglón con texto. Sin poder saberlo
+    (no se ve el renglón de la orden), False: no se da por hecho que no ha hecho nada."""
+    rows = list((out or {}).get("rows") or ())
+    if not (out or {}).get("found") or not rows:
+        return False
+    return not any(_text(r).strip() for r in rows[:_ask_start(rows)])
+
+
+def ask_context(rows):
+    """(encargo «preguntas», B) Una pregunta que está esperando en el último renglón de una terminal y que no ha lanzado
+    el paso de ahora (de un paso anterior, o de otra vez que se usó la app): {"cmd": la orden que la ha hecho ("" si su
+    renglón ya no se ve), "nada": True si entre ese renglón y la pregunta no ha salido nada, False si sí, None si no se
+    sabe, "encima": los últimos renglones de lo que ha escrito (para la tarjeta)}. Una orden larga sigue en los renglones
+    de debajo del indicador mientras el de arriba llega al borde: eso es la orden, no su salida."""
+    body = _body(list(rows or ()))
+    if len(body) < 2:
+        return {"cmd": "", "nada": None, "encima": []}
+    start = _ask_start(body)
+    for n in range(start - 1, -1, -1):
+        sp = _split_at(body, n)
+        if not sp or not sp[1]:
+            continue
+        cmd, m = sp[1], n
+        while m + 1 < start and body[m].get("full") and not _split_at(body, m + 1):
+            m += 1
+            cmd += _text(body[m])
+        between = [_text(r).strip() for r in body[m + 1:start]]
+        return {"cmd": cmd.strip(), "nada": not any(between), "encima": [t for t in between if t][-3:]}
+    return {"cmd": "", "nada": None, "encima": [_text(r).strip() for r in body[:start] if _text(r).strip()][-3:]}
 
 
 # ---------------------------------------------------------------- la foto del indicador

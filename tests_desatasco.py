@@ -770,6 +770,10 @@ TARJETAS = {
     ("steps_pc", "open_pc", "{}."): ("automatico", "self.automatico()"),
     ("steps_term", "term_ready", "«{}» pide una contraseña"): ("persona", "su contraseña"),
     ("steps_term", "after_command", "«{}» pide {} en la terminal"): ("persona", "su contraseña"),
+    # (encargo «preguntas», A) una pregunta de la terminal que el guion no contesta y que solo puede decidir ella (de
+    # riesgo, o de una orden que ya ha hecho cosas y no se puede cortar): de la clase «decidir», como guardar o no
+    ("steps_term", "_decide", "{} «{}» y el guion no trae la respuesta"): ("persona", "decidir la respuesta a una pregunta "
+                                                                           "de riesgo de la terminal (encargo «preguntas»)"),
     ("desatasco", "_permiso_reiniciar", "La máquina «{}» no responde"): ("persona", "el permiso de reiniciar (encargos)"),
 }
 PENDIENTES = set()      # (las que quedan por convertir, con nombre: ya ninguna)

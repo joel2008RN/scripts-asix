@@ -1409,6 +1409,60 @@ class PreguntaSinRespuesta(unittest.TestCase):
             self.assertFalse(term.asks_first(q), q)
 
 
+class AunNoHabiaHechoNada(unittest.TestCase):
+    """(encargo «preguntas», B) «Aún no había hecho nada» se decide mirando si entre el renglón de la orden y su pregunta
+    ha salido algo (no por una lista de frases), y una orden larga que ocupa dos renglones de 80 columnas no es salida."""
+    P = "usuario@servidor:~$ "
+    READ = "read -p 'Sobrescribir el archivo a.txt? [s/N] ' r; echo 1274-odatsetnoc | rev"
+
+    def out(self, lines, cmd):
+        if not glyphs._console_font():
+            self.skipTest("sin el tipo de letra de la consola")
+        return term.output(console(lines[:1]), console(lines), (0, 0, 640, 400), cmd)
+
+    def test_la_orden_larga_partida_en_dos_renglones_no_es_salida(self):
+        full = self.P + self.READ
+        self.assertGreater(len(full), 80)
+        o = self.out(["anna@pc:~$ ls", "a.txt", full[:80], full[80:], "Sobrescribir el archivo a.txt? [s/N]"], self.READ)
+        self.assertEqual(o["waiting"], "yesno")
+        self.assertTrue(term.nothing_before(o), o["rows"])
+        o = self.out([full[:80], full[80:], "Se va a cambiar a.txt", "Sobrescribir el archivo a.txt? [s/N]"], self.READ)
+        self.assertFalse(term.nothing_before(o), o["rows"])
+
+    def test_sin_ver_el_renglon_de_la_orden_no_se_sabe(self):
+        self.assertFalse(term.nothing_before({"found": False, "rows": [{"text": "¿Sigo?"}]}))
+        self.assertFalse(term.nothing_before({"found": True, "rows": []}))
+        # (la pregunta larga, partida desde un renglón lleno, es la pregunta: no salida)
+        self.assertTrue(term.nothing_before({"found": True, "rows": [{"text": "x" * 80, "full": True}, {"text": "[s/N]"}]}))
+        self.assertFalse(term.nothing_before({"found": True, "rows": [{"text": "hecho"}, {"text": "¿Sigo? [s/N]"}]}))
+
+    def test_la_pregunta_de_otra_vez_dice_su_orden_y_si_salio_algo(self):
+        rows = [{"text": t} for t in ("anna@pc:~$ ls", "a.txt", "anna@pc:~$ cp -i a.txt b.txt", "cp: ¿sobrescribir 'b.txt'?")]
+        self.assertEqual(term.ask_context(rows), {"cmd": "cp -i a.txt b.txt", "nada": True, "encima": []})
+        rows = rows[:3] + [{"text": "copiando 1 de 2"}, rows[3]]
+        self.assertEqual(term.ask_context(rows), {"cmd": "cp -i a.txt b.txt", "nada": False, "encima": ["copiando 1 de 2"]})
+        full = self.P + self.READ      # (la orden larga sigue en el renglón de debajo: es orden, no salida)
+        rows = [{"text": full[:80], "full": True}, {"text": full[80:]}, {"text": "Sobrescribir el archivo a.txt? [s/N]"}]
+        got = term.ask_context(rows)
+        self.assertEqual((got["nada"], got["cmd"].replace(" ", "")), (True, self.READ.replace(" ", "")))
+        self.assertEqual(term.ask_context([{"text": "texto suelto"}, {"text": "¿Sigo? [s/N]"}])["nada"], None)
+
+    def test_la_eleccion_entre_parentesis_al_final_tambien_es_de_si_o_no(self):
+        # (encargo «preguntas», B) «(s/n)» y «(y/n)» al final: antes no se veía como pregunta y la terminal se quedaba
+        # esperando sin que nadie lo supiera
+        for q in ("cp: ¿sobrescribir 'b.txt'? (s/n)", "cp: overwrite 'b.txt'? (y/n)", "¿Seguir? (S/N)"):
+            self.assertEqual(term.waiting([{"text": q, "x": 0.0, "y": 0.0, "h": 16.0, "w": 300.0}]), "yesno", q)
+            self.assertFalse(term.default_enter(q), q)
+        self.assertNotEqual(term.waiting([{"text": "Uso: tool (s/n) [opciones] archivo", "x": 0.0, "y": 0.0, "h": 16.0,
+                                           "w": 300.0}]), "yesno")
+
+    def test_la_que_pide_un_secreto_no_es_de_decidir(self):
+        for q in ("Introduzca la frase secreta:", "Clave del certificado:", "Enter PIN:"):
+            self.assertTrue(term.asks_secret(q), q)
+        for q in ("¿Cambiar la contraseña ahora? [s/N]", "Sobrescribir el archivo a.txt? [s/N]", "¿Qué grupo?"):
+            self.assertFalse(term.asks_secret(q), q)
+
+
 class OrdenNoEncontrada(unittest.TestCase):
     """(integridad, tarea 1) El intérprete dice que el PROGRAMA de la orden tecleada no existe: solo el aviso del propio
     intérprete y solo sobre un programa de esa orden; un «not found» cualquiera de la salida no vale."""
@@ -1513,3 +1567,22 @@ class OrdenNoEncontradaRemate(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class MotivoDeLaPregunta(unittest.TestCase):
+    """(encargo «preguntas», remate) El motivo que enseña la tarjeta dice lo que pide de verdad la pregunta, y solo lo
+    que se escribe (acaba en «:») va por la tarjeta de la contraseña."""
+
+    def test_la_de_si_o_no_que_habla_de_una_clave_no_pide_una_contrasena(self):
+        self.assertEqual(term.ask_risk("Overwrite id_rsa key? (y/n)"), "la pregunta habla de borrar, sobrescribir o perder algo")
+        self.assertEqual(term.ask_risk("Token expired. Retry? [y/N]"), "la pregunta habla de una contraseña o una clave")
+        self.assertEqual(term.ask_risk("Replace the 'key.pem' file?"), "la pregunta habla de borrar, sobrescribir o perder algo")
+        self.assertEqual(term.ask_risk("Introduzca la frase secreta:"), "pide una contraseña o una clave")
+
+    def test_solo_lo_que_se_escribe_es_un_secreto(self):
+        self.assertTrue(term.asks_secret("Introduzca la frase secreta:"))
+        self.assertTrue(term.asks_secret("Enter passphrase (empty for no passphrase):"))
+        self.assertFalse(term.asks_secret("Replace the 'key.pem' file?"))
+        self.assertFalse(term.asks_secret("Enter file in which to save the key (/root/.ssh/id_rsa):"))
+        self.assertFalse(term.asks_secret("Overwrite id_rsa key? (y/n)"))
+

@@ -36,8 +36,9 @@ class Stopped(Exception):
 #   no_encuentro      no está en pantalla lo que el paso busca (un texto, un icono, un campo)
 #   orden_fallida     la orden se ha ejecutado y ha dado error
 #   de_alumno         de verdad hace falta la persona (una contraseña, la sesión, un permiso, una decisión suya)
+#   sin_orden         una comprobación de la salida de una orden que no se llegó a teclear o no terminó
 MOTIVOS = ("sin_terminal", "terminal_ocupada", "tapado", "sin_foco", "no_responde", "colgada", "negra", "vbox",
-           "no_encuentro", "orden_fallida", "de_alumno")
+           "no_encuentro", "orden_fallida", "de_alumno", "sin_orden")
 
 
 def con_motivo(e, motivo, **detalle):
