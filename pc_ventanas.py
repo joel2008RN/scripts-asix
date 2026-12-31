@@ -23,6 +23,9 @@ Catálogo CERRADO (forma común de las piezas: OPS · validar · describir · ha
   mirar      (0) (vista) una FOTO de esa ventana, con marcas numeradas, para la IA que ve imágenes. NO va por `hacer`
                  (allí siempre dice que no): solo por `mirar(args, ctx) -> (resultado, FotoVentana | None)`, que hace
                  todas las comprobaciones (ver «mirar una ventana», más abajo). Las marcas se pulsan con «pulsar».
+                 En Wayland la foto la da el cuadro del sistema «compartir ventana» (`pc_captura`): la persona elige
+                 la ventana, se comprueba que es la pedida y solo se pulsan las marcas que casan por nombre con un
+                 elemento de accesibilidad (por su nodo; nunca por sitio).
 
 Reglas que pone EL PROGRAMA (nunca el modelo):
   · Solo se actúa sobre elementos de la ÚLTIMA lectura de esa ventana en esta tarea. Antes de actuar se vuelve a
@@ -56,8 +59,10 @@ Para quien conecta esto con el Asistente (oleada 2):
       y se vuelve a llamar a `hacer` con los mismos args.
     Al acabar la tarea o al pulsar Parar: pc_ventanas.soltar().
 """
+import difflib
 import hashlib
 import io
+import math
 import os
 import queue
 import re
@@ -281,6 +286,52 @@ TEXTOS = {
     "d_mirar": ("Mirar la ventana de {nombre}", "Mirar la finestra de {nombre}", "Look at the {nombre} window"),
     "marcas_cambiadas": ("La ventana ha cambiado: no he pulsado nada.", "La finestra ha canviat: no he premut res.",
                          "The window has changed: I pressed nothing."),
+    # (vista en Wayland) la foto de UNA ventana la da el cuadro del sistema «compartir ventana» (CONTRATO-VISTA-WAYLAND)
+    "w_antes_cuadro": ("Ahora el sistema te preguntará qué ventana compartir: elige «{nombre}».",
+                       "Ara el sistema et preguntarà quina finestra vols compartir: tria «{nombre}».",
+                       "The system will now ask you which window to share: choose «{nombre}»."),
+    "w_aviso_cuadro": ("Después, el sistema te preguntará qué ventana compartir: elige «{nombre}».",
+                       "Després, el sistema et preguntarà quina finestra vols compartir: tria «{nombre}».",
+                       "Then the system will ask you which window to share: choose «{nombre}»."),
+    "w_minimizada": ("La ventana de {nombre} está minimizada: ábrela y vuelve a pedírmelo.",
+                     "La finestra de {nombre} està minimitzada: obre-la i torna-m'ho a demanar.",
+                     "The {nombre} window is minimised: open it and ask me again."),
+    "w_dijo_no": ("No has compartido ninguna ventana: no hay foto.", "No has compartit cap finestra: no hi ha foto.",
+                  "You didn't share any window: there's no photo."),
+    "w_dijo_no_antes": ("Antes has dicho que no a compartir esa ventana: en esta tarea no te lo vuelvo a preguntar.",
+                        "Abans has dit que no a compartir aquesta finestra: en aquesta tasca no t'ho tornaré a preguntar.",
+                        "You said no to sharing that window earlier: I won't ask again in this task."),
+    "w_tope_cuadro": ("No has elegido ninguna ventana a tiempo: no hay foto.", "No has triat cap finestra a temps: no hi ha foto.",
+                      "You didn't choose a window in time: there's no photo."),
+    "w_otra_ventana": ("Has elegido otra ventana, no la de {nombre}: no le hago la foto. Si quieres, vuelve a pedírmelo y "
+                       "elige «{nombre}».",
+                       "Has triat una altra finestra, no la de {nombre}: no li faig la foto. Si vols, torna-m'ho a demanar i "
+                       "tria «{nombre}».",
+                       "You chose a different window, not the {nombre} one: I won't take the photo. If you like, ask me "
+                       "again and choose «{nombre}»."),
+    "w_tope_dos": ("No has elegido ninguna ventana dos veces: en esta tarea no te lo vuelvo a preguntar.",
+                   "No has triat cap finestra dues vegades: en aquesta tasca no t'ho tornaré a preguntar.",
+                   "You didn't choose a window twice: I won't ask again in this task."),
+    "w_otra_dos": ("Ya has elegido otra ventana dos veces: en esta tarea no lo intento más.",
+                   "Ja has triat una altra finestra dues vegades: en aquesta tasca no ho intento més.",
+                   "You've chosen a different window twice: I won't try again in this task."),
+    "w_sin_comprobar": ("No puedo comprobar que la ventana que has elegido es la de {nombre}: no le hago la foto.",
+                        "No puc comprovar que la finestra que has triat és la de {nombre}: no li faig la foto.",
+                        "I can't check that the window you chose is the {nombre} one: I won't take the photo."),
+    "w_cerrada": ("Se ha dejado de compartir la ventana: no hay foto.", "S'ha deixat de compartir la finestra: no hi ha foto.",
+                  "The window stopped being shared: there's no photo."),
+    "w_no_es_ventana": ("El sistema no me ha dado una ventana sola: no hago la foto.",
+                        "El sistema no m'ha donat una finestra sola: no faig la foto.",
+                        "The system didn't give me a single window: I won't take the photo."),
+    "w_ocupado": ("Ya estoy mirando otra ventana: espera un momento y vuelve a pedírmelo.",
+                  "Ja estic mirant una altra finestra: espera un moment i torna-m'ho a demanar.",
+                  "I'm already looking at another window: wait a moment and ask me again."),
+    "w_sin_lector": ("No he podido leer la imagen para comprobarla: no la mando.",
+                     "No he pogut llegir la imatge per comprovar-la: no l'envio.",
+                     "I couldn't read the image to check it: I won't send it."),
+    "w_sin_clic": ("Esa marca se ve en la foto, pero en tu escritorio no puedo pulsarla: hazlo tú.",
+                   "Aquesta marca es veu a la foto, però al teu escriptori no la puc prémer: fes-ho tu.",
+                   "That mark shows in the photo, but on your desktop I can't press it: please do it yourself."),
     "pulsar_icono": ("Pulsar el icono {n} de la ventana de {app}. No tiene nombre: no sé seguro qué hace.",
                      "Prémer la icona {n} de la finestra de {app}. No té nom: no sé segur què fa.",
                      "Press icon {n} in the {app} window. It has no name: I'm not sure what it does."),
@@ -1519,7 +1570,10 @@ def _tarea(ctx):
         if e is None or e["refs"] is not ctx.refs:
             if len(_TAREAS) > 200:
                 _TAREAS.clear()
-            e = _TAREAS[clave] = {"refs": ctx.refs, "n": 0, "propias": set()}
+            # (vista en Wayland) "w_no": ventanas con un «No» en el cuadro del sistema; "w_otra": veces «otra ventana»;
+            # "w_tope": veces que el cuadro se quedó sin respuesta
+            e = _TAREAS[clave] = {"refs": ctx.refs, "n": 0, "propias": set(), "w_no": set(), "w_otra": {},
+                                  "w_tope": {}}
         return e
 
 
@@ -2073,7 +2127,7 @@ def _lector(ctx, v):
 def _volver_a_recorrer(ctx, ventrada, v):
     """La lectura con los mismos parámetros que la última (para comparar la huella antes de actuar)."""
     params = ventrada.get("params") or {}
-    if params.get("via") == "vista":                      # (las marcas de una foto: la accesibilidad, entera)
+    if params.get("via") in ("vista", "vista_w"):         # (las marcas de una foto: la accesibilidad, entera)
         return recorrer(v["nodo"], ctx, raiz_papel=v["papel"])
     if params.get("via") == "lector":
         if _hay_contrasena(v["nodo"], v["papel"]):        # (el lector no ve los campos: la accesibilidad, sí)
@@ -2266,6 +2320,12 @@ def _preparar(ctx, args, para="manejar"):
         marcas = _marcas_siguen(ctx, vref, ventrada, v, rec)
         return {"vref": vref, "ventrada": ventrada, "v": v, "rec": marcas, "rec_a11y": rec, "delante": delante,
                 "lista": lista, "vista": True}
+    if (ventrada.get("params") or {}).get("via") == "vista_w":
+        # (vista en Wayland) las marcas con pareja de una foto del cuadro del sistema: valen si la accesibilidad no ha
+        # cambiado y no han caducado; nada de la pantalla (no hay captura local, ni se pulsa por sitio)
+        marcas = _marcas_siguen_w(ctx, vref, ventrada, v, rec)
+        return {"vref": vref, "ventrada": ventrada, "v": v, "rec": marcas, "rec_a11y": rec, "delante": delante,
+                "lista": lista, "vista": True}
     if rec["huella"] != ventrada.get("huella") or ventrada.get("lectura") is None:
         raise _Rechazo(_releer(ctx, vref, ventrada, v, rec, _t("cambiada", idioma, app=v["app"]),
                                "CAMBIADA: la ventana no es como en la última lectura; no se ha hecho nada. "))
@@ -2283,7 +2343,7 @@ def _elemento(ctx, prep, eref):
     """El item de AHORA que corresponde a `eref` (mismo sitio, mismo papel y nombre). Lanza _Rechazo si no."""
     e = ctx.refs.ver(eref, "e")
     v = prep["v"]
-    if e.get("via") == "vista":           # (una marca de una foto: por su número)
+    if e.get("via") in ("vista", "vista_w"):      # (una marca de una foto: por su número)
         it = next((x for x in prep["rec"]["items"] if x.get("n") == e.get("n")), None)
     else:
         it = next((x for x in prep["rec"]["items"] if tuple(x["camino"]) == tuple(e["camino"])), None)
@@ -2481,7 +2541,7 @@ def _resultado_accion(ctx, prep, texto_ok, primera, rec, cambios, nuevas, compro
                   origen=f"ventana {vref} ({B.marcado(v['app'], 60)})", ctx=ctx)
         return B.resultado("hecho", texto + " " + _t("contrasena", idioma, app=v["app"]), o, refs=refs, comprobado=visto)
     params = dict(prep["ventrada"].get("params") or {"zona": None, "buscar": "", "via": "accesibilidad"})
-    if params.get("via") == "vista":
+    if params.get("via") in ("vista", "vista_w"):     # (tras pulsar una marca de foto, la lectura nueva es la de siempre)
         params = {"zona": None, "buscar": "", "zona_ref": None, "via": "accesibilidad"}
     vv = dict(v)
     lineas, mostrados, total, siguiente, L, _ = _registrar(ctx, vref, prep["ventrada"], vv, rec, params,
@@ -2670,6 +2730,17 @@ def _hacer_pulsar(ctx, prep, eref, e, it):
                                    f"rechazado: {eref} es un campo de texto; para escribir usa «escribir»."))
     if not it["activo"]:
         raise _Rechazo(B.resultado("no_puedo", _t("desactivado", idioma, nombre=nombre), f"rechazado: {eref} está desactivado."))
+    sin_nodo = it["tipo"] in ("lector", "vista")       # (lo leído en una captura o una marca de foto sin accesibilidad)
+    padre = _nodo(v, it["camino"][:-1]) if not sin_nodo and it["camino"] else None
+    por_lista = not it["acciones"] and it["papel"] in ("list item", "tree item", "table cell", "page tab") \
+        and padre is not None and "Selection" in padre.interfaces()
+    por_teclado = not sin_nodo and not it["acciones"] and it.get("enfocable") and it["papel"] in _PULSABLES_TECLADO
+    if e.get("via") == "vista_w" and (sin_nodo or not it["acciones"]) and not por_lista and not por_teclado:
+        # (vista en Wayland, W8) solo valdría un clic por coordenadas, y en Wayland nada se pulsa por sitio: la caja de
+        # la marca es de la imagen, no de la pantalla. Se dice ANTES de cualquier tarjeta.
+        raise _Rechazo(B.resultado("no_puedo", _t("w_sin_clic", idioma),
+                                   f"no-puedo: {eref} «{nombre}» no tiene acción y en este escritorio no se pulsa por "
+                                   "coordenadas. Que lo haga la persona; no lo repitas."))
     _mirar_riesgo(ctx, prep, "pulsar", eref, it["nombre"], "", describir("pulsar", {"_app": v["app"], "_elemento": nombre}, idioma),
                   en_dialogo=it.get("grupo") == 0)
     _comprobar_parar(ctx)
@@ -2677,18 +2748,19 @@ def _hacer_pulsar(ctx, prep, eref, e, it):
     if _cancelado():
         raise NoContesta()
     hecho = False
-    sin_nodo = it["tipo"] in ("lector", "vista")       # (lo leído en una captura o una marca de foto sin accesibilidad)
-    padre = _nodo(v, it["camino"][:-1]) if not sin_nodo and it["camino"] else None
-    if not it["acciones"] and it["papel"] in ("list item", "tree item", "table cell", "page tab") and padre is not None \
-            and "Selection" in padre.interfaces():
+    if por_lista:
         # (GTK 4 y Qt: un elemento de lista sin acción se elige desde su lista: es solo seleccionarlo)
         hecho = padre.elegir_hijo(it["camino"][-1])
-    elif not sin_nodo and not it["acciones"] and it.get("enfocable") and it["papel"] in _PULSABLES_TECLADO:
+    elif por_teclado:
         # (GTK 4: casillas y opciones SIN ninguna acción; solo se pueden con el teclado: Tab hasta ellas y Espacio)
         n = _pulsar_con_teclado(ctx, prep, eref, it, nombre)
         prep["via_pulsar"] = f"con el teclado (Tab ×{n} y Espacio)"
         return _t("pulsado_teclado", idioma, nombre=nombre, app=v["app"])
     elif sin_nodo or not it["acciones"]:
+        if e.get("via") == "vista_w":           # (nunca un clic por sitio con una marca de la foto de Wayland)
+            raise _Rechazo(B.resultado("no_puedo", _t("w_sin_clic", idioma),
+                                       f"no-puedo: {eref} «{nombre}» no tiene acción y en este escritorio no se pulsa "
+                                       "por coordenadas. Que lo haga la persona; no lo repitas."))
         manos = ESCRITORIO.manos()
         nodo_c = _nodo(v, it["camino"]) if not sin_nodo else None
         caja = it.get("caja") or (nodo_c.caja() if nodo_c is not None else None)
@@ -3659,6 +3731,9 @@ def mirar(args, ctx):
     de pruebas). La primera comprobación que falla corta y no hay foto (CONTRATO-VISTA §2.3, pasos 1 a 15)."""
     idioma = B.idioma_de(ctx)
     try:
+        if _sesion_wayland(ctx):
+            # (CONTRATO-VISTA-WAYLAND) en Wayland TODAS las ventanas van por el cuadro del sistema; nada de recortes
+            return _mirar_w(args, ctx)
         return _HILO.hacer(lambda: _mirar(args, ctx), OPS["mirar"]["segundos"])
     except B.PruebaTocaOrdenador:
         raise
@@ -3844,6 +3919,659 @@ def _pista_mirar(ctx, vref, v, rec):
             '","pregunta":"<qué buscas>"} (pide permiso; la foto va a ' + B.nombre_de_motor(vis["servicio"]) + ").")
 
 
+# ================================================================ 16. (vista en Wayland) MIRAR POR EL CUADRO DEL SISTEMA
+# CONTRATO-VISTA-WAYLAND. En Wayland un programa no sabe dónde está una ventana ni puede fotografiar la pantalla por su
+# cuenta: la imagen la da el portal del escritorio (`pc_captura`). El sistema enseña SU cuadro, la persona elige UNA
+# ventana y llega la imagen de esa ventana sola (aunque tenga otra encima). Se hacen todas las comprobaciones de
+# siempre ANTES del cuadro (permisos, privacidad) y DESPUÉS de la foto (privacidad otra vez, lo que se ve), y además se
+# comprueba con el lector local que la imagen es de la ventana pedida. Las marcas salen de la propia imagen; solo se
+# pulsan las que casan POR NOMBRE con un elemento de accesibilidad, y siempre por su nodo (nunca por sitio).
+
+TIEMPO_W_DESPUES = 20            # s de la fase de después de la foto (por el hilo de la accesibilidad)
+MAX_CANDIDATOS_W = 30            # nombres de la ventana que se buscan en la imagen, como mucho
+CASAR_MIN = 2                    # nombres que tienen que leerse en la imagen, como poco (con 3 nombres o más)…
+CASAR_PARTE = 0.25               # …y esta parte de ellos
+PARECIDO_W = 0.8                 # lo que se tienen que parecer un nombre y un texto leído para casar
+PARECIDO_PAREJA = 0.9            # lo que se tienen que parecer un texto leído y un elemento para ser pareja
+MAX_OTRA_W = 2                   # veces «has elegido otra ventana» por ventana y tarea; luego no se vuelve a pedir
+# nombres que tiene casi cualquier ventana: no sirven para saber cuál es (ya normalizados con _norma_w; el «·» del
+# catalán lo quita B._plegar, así que «Cancel·lar» queda «cancellar», y «Cancel-lar», «cancel lar»)
+_GENERICOS_W = frozenset(("cerrar", "close", "tancar", "minimizar", "minimize", "minimise", "minimitzar", "maximizar",
+                          "maximize", "maximise", "maximitzar", "restaurar", "restore", "menu", "aceptar", "ok",
+                          "cancelar", "cancel", "cancel lar", "cancellar", "si", "no", "yes", "ayuda", "help", "ajuda",
+                          "archivo",
+                          "file", "fitxer", "editar", "edit", "ver", "view", "veure"))
+_PARTIR_TITULO = re.compile(r" - | — | – | \| |: ")
+# (remate, revisión de privacidad) Sin leer el título, unos pocos nombres que casan no bastan: otra ventana de OTRO
+# programa puede tener «Nuevo», «Guardar», «Buscar»… Sin el título hace falta más de la mitad de los nombres, y al
+# menos uno que no sea una palabra corriente de botones y menús (o de títulos: «editor», «notas», «sin título»…).
+CASAR_MIN_SIN_TITULO = 3
+CASAR_PARTE_SIN_TITULO = 0.5
+LARGO_PARTE_TITULO = 6           # un trozo del título solo cuenta si tiene estas letras o más y no es corriente
+_COMUNES_W = frozenset((
+    "nuevo", "nueva", "abrir", "guardar", "guardar como", "buscar", "opciones", "ajustes", "preferencias", "imprimir",
+    "copiar", "pegar", "cortar", "deshacer", "rehacer", "salir", "inicio", "atras", "siguiente", "anterior", "enviar",
+    "herramientas", "insertar", "formato", "vista", "exportar", "importar", "compartir", "eliminar", "borrar",
+    "actualizar", "descargar", "subir", "favoritos", "historial", "propiedades", "seleccionar todo", "mensaje",
+    "new", "open", "save", "save as", "search", "find", "options", "settings", "preferences", "print", "copy", "paste",
+    "cut", "undo", "redo", "quit", "exit", "home", "back", "next", "previous", "send", "tools", "insert", "format",
+    "export", "import", "share", "delete", "remove", "refresh", "download", "upload", "favorites", "history",
+    "properties", "select all", "message",
+    "nou", "nova", "obrir", "desar", "desa", "cercar", "opcions", "configuracio", "imprimir", "enganxar", "copiar",
+    "retallar", "desfer", "refer", "sortir", "enrere", "seguent", "eines", "inserir", "exportar", "importar",
+    "esborrar", "actualitzar", "baixar", "pujar", "missatge",
+    "editor", "documento", "document", "notas", "notes", "texto", "text", "ventana", "finestra", "window",
+    "sin titulo", "sense titol", "untitled", "principal", "main"))
+
+
+def _sesion_wayland(ctx):
+    """¿Es una sesión Wayland? (si no se puede saber: no, y entonces la vía de siempre)."""
+    try:
+        return B.capacidades(B.idioma_de(ctx))["sesion"] == "wayland"
+    except B.PruebaTocaOrdenador:
+        raise
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _clave_w(ctx, v):
+    """La clave de la sesión del cuadro del sistema: una por tarea y ventana."""
+    return ("w", id(ctx.refs), v["clave"])
+
+
+def _parar_w(ctx):
+    """La función `parar` para `pc_captura.tomar`: True con Parar, o con el interruptor apagado (`ctx.encendido`, si lo
+    pone quien llama). Si algo lanza, para (es lo seguro)."""
+    def parar():
+        try:
+            if ctx.parar():
+                return True
+            f = getattr(ctx, "encendido", None)
+            return bool(callable(f) and not f())
+        except B.PruebaTocaOrdenador:
+            raise
+        except Exception:  # noqa: BLE001
+            return True
+    return parar
+
+
+def _aviso_w(ctx, nombre_w):
+    """La función `avisar` para `pc_captura.tomar`: justo antes del cuadro, la frase «elige X» por `ctx.avisar` (si
+    quien llama lo pone). Nunca lanza."""
+    def avisar():
+        try:
+            f = getattr(ctx, "avisar", None)
+            if callable(f):
+                f(_t("w_antes_cuadro", B.idioma_de(ctx), nombre=nombre_w))
+        except B.PruebaTocaOrdenador:
+            raise
+        except Exception:  # noqa: BLE001
+            pass
+    return avisar
+
+
+def _cerrar_w(clave):
+    """Cierra la sesión del cuadro del sistema de esa clave (si no hay, no pasa nada)."""
+    import pc_captura
+    try:
+        pc_captura.cerrar(clave)
+    except B.PruebaTocaOrdenador:
+        raise
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _memoria_w(ctx):
+    """Lo que recuerda la tarea de los cuadros del sistema (§3.5): "w_no" y "w_otra"."""
+    e = _tarea(ctx)
+    with _CERROJO_TAREAS:
+        e.setdefault("w_no", set())
+        e.setdefault("w_otra", {})
+        e.setdefault("w_tope", {})
+    return e
+
+
+# --- ¿es la ventana pedida? (puro, §3.3)
+
+def _norma_w(s):
+    """Para comparar: sin acentos, en minúsculas, y todo lo que no sea letra o cifra, un espacio."""
+    return re.sub(r"\s+", " ", re.sub(r"[^a-z0-9]+", " ", B._plegar(s))).strip()
+
+
+def _candidatos_w(rec):
+    """Los nombres de la ventana que se buscan en la imagen: visibles, sin tapar, de 3 a 40 letras (3 de ellas de la a a
+    la z), sin los de cualquier ventana, sin repetir y como mucho MAX_CANDIDATOS_W."""
+    out = []
+    for it in rec.get("items") or ():
+        if it.get("oculto") or it.get("tapado"):
+            continue
+        n = _norma_w(it.get("nombre"))
+        if not 3 <= len(n) <= 40 or len(re.findall(r"[a-z]", n)) < 3 or n in _GENERICOS_W or n in out:
+            continue
+        out.append(n)
+        if len(out) >= MAX_CANDIDATOS_W:
+            break
+    return out
+
+
+def _partes_titulo(T):
+    """El título entero y cada trozo («Notas - Editor X» → «notas editor x», «notas», «editor x»), de 4 letras o más."""
+    T = str(T or "")
+    entero = _norma_w(T)
+    out = [entero] if entero else []
+    for trozo in _PARTIR_TITULO.split(T):
+        n = _norma_w(trozo)
+        if len(n) >= 4 and n not in out:
+            out.append(n)
+    return out
+
+
+def _piezas_w(textos):
+    """Lo que el lector ha leído en la imagen: cada texto y, por cada fila, los de esa fila juntos (de izquierda a
+    derecha), todo normalizado."""
+    piezas, filas = [], {}
+    for t in textos or ():
+        if not isinstance(t, dict):
+            continue
+        s = str(t.get("text") or "")
+        n = _norma_w(s)
+        if not n:
+            continue
+        piezas.append(n)
+        try:
+            x, y = int(t.get("x") or 0), int(t.get("y") or 0)
+        except (TypeError, ValueError):
+            x = y = 0
+        filas.setdefault(y // FILA_MARCAS, []).append((x, s))
+    for fila in filas.values():
+        n = _norma_w(" ".join(s for _, s in sorted(fila, key=lambda p: p[0])))
+        if n and n not in piezas:
+            piezas.append(n)
+    return piezas
+
+
+def _parecido_w(a, b):
+    return difflib.SequenceMatcher(None, a, b, autojunk=False).ratio()
+
+
+def _casa_w(n, piezas):
+    """¿El nombre `n` se lee en alguna pieza? Igual; o dentro como palabras enteras (con 4 letras o más); o muy
+    parecido (PARECIDO_W)."""
+    if not n:
+        return False
+    for p in piezas:
+        if n == p:
+            return True
+        if len(n) >= 4 and f" {n} " in f" {p} ":
+            return True
+        if len(n) >= 4 and len(p) >= 3 and _parecido_w(n, p) >= PARECIDO_W:
+            return True
+    return False
+
+
+def _titulo_casa(titulo, piezas):
+    """¿Se lee el título de la ventana en la imagen? El título entero (dentro de un texto solo si es largo y no es una
+    palabra corriente), o un trozo suyo («Lienzo» de «Lienzo - Dibujo») que se lea TAL CUAL como un texto suelto, con
+    LARGO_PARTE_TITULO letras o más y que no sea corriente. Así «Notas» de «Sin título - Notas» no casa con un texto
+    «Notas de la reunión» de otra ventana."""
+    T = _norma_w(titulo)
+    if not T:
+        return False
+    for p in _partes_titulo(titulo):
+        if p != T and (len(p) < LARGO_PARTE_TITULO or p in _COMUNES_W):
+            continue
+        if p == T and len(p) >= 8 and p not in _COMUNES_W and _casa_w(p, piezas):
+            return True
+        if any(p == q or (len(p) >= 4 and len(q) >= 3 and _parecido_w(p, q) >= PARECIDO_W) for q in piezas):
+            return True
+    return False
+
+
+def _es_la_pedida(v, rec, textos, otras):
+    """(veredicto, m, k, falta): "si", "otra" o "sin_comprobar". `k` nombres de la ventana (y su título), `m` los que
+    se leen en la imagen, `falta` los que hacían falta. Si se lee «Scripts ASIX» (la ventana de esta app) o el título de
+    OTRA ventana y no el de la pedida, «otra» sin más (0, 0, 0). Sin leer el título hace falta más (más de la mitad de
+    los nombres y uno que no sea corriente); si no, «sin_comprobar». Una ventana casi sin nombres solo vale si se lee su
+    título."""
+    titulo = v.get("titulo") or ""
+    piezas = _piezas_w(textos)
+    if _MARCA_PROPIA.search(" ".join(piezas)) and not _MARCA_PROPIA.search(titulo):
+        return "otra", 0, 0, 0                     # (es la ventana de esta misma app: nunca es la pedida)
+    C = _candidatos_w(rec)
+    T = _norma_w(titulo)
+    titulo_casa = _titulo_casa(titulo, piezas)
+    if not titulo_casa:
+        for u in otras or ():
+            U = _norma_w(u.get("titulo") or "")
+            if len(U) >= 6 and (not T or (U not in T and T not in U)) and any(U in p for p in piezas):
+                return "otra", 0, 0, 0
+    con_titulo = len(T) >= 3 and T not in C
+    k = len(C) + (1 if con_titulo else 0)
+    casan = [n for n in C if _casa_w(n, piezas)]
+    m = len(casan) + (1 if con_titulo and titulo_casa else 0)
+    propios = sum(1 for n in casan if n not in _COMUNES_W)
+    if k >= 3:
+        falta = max(CASAR_MIN, math.ceil(CASAR_PARTE * k))
+        if m < falta:
+            return "otra", m, k, falta
+        if not titulo_casa:
+            falta = max(CASAR_MIN_SIN_TITULO, math.ceil(CASAR_PARTE_SIN_TITULO * k))
+            if m < falta or not propios:
+                return "sin_comprobar", m, k, falta
+        return "si", m, k, falta
+    if k in (1, 2):
+        return ("si" if titulo_casa or (k == 2 and m == 2 and propios) else "sin_comprobar"), m, k, 2
+    return "sin_comprobar", 0, 0, 2
+
+
+# --- las marcas de la imagen (§4)
+
+def _marcas_w(rec, textos, img):
+    """Las marcas, sacadas SOLO de la imagen: los textos del lector y las cajas de iconos que no caen sobre un texto,
+    en píxeles de la imagen. Un texto que casa por nombre con UN solo elemento de accesibilidad «accion» (y ese
+    elemento con ese texto solo) es su pareja: toma todo del elemento y se podrá pulsar (por su nodo). Como mucho
+    MAX_MARCAS (primero las de pareja, luego los iconos, luego los textos), numeradas en orden de lectura."""
+    ancho, alto = img.size
+    zona = (0, 0, ancho, alto)
+    txt = []
+    for t in textos or ():
+        if not isinstance(t, dict):
+            continue
+        nombre = B._plano(_tapar(str(t.get("text") or "")), MAX_NOMBRE)
+        c = _dentro((t.get("x"), t.get("y"), t.get("w"), t.get("h")), zona)
+        if nombre.strip() and c is not None:
+            txt.append((c, nombre))
+    cajas_t = []
+    for t in textos or ():
+        try:
+            cajas_t.append({"x": int(t["x"]), "y": int(t["y"]), "w": int(t["w"]), "h": int(t["h"])})
+        except (TypeError, ValueError, KeyError):
+            continue
+    iconos = []
+    for ic in _iconos(img, cajas_t):
+        c = _dentro(ic, zona)
+        if c is not None and not any(_solape(c, tc) >= 0.6 for tc, _ in txt):
+            iconos.append(c)
+    acc = [it for it in rec.get("items") or () if it.get("tipo") == "accion" and not it.get("oculto")
+           and _norma_w(it.get("nombre"))]
+
+    def casan(a, b):
+        na, nb = _norma_w(a), _norma_w(b)
+        if not na or not nb:
+            return False
+        return na == nb or (len(na) >= 4 and len(nb) >= 4
+                            and difflib.SequenceMatcher(None, na, nb, autojunk=False).ratio() >= PARECIDO_PAREJA)
+    de_texto = [[j for j, it in enumerate(acc) if casan(nombre, it["nombre"])] for _, nombre in txt]
+    de_item = {}
+    for i, js in enumerate(de_texto):
+        for j in js:
+            de_item.setdefault(j, []).append(i)
+    marcas = []
+    for i, (c, nombre) in enumerate(txt):
+        js = de_texto[i]
+        if len(js) == 1 and len(de_item[js[0]]) == 1:          # (solo UNO a UNO: dos «Cerrar» → ninguno)
+            marcas.append(dict(acc[js[0]], caja=c, fuente="accesible"))
+        else:
+            marcas.append(_item_vista("texto", c, nombre))
+    marcas += [_item_vista("icono", c, "") for c in iconos]
+
+    def orden(it):
+        return (int(it["caja"][1]) // FILA_MARCAS, int(it["caja"][0]))
+
+    def grupo(it):
+        return {"accesible": 0, "icono": 1}.get(it["fuente"], 2)
+    todas = sorted(marcas, key=lambda it: (grupo(it),) + orden(it))[:MAX_MARCAS]
+    todas.sort(key=orden)
+    for k, it in enumerate(todas, 1):
+        it["n"] = k
+    return todas
+
+
+def _registrar_vista_w(ctx, vref, v, rec, marcas):
+    """Una lectura NUEVA de la ventana (las de antes se olvidan) en la que SOLO las marcas con pareja tienen e-ref
+    (`via="vista_w"`): las demás no tienen nada que pulsar. Devuelve las e-refs en el orden de las marcas ("" las sin
+    pareja)."""
+    ctx.refs.olvidar("e", padre=vref)
+    L = _nueva_lectura(ctx)
+    erefs, con_pareja = [], []
+    for k, it in enumerate(marcas):
+        if it["fuente"] != "accesible":
+            erefs.append("")
+            continue
+        eref = ctx.refs.poner("e", (v["clave"], L, "M", it["n"]), _limpio(it["nombre"], 40), "lectura", padre=vref,
+                              camino=tuple(it["camino"]), papel=it["papel"], nombre=it["nombre"], tipo=it["tipo"],
+                              lectura=L, editable=it["editable"], acciones=list(it["acciones"]),
+                              seleccion=it["seleccion"], largo=0, indice=k, caja=tuple(it["caja"]), grupo=it.get("grupo"),
+                              activo=it["activo"], leido=it["valor"], n=it["n"], fuente="accesible", via="vista_w")
+        erefs.append(eref)
+        con_pareja.append(it)
+    _ref_ventana(ctx, v, lectura=L, huella=rec["huella"], dialogo=rec["dialogo"], titulo=v["titulo"], via="vista_w",
+                 params={"zona": None, "buscar": "", "zona_ref": None, "via": "vista_w"}, erefs=list(erefs),
+                 marcas_vista={"huella_a11y": rec["huella"], "creada": B._reloj(),
+                               "items": tuple(dict(it) for it in con_pareja)})
+    return erefs
+
+
+def _marcas_siguen_w(ctx, vref, ventrada, v, rec):
+    """(§4.3) Antes de pulsar una marca de una foto de Wayland: la accesibilidad es la misma que en la foto y la foto es
+    de hace VIDA_MARCAS s como mucho. Nada de la pantalla (no hay captura local: se pulsa por el nodo, no por sitio).
+    Si algo falla, _Rechazo y las marcas se olvidan; si no, la «lectura» de las marcas para `_elemento`."""
+    mv = ventrada.get("marcas_vista") or {}
+    edad = B._reloj() - mv.get("creada", float("-inf"))
+    if not (mv.get("items") and rec["huella"] == mv.get("huella_a11y") and 0 <= edad <= VIDA_MARCAS):
+        ctx.refs.olvidar("e", padre=vref)
+        raise _Rechazo(B.resultado("no_puedo", _t("marcas_cambiadas", ctx.idioma),
+                                   f"rechazado: {_CAMBIADA_FOTO} No se ha pulsado nada."))
+    return {"items": [dict(it) for it in mv["items"]], "contrasena": False, "terminal": False, "huella": rec["huella"],
+            "dialogo": rec["dialogo"], "cortado": False, "parado": False, "nodos": len(mv["items"]), "sin_nombre": 0,
+            "incierto": bool(rec.get("incierto")), "vista": True}
+
+
+# --- lo que se dice cuando el cuadro del sistema no da la foto (§3.4)
+
+_NO_W = {
+    "dijo_no": ("no_puedo", "w_dijo_no", "no-puedo: la persona no ha compartido ninguna ventana en el cuadro del sistema "
+                                         "(o lo ha cerrado). No insistas: pregúntale o sigue sin mirar."),
+    "tope_cuadro": ("no_puedo", "w_tope_cuadro", "no-puedo: la persona no ha elegido ninguna ventana en {tope} s; no hay "
+                                                 "foto."),
+    "parado": ("fallo", "parado", "parado: el alumno ha pulsado Parar (o ha apagado el interruptor); no hay foto."),
+    "cerrada": ("no_puedo", "w_cerrada", "no-puedo: el sistema ha dejado de compartir la ventana (la persona ha pulsado "
+                                         "parar o la ventana se ha cerrado); no hay foto."),
+    "no_es_ventana": ("no_puedo", "w_no_es_ventana", "no-puedo: el sistema no ha dado UNA ventana sola; no hay foto."),
+    "ocupado": ("no_puedo", "w_ocupado", "no-puedo: ya hay otra mirada en marcha; no hay foto."),
+    "sin_lector": ("no_puedo", "w_sin_lector", "no-puedo: no se ha podido leer la imagen con el lector local para "
+                                               "comprobarla; se ha tirado sin mandarla."),
+}
+_NO_W_FALLO = ("fallo", "foto_fallo", "fallo: no ha llegado una imagen buena de la ventana; no hay foto.")
+_SIGUE_W = frozenset(("sin_imagen", "imagen_mala", "ocupado"))   # (con estos motivos la sesión sigue viva)
+
+
+def _no_w(ctx, plan, motivo):
+    """El resultado cuando `pc_captura.tomar` no da imagen, y lo que pasa con la memoria y la sesión."""
+    import pc_captura
+    estado, clave, obs = _NO_W.get(motivo, _NO_W_FALLO)
+    if motivo == "dijo_no":
+        mem = _memoria_w(ctx)
+        with _CERROJO_TAREAS:
+            mem["w_no"].add(plan["v"]["clave"])
+    elif motivo == "tope_cuadro":                  # (dejar pasar el cuadro también cuenta: no se pide sin límite)
+        mem = _memoria_w(ctx)
+        with _CERROJO_TAREAS:
+            mem["w_tope"][plan["v"]["clave"]] = mem["w_tope"].get(plan["v"]["clave"], 0) + 1
+    if motivo not in _SIGUE_W:
+        _cerrar_w(plan["clave"])
+    texto = B.t("parado", ctx.idioma) if clave == "parado" else _t(clave, ctx.idioma)
+    return B.resultado(estado, texto, obs.format(tope=f"{pc_captura.TOPE_CUADRO:g}")), None
+
+
+# --- las tres fases (§3.2)
+
+def _parado_w(ctx):
+    return B.resultado("fallo", B.t("parado", ctx.idioma), "parado: el alumno ha pulsado Parar; no hay foto."), None
+
+
+def _mirar_w_antes(args, ctx):
+    """Fase A (por el hilo de la accesibilidad): todo lo de ANTES del cuadro del sistema. (resultado, None) si algo
+    falla; si no, el plan {"v", "vref", "rec", "app", "servicio", "clave", "nombre_w"}."""
+    import pc_captura
+    idioma = ctx.idioma
+    # A1. solo con un motor que ve imágenes (nunca con la IA integrada)
+    vis = _motor_vista(ctx)
+    if vis is None:
+        return _no(ctx, "foto_sin_vista", "rechazado: " + ("la IA integrada" if getattr(ctx, "local", False) else
+                                                           "este servicio de IA") +
+                   " no ve imágenes: no hay fotos de ventanas. Lee la ventana, prueba con teclas o pregunta a la persona.")
+    servicio = vis["servicio"]
+    a, motivo = validar("mirar", args, ctx)
+    if motivo:
+        return B.rechazado(motivo, ctx), None
+    falta = _disponible(ctx)
+    if falta:
+        return falta, None
+    if ctx.parar():
+        return _parado_w(ctx)
+    # A2. el cuadro del sistema existe en este escritorio
+    d = pc_captura.disponible(idioma)
+    d = d if isinstance(d, dict) else {}
+    if not d.get("hay"):
+        return (B.resultado("no_puedo", d.get("texto") or _t("foto_fallo", idioma),
+                            f"no-puedo: en este escritorio no se pueden mirar ventanas ({d.get('motivo') or 'sin_portal'}): "
+                            "no hay foto. Léela con «leer»."), None)
+    # A3. la ventana de la referencia, y que siga abierta (del mismo programa)
+    vref = a["ventana"]
+    ventrada, motivo = _ventana_de(ctx, vref)
+    if motivo:
+        return B.resultado("no_puedo", _t("ventana_desconocida", idioma, ref=vref), "rechazado: " + motivo), None
+    v = _buscar_ventana(ventrada["valor"], _escanear())
+    if v is None or v["app_id"] != ventrada.get("app_id"):
+        ctx.refs.olvidar("e", padre=vref)
+        vieja = ("w", id(ctx.refs), ventrada["valor"])      # (si se compartía, ya no hay nada que compartir)
+        if pc_captura.abierta(vieja):
+            _cerrar_w(vieja)
+        return (B.resultado("no_puedo", _t("ventana_cerrada", idioma, app=ventrada["vista"]),
+                            f"rechazado: la ventana {vref} ({B.marcado(ventrada['vista'], 60)}) ya no está abierta."), None)
+    app = B.marcado(v["app"], 60)
+    # A4. nunca: terminales, cuadros del sistema, programas vedados, el escritorio y sus paneles, ajustes, esta app
+    if _es_terminal(v["app_id"]) or B.app_vedada(v["app_id"], "manejar") == "app_terminal":
+        return _no(ctx, "foto_terminal", f"rechazado: «{app}» es una terminal: de una terminal no hay fotos (puede haber "
+                                         "claves a la vista). Léela con «leer».")
+    if v["sistema"] or B.app_vedada(v["app_id"], "ver") or v.get("ajustes") or v["papel"] in _ESCRITORIO_PAPEL \
+            or _ESCRITORIOS.search(_plegar(f"{v['app_id']} {v['app']}")) \
+            or _MARCA_PROPIA.search(f"{v['app']} {v['app_id']} {v['titulo'] or ''}") \
+            or _es_propia(v["pid"], _raices_propias()):
+        return _no(ctx, "foto_no", f"rechazado: a «{app}» no se le hacen fotos (es del sistema, del escritorio, unos "
+                                   "ajustes o esta misma app).")
+    # A5. el permiso de LEER esa aplicación
+    falta = _permiso_app(ctx, v, "ver")
+    if falta:
+        return falta, None
+    # A6. no minimizada (NO hace falta que esté delante: la imagen es la ventana aunque tenga otra encima)
+    if "iconified" in v["nodo"].estados():
+        return _no(ctx, "w_minimizada", f"necesita-alumno: la ventana {vref} está minimizada; de una ventana minimizada no "
+                                        "se hace foto.", "necesita_alumno", nombre=v["app"])
+    # A7. lo que ya pasó en esta tarea con esta ventana
+    mem = _memoria_w(ctx)
+    with _CERROJO_TAREAS:
+        dijo_no, otras_veces = v["clave"] in mem["w_no"], mem["w_otra"].get(v["clave"], 0)
+    if dijo_no:
+        return _no(ctx, "w_dijo_no_antes", f"rechazado: en esta tarea la persona ya dijo que no a compartir la ventana "
+                                           f"{vref}: no se vuelve a preguntar.")
+    if otras_veces >= MAX_OTRA_W:
+        return _no(ctx, "w_otra_dos", f"rechazado: en esta tarea la persona ya ha elegido otra ventana {MAX_OTRA_W} veces "
+                                      f"para {vref}: no se vuelve a pedir.")
+    with _CERROJO_TAREAS:
+        sin_elegir = mem["w_tope"].get(v["clave"], 0)
+    if sin_elegir >= MAX_OTRA_W:
+        return _no(ctx, "w_tope_dos", f"rechazado: en esta tarea la persona ya ha dejado pasar {MAX_OTRA_W} veces el "
+                                      f"cuadro del sistema sin elegir ninguna ventana para {vref}: no se vuelve a pedir.")
+    # A8. la pantalla no la está usando otra parte de la app
+    if pantalla_ajena():
+        return _no(ctx, "foto_pantalla", "no-puedo: la pantalla la está compartiendo otra parte de la app (una "
+                                         "práctica): mientras tanto no hay fotos.")
+    clave = _clave_w(ctx, v)
+    # A9. la ventana ENTERA, sin nada privado
+    rec = recorrer(v["nodo"], ctx, raiz_papel=v["papel"])
+    if rec["parado"]:
+        return _parado_w(ctx)
+    if _privada(v, rec):
+        ctx.refs.olvidar("e", padre=vref)
+        if pc_captura.abierta(clave):
+            _cerrar_w(clave)
+        return _no(ctx, "foto_privada", f"rechazado: «{app}» tiene un campo de contraseña o algo privado (o tapado) a "
+                                        "la vista: no hay foto. Si hace falta, que lo haga la persona.")
+    if rec["cortado"]:
+        return _no(ctx, "foto_grande", f"rechazado: «{app}» es demasiado grande para comprobarla entera antes de la "
+                                       "foto: no hay foto. Léela por zonas con «leer».")
+    # A10. el permiso de FOTO de esa aplicación hacia ESE motor (antes del cuadro del sistema)
+    nombre_w = B._plano(_tapar(v["titulo"] or ""), 60) or v["app"]
+    p = B.permiso_foto(v["app_id"], servicio, ctx)
+    if p != "si" and pc_captura.abierta(clave):
+        # (el permiso de foto se ha quitado mientras la ventana se compartía: se deja de compartir; si lo vuelve a
+        # dar, el sistema volverá a preguntar, y la tarjeta ya lo dice)
+        _cerrar_w(clave)
+    if p == "nunca":
+        return _no(ctx, "foto_no", f"rechazado: a «{app}» no se le hacen fotos.")
+    if p != "si":
+        tarjeta = B.tarjeta_foto(v["app_id"], v["app"], servicio, B.nombre_de_motor(servicio), idioma)
+        if not pc_captura.abierta(clave):
+            tarjeta["aviso"] = tarjeta["aviso"] + " " + _t("w_aviso_cuadro", idioma, nombre=nombre_w)
+        return (B.resultado("necesita_permiso", tarjeta["texto"],
+                            f"pide-permiso: falta el permiso de FOTO de «{app}» hacia {B.nombre_de_motor(servicio)}. No "
+                            "se ha hecho ninguna foto.", permiso=tarjeta), None)
+    return {"v": v, "vref": vref, "rec": rec, "app": app, "servicio": servicio, "clave": clave, "nombre_w": nombre_w}
+
+
+def _mirar_w_despues(ctx, plan, toma):
+    """Fase C (por el hilo de la accesibilidad): todo lo de DESPUÉS de la foto. (resultado, FotoVentana | None, sigue):
+    `sigue` dice si la sesión del cuadro del sistema puede seguir viva (§3.4). La imagen se suelta pase lo que pase."""
+    from PIL import Image
+    idioma = ctx.idioma
+    if _cancelado():
+        raise NoContesta()
+    v, vref, app, servicio = plan["v"], plan["vref"], plan["app"], plan["servicio"]
+    img = None
+    parar = _parar_w(ctx)
+    try:
+        # (Parar o el interruptor apagado justo cuando llega la imagen: se tira, y la sesión se cierra)
+        if parar():
+            return _parado_w(ctx) + (False,)
+        # C2. la ventana sigue abierta (la misma, del mismo programa) y sin minimizar
+        lista = _escanear()
+        v2 = _buscar_ventana(v["clave"], lista)
+        if v2 is None or v2["app_id"] != v["app_id"]:
+            ctx.refs.olvidar("e", padre=vref)
+            return (B.resultado("no_puedo", _t("ventana_cerrada", idioma, app=v["app"]),
+                                f"rechazado: la ventana {vref} ({app}) se ha cerrado mientras se elegía en el cuadro del "
+                                "sistema; no hay foto."), None, False)
+        if "iconified" in v2["nodo"].estados():
+            return _no(ctx, "w_minimizada", f"necesita-alumno: la ventana {vref} está minimizada; de una ventana "
+                                            "minimizada no se hace foto.", "necesita_alumno", nombre=v["app"]) + (False,)
+        # C3. la ventana ENTERA otra vez: la persona pudo abrir algo privado mientras elegía
+        rec2 = recorrer(v2["nodo"], ctx, raiz_papel=v2["papel"])
+        if rec2["parado"]:
+            return _parado_w(ctx) + (False,)
+        if rec2["cortado"] or _privada(v2, rec2):
+            ctx.refs.olvidar("e", padre=vref)
+            return _no(ctx, "foto_privada", f"rechazado: «{app}» tiene ahora un campo de contraseña o algo privado (o no "
+                                            "se ha podido comprobar entera): se ha tirado la foto sin mandarla.") + (False,)
+        # C4. la imagen se abre y mide lo que dice
+        try:
+            with Image.open(io.BytesIO(toma.get("png"))) as abierta:
+                img = abierta.convert("RGB")
+        except Exception:  # noqa: BLE001
+            img = None
+        if img is None or img.size != (toma.get("ancho"), toma.get("alto")) or min(img.size) < 20:
+            return _no(ctx, "foto_fallo", "fallo: la imagen de la ventana no se abre o no mide lo que dice; no hay foto.",
+                       "fallo") + (True,)
+        textos = [dict(t) for t in (toma.get("textos") or ()) if isinstance(t, dict)]
+        # C5. lo que se VE: si el lector local ve algo privado, la foto se tira
+        if _se_ve_privado(textos):
+            return _no(ctx, "foto_se_ve", f"rechazado: en la foto de «{app}» se ve algo privado: se ha tirado sin "
+                                          "mandarla. Si hace falta, que lo haga la persona.") + (False,)
+        # C6. ¿es la ventana pedida? (la persona puede haber elegido otra en el cuadro del sistema)
+        otras = [u for u in lista if u["clave"] != v2["clave"]]
+        veredicto, m, k, falta = _es_la_pedida(v2, rec2, textos, otras)
+        if veredicto == "otra":
+            mem = _memoria_w(ctx)
+            with _CERROJO_TAREAS:
+                mem["w_otra"][v["clave"]] = mem["w_otra"].get(v["clave"], 0) + 1
+            por = "se lee el título de otra ventana" if k == 0 else \
+                f"casan {m} de {k} nombres; hacían falta {falta}"
+            return _no(ctx, "w_otra_ventana", f"no-puedo: la imagen compartida no es la de la ventana {vref} ({por}): se "
+                                              "ha tirado sin mandarla. Si la persona quiere, vuelve a pedirlo una vez.",
+                       nombre=v["app"]) + (False,)
+        if veredicto != "si":
+            por = "casi no tiene nombres y su título no se lee en la imagen" if k < 3 else \
+                f"no se lee su título en la imagen y casan pocos nombres propios suyos ({m} de {k}; sin el título " \
+                f"hacían falta {falta}, y uno que no sea una palabra corriente)"
+            return _no(ctx, "w_sin_comprobar", f"no-puedo: la ventana {vref} {por}: no se puede comprobar que es suya y "
+                                               "se ha tirado sin mandarla. Léela, prueba con teclas o pregunta a la "
+                                               "persona.", nombre=v["app"]) + (False,)
+        # C7. las marcas, de la propia imagen
+        marcas = _marcas_w(rec2, textos, img)
+        # C8. reducir y dibujar (lo de siempre)
+        ancho, alto = img.size
+        datos = _foto_reducida(img, marcas, (0, 0, ancho, alto))
+        if datos is None:
+            return _no(ctx, "foto_pesada", "no-puedo: la foto sale demasiado grande incluso reducida: no se manda.") \
+                + (True,)
+        if parar():
+            del datos
+            return _parado_w(ctx) + (False,)
+        # C9. la lectura nueva y la FotoVentana (lo único que lleva los bytes)
+        erefs = _registrar_vista_w(ctx, vref, v2, rec2, marcas)
+        foto = B.FotoVentana(datos, app_id=v2["app_id"], app=v2["app"], motor=servicio, ventana=vref,
+                             marcas=tuple({"n": it["n"], "ref": e,
+                                           "texto": _texto_marca(it) + ("" if e else " (solo se ve)")}
+                                          for it, e in zip(marcas, erefs)))
+        del datos
+    finally:
+        if img is not None:
+            img.close()
+        toma["png"] = None
+        _olvidar_lector()
+    # (§4.4) la obs: número = elemento; las que no tienen pareja «solo se ve»
+    partes = [f"{it['n']} = {e} {_texto_marca(it, marcado=True)}" if e else
+              f"{it['n']} = solo se ve: {_texto_marca(it, marcado=True)}" for it, e in zip(marcas, erefs)]
+    ninguna = " · (en este escritorio ninguna se puede pulsar: si hay que pulsar, díselo a la persona)" \
+        if marcas and not any(erefs) else ""
+    cab = f"Foto de la ventana {app} con {len(marcas)} marcas (número = elemento; «solo se ve» = no se puede pulsar):"
+    sitio = max(200, _tope_obs(ctx) - _SITIO_PUENTE - len(cab)) - len(ninguna)
+    linea_m = ""
+    for k, s in enumerate(partes):
+        resto = f" · … (y {len(partes) - k} más)"
+        if len(linea_m) + len(s) + 3 + len(resto) > sitio:
+            linea_m += resto
+            break
+        linea_m += (" · " if linea_m else "") + s
+    obs = cab + "\n" + ((linea_m + ninguna) if linea_m else "(ninguna marca: no hay nada que se pueda pulsar por número)")
+    return (B.resultado("hecho", _t("foto_hecha", idioma, nombre=v2["app"]), obs,
+                        refs={e: _limpio(it["nombre"], 40) or _papel_marca(it) for it, e in zip(marcas, erefs) if e}),
+            foto, True)
+
+
+def _mirar_w(args, ctx):
+    """(vista en Wayland) Fase A (antes del cuadro, por el hilo de la accesibilidad), fase B (el cuadro del sistema,
+    FUERA de ese hilo: mientras la persona elige, la accesibilidad queda libre) y fase C (después de la foto, por el
+    hilo). Pase lo que pase, la imagen de la toma se suelta y el lector local se vacía."""
+    import pc_captura
+    toma = None
+    try:
+        plan = _HILO.hacer(lambda: _mirar_w_antes(args, ctx), OPS["mirar"]["segundos"])
+        if not isinstance(plan, dict):
+            return plan
+        clave = plan["clave"]
+        # B1. justo antes del cuadro, otra vez (Parar, o el interruptor apagado si quien llama pone ctx.encendido)
+        if _parar_w(ctx)():
+            return _parado_w(ctx)
+        if pantalla_ajena():
+            return _no(ctx, "foto_pantalla", "no-puedo: la pantalla la está compartiendo otra parte de la app (una "
+                                             "práctica): mientras tanto no hay fotos.")
+        # B2. el cuadro del sistema (o, con la sesión de esta tarea y ventana viva, un fotograma nuevo sin cuadro)
+        try:
+            toma = pc_captura.tomar(clave, parar=_parar_w(ctx), avisar=_aviso_w(ctx, plan["nombre_w"]))
+        except B.PruebaTocaOrdenador:
+            raise
+        except Exception:  # noqa: BLE001  (no debería: pc_captura no lanza)
+            toma = None
+        if not isinstance(toma, dict) or not toma.get("ok"):
+            return _no_w(ctx, plan, toma.get("motivo") if isinstance(toma, dict) else "fallo")
+        try:
+            r, foto, sigue = _HILO.hacer(lambda: _mirar_w_despues(ctx, plan, toma), TIEMPO_W_DESPUES)
+        except B.PruebaTocaOrdenador:
+            raise
+        except BaseException:
+            _cerrar_w(clave)                    # (no contesta, o un error: sin foto y sin sesión)
+            raise
+        if not sigue:
+            _cerrar_w(clave)
+        return r, foto
+    finally:
+        if isinstance(toma, dict):
+            toma["png"] = None
+        _olvidar_lector()
+
+
 OPS = {
     "abiertas": {"nivel": 0, "args": (), "segundos": 6},
     "leer": {"nivel": 0, "args": ("ventana", "zona", "buscar", "desde"), "segundos": 8},
@@ -3885,6 +4613,9 @@ def _elemento_ok(ctx, vref, valor):
         erefs = ventrada.get("erefs") or []
         if not 1 <= n <= len(erefs):
             return None, f"elemento: no hay un {n} en la última lectura de {vref} (lee la ventana primero)"
+        if not erefs[n - 1]:
+            # (vista en Wayland: una marca sin pareja de accesibilidad se ve en la foto, pero no tiene nada que pulsar)
+            return None, f"elemento: la marca {n} de {vref} solo se ve en la foto; no se puede pulsar"
         return erefs[n - 1], None
     e = ctx.refs.ver(str(valor or ""), "e")
     if e is None:
@@ -4232,6 +4963,16 @@ def soltar():
     (y GNOME quita su indicador)."""
     try:
         ESCRITORIO.soltar()
+    except B.PruebaTocaOrdenador:
+        raise
+    except Exception:  # noqa: BLE001
+        pass
+    # (vista en Wayland) y la sesión del cuadro del sistema «compartir ventana», si hay una (y con ella el aviso de
+    # «compartiendo»). Si `pc_captura` no se ha cargado, no se carga.
+    try:
+        m = sys.modules.get("pc_captura")
+        if m is not None:
+            m.cerrar_todas()
     except B.PruebaTocaOrdenador:
         raise
     except Exception:  # noqa: BLE001

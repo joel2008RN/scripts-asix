@@ -3116,5 +3116,809 @@ class PruebasMirar(Caso):
         self.assertEqual(self.manos.clics, [])
 
 
+    # -- (vista en Wayland, V-1) en X11 la vía de siempre: el cuadro del sistema ni se mira
+    def test_px_x11_no_usa_el_cuadro_del_sistema(self):
+        toma = self.toma_falsa()
+        v = self.listo_foto()
+        r, foto = self.mirar(v)
+        self.assertEqual(r["estado"], "hecho", r["obs"])
+        self.assertIsNotNone(foto)
+        self.assertEqual(self.cap.fotos, [CAJA])
+        self.assertEqual((toma.llamadas, toma.disponibles, toma.cuadros), ([], 0, 0))
+
+
+# ================================================================ (vista en Wayland) mirar por el cuadro del sistema
+# CONTRATO-VISTA-WAYLAND §6.2. El cuadro del sistema es de MENTIRA (testkit_pc.TomaF: la cara de pc_captura) y las
+# imágenes, generadas aquí: nada del portal, de PipeWire ni del lector de verdad. V-15 usa el pc_captura de verdad con
+# sus puertas de mentira (testkit_pc.PuertasCapturaF).
+
+import pc_captura as _PC  # noqa: E402
+_PC_REAL = {n: getattr(_PC, n) for n in ("disponible", "tomar", "abierta", "cerrar", "cerrar_todas")}
+
+
+def _lisa(lado=(400, 300), color=(235, 235, 235)):
+    """Una imagen de ventana sin nada (sin bordes: el buscador de iconos no ve ninguno)."""
+    from PIL import Image
+    return lambda clave=None: Image.new("RGB", lado, color)
+
+
+# lo que «lee» el lector en la imagen de la ventana «Lienzo - Dibujo» (en píxeles de la imagen)
+TEXTOS_W = [{"text": "Lienzo - Dibujo", "x": 10, "y": 4, "w": 140, "h": 14},
+            {"text": "Guardar", "x": 20, "y": 40, "w": 60, "h": 16},
+            {"text": "Capas", "x": 100, "y": 40, "w": 50, "h": 16},
+            {"text": "Zoom", "x": 20, "y": 200, "w": 40, "h": 14}]
+# 31 palabras que no se parecen entre sí (para contar nombres que casan sin que se cuelen unos en otros)
+PALABRAS_W = ("Bicicleta", "Ventilador", "Montaña", "Periódico", "Tortuga", "Guitarra", "Lámpara", "Calendario",
+              "Elefante", "Zanahoria", "Mariposa", "Escalera", "Telescopio", "Chocolate", "Pingüino", "Relámpago",
+              "Diccionario", "Hamaca", "Volcán", "Brújula", "Cangrejo", "Abanico", "Semáforo", "Jirafa", "Pirámide",
+              "Tambor", "Cuaderno", "Orquídea", "Sandía", "Kiwi", "Dinosaurio")
+TEXTOS_W_ES = {
+    "sin_wayland": "Esto solo sirve en escritorios Wayland.",
+    "sin_piezas": "En este ordenador falta una pieza del sistema para ver ventanas (PipeWire o GStreamer): no puedo "
+                  "mirarlas.",
+    "sin_portal": "Tu escritorio no deja compartir ventanas con los programas: no puedo mirarlas.",
+    "sin_ventanas": "Tu escritorio solo deja compartir la pantalla entera, y yo solo miro una ventana: no puedo mirarla.",
+}
+
+
+class PruebasMirarWayland(Caso):
+    def setUp(self):
+        super().setUp()                           # (sesión Wayland: la de Caso)
+        self.ctx.vision = dict(VISTA_G)
+        self.toma = self.toma_falsa(textos=TEXTOS_W, imagen=_lisa())
+        self.cap = CapturaF([])                   # (para comprobar que NO se usa)
+        self.esc.captura_ = self.cap
+        self.manos = self.esc.manos_ = ManosF(self.esc)
+
+    # -- ayudas
+    def dibujo(self, hijos=None, activa=True, nombre="Dibujo", pid=3300, exe="/usr/bin/dibujo", titulo=None):
+        if hijos is None:
+            hijos = [boton("Guardar"), boton("Capas"), etiqueta("Zoom"), boton("Exportar")]
+        self.win = ventana(f"Lienzo - {nombre}" if titulo is None else titulo, hijos, activa=activa, caja=(0, 0, 400, 300))
+        self.esc.app(nombre, pid, exe, [self.win])
+        return self.win
+
+    def aid(self, pid=3300):
+        return W.app_id(pid)
+
+    def todo_dado(self, pid=3300, para="ver", motor="gemini", como="vez"):
+        self.permitir(pid, para=para)
+        B.dar_foto(self.aid(pid), motor, como, self.ctx, "Dibujo")
+
+    def listo(self, para="ver", **k):
+        self.dibujo(**k)
+        self.todo_dado(k.get("pid", 3300), para=para)
+        return self.vref(app=k.get("nombre", "Dibujo"))
+
+    def clave(self, vref):
+        return ("w", id(self.ctx.refs), self.ctx.refs.ver(vref, "v")["valor"])
+
+    def mirar(self, vref, ctx=None):
+        r, foto = W.mirar({"ventana": vref, "pregunta": PREGUNTA}, ctx or self.ctx)
+        self.assertEqual(set(r), set(B.CLAVES_RESULTADO))
+        texto = json.dumps(r, ensure_ascii=False)
+        self.assertNotIn("FotoVentana", texto)
+        if foto is not None:
+            self.assertIs(type(foto), B.FotoVentana)
+        return r, foto
+
+    def sin_foto(self, r, foto, estado="no_puedo", texto=None):
+        self.assertEqual(r["estado"], estado, r["obs"])
+        self.assertIsNone(foto)
+        if texto is not None:
+            self.assertEqual(r["texto"], texto, r["obs"])
+
+    # -- V-1: en Wayland, nada de recortar la pantalla
+    def test_v01_wayland_por_el_cuadro_sin_recorte(self):
+        v = self.listo()
+        with mock.patch.object(self.esc, "captura", wraps=self.esc.captura) as captura:
+            r, foto = self.mirar(v)
+            captura.assert_not_called()
+        self.assertEqual(r["estado"], "hecho", r["obs"])
+        self.assertIsNotNone(foto)
+        self.assertEqual((self.cap.fotos, self.cap.encimas, self.cap.huellas), ([], [], []))
+        self.assertEqual(self.toma.llamadas, [self.clave(v)])
+        self.assertEqual(self.clave(v)[:2], ("w", id(self.ctx.refs)))
+        self.assertEqual((foto.motor, foto.app_id, foto.ventana), ("gemini", self.aid(), v))
+        self.assertEqual(self.ctx.refs.ver(v, "v")["via"], "vista_w")
+
+    # -- V-2: solo con un motor que ve (y sin preguntar siquiera si hay cuadro)
+    def test_v02_sin_vision(self):
+        v = self.listo()
+        for vision in (None, {"servicio": "otro"}):
+            self.ctx.vision = vision
+            self.sin_foto(*self.mirar(v), texto="Tu servicio de IA no ve imágenes: no puedo mirar ventanas.")
+        self.assertEqual((self.toma.llamadas, self.toma.disponibles), ([], 0))
+
+    # -- V-3: si en el escritorio no hay cuadro de compartir ventanas, se dice llano (antes de cualquier tarjeta)
+    def test_v03_sin_cuadro_del_sistema(self):
+        self.dibujo()
+        v = self.vref(app="Dibujo")                       # (sin ningún permiso: la tarjeta no llega a salir)
+        for motivo, texto in TEXTOS_W_ES.items():
+            toma = self.toma_falsa(hay=False, motivo_no=motivo)
+            r, foto = self.mirar(v)
+            self.sin_foto(r, foto, "no_puedo", texto)
+            self.assertIsNone(r["permiso"])
+            self.assertIn(f"no se pueden mirar ventanas ({motivo})", r["obs"])
+            self.assertEqual((toma.llamadas, toma.disponibles), ([], 1))
+        self.ctx.idioma = "ca"
+        self.toma_falsa(hay=False, motivo_no="sin_piezas")
+        self.assertEqual(self.mirar(v)[0]["texto"], "En aquest ordinador falta una peça del sistema per veure finestres "
+                                                    "(PipeWire o GStreamer): no les puc mirar.")
+        self.ctx.idioma = "en"
+        self.toma_falsa(hay=False, motivo_no="sin_ventanas")
+        self.assertEqual(self.mirar(v)[0]["texto"], "Your desktop only lets you share the whole screen, and I only look "
+                                                    "at one window: I can't look at it.")
+        self.assertEqual(self.toma.llamadas, [])
+
+    # -- V-4: los permisos, ANTES del cuadro; y lo que se dice antes del cuadro
+    def test_v04_permisos_y_aviso_antes_del_cuadro(self):
+        self.dibujo()
+        v = self.vref(app="Dibujo")
+        r, foto = self.mirar(v)                                   # (sin permiso de leer)
+        self.sin_foto(r, foto, "necesita_permiso")
+        self.assertEqual((r["permiso"]["tipo"], r["permiso"]["para"]), ("app", "ver"))
+        self.permitir(3300, para="ver")
+        esperado = {"es": "Después, el sistema te preguntará qué ventana compartir: elige «Lienzo - Dibujo».",
+                    "ca": "Després, el sistema et preguntarà quina finestra vols compartir: tria «Lienzo - Dibujo».",
+                    "en": "Then the system will ask you which window to share: choose «Lienzo - Dibujo»."}
+        for idioma, cola in esperado.items():
+            self.ctx.idioma = idioma
+            r, foto = self.mirar(v)
+            self.sin_foto(r, foto, "necesita_permiso")
+            self.assertEqual(r["permiso"]["tipo"], "foto")
+            self.assertTrue(r["permiso"]["aviso"].endswith(" " + cola), r["permiso"]["aviso"])
+        self.assertEqual(self.toma.llamadas, [])
+        self.ctx.idioma = "es"
+        # dado el permiso: justo antes del cuadro, la frase por ctx.avisar, UNA vez
+        avisos = []
+        self.ctx.avisar = avisos.append
+        B.dar_foto(self.aid(), "gemini", "siempre", self.ctx, "Dibujo")
+        r, foto = self.mirar(v)
+        self.assertEqual(r["estado"], "hecho", r["obs"])
+        self.assertEqual(avisos, ["Ahora el sistema te preguntará qué ventana compartir: elige «Lienzo - Dibujo»."])
+        r, foto = self.mirar(v)                                   # (la sesión sigue: ni cuadro ni aviso)
+        self.assertEqual(r["estado"], "hecho", r["obs"])
+        self.assertEqual((len(avisos), self.toma.cuadros, len(self.toma.llamadas)), (1, 1, 2))
+        # (remate) el permiso de foto se quita con la ventana compartida: se deja de compartir, y por eso la tarjeta
+        # avisa de que el sistema volverá a preguntar (antes la sesión seguía viva y la tarjeta no lo decía)
+        B.quitar_foto(self.aid())
+        r, foto = self.mirar(v)
+        self.sin_foto(r, foto, "necesita_permiso")
+        self.assertNotIn(self.clave(v), self.toma.abiertas)
+        self.assertTrue(r["permiso"]["aviso"].endswith(" " + esperado["es"]), r["permiso"]["aviso"])
+
+    def test_v04b_aviso_en_cada_idioma_y_sin_ctx_avisar(self):
+        for idioma, frase in (("ca", "Ara el sistema et preguntarà quina finestra vols compartir: tria «Dibujo»."),
+                              ("en", "The system will now ask you which window to share: choose «Dibujo».")):
+            avisos = []
+            self.ctx.idioma = idioma
+            self.ctx.avisar = avisos.append
+            W._aviso_w(self.ctx, "Dibujo")()
+            self.assertEqual(avisos, [frase])
+        self.ctx.avisar = None
+        W._aviso_w(self.ctx, "X")()                               # (sin ctx.avisar: no hace nada)
+        self.ctx.avisar = lambda s: 1 / 0
+        W._aviso_w(self.ctx, "X")()                               # (y si revienta, tampoco lanza)
+
+    # -- V-5: a qué ventanas no; minimizada, no; la que no está delante, sí
+    def test_v05_ventanas_que_no_y_minimizada(self):
+        casos = (("Escritorio", "/usr/bin/ding", "A esa ventana no le hago fotos."),
+                 ("Configuración", "/usr/bin/gnome-control-center", "A esa ventana no le hago fotos."),
+                 ("Terminal", "/usr/libexec/gnome-terminal-server",
+                  "De una terminal no hago fotos: puede haber claves a la vista."))
+        for k, (nombre, exe, texto) in enumerate(casos):
+            pid = 3600 + k
+            w = ventana(nombre, [boton("Vale")])
+            self.esc.app(nombre, pid, exe, [w])
+            self.permitir(pid, para="ver")
+            self.ctx.concedido.add(("foto", W.app_id(pid), "gemini"))
+            self.sin_foto(*self.mirar(self.vref(app=nombre)), texto=texto)
+            w.estados_.discard("active")
+        v = self.listo()
+        with mock.patch.object(W, "_MARCA_PROPIA", re.compile("Lienzo")):      # (esta misma app)
+            self.sin_foto(*self.mirar(v))
+        self.assertEqual(self.toma.llamadas, [])                 # (el cuadro no llega a salir)
+        # minimizada: que la abra la persona
+        self.win.estados_.add("iconified")
+        r, foto = self.mirar(v)
+        self.sin_foto(r, foto, estado="necesita_alumno",
+                      texto="La ventana de Dibujo está minimizada: ábrela y vuelve a pedírmelo.")
+        self.assertIn("minimizada", r["obs"])
+        self.assertEqual(self.toma.llamadas, [])
+        # detrás de otra (no está delante): en Wayland SÍ, a propósito (la imagen es la de la ventana)
+        self.win.estados_ -= {"iconified", "active"}
+        self.esc.app("Otra", 3400, "/usr/bin/otra", [ventana("Otra", [boton("Vale")], activa=True)])
+        r, foto = self.mirar(v)
+        self.assertEqual(r["estado"], "hecho", r["obs"])
+        self.assertEqual(len(self.toma.llamadas), 1)
+
+    # -- V-6: lo privado, ANTES del cuadro (árboles calcados de REAL-VENTANAS-1)
+    def test_v06_privado_antes_del_cuadro(self):
+        def gtk4(nombre):
+            etq = NodoF("label", nombre, estados=VIS4, texto=nombre, ifs=I4T)
+            return [etq, NodoF("text", "", estados=("editable", "focusable") + VIS4, ifs=I4E, editable=True, texto="",
+                               etiquetas=[etq])]
+        casos = {
+            "password text de GTK 3": [NodoF("password text", "Clave", editable=True, texto="●●●●")],
+            "text de GTK 4 junto a «Contraseña»": gtk4("Contraseña"),
+            "text de GTK 4 junto a «Clave»": gtk4("Clave"),
+        }
+        for k, (que, hijos) in enumerate(casos.items()):
+            pid = 3310 + k
+            v = self.listo(hijos=[boton("Guardar")] + hijos, nombre=f"Dibujo{k}", pid=pid, exe=f"/usr/bin/dibujo{k}")
+            self.sin_foto(*self.mirar(v), texto="Esa ventana tiene una contraseña o algo privado: no le hago fotos.")
+            self.win.estados_.discard("active")
+        self.assertEqual(self.toma.llamadas, [])
+        # con una sesión abierta de antes para esa ventana: se cierra
+        v = self.listo()
+        self.assertEqual(self.mirar(v)[0]["estado"], "hecho")
+        self.assertIn(self.clave(v), self.toma.abiertas)
+        self.win.hijos[0].hijos.append(self.esc.atar(NodoF("password text", "Clave", editable=True)))
+        self.sin_foto(*self.mirar(v), texto="Esa ventana tiene una contraseña o algo privado: no le hago fotos.")
+        self.assertNotIn(self.clave(v), self.toma.abiertas)
+        self.assertEqual(len(self.toma.llamadas), 1)
+
+    # -- V-7: lo privado, DESPUÉS de la foto (lo pudo abrir la persona mientras elegía, o se ve en la imagen)
+    def test_v07_privado_despues_de_la_foto(self):
+        v = self.listo()
+        clave = self.clave(v)
+
+        def sale_una_contrasena(c):
+            if not any(h.papel_ == "password text" for h in self.win.hijos[0].hijos):
+                self.win.hijos[0].hijos.append(self.esc.atar(NodoF("password text", "Clave", editable=True)))
+        toma = self.toma_falsa(textos=TEXTOS_W, imagen=_lisa(), al_tomar=sale_una_contrasena)
+        self.sin_foto(*self.mirar(v), texto="Esa ventana tiene una contraseña o algo privado: no le hago fotos.")
+        self.assertEqual(len(toma.llamadas), 1)
+        self.assertNotIn(clave, toma.abiertas)
+        self.win.hijos[0].hijos.pop()
+        for se_ve in ([{"text": "Contraseña: hunter22", "x": 20, "y": 120, "w": 160, "h": 14}],
+                      [{"text": "ES91 2100 0418 4502 0005 1332", "x": 20, "y": 120, "w": 220, "h": 14}]):
+            toma = self.toma_falsa(textos=TEXTOS_W + se_ve, imagen=_lisa())
+            r, foto = self.mirar(v)
+            self.sin_foto(r, foto)
+            self.assertEqual(len(toma.llamadas), 1, se_ve)
+            self.assertNotIn(clave, toma.abiertas, se_ve)
+            self.assertNotIn("hunter22", json.dumps(r, ensure_ascii=False))
+
+    # -- V-8: ¿es la ventana pedida? La regla, con números (pura)
+    def es_la_pedida(self, k_nombres, m, titulo="", titulo_leido=False, otras=(), leidos_extra=()):
+        nombres = list(PALABRAS_W[:k_nombres])
+        rec = {"items": [{"nombre": n, "oculto": False, "tapado": False} for n in nombres]}
+        textos = [{"text": n, "x": 10, "y": 20 * i, "w": 80, "h": 14} for i, n in enumerate(nombres[:m])]
+        if titulo_leido:
+            textos.append({"text": titulo, "x": 10, "y": 900, "w": 80, "h": 14})
+        textos += [{"text": s, "x": 10, "y": 1000 + 20 * i, "w": 80, "h": 14} for i, s in enumerate(leidos_extra)]
+        return W._es_la_pedida({"titulo": titulo}, rec, textos, list(otras))
+
+    def test_v08_es_la_pedida_tabla(self):
+        # (remate, revisión de privacidad) Con el título leído, los números del contrato: (k, m) -> veredicto, con
+        # falta = max(2, ceil(k/4)). El título cuenta como un nombre más: k nombres = k-1 palabras y el título.
+        for (k, m), veredicto in (((3, 2), "si"), ((3, 1), "otra"), ((8, 2), "si"), ((12, 2), "otra"), ((12, 3), "si"),
+                                  ((13, 3), "otra"), ((13, 4), "si"), ((20, 5), "si"), ((20, 4), "otra")):
+            r = self.es_la_pedida(k - 1, m - 1, titulo="Xilófono raro", titulo_leido=True)
+            self.assertEqual((r[0], r[1], r[2]), (veredicto, m, k), (k, m))
+        self.assertEqual(self.es_la_pedida(11, 1, titulo="Xilófono raro", titulo_leido=True)[3], 3)
+        # SIN leer el título (antes valían los mismos números; ahora hace falta más de la mitad de los nombres, y uno
+        # que no sea corriente): por debajo de max(2, ceil(k/4)), «otra»; entre eso y max(3, ceil(k/2)),
+        # «sin_comprobar» (no hay foto, y no se culpa a la persona de haber elegido otra)
+        for (k, m), veredicto in (((3, 2), "sin_comprobar"), ((3, 3), "si"), ((3, 1), "otra"), ((8, 2), "sin_comprobar"),
+                                  ((8, 4), "si"), ((12, 2), "otra"), ((12, 3), "sin_comprobar"), ((12, 6), "si"),
+                                  ((13, 6), "sin_comprobar"), ((13, 7), "si"), ((20, 9), "sin_comprobar"),
+                                  ((20, 10), "si"), ((20, 4), "otra")):
+            self.assertEqual(self.es_la_pedida(k, m)[0], veredicto, (k, m))
+        self.assertEqual(self.es_la_pedida(12, 2)[3], 3)
+        self.assertEqual(self.es_la_pedida(12, 3)[3], 6)
+        self.assertEqual(self.es_la_pedida(0, 0)[0], "sin_comprobar")
+        self.assertEqual(len(W._candidatos_w({"items": [{"nombre": n} for n in PALABRAS_W]})), W.MAX_CANDIDATOS_W)
+        # pocos nombres: vale si se lee su título; si no, no se puede comprobar
+        self.assertEqual(self.es_la_pedida(0, 0, titulo="Notas raras", titulo_leido=True)[0], "si")
+        self.assertEqual(self.es_la_pedida(0, 0, titulo="Notas raras")[0], "sin_comprobar")
+        self.assertEqual(self.es_la_pedida(1, 1, titulo="Notas raras")[0], "sin_comprobar")
+        # el título por trozos: «Dibujo» basta para «Lienzo - Dibujo»
+        self.assertIn("dibujo", W._partes_titulo("Lienzo - Dibujo"))
+        self.assertEqual(self.es_la_pedida(1, 0, titulo="Lienzo - Dibujo", leidos_extra=("Dibujo",))[0], "si")
+        # se lee el título de OTRA ventana y no el de la pedida: otra, aunque casen nombres
+        otra = {"titulo": "Correo - Bandeja de entrada"}
+        self.assertEqual(self.es_la_pedida(3, 3, titulo="Lienzo - Dibujo", otras=[otra],
+                                           leidos_extra=("Correo - Bandeja de entrada",))[0], "otra")
+        self.assertEqual(self.es_la_pedida(3, 3, titulo="Lienzo - Dibujo", titulo_leido=True, otras=[otra],
+                                           leidos_extra=("Correo - Bandeja de entrada",))[0], "si")
+        # los nombres de casi cualquier ventana no cuentan (también «Cancel·lar», con su punto volado)
+        genericos = [{"nombre": n} for n in ("Cerrar", "Aceptar", "Cancelar", "Ayuda", "Archivo", "Cancel·lar")]
+        self.assertEqual(W._candidatos_w({"items": genericos}), [])
+        # casar: igual, dentro (4 letras o más) o muy parecido (lo que el lector lee mal)
+        self.assertTrue(W._casa_w("guardar", ["guardar como"]))
+        self.assertTrue(W._casa_w("exportar", ["exp0rtar"]))
+        self.assertFalse(W._casa_w("zoo", ["zoom"]))
+
+    def test_v08b_otra_ventana_integracion(self):
+        v = self.listo()
+        clave = self.clave(v)
+        otra = [{"text": "Hoja de cálculo", "x": 10, "y": 4, "w": 140, "h": 14},
+                {"text": "Fórmulas", "x": 20, "y": 40, "w": 60, "h": 16},
+                {"text": "Insertar", "x": 100, "y": 40, "w": 60, "h": 16}]
+        toma = self.toma_falsa(textos=otra, imagen=_lisa())
+        r, foto = self.mirar(v)
+        self.sin_foto(r, foto, texto="Has elegido otra ventana, no la de Dibujo: no le hago la foto. Si quieres, vuelve a "
+                                     "pedírmelo y elige «Dibujo».")
+        self.assertNotIn(clave, toma.abiertas)
+        r, foto = self.mirar(v)                                   # (se puede volver a pedir: sale el cuadro otra vez)
+        self.sin_foto(r, foto)
+        self.assertEqual(toma.cuadros, 2)
+        r, foto = self.mirar(v)                                   # (dos veces otra: en esta tarea, no más)
+        self.sin_foto(r, foto, texto="Ya has elegido otra ventana dos veces: en esta tarea no lo intento más.")
+        self.assertEqual(len(toma.llamadas), 2)
+        # una ventana sin título y sin nombres: no se puede comprobar
+        self.win.estados_.discard("active")
+        v2 = self.listo(nombre="Notas", pid=3301, exe="/usr/bin/notas", hijos=[NodoF("canvas", "")], titulo="")
+        toma = self.toma_falsa(textos=[{"text": "Nada que ver", "x": 10, "y": 4, "w": 200, "h": 14}], imagen=_lisa())
+        r, foto = self.mirar(v2)
+        self.sin_foto(r, foto, texto="No puedo comprobar que la ventana que has elegido es la de Notas: no le hago la "
+                                     "foto.")
+        self.assertNotIn(self.clave(v2), toma.abiertas)
+
+    # -- V-9: cada motivo del cuadro del sistema, lo que se dice y qué pasa con la sesión
+    def test_v09_motivos_del_cuadro(self):
+        v = self.listo()
+        clave = self.clave(v)
+        tabla = {            # motivo: (estado, texto, ¿sigue la sesión?)
+            "tope_cuadro": ("no_puedo", "No has elegido ninguna ventana a tiempo: no hay foto.", False),
+            "cerrada": ("no_puedo", "Se ha dejado de compartir la ventana: no hay foto.", False),
+            "no_es_ventana": ("no_puedo", "El sistema no me ha dado una ventana sola: no hago la foto.", False),
+            "ocupado": ("no_puedo", "Ya estoy mirando otra ventana: espera un momento y vuelve a pedírmelo.", True),
+            "sin_lector": ("no_puedo", "No he podido leer la imagen para comprobarla: no la mando.", False),
+            "sin_imagen": ("fallo", None, True),
+            "imagen_mala": ("fallo", None, True),
+            "fallo": ("fallo", None, False),
+        }
+        for motivo, (estado, texto, sigue) in tabla.items():
+            toma = self.toma_falsa(textos=TEXTOS_W, imagen=_lisa(), resultados=["bien", motivo])
+            self.assertEqual(self.mirar(v)[0]["estado"], "hecho", motivo)       # (primero, una sesión viva)
+            self.assertIn(clave, toma.abiertas)
+            r, foto = self.mirar(v)
+            self.sin_foto(r, foto, estado, texto)
+            self.assertEqual(clave in toma.abiertas, sigue, motivo)
+            if motivo == "tope_cuadro":
+                self.assertIn("120 s", r["obs"])
+        # un «No» en el cuadro: en esta tarea no se vuelve a preguntar por ESA ventana (por otra, sí)
+        toma = self.toma_falsa(textos=TEXTOS_W, imagen=_lisa(), resultados=["dijo_no"])
+        r, foto = self.mirar(v)
+        self.sin_foto(r, foto, "no_puedo", "No has compartido ninguna ventana: no hay foto.")
+        self.assertIn("No insistas", r["obs"])
+        r, foto = self.mirar(v)
+        self.sin_foto(r, foto, "no_puedo", "Antes has dicho que no a compartir esa ventana: en esta tarea no te lo vuelvo "
+                                           "a preguntar.")
+        self.assertEqual(len(toma.llamadas), 1)
+        self.win.estados_.discard("active")
+        v2 = self.listo(nombre="Otro", pid=3301, exe="/usr/bin/otro")
+        self.toma_falsa(textos=[dict(t, text=t["text"].replace("Dibujo", "Otro")) for t in TEXTOS_W], imagen=_lisa())
+        self.assertEqual(self.mirar(v2)[0]["estado"], "hecho")
+
+    def test_v09b_textos_nuevos_en_tres_idiomas(self):
+        claves = ("w_antes_cuadro", "w_aviso_cuadro", "w_minimizada", "w_dijo_no", "w_dijo_no_antes", "w_tope_cuadro",
+                  "w_otra_ventana", "w_otra_dos", "w_sin_comprobar", "w_cerrada", "w_no_es_ventana", "w_ocupado",
+                  "w_sin_lector", "w_sin_clic")
+        for c in claves:
+            self.assertEqual(len(W.TEXTOS[c]), 3, c)
+            self.assertEqual(len(set(W.TEXTOS[c])), 3, c)
+        self.assertEqual(W.TEXTOS["w_sin_clic"][0],
+                         "Esa marca se ve en la foto, pero en tu escritorio no puedo pulsarla: hazlo tú.")
+        self.assertEqual((W.TIEMPO_W_DESPUES, W.MAX_CANDIDATOS_W, W.CASAR_MIN, W.CASAR_PARTE, W.PARECIDO_PAREJA,
+                          W.MAX_OTRA_W), (20, 30, 2, 0.25, 0.9, 2))
+
+    # -- V-10: las marcas salen de la imagen; solo se pulsan las que casan por nombre UNO a UNO
+    def test_v10_marcas_de_la_imagen(self):
+        hijos = [boton("Guardar"), boton("Cerrar"), boton("Cerrar"), boton("Exportar"), etiqueta("Zoom")]
+        v = self.listo(hijos=hijos)
+        textos = [{"text": "Lienzo - Dibujo", "x": 10, "y": 4, "w": 140, "h": 14},
+                  {"text": "Guardar", "x": 20, "y": 40, "w": 60, "h": 16},
+                  {"text": "Cerrar", "x": 300, "y": 40, "w": 50, "h": 16},
+                  {"text": "Zoom", "x": 20, "y": 200, "w": 40, "h": 14},
+                  {"text": "Exportar", "x": 200, "y": 250, "w": 60, "h": 14},
+                  {"text": "Exportar", "x": 300, "y": 250, "w": 60, "h": 14}]
+        self.toma_falsa(textos=textos, imagen=_lisa())
+        with mock.patch.object(W, "_iconos", lambda img, textos=(): [(120, 120, 24, 24)]):
+            r, foto = self.mirar(v)
+        self.assertEqual(r["estado"], "hecho", r["obs"])
+        con_ref = [m for m in foto.marcas if m["ref"]]
+        # «Guardar»: uno con uno; «Cerrar»: dos botones y un texto (no es uno a uno); «Exportar»: un botón y dos textos
+        self.assertEqual([m["texto"] for m in con_ref], ["botón «Guardar»"])
+        self.assertEqual(list(r["refs"]), [con_ref[0]["ref"]])
+        self.assertTrue(all("solo se ve" in m["texto"] for m in foto.marcas if not m["ref"]))
+        e = con_ref[0]["ref"]
+        entrada = self.ctx.refs.ver(e, "e")
+        self.assertEqual(entrada["via"], "vista_w")
+        self.assertIn(f"= {e} ", r["obs"])
+        self.assertIn("= solo se ve: ", r["obs"])
+        self.assertNotIn("ninguna se puede pulsar", r["obs"])
+
+    def test_v10b_ninguna_con_pareja(self):
+        v = self.listo(hijos=[etiqueta("Zoom"), etiqueta("Capas"), NodoF("canvas", "")])
+        self.toma_falsa(textos=TEXTOS_W[:1] + TEXTOS_W[2:], imagen=_lisa())
+        with mock.patch.object(W, "_iconos", lambda img, textos=(): []):
+            r, foto = self.mirar(v)
+        self.assertEqual(r["estado"], "hecho", r["obs"])
+        self.assertIn("ninguna se puede pulsar", r["obs"])
+        self.assertEqual(r["refs"], {})
+
+    # -- V-11: pulsar una marca con pareja = la acción de su nodo; nunca por sitio
+    def test_v11_pulsar_marca_con_pareja(self):
+        v = self.listo(para="manejar", hijos=[boton("Guardar"), boton("Capas"), boton("Girar", acciones=()),
+                                              etiqueta("Zoom")])
+        textos = TEXTOS_W + [{"text": "Girar", "x": 200, "y": 40, "w": 40, "h": 16}]
+        self.toma_falsa(textos=textos, imagen=_lisa())
+        r, foto = self.mirar(v)
+        self.assertEqual(r["estado"], "hecho", r["obs"])
+        guardar = next(m for m in foto.marcas if m["texto"] == "botón «Guardar»")
+        r2 = self.hacer("pulsar", {"ventana": v, "elemento": guardar["ref"]})
+        self.assertEqual(r2["estado"], "hecho", r2["obs"])
+        self.assertEqual(self.esc.hechas, [("Guardar", "click")])
+        self.assertEqual((self.manos.clics, self.cap.huellas, self.cap.encimas), ([], [], []))
+        self.assertEqual(self.ctx.refs.ver(v, "v")["via"], "accesibilidad")      # (después, la lectura de siempre)
+        # una marca con pareja SIN acción ni camino de teclado, en un programa X11 («ratón fiable»): nunca un clic
+        self.sistema.programas.add("wmctrl")
+        self.lanzador.guion["wmctrl"] = (0, "0x01a00003  0 3300   (equipo) Lienzo\n", "")
+        r, foto = self.mirar(v)
+        girar = next(m for m in foto.marcas if m["texto"] == "botón «Girar»")
+        self.assertTrue(girar["ref"])
+        r3 = self.hacer("pulsar", {"ventana": v, "elemento": girar["ref"]})
+        self.assertEqual(r3["estado"], "no_puedo", r3["obs"])
+        self.assertEqual(r3["texto"], "Esa marca se ve en la foto, pero en tu escritorio no puedo pulsarla: hazlo tú.")
+        self.assertIsNone(r3["permiso"])
+        self.assertEqual(self.manos.clics, [])
+        # una marca sin pareja no tiene e-ref: ni inventada, ni por su número
+        r, foto = self.mirar(v)
+        zoom = next(m for m in foto.marcas if m["texto"].startswith("texto «Zoom»"))
+        self.assertEqual(zoom["ref"], "")
+        motivo = W.validar("pulsar", {"ventana": v, "elemento": zoom["n"]}, self.ctx)[1]
+        self.assertIn("solo se ve en la foto", motivo or "")
+        n_guardar = next(m["n"] for m in foto.marcas if m["texto"] == "botón «Guardar»")
+        self.assertEqual(self.hacer("pulsar", {"ventana": v, "elemento": n_guardar})["estado"], "hecho")
+        self.assertEqual(self.esc.hechas, [("Guardar", "click")] * 2)
+        self.assertEqual(self.manos.clics, [])
+
+    # -- V-12: las marcas caducan (la accesibilidad cambia, o pasan más de 120 s)
+    def test_v12_caducidad(self):
+        v = self.listo(para="manejar")
+        for que in ("accesibilidad", "121 s"):
+            r, foto = self.mirar(v)
+            e = next(m["ref"] for m in foto.marcas if m["texto"] == "botón «Capas»")
+            ahora = B._reloj()
+            if que == "accesibilidad":
+                self.win.hijos[0].hijos[0].nombre_ = "Guardar como"
+                r2 = self.hacer("pulsar", {"ventana": v, "elemento": e})
+            else:
+                with mock.patch.object(B, "_reloj", lambda: ahora + 121):
+                    r2 = self.hacer("pulsar", {"ventana": v, "elemento": e})
+            self.assertEqual(r2["estado"], "no_puedo", (que, r2["obs"]))
+            self.assertEqual(self.esc.hechas, [], que)
+            self.win.hijos[0].hijos[0].nombre_ = "Guardar"
+        r, foto = self.mirar(v)
+        e = next(m["ref"] for m in foto.marcas if m["texto"] == "botón «Capas»")
+        ahora = B._reloj()
+        with mock.patch.object(B, "_reloj", lambda: ahora + 119):
+            r2 = self.hacer("pulsar", {"ventana": v, "elemento": e})
+        self.assertEqual(r2["estado"], "hecho", r2["obs"])
+        self.assertEqual(self.esc.hechas, [("Capas", "click")])
+        self.assertEqual((self.manos.clics, self.cap.huellas), ([], []))
+
+    # -- V-13: la imagen no se queda en ningún sitio
+    def test_v13_nada_en_disco_ni_en_memoria(self):
+        import functools
+        import types
+        v = self.listo()
+        B.dar_foto(self.aid(), "gemini", "siempre", self.ctx, "Dibujo")
+        tomas, real = [], _PC.tomar
+
+        def espia(*a, **k):
+            t = real(*a, **k)
+            tomas.append((t, bytes(t.get("png") or b"")))
+            return t
+        falso = types.ModuleType("ocr")
+
+        @functools.lru_cache(maxsize=2)
+        def _open(png):
+            return ("imagen", len(png))
+        falso._open = _open
+        falso._cache = {("png", None, 1): ["texto"]}
+        _open(b"otra imagen")
+        antes = testkit_pc.arbol(self.base)
+        with mock.patch.object(_PC, "tomar", espia), mock.patch.dict(sys.modules, {"ocr": falso}):
+            r, foto = self.mirar(v)
+        self.assertEqual(r["estado"], "hecho", r["obs"])
+        self.assertEqual((_open.cache_info().currsize, falso._cache), (0, {}))
+        despues = testkit_pc.arbol(self.base)
+        cambiados = {k for k in set(antes) | set(despues) if antes.get(k) != despues.get(k)}
+        self.assertTrue(all("permisos" in os.path.basename(str(k)) for k in cambiados), cambiados)
+        toma, png = tomas[-1]
+        self.assertIsNone(toma["png"])                           # (la toma ya no tiene la imagen)
+        self.assertGreater(len(png), 100)
+        for raiz, _, archivos in os.walk(self.base):
+            for n in archivos:
+                ruta = os.path.join(raiz, n)
+                if os.path.isfile(ruta) and not os.path.islink(ruta):
+                    with open(ruta, "rb") as fh:
+                        self.assertNotIn(png[40:100], fh.read(), n)
+        # y también cuando la fase de después revienta: sin foto, sin sesión, sin imagen y el lector vacío
+        _open(b"otra imagen")
+        falso._cache["x"] = 1
+        llamadas = {"n": 0}
+        real_rec = W.recorrer
+
+        def revienta_la_segunda(*a, **k):
+            llamadas["n"] += 1
+            if llamadas["n"] >= 2:
+                raise RuntimeError("se ha roto")
+            return real_rec(*a, **k)
+        with mock.patch.object(_PC, "tomar", espia), mock.patch.dict(sys.modules, {"ocr": falso}), \
+                mock.patch.object(W, "recorrer", revienta_la_segunda):
+            r, foto = self.mirar(v)
+        self.sin_foto(r, foto, "fallo")
+        self.assertIsNone(tomas[-1][0]["png"])
+        self.assertEqual((_open.cache_info().currsize, falso._cache), (0, {}))
+        self.assertNotIn(self.clave(v), self.toma.abiertas)
+
+    # -- V-14: la FotoVentana es de verdad, pequeña y para ese motor
+    def test_v14_foto_ventana(self):
+        from PIL import Image
+        v = self.listo()
+        textos = [dict(t, x=t["x"] * 7, y=t["y"] * 6, w=t["w"] * 7, h=t["h"] * 6) for t in TEXTOS_W]
+        self.toma_falsa(textos=textos, imagen=_lisa((3000, 2000)))
+        r, foto = self.mirar(v)
+        self.assertEqual(r["estado"], "hecho", r["obs"])
+        self.assertIs(type(foto), B.FotoVentana)
+        self.assertEqual((foto.motor, foto.app_id, foto.ventana), ("gemini", self.aid(), v))
+        datos = foto.sacar()
+        self.assertLessEqual(len(datos), B.FOTO_MAX)
+        with Image.open(io.BytesIO(datos)) as img:
+            self.assertLessEqual(max(img.size), B.FOTO_LADO)
+
+    # -- V-15: con el pc_captura de verdad (sus puertas, de mentira): la sesión se cierra al acabar la tarea
+    def test_v15_soltar_cierra_la_sesion(self):
+        p = mock.patch.multiple(_PC, **_PC_REAL)                  # (fuera el TomaF: el pc_captura de verdad)
+        p.start()
+        self.addCleanup(p.stop)
+        puertas = self.captura_falsa(textos=TEXTOS_W)
+        v = self.listo()
+        r, foto = self.mirar(v)
+        self.assertEqual(r["estado"], "hecho", r["obs"])
+        self.assertTrue(_PC.abierta(self.clave(v)))
+        self.assertEqual(puertas.portal.vivas(), 1)
+        W.soltar()
+        self.assertFalse(_PC.abierta(self.clave(v)))
+        self.assertEqual((puertas.portal.vivas(), puertas.fds_abiertos()), (0, set()))
+
+    def test_v15b_soltar_sin_pc_captura_no_lo_carga(self):
+        with mock.patch.dict(sys.modules):
+            sys.modules.pop("pc_captura", None)
+            W.soltar()
+            self.assertNotIn("pc_captura", sys.modules)
+        self.assertEqual(self.toma.todas, 0)
+        W.soltar()                                                # (cargado: cierra todas las sesiones)
+        self.assertEqual(self.toma.todas, 1)
+
+    # -- V-16: mientras la persona elige en el cuadro, la accesibilidad queda libre
+    def test_v16_la_accesibilidad_libre_durante_el_cuadro(self):
+        import time
+        v = self.listo()
+        ev = threading.Event()
+        toma = self.toma_falsa(textos=TEXTOS_W, imagen=_lisa(), espera=ev)
+        hecho = {}
+        hilo = threading.Thread(target=lambda: hecho.update(r=W.mirar({"ventana": v, "pregunta": PREGUNTA}, self.ctx)))
+        hilo.start()
+        try:
+            for _ in range(500):
+                if toma.llamadas:
+                    break
+                time.sleep(0.01)
+            self.assertEqual(len(toma.llamadas), 1)
+            r = W.hacer("abiertas", {}, self.ctx)                 # (con el cuadro abierto)
+            self.assertEqual(r["estado"], "hecho", r["obs"])
+            self.assertTrue(hilo.is_alive())
+        finally:
+            ev.set()
+            hilo.join(15)
+        self.assertFalse(hilo.is_alive())
+        self.assertEqual(hecho["r"][0]["estado"], "hecho", hecho["r"][0]["obs"])
+
+    # -- V-17: con la pantalla compartida por otra parte de la app, nada
+    def test_v17_pantalla_ajena(self):
+        v = self.listo()
+        with testkit_pc.host_falso():
+            r, foto = self.mirar(v)
+        self.sin_foto(r, foto)
+        self.assertEqual(self.toma.llamadas, [])
+
+    # -- V-18: Parar (y el interruptor) cortan
+    def test_v18_parar_y_el_interruptor(self):
+        v = self.listo()
+        self.parada.pulsar()
+        self.sin_foto(*self.mirar(v), estado="fallo")
+        self.assertEqual(self.toma.llamadas, [])
+        self.parada.pulsado = False
+        toma = self.toma_falsa(textos=TEXTOS_W, imagen=_lisa(), resultados=["parado"])
+        self.sin_foto(*self.mirar(v), estado="fallo")
+        self.assertEqual(len(toma.llamadas), 1)
+        # el interruptor apagado (ctx.encendido): la función parar que recibe tomar dice que pare
+        toma = self.toma_falsa(textos=TEXTOS_W, imagen=_lisa())
+        self.ctx.encendido = lambda: False
+        self.sin_foto(*self.mirar(v), estado="fallo")
+        self.assertEqual(toma.cuadros, 0)
+        self.ctx.encendido = lambda: 1 / 0                        # (si no se puede saber, para)
+        self.assertTrue(W._parar_w(self.ctx)())
+        self.ctx.encendido = lambda: True
+        self.assertFalse(W._parar_w(self.ctx)())
+        self.assertEqual(self.mirar(v)[0]["estado"], "hecho")
+
+    # -- (además) en Wayland las ventanas de programas X11 (XWayland) también van por el cuadro, nunca por recorte
+    def test_vx_xwayland_tambien_por_el_cuadro(self):
+        self.sistema.programas.add("wmctrl")
+        self.lanzador.guion["wmctrl"] = (0, "0x01a00003  0 3300   (equipo) Lienzo\n", "")
+        v = self.listo()
+        r, foto = self.mirar(v)
+        self.assertEqual(r["estado"], "hecho", r["obs"])
+        self.assertEqual((self.cap.fotos, len(self.toma.llamadas)), ([], 1))
+        with mock.patch.object(B, "capacidades", side_effect=RuntimeError("roto")):
+            self.assertFalse(W._sesion_wayland(self.ctx))
+
+    # ---------------------------------------------------------------- (remate) lo que encontraron los revisores
+    def _t(self, texto, y, x=10, w=200, h=14):
+        return {"text": texto, "x": x, "y": y, "w": w, "h": h}
+
+    def test_r_otro_programa_con_palabras_corrientes_no_pasa(self):
+        """Sin leer el título, «Nuevo», «Abrir», «Guardar»… de OTRO programa (el correo, el banco) casaban por «dentro
+        de» y salía su foto con el permiso del editor. Ahora: sin foto («no puedo comprobar»), y la sesión cerrada."""
+        v = self.listo(hijos=[boton("Nuevo"), boton("Abrir"), boton("Guardar"), boton("Buscar")], titulo="Editor")
+        clave = self.clave(v)
+        toma = self.toma_falsa(textos=[self._t("Bandeja de entrada", 4), self._t("Nuevo mensaje", 40),
+                                       self._t("Abrir adjunto", 70), self._t("Guardar borrador", 100),
+                                       self._t("Buscar en el correo", 130), self._t("Saldo del mes 1.234,56", 160)],
+                               imagen=_lisa())
+        r, foto = self.mirar(v)
+        self.sin_foto(r, foto, texto="No puedo comprobar que la ventana que has elegido es la de Dibujo: no le hago la "
+                                     "foto.")
+        self.assertIn("uno que no sea una palabra corriente", r["obs"])
+        self.assertNotIn(clave, toma.abiertas)
+        # el banco abierto detrás, con su título sin dibujar en la imagen; la pedida con «Capas», «Guardar», «Exportar»
+        self.win.estados_.discard("active")
+        v2 = self.listo(hijos=[boton("Capas"), boton("Guardar"), boton("Exportar")], nombre="Lienzo", pid=3302,
+                        exe="/usr/bin/lienzo", titulo="Lienzo - Dibujo")
+        self.esc.app("Banco", 3400, "/usr/bin/banco", [ventana("Mi banco", [boton("Entrar")], activa=False)])
+        self.toma_falsa(textos=[self._t("Resumen de cuentas", 10), self._t("Guardar", 50, w=60),
+                                self._t("Exportar movimientos", 80), self._t("Cuenta corriente 12.345,67", 110)],
+                        imagen=_lisa())
+        self.sin_foto(*self.mirar(v2))
+        # y con su título leído, la misma ventana sí (lo de siempre)
+        self.toma_falsa(textos=[self._t("Lienzo - Dibujo", 4), self._t("Guardar", 50, w=60),
+                                self._t("Exportar", 80, w=60)], imagen=_lisa())
+        self.assertEqual(self.mirar(v2)[0]["estado"], "hecho")
+
+    def test_r_un_trozo_corto_del_titulo_no_basta(self):
+        """Una ventana casi sin nombres valía si cualquier trozo de 4 letras de su título salía DENTRO de cualquier
+        texto: «Notas» de «Sin título - Notas» casaba con «Notas de la reunión con el banco» de otra ventana."""
+        for k, (titulo, leidos) in enumerate((
+                ("Sin título - Notas", ["Notas de la reunión con el banco", "Cuenta 12.345,67"]),
+                ("Documento 1 - Editor", ["Editor de código fuente de la empresa", "listado interno de proyectos"]))):
+            self.win = None
+            v = self.listo(hijos=[], nombre=f"Cuaderno{k}", pid=3320 + k, exe=f"/usr/bin/cuaderno{k}", titulo=titulo)
+            self.toma_falsa(textos=[self._t(s, 10 + 30 * i) for i, s in enumerate(leidos)], imagen=_lisa())
+            self.sin_foto(*self.mirar(v), texto=f"No puedo comprobar que la ventana que has elegido es la de "
+                                                f"Cuaderno{k}: no le hago la foto.")
+            self.win.estados_.discard("active")
+        # lo que sí vale: el título entero, o un trozo largo leído tal cual (en la barra de una app GTK 4)
+        piezas = W._piezas_w([self._t("Lienzo", 4)])
+        self.assertTrue(W._titulo_casa("Lienzo - Dibujo", piezas))
+        self.assertFalse(W._titulo_casa("Lienzo - Dibujo", W._piezas_w([self._t("Lienzo de pintor al óleo", 4)])))
+        self.assertTrue(W._titulo_casa("Presupuesto 2027 - Hoja", W._piezas_w([self._t("Presupuesto 2027 - Hoja", 4)])))
+        self.assertFalse(W._titulo_casa("Notas", W._piezas_w([self._t("Notas de la reunión", 4)])))
+        self.assertTrue(W._titulo_casa("Notas", W._piezas_w([self._t("Notas", 4)])))
+        # un nombre casa «dentro» de un texto solo como palabras enteras («mapa» no está en «mapamundi»)
+        self.assertFalse(W._casa_w("mapa", ["el mapamundi grande"]))
+        self.assertTrue(W._casa_w("mapa", ["abrir el mapa"]))
+
+    def test_r_la_ventana_de_esta_app_nunca_es_la_pedida(self):
+        """Si la persona elige por error la ventana del propio asistente (que repite los nombres de la pedida en el
+        chat), ahora es «otra ventana» (antes salía la foto del chat)."""
+        v = self.listo(hijos=[boton("Guardar"), boton("Capas"), boton("Exportar"), etiqueta("Zoom")])
+        toma = self.toma_falsa(textos=[self._t("Scripts ASIX", 4),
+                                       self._t("Mira la ventana: pulsa Guardar, luego Capas y por último Exportar", 60),
+                                       self._t("Lienzo - Dibujo", 100)], imagen=_lisa())
+        r, foto = self.mirar(v)
+        self.sin_foto(r, foto, texto="Has elegido otra ventana, no la de Dibujo: no le hago la foto. Si quieres, vuelve a "
+                                     "pedírmelo y elige «Dibujo».")
+        self.assertNotIn(self.clave(v), toma.abiertas)
+
+    def test_r_parar_cuando_llega_la_imagen(self):
+        """Parar (o el interruptor apagado) justo cuando llega la imagen: antes se fabricaba la foto y la sesión
+        seguía viva. Ahora, sin foto y sin sesión."""
+        v = self.listo()
+        clave = self.clave(v)
+        for como in ("parar", "interruptor"):
+            self.parada.pulsado = False
+            self.ctx.encendido = lambda: True
+            encendido = {"si": True}
+
+            def al_tomar(c, como=como):
+                if como == "parar":
+                    self.parada.pulsar()
+                else:
+                    encendido["si"] = False
+            self.ctx.encendido = lambda: encendido["si"]
+            toma = self.toma_falsa(textos=TEXTOS_W, imagen=_lisa(), al_tomar=al_tomar)
+            r, foto = self.mirar(v)
+            self.sin_foto(r, foto, "fallo")
+            self.assertEqual(len(toma.llamadas), 1, como)
+            self.assertNotIn(clave, toma.abiertas, como)
+        self.parada.pulsado = False
+        # con el interruptor ya apagado antes del cuadro, ni se llama a tomar (antes solo lo miraba la espera)
+        self.ctx.encendido = lambda: False
+        toma = self.toma_falsa(textos=TEXTOS_W, imagen=_lisa())
+        self.sin_foto(*self.mirar(v), estado="fallo")
+        self.assertEqual(toma.llamadas, [])
+
+    def test_r_el_cuadro_sin_respuesta_no_se_pide_sin_limite(self):
+        """Si la persona deja pasar el cuadro (tope), el modelo podía pedirlo una y otra vez. Ahora, tras dos veces,
+        no se vuelve a pedir para esa ventana en esta tarea."""
+        v = self.listo()
+        toma = self.toma_falsa(textos=TEXTOS_W, imagen=_lisa(), resultados=["tope_cuadro"] * 5)
+        for _ in range(2):
+            self.sin_foto(*self.mirar(v), texto="No has elegido ninguna ventana a tiempo: no hay foto.")
+        r, foto = self.mirar(v)
+        self.sin_foto(r, foto, texto="No has elegido ninguna ventana dos veces: en esta tarea no te lo vuelvo a preguntar.")
+        self.assertIn("no se vuelve a pedir", r["obs"])
+        self.assertEqual(len(toma.llamadas), 2)
+        self.assertEqual(len(W.TEXTOS["w_tope_dos"]), 3)
+
+    def test_r_ventana_cerrada_con_la_sesion_viva_la_cierra(self):
+        """La ventana compartida desaparece entre dos miradas: la sesión del cuadro (y el aviso de «compartiendo») se
+        cierra en vez de quedar viva hasta el final de la tarea."""
+        v = self.listo()
+        self.assertEqual(self.mirar(v)[0]["estado"], "hecho")
+        self.assertIn(self.clave(v), self.toma.abiertas)
+        clave = self.clave(v)
+        with mock.patch.object(W, "_escanear", lambda *a, **k: []):
+            r, foto = self.mirar(v)
+        self.sin_foto(r, foto)
+        self.assertNotIn(clave, self.toma.abiertas)
+
+    def test_r_de_punta_a_punta_con_el_pc_captura_de_verdad(self):
+        """Las dos partes juntas: pc_ventanas.mirar con el pc_captura DE VERDAD (puertas de mentira) y un lector que da
+        la forma del de verdad (decimales y "score"). Antes de arreglar pc_captura, esto daba «has elegido otra
+        ventana» siempre. Foto, marcas con pareja, segunda mirada sin cuadro, pulsar por el nodo y cerrar al acabar."""
+        p = mock.patch.multiple(_PC, **_PC_REAL)
+        p.start()
+        self.addCleanup(p.stop)
+        puertas = self.captura_falsa(textos=TEXTOS_W)
+        self.assertIsInstance(puertas.leer(b"x")[0]["x"], float)
+        v = self.listo(para="manejar")
+        avisos = []
+        self.ctx.avisar = avisos.append
+        r, foto = self.mirar(v)
+        self.assertEqual(r["estado"], "hecho", r["obs"])
+        self.assertEqual(avisos, ["Ahora el sistema te preguntará qué ventana compartir: elige «Lienzo - Dibujo»."])
+        guardar = next(m for m in foto.marcas if m["texto"] == "botón «Guardar»")
+        self.assertTrue(guardar["ref"])
+        self.assertEqual((puertas.portal.cuadros, puertas.portal.vivas()), (1, 1))
+        r, foto = self.mirar(v)                                   # (la misma ventana: sin cuadro, sin aviso)
+        self.assertEqual(r["estado"], "hecho", r["obs"])
+        self.assertEqual((puertas.portal.cuadros, len(puertas.video.pedidos), len(avisos)), (1, 2, 1))
+        guardar = next(m for m in foto.marcas if m["texto"] == "botón «Guardar»")
+        r2 = self.hacer("pulsar", {"ventana": v, "elemento": guardar["ref"]})
+        self.assertEqual(r2["estado"], "hecho", r2["obs"])
+        self.assertEqual((self.esc.hechas, self.manos.clics), ([("Guardar", "click")], []))
+        # lo privado que se ve en la imagen, con el lector de verdad: se ve (antes, la lista llegaba vacía)
+        puertas.textos = TEXTOS_W + [{"text": "Contraseña: hunter22", "x": 20, "y": 120, "w": 160, "h": 14}]
+        r, foto = self.mirar(v)
+        self.sin_foto(r, foto, texto="En esa ventana se ve algo privado: no le hago fotos.")
+        self.assertEqual(puertas.portal.vivas(), 0)               # (y la sesión, cerrada)
+        puertas.textos = list(TEXTOS_W)
+        self.assertEqual(self.mirar(v)[0]["estado"], "hecho")     # (otra vez el cuadro)
+        self.assertEqual(puertas.portal.cuadros, 2)
+        W.soltar()
+        self.assertEqual((puertas.portal.vivas(), puertas.fds_abiertos()), (0, set()))
+        self.assertEqual(puertas.portal.hilos, {"pc-captura"})
+
+
 if __name__ == "__main__":
     unittest.main()

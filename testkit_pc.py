@@ -692,6 +692,38 @@ class CasoPC(unittest.TestCase):
         self.assertNotIn(self.base, str(texto))
         self.assertNotIn(RAIZ, str(texto))
 
+    # -- (vista en Wayland) los dobles de pc_captura: ver TomaF y PuertasCapturaF, más abajo
+    def toma_falsa(self, **k):
+        """Cambia la cara pública de pc_captura (disponible, tomar, abierta, cerrar, cerrar_todas) por un TomaF(**k)
+        hasta el final de la prueba. Lo que usan las pruebas de pc_ventanas."""
+        import pc_captura
+        toma = TomaF(**k)
+        p = mock.patch.multiple(pc_captura, disponible=toma.disponible, tomar=toma.tomar, abierta=toma.abierta,
+                                cerrar=toma.cerrar, cerrar_todas=toma.cerrar_todas)
+        p.start()
+        self.addCleanup(p.stop)
+        return toma
+
+    def captura_falsa(self, **k):
+        """Deja el pc_captura de verdad, pero con sus puertas de MENTIRA (PuertasCapturaF(**k)) y la caché de
+        disponible() vacía. Al acabar la prueba: pc_captura.cerrar_todas() y comprueba que en el portal de mentira no
+        queda ninguna sesión viva ni ningún descriptor abierto."""
+        import pc_captura
+        puertas = PuertasCapturaF(**k)
+        for p in (mock.patch.object(pc_captura, "PUERTAS", puertas),
+                  mock.patch.dict(pc_captura._CACHE_DISP, {"t": None, "v": None})):
+            p.start()
+            self.addCleanup(p.stop)
+        self.addCleanup(self._comprobar_captura, puertas)       # (corre ANTES de quitar las puertas de mentira)
+        return puertas
+
+    def _comprobar_captura(self, puertas):
+        import pc_captura
+        pc_captura.cerrar_todas()
+        if puertas.portal.vivas() != 0 or puertas.fds_abiertos() != set():
+            self.fail(f"pc_captura ha dejado algo vivo: {puertas.portal.vivas()} sesiones del portal y los "
+                      f"descriptores {sorted(puertas.fds_abiertos())}")
+
 
 # ================================================================ los dobles del escritorio (pc_ventanas y vista)
 # El árbol de accesibilidad, el teclado, el ratón, la captura y el reloj de MENTIRA de las pruebas de pc_ventanas (y de
@@ -1101,3 +1133,424 @@ def host_falso(sesion_abierta=True):
     falso.session = lambda: (_ for _ in ()).throw(pc_base.PruebaTocaOrdenador("host falso: session()"))
     with mock.patch.dict(sys.modules, {"host": falso}):
         yield falso
+
+
+# ================================================================ los dobles de pc_captura (vista en Wayland)
+# Dos alturas (CONTRATO-VISTA-WAYLAND §2.10): TomaF cambia la cara pública de pc_captura (lo que usan las pruebas de
+# pc_ventanas); PuertasCapturaF (con PortalF y VideoF) cambia solo sus puertas al sistema, y deja el pc_captura de verdad
+# (lo que usan las pruebas de pc_captura). Nada de aquí habla con el portal, PipeWire, GStreamer ni el lector de verdad,
+# y testkit_pc no importa pc_captura arriba del todo.
+
+_CIERRAN_CAPTURA = frozenset(("dijo_no", "tope_cuadro", "parado", "cerrada", "no_es_ventana", "fallo"))
+
+
+def _png_de(img):
+    import io
+    buf = io.BytesIO()
+    img.save(buf, "PNG")
+    return buf.getvalue()
+
+
+class TomaF:
+    """La cara pública de pc_captura, de mentira (§2.10.1). `textos`: lo que «lee» el lector (lista de
+    {text,x,y,w,h} en píxeles de la imagen), copiado en cada toma. `imagen`: None (PIL 400×300 gris claro con un
+    recuadro oscuro arriba a la izquierda), una PIL.Image o una función clave -> PIL.Image. `resultados`: lista que se
+    gasta, cada uno "bien" o un motivo de pc_captura.MOTIVOS (gastada: "bien"). `hay`/`motivo_no`: lo que dice
+    disponible() (con el texto de verdad de pc_captura.TEXTOS). `al_tomar(clave)`: se llama dentro de tomar, tras
+    «salir el cuadro» y antes de devolver. `espera`: un threading.Event que tomar espera (10 s reales como mucho)."""
+
+    def __init__(self, textos=(), imagen=None, resultados=(), hay=True, motivo_no="sin_portal", al_tomar=None,
+                 espera=None):
+        self.textos = [dict(t) for t in textos]
+        self.imagen, self.resultados = imagen, list(resultados)
+        self.hay, self.motivo_no, self.al_tomar, self.espera = hay, motivo_no, al_tomar, espera
+        self.llamadas, self.avisos, self.cerradas = [], [], []
+        self.cuadros = self.todas = self.disponibles = 0
+        self.abiertas = set()
+        self._cerrojo = threading.Lock()
+
+    def disponible(self, idioma="es", refrescar=False):
+        import pc_captura
+        self.disponibles += 1
+        if self.hay:
+            return {"hay": True, "motivo": None, "texto": ""}
+        return {"hay": False, "motivo": self.motivo_no, "texto": pc_captura.texto(self.motivo_no, idioma)}
+
+    def _cerrar(self, clave):
+        if clave in self.abiertas:
+            self.abiertas.discard(clave)
+            self.cerradas.append(clave)
+            return True
+        return False
+
+    def _foto(self, clave):
+        from PIL import Image, ImageDraw
+        if callable(self.imagen):
+            img = self.imagen(clave)
+        elif self.imagen is not None:
+            img = self.imagen.copy()
+        else:
+            img = Image.new("RGB", (400, 300), (235, 235, 235))
+            ImageDraw.Draw(img).rectangle((0, 0, 133, 150), fill=(30, 30, 60))
+        try:
+            return _png_de(img), img.size
+        finally:
+            img.close()
+
+    def tomar(self, clave, *, parar, avisar=None, tope_cuadro=None):
+        with self._cerrojo:
+            self.llamadas.append(clave)
+            try:
+                parado = bool(parar())
+            except Exception:  # noqa: BLE001  (si lanza, cuenta como parar)
+                parado = True
+            if parado:
+                self._cerrar(clave)
+                return {"ok": False, "motivo": "parado", "cuadro": False}
+            if self.resultados and self.resultados[0] == "ocupado":     # (como la de verdad: ni cuadro ni aviso)
+                self.resultados.pop(0)
+                return {"ok": False, "motivo": "ocupado", "cuadro": False}
+            cuadro = False
+            if clave not in self.abiertas:
+                for otra in list(self.abiertas):
+                    self._cerrar(otra)
+                if avisar is not None:
+                    self.avisos.append(clave)
+                    try:
+                        avisar()
+                    except Exception:  # noqa: BLE001
+                        pass
+                self.cuadros += 1
+                cuadro = True
+        if self.al_tomar is not None:
+            self.al_tomar(clave)
+        if self.espera is not None:
+            self.espera.wait(10)
+        with self._cerrojo:
+            r = self.resultados.pop(0) if self.resultados else "bien"
+            if r == "bien":
+                self.abiertas.add(clave)
+                png, (ancho, alto) = self._foto(clave)
+                return {"ok": True, "png": png, "ancho": ancho, "alto": alto, "textos": [dict(t) for t in self.textos],
+                        "cuadro": cuadro, "segundos": 0.1}
+            if r in _CIERRAN_CAPTURA:
+                self._cerrar(clave)
+            return {"ok": False, "motivo": r, "cuadro": cuadro}
+
+    def abierta(self, clave):
+        return clave in self.abiertas
+
+    def cerrar(self, clave):
+        with self._cerrojo:
+            return self._cerrar(clave)
+
+    def cerrar_todas(self):
+        with self._cerrojo:
+            self.todas += 1
+            n = 0
+            for c in list(self.abiertas):
+                n += self._cerrar(c)
+            return n
+
+
+_RUTA_SESION_F = "/org/freedesktop/portal/desktop/session/"
+_RUTA_PETICION_F = "/org/freedesktop/portal/desktop/request/"
+_PETICION_F = "org.freedesktop.portal.Request"
+
+
+class PortalF:
+    """La cara de pc_captura._BusReal, con un portal ScreenCast de mentira dentro (§2.10.2). La Response de cada
+    petición NO llega dentro de llamar: queda en cola y se entrega en el siguiente girar() a quien esté suscrito a esa
+    ruta (si nadie lo está, se pierde). `inicio`/`crear`/`fuentes`: el código de la Response de Start/CreateSession/
+    SelectSources (None: no contesta nunca). `streams`: los de Start (por defecto UNA ventana). `ruta_distinta`:
+    devuelve otra ruta de petición (la Response llega por esa). `falla`: {"Metodo" o "metodo_del_bus": excepción}.
+    `al_inicio()`: se llama al recibir Start. `props_falla`: Properties.Get lanza. Todos los métodos apuntan el hilo
+    desde el que se les llama en `hilos`."""
+
+    def __init__(self, unico=":1.42", tipos=7, inicio=0, streams=None, crear=0, fuentes=0, ruta_distinta=False,
+                 falla=None, al_inicio=None, props_falla=False):
+        self.unico, self.tipos, self.inicio, self.crear, self.fuentes = unico, tipos, inicio, crear, fuentes
+        self.streams = [(57, {"id": "0", "source_type": 2, "size": (1920, 1080)})] if streams is None else streams
+        self.ruta_distinta, self.falla, self.al_inicio, self.props_falla = ruta_distinta, dict(falla or {}), al_inicio, props_falla
+        self.llamadas, self.orden, self.hilos = [], [], set()
+        self.cuadros, self.cerradas_sesion, self.cerradas_peticion, self.fds_dados = 0, [], [], []
+        self.max_vivas, self.buses_cerrados = 0, 0
+        self.eventos = []                   # (PuertasCapturaF lo cambia por su lista compartida)
+        self._subs, self._cola, self._sesiones = {}, [], {}
+        self._n = 0
+        self._cerrojo = threading.RLock()
+
+    # -- por dentro
+    def _entra(self, nombre):
+        self.hilos.add(threading.current_thread().name)
+        e = self.falla.get(nombre)
+        if e is not None:
+            raise e
+
+    def _emisor(self):
+        return self.unico[1:].replace(".", "_")
+
+    def _responder(self, ruta, codigo, resultados):
+        if codigo is not None:
+            self._cola.append((_PETICION_F, "Response", ruta, (codigo, dict(resultados))))
+
+    def _viva(self, ruta):
+        return self._sesiones.get(ruta, False)
+
+    # -- la cara del bus
+    def nombre_unico(self):
+        with self._cerrojo:
+            self._entra("nombre_unico")
+            return self.unico
+
+    def propiedad(self, interfaz, nombre):
+        with self._cerrojo:
+            self._entra("propiedad")
+            self.llamadas.append(("org.freedesktop.DBus.Properties", "Get", (interfaz, nombre)))
+            if self.props_falla:
+                raise RuntimeError("Properties.Get de mentira: falla")
+            if interfaz == "org.freedesktop.portal.ScreenCast" and nombre == "AvailableSourceTypes":
+                return self.tipos
+            raise RuntimeError(f"propiedad desconocida en el portal de mentira: {nombre}")
+
+    def llamar(self, interfaz, metodo, firma, args, objeto=None, tope=None):
+        with self._cerrojo:
+            self._entra("llamar")
+            self.llamadas.append((interfaz, metodo, args))
+            self.orden.append(("llamar", metodo))
+            self._entra(metodo)
+            if interfaz == "org.freedesktop.portal.ScreenCast":
+                return self._screencast(metodo, args)
+            if interfaz == _PETICION_F and metodo == "Close":
+                self.cerradas_peticion.append(objeto)
+                return ()
+            if interfaz == "org.freedesktop.portal.Session" and metodo == "Close":
+                self.cerradas_sesion.append(objeto)
+                if self._viva(objeto):
+                    self._sesiones[objeto] = False
+                self.eventos.append(("sesion_cerrada", objeto))
+                return ()
+            raise RuntimeError(f"el portal de mentira no conoce {interfaz}.{metodo}")
+
+    def _ruta_peticion(self, opciones):
+        token = opciones["handle_token"][1]
+        ruta = _RUTA_PETICION_F + self._emisor() + "/" + token
+        return ruta, (_RUTA_PETICION_F + self._emisor() + "/otra_" + token if self.ruta_distinta else ruta)
+
+    def _screencast(self, metodo, args):
+        opciones = args[-1]
+        ruta, devuelta = self._ruta_peticion(opciones)
+        if metodo == "CreateSession":
+            sesion = _RUTA_SESION_F + self._emisor() + "/" + opciones["session_handle_token"][1]
+            if self.crear == 0:
+                self._sesiones[sesion] = True
+                self.max_vivas = max(self.max_vivas, self.vivas())
+            self._responder(devuelta, self.crear, {"session_handle": sesion} if self.crear == 0 else {})
+        elif metodo == "SelectSources":
+            if not self._viva(args[0]):
+                raise RuntimeError("SelectSources sobre una sesión que no está viva")
+            self._responder(devuelta, self.fuentes, {})
+        elif metodo == "Start":
+            if not self._viva(args[0]):
+                raise RuntimeError("Start sobre una sesión que no está viva")
+            self.cuadros += 1
+            if self.al_inicio is not None:
+                self.al_inicio()
+            self._responder(devuelta, self.inicio, {"streams": list(self.streams)} if self.inicio == 0 else {})
+        else:
+            raise RuntimeError(f"el portal de mentira no conoce ScreenCast.{metodo}")
+        return (devuelta,)
+
+    def llamar_fd(self, interfaz, metodo, firma, args, tope=None):
+        with self._cerrojo:
+            self._entra("llamar_fd")
+            self.llamadas.append((interfaz, metodo, args))
+            self.orden.append(("llamar", metodo))
+            self._entra(metodo)
+            if (interfaz, metodo) != ("org.freedesktop.portal.ScreenCast", "OpenPipeWireRemote") or not self._viva(args[0]):
+                raise RuntimeError("OpenPipeWireRemote mal pedido en el portal de mentira")
+            fd = 1000 + len(self.fds_dados)          # (de mentira: nunca un descriptor de verdad)
+            self.fds_dados.append(fd)
+            return fd
+
+    def suscribir(self, interfaz, senal, ruta, funcion):
+        with self._cerrojo:
+            self._entra("suscribir")
+            self._n += 1
+            self._subs[self._n] = (interfaz, senal, ruta, funcion)
+            self.orden.append(("suscribir", ruta))
+            return self._n
+
+    def desuscribir(self, ident):
+        with self._cerrojo:
+            self._entra("desuscribir")
+            s = self._subs.pop(ident, None)
+            if s is not None:
+                self.orden.append(("desuscribir", s[2]))
+
+    def girar(self):
+        with self._cerrojo:
+            self._entra("girar")
+            if not self._cola:
+                return False
+            cola, self._cola = self._cola, []
+            entregas = []
+            for interfaz, senal, ruta, params in cola:
+                for (i, s, r, f) in list(self._subs.values()):
+                    if (i, s, r) == (interfaz, senal, ruta):
+                        entregas.append((f, params))
+        for f, params in entregas:                  # (fuera del cerrojo, como una señal de verdad)
+            f(params)
+        return True
+
+    def cerrar(self):
+        with self._cerrojo:
+            self._entra("cerrar")
+            self.buses_cerrados += 1
+
+    # -- para las pruebas
+    def vivas(self):
+        with self._cerrojo:
+            return sum(1 for v in self._sesiones.values() if v)
+
+    def subs_vivas(self):
+        with self._cerrojo:
+            return len(self._subs)
+
+    def rutas_sesion(self):
+        with self._cerrojo:
+            return list(self._sesiones)
+
+    def cerrar_desde_sistema(self, ruta=None):
+        """Como si la persona pulsara el botón de parar del sistema: la sesión deja de estar viva y `Closed` queda en
+        cola (llega en el siguiente girar)."""
+        with self._cerrojo:
+            if ruta is None:
+                vivas = [r for r, v in self._sesiones.items() if v]
+                if not vivas:
+                    return
+                ruta = vivas[-1]
+            self._sesiones[ruta] = False
+            self._cola.append(("org.freedesktop.portal.Session", "Closed", ruta, ({},)))
+
+
+
+class VideoF:
+    """La cara de pc_captura._VideoReal (§2.10.2). `fotogramas`: lista que se gasta (cada uno (ancho, alto, bytes) o
+    None; gastada: fotograma_falso()) o función (fd, nodo) -> eso; por defecto fotograma_falso() en cada mirada.
+    `falla`: True (fotograma() lanza) o los nombres de los métodos que lanzan ("hay", "fotograma"). `espera`: un
+    threading.Event que fotograma() espera (hasta su tope real, mirando `parar`). Apunta (fd, nodo) en `pedidos` y
+    ("empieza", k) / ("acaba", k) en `eventos`: la tubería k está viva entre los dos."""
+
+    def __init__(self, hay=True, fotogramas=None, falla=False, espera=None):
+        self.hay_, self.fotogramas, self.espera = hay, fotogramas, espera
+        self.falla = {"fotograma"} if falla is True else (set() if not falla else set([falla] if isinstance(falla, str) else falla))
+        self.pedidos, self.eventos, self.hilos = [], [], set()
+
+    def __call__(self):
+        return self                       # (así PuertasCapturaF.video es el doble y PuertasCapturaF.video() también)
+
+    def hay(self):
+        self.hilos.add(threading.current_thread().name)
+        if "hay" in self.falla:
+            raise RuntimeError("hay() de mentira: falla")
+        return self.hay_
+
+    def fotograma(self, fd, nodo, tope, parar):
+        self.hilos.add(threading.current_thread().name)
+        k = len(self.pedidos)
+        self.pedidos.append((fd, nodo))
+        self.eventos.append(("empieza", k))
+        try:
+            if "fotograma" in self.falla:
+                raise RuntimeError("fotograma() de mentira: falla")
+            if self.espera is not None:
+                fin = time.monotonic() + float(tope)
+                while not self.espera.is_set() and time.monotonic() < fin:
+                    if parar():
+                        return None
+                    self.espera.wait(0.02)
+            if callable(self.fotogramas):
+                return self.fotogramas(fd, nodo)
+            if self.fotogramas is not None and len(self.fotogramas):
+                return self.fotogramas.pop(0)
+            return fotograma_falso()
+        finally:
+            self.eventos.append(("acaba", k))
+
+
+class PuertasCapturaF:
+    """La cara de pc_captura.PUERTAS, de mentira (§2.10.2): `portal` (PortalF), `video` (VideoF; `video()` da lo
+    mismo), `t` (el reloj falso: dormir(s) lo adelanta), `buses` (veces que se ha llamado a bus()), `leidos` (tamaños
+    de los PNG leídos; nunca los bytes), `fds_cerrados` y `eventos` (lista compartida con el portal y el vídeo).
+    `textos`: lo que lee leer(), y lo devuelve CON LA FORMA DEL LECTOR DE VERDAD (ocr.read): x, y, w, h con decimales
+    (cada entero n pasa a n + 0,25) y un "score"; con `lector_crudo=True`, tal cual. `lector_falla`: leer() lanza.
+    `lector_tarda`: leer() tarda más que pc_captura.TOPE_LECTOR (que la prueba acorta con mock)."""
+
+    def __init__(self, portal=None, video=None, textos=(), lector_falla=False, lector_tarda=False, lector_crudo=False):
+        self.portal = portal if portal is not None else PortalF()
+        self.video = video if video is not None else VideoF()
+        self.textos, self.lector_falla, self.lector_tarda = [dict(t) for t in textos], lector_falla, lector_tarda
+        self.lector_crudo = lector_crudo
+        self.eventos = []
+        self.portal.eventos = self.video.eventos = self.eventos
+        self.t, self.buses, self.leidos, self.fds_cerrados = 0.0, 0, [], []
+        self.hilos_lector = set()
+
+    def bus(self):
+        self.portal.hilos.add(threading.current_thread().name)
+        self.buses += 1
+        return self.portal
+
+    def leer(self, png):
+        import pc_captura
+        self.hilos_lector.add(threading.current_thread().name)
+        self.leidos.append(len(png))
+        if self.lector_falla:
+            raise RuntimeError("el lector de mentira falla")
+        if self.lector_tarda:
+            time.sleep(min(2.0, float(pc_captura.TOPE_LECTOR) * 2 + 0.2))
+        if self.lector_crudo:
+            return [dict(t) for t in self.textos]
+        return [lector_de_verdad(t) for t in self.textos]
+
+    def cerrar_fd(self, fd):
+        self.fds_cerrados.append(fd)
+        self.eventos.append(("fd_cerrado", fd))
+
+    def reloj(self):
+        return self.t
+
+    def dormir(self, s):
+        self.t += max(0.0, float(s))
+
+    def fds_abiertos(self):
+        return set(self.portal.fds_dados) - set(self.fds_cerrados)
+
+
+def lector_de_verdad(t):
+    """Un texto {text, x, y, w, h} con la forma que da el lector de verdad (ocr._scan): x, y, w, h con decimales
+    (`min(xs) / scale + x0`) y un "score". Lo que no es un entero (texto, sí/no, nada) se deja como está."""
+    if not isinstance(t, dict):
+        return t
+    t = dict(t)
+    for k in ("x", "y", "w", "h"):
+        if type(t.get(k)) is int:
+            t[k] = t[k] + 0.25
+    t.setdefault("score", 0.93)
+    return t
+
+
+def fotograma_falso(ancho=800, alto=600, ventana=(300, 200), color=(200, 200, 200), sombra=8):
+    """(ancho, alto, bytes RGBx) como el vídeo de una ventana: todo negro salvo la ventana en (sombra, sombra), de
+    tamaño `ventana`, rellena de `color` con un recuadro (30, 30, 60) en su cuarto de arriba a la izquierda."""
+    from PIL import Image, ImageDraw
+    img = Image.new("RGB", (ancho, alto), (0, 0, 0))
+    w, h = ventana
+    d = ImageDraw.Draw(img)
+    d.rectangle((sombra, sombra, sombra + w - 1, sombra + h - 1), fill=color)
+    d.rectangle((sombra, sombra, sombra + max(1, w // 2) - 1, sombra + max(1, h // 2) - 1), fill=(30, 30, 60))
+    try:
+        return ancho, alto, img.tobytes("raw", "RGBX")
+    finally:
+        img.close()
