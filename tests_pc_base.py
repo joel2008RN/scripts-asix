@@ -657,7 +657,8 @@ class Archivos(testkit_pc.CasoPC):
         self.assertTrue(os.path.isdir(self.casa.ruta("Documentos/ASIX/UF2")))
         self.assertEqual(B.deshacer(id_, self.ctx)["estado"], "hecho")
         self.assertFalse(os.path.exists(self.casa.ruta("Documentos/ASIX/UF2")))
-        self.assertEqual(len(self.papelera.contenido()), 1)
+        # (D, H18: antes era 1) la carpeta vacía que acaba de crear el Asistente se quita sin pasar por la papelera
+        self.assertEqual(len(self.papelera.contenido()), 0)
         with self.assertRaises(B.NoSePuede):
             B.crear_carpeta(self.resolver_ok("~/Documentos/ASIX/UF1", "escribir"), self.ctx)
 
@@ -827,6 +828,13 @@ class Diario(testkit_pc.CasoPC):
             time.sleep(0.01)
             B.apuntar(self.ctx, "escribir", "Cambiar 2", B.escribir_archivo(r, "z", self.ctx, pisar=True))
             self.assertEqual(len(os.listdir(os.path.join(self.datos, "asistente/pc/copias"))), 1)
+            # (I.2: antes se deshacía «Cambiar 1» directamente) el 2.º cambio va encima del 1.º: primero hay que deshacer
+            # ese; luego, la copia del 1.º ya no está y se dice
+            res = B.deshacer(id1, self.ctx)
+            self.assertEqual(res["texto"], B.t("deshaz_antes", texto="Cambiar 2"))
+            self.assertEqual(Path(r.real).read_text(), "z")
+            self.assertEqual(B.deshacer("d2", self.ctx)["estado"], "hecho")
+            self.assertEqual(Path(r.real).read_text(), "y" * 40)
             res = B.deshacer(id1, self.ctx)
             self.assertEqual(res["texto"], B.t("copia_perdida", vista="~/Documentos/ASIX/apuntes.txt"))
 
@@ -837,8 +845,11 @@ class Diario(testkit_pc.CasoPC):
         id_ = B.apuntar(self.ctx, "escribir", "Crear dos", pasos)
         self.casa.escribir("Documentos/ASIX/uno.txt", "cambiado por el alumno")
         res = B.deshacer(id_, self.ctx)
-        self.assertEqual(res["estado"], "fallo")                                 # dos.txt sí, uno.txt no
-        self.assertFalse(os.path.exists(self.casa.ruta("Documentos/ASIX/dos.txt")))
+        # (I.1: antes se deshacía dos.txt y quedaba «a medias») o todo o nada: uno.txt ha cambiado, así que ninguno
+        self.assertEqual(res["estado"], "no_puedo")
+        self.assertEqual(res["texto"], B.t("deshacer_cambiado", vista="~/Documentos/ASIX/uno.txt"))
+        self.assertTrue(os.path.exists(self.casa.ruta("Documentos/ASIX/dos.txt")))
+        self.assertEqual(self.papelera.contenido(), [])
         self.assertTrue(B.lo_hecho()[0]["se_puede"])
         ctx, parada = testkit_pc.ctx_falso()
         parada.pulsar()
@@ -1229,13 +1240,16 @@ class Guardia(unittest.TestCase):
         permitido = {
             "os.unlink": {"_escribir_json", "escribir_archivo", "copiar_archivo", "_deshacer_paso", "_hacer_sitio",
                           "_tirar_copia", "borrar_sin_papelera"},
-            "shutil.rmtree": {"borrar_sin_papelera"}, "os.remove": set(), "os.rmdir": set(), "shutil.move": set()}
+            "shutil.rmtree": {"borrar_sin_papelera"}, "os.remove": set(), "os.rmdir": {"_deshacer_paso"},
+            "shutil.move": set()}       # (D: os.rmdir solo para quitar la carpeta VACÍA que creó el Asistente)
         for fn, f, _ in llamadas:
             if f in permitido:
                 self.assertIn(fn, permitido[f], f"{f} en {fn}")
         # y cada os.unlink sobre algo del alumno va con dir_fd (los temporales propios)
         for fn, f, n in llamadas:
             if f == "os.unlink" and fn in ("escribir_archivo", "copiar_archivo", "_deshacer_paso", "borrar_sin_papelera"):
+                self.assertIn("dir_fd", [k.arg for k in n.keywords], fn)
+            if f == "os.rmdir":
                 self.assertIn("dir_fd", [k.arg for k in n.keywords], fn)
 
     def test_las_piezas_pasan_por_la_base(self):
@@ -1560,3 +1574,119 @@ class Blindaje2(testkit_pc.CasoPC):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class DeshacerCarpeta(testkit_pc.CasoPC):
+    """(D, H18) Deshacer «crear carpeta»: la carpeta VACÍA que creó el Asistente (la misma: disco e inodo) se quita sin
+    pasar por la papelera; un paso viejo (sin inodo) y vacío, a la papelera como siempre, y se dice («Lo he dejado en la
+    papelera.»). (I.1) Con algo dentro, u otra carpeta con el mismo nombre: no se toca, y se dice por qué."""
+
+    def setUp(self):
+        super().setUp()
+        self.conceder("~/Documentos/ASIX", "escribir")
+        self.real = self.casa.ruta("Documentos/ASIX/UF2")
+
+    def crear(self, ctx=None):
+        r = self.resolver_ok("~/Documentos/ASIX/UF2", "escribir")
+        pasos = B.crear_carpeta(r, ctx or self.ctx)
+        return B.apuntar(self.ctx, "crear_carpeta", "Crear la carpeta ~/Documentos/ASIX/UF2", pasos), pasos
+
+    def test_deshacer_carpeta_vacia_no_va_a_la_papelera(self):
+        id_, pasos = self.crear()
+        st = os.stat(self.real)
+        self.assertEqual((pasos[0]["dev"], pasos[0]["ino"]), (st.st_dev, st.st_ino))
+        r = B.deshacer(id_, self.ctx)
+        self.assertEqual(r["estado"], "hecho")
+        self.assertFalse(os.path.lexists(self.real))
+        self.assertEqual(self.papelera.mandados, [])
+        self.assertEqual(r["texto"], B.t("deshecho", "es", texto="Crear la carpeta ~/Documentos/ASIX/UF2"))
+        self.assertNotIn("papelera", r["obs"])
+
+    def test_deshacer_carpeta_con_algo_no_se_toca_y_lo_dice(self):
+        # (I.1: antes iba a la papelera CON lo de dentro, H23) una carpeta con cosas NUNCA va a la papelera para deshacer
+        for idioma, frase in (("es", "No la quito: dentro de «~/Documentos/ASIX/UF2» hay 1 cosa. Deshaz antes lo que se "
+                                     "metió en ella."),
+                              ("ca", "No la trec: a dins de «~/Documentos/ASIX/UF2» hi ha 1 cosa. Desfés abans el que "
+                                     "s'hi va posar."),
+                              ("en", "I'm not removing it: there is 1 thing inside «~/Documentos/ASIX/UF2». First undo "
+                                     "what was put in it.")):
+            with self.subTest(idioma=idioma):
+                ctx, _ = testkit_pc.ctx_falso(idioma)
+                self.conceder("~/Documentos/ASIX", "escribir", ctx=ctx)
+                id_, _ = self.crear(ctx)
+                self.casa.escribir("Documentos/ASIX/UF2/algo.txt", "algo\n")
+                r = B.deshacer(id_, ctx)
+                self.assertEqual(r["estado"], "no_puedo")
+                self.assertEqual(r["texto"], frase)
+                self.assertTrue(os.path.isfile(os.path.join(self.real, "algo.txt")))
+                self.assertEqual(self.papelera.mandados, [])
+                self.assertFalse(B.lo_hecho()[0]["deshecho"])
+                os.unlink(os.path.join(self.real, "algo.txt"))          # (lo de dentro, fuera: ahora sí se quita)
+                r = B.deshacer(id_, ctx)
+                self.assertEqual(r["estado"], "hecho")
+                self.assertFalse(os.path.lexists(self.real))
+                self.assertEqual(self.papelera.mandados, [])
+
+    def test_otra_carpeta_con_el_mismo_nombre_no_se_toca(self):
+        id_, _ = self.crear()
+        # otra carpeta con el mismo nombre, hecha a mano: la de antes sigue viva en otro sitio (así su inodo no se repite)
+        os.rename(self.real, self.casa.ruta("Documentos/ASIX/la-de-antes"))
+        os.mkdir(self.real)
+        quitadas = []
+        real_rmdir = os.rmdir
+
+        def espia(*a, **k):
+            quitadas.append(a)
+            return real_rmdir(*a, **k)
+        with mock.patch("os.rmdir", espia):
+            r = B.deshacer(id_, self.ctx)
+        # (I.1: antes iba a la papelera) no es la que creó el Asistente: no se toca
+        self.assertEqual(r["estado"], "no_puedo")
+        self.assertEqual(r["texto"], B.t("deshacer_cambiado", vista="~/Documentos/ASIX/UF2"))
+        self.assertEqual(self.papelera.mandados, [])
+        self.assertEqual(quitadas, [])
+        self.assertTrue(os.path.isdir(self.real))
+
+    def test_paso_viejo_sin_inodo(self):
+        id_, _ = self.crear()
+        ruta = os.path.join(self.datos, "asistente/pc/diario.json")
+        d = json.loads(Path(ruta).read_text(encoding="utf-8"))
+        for e in d["entradas"]:
+            for p in e["pasos"]:
+                p.pop("dev", None)
+                p.pop("ino", None)
+        Path(ruta).write_text(json.dumps(d), encoding="utf-8")
+        r = B.deshacer(id_, self.ctx)
+        self.assertEqual(r["estado"], "hecho")
+        self.assertEqual(self.papelera.mandados, [self.real])          # (como hoy)
+        self.assertTrue(r["texto"].endswith("Lo he dejado en la papelera."))
+
+    def test_un_archivo_creado_tambien_lo_dice(self):
+        r = self.resolver_ok("~/Documentos/ASIX/nota.txt", "escribir")
+        id_ = B.apuntar(self.ctx, "escribir", "Crear ~/Documentos/ASIX/nota.txt", B.escribir_archivo(r, "x", self.ctx))
+        r = B.deshacer(id_, self.ctx)
+        self.assertEqual(r["estado"], "hecho")
+        self.assertEqual(r["texto"], B.t("deshecho_papelera", "es", texto="Crear ~/Documentos/ASIX/nota.txt"))
+
+
+class VistaApagadaBase(testkit_pc.CasoPC):
+    """(G) «Mirar una ventana» solo existe con SCRIPTS_ASIX_VISTA=1: lo decide UNA función, `vista_encendida`."""
+
+    def test_vista_encendida_solo_con_un_uno(self):
+        for valor, encendida in ((None, False), ("", False), ("0", False), ("si", False), ("true", False),
+                                 (" 1", False), ("1 ", False), ("1", True)):
+            with self.subTest(valor=valor), mock.patch.dict(os.environ):
+                os.environ.pop("SCRIPTS_ASIX_VISTA", None)
+                if valor is not None:
+                    os.environ["SCRIPTS_ASIX_VISTA"] = valor
+                self.assertIs(B.vista_encendida(), encendida)
+
+    def test_apagada_ajustes_no_ensena_las_fotos_pero_no_las_borra(self):
+        with mock.patch.dict(os.environ, {"SCRIPTS_ASIX_VISTA": "1"}):
+            self.assertIsNotNone(B.dar_foto("org.ejemplo.Editor", "gemini", "siempre", self.ctx, "Editor"))
+            self.assertEqual([f["clave"] for f in B.permisos()["fotos"]], ["org.ejemplo.Editor"])
+        with mock.patch.dict(os.environ):
+            os.environ.pop("SCRIPTS_ASIX_VISTA", None)
+            self.assertEqual(B.permisos()["fotos"], [])
+        with mock.patch.dict(os.environ, {"SCRIPTS_ASIX_VISTA": "1"}):           # (lo guardado sigue ahí)
+            self.assertEqual([f["clave"] for f in B.permisos()["fotos"]], ["org.ejemplo.Editor"])

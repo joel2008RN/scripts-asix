@@ -476,6 +476,8 @@ class Contexto:
         if self.tarea is not None and self.usadas() >= self.tope:
             raise Tope(TEXTO_TOPE)
         import pc_base
+        if not _vista_encendida():      # (RONDA 2, G: «mirar» apagado hasta probarlo de verdad: no se llama a motores)
+            return {"ok": False, "motivo": "mirar apagado"}
         # EXCEPCIÓN DE LA BARRERA DE IMÁGENES (vista): aquí, y solo aquí, se llama a motores.conversar con una foto. No es
         # `imagen` (ese camino sigue cerrado en las tareas del ordenador): es una FotoVentana sellada que el puente
         # autoriza solo mientras dura esta llamada, y que motores vuelve a comprobar antes de montar la petición.
@@ -526,6 +528,15 @@ class Contexto:
 
 
 # ---------------------------------------------------------------- (vista) la consulta con la foto de una ventana
+
+def _vista_encendida() -> bool:
+    """(RONDA 2, G) ¿Está encendido «mirar una ventana»? Lo decide SOLO pc_base.vista_encendida(); si no se sabe, no."""
+    import sys
+    try:
+        return getattr(sys.modules.get("pc_base"), "vista_encendida", lambda: False)() is True
+    except Exception:  # noqa: BLE001
+        return False
+
 
 def _foto_autorizada(sesion, foto) -> bool:
     try:
@@ -1374,11 +1385,18 @@ def _esperar_run(ctx, run, mirar_parar: bool = True, seguir: dict | None = None)
     return parado
 
 
+TOPE_TE_TOCA = 600                                       # (RONDA 2, F.3: antes 220 y solo la primera línea)
+TEXTO_TE_TOCA_CORTADO = "… (lo tienes entero en la tarjeta)."
+
+
 def _que_toca(ctx, run, p: dict) -> str:
-    """Lo que pide la tarjeta `p` del motor, en una frase limpia (sin contraseñas ni marcas) y corta."""
-    que = _corto(ai._nomarks(ctx.limpiar(str(p.get("text") or ""), run)), 220).strip()
+    """Lo que pide la tarjeta `p` del motor, limpio (sin contraseñas ni marcas): todas sus líneas unidas con un espacio
+    y, como mucho, TOPE_TE_TOCA letras; si aun así no cabe, acaba diciendo que está entero en la tarjeta."""
+    que = " ".join(ai._nomarks(ctx.limpiar(str(p.get("text") or ""), run)).split())
     if not que:
         return TEXTO_TE_TOCA_SIN
+    if len(que) > TOPE_TE_TOCA:
+        return que[:TOPE_TE_TOCA].rstrip() + TEXTO_TE_TOCA_CORTADO
     return que if que[-1] in ".!?…:»)" else que + "."
 
 

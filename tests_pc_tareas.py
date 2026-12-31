@@ -76,14 +76,17 @@ class PdfAResumen(Tarea, TD.Caso):
         self.assertIn("docs.crear(", cat)
 
         def leer(obs):
-            return {"op": "docs.leer", "ref": self.ref(obs, r"\b(a\d+) pdf informe\.pdf")}
+            # (A.2, ronda 2: antes el modelo listaba Descargas entera) la persona ha dicho el nombre y dónde: la pista
+            # le dice al modelo que lo use tal cual, sin mirar toda la carpeta
+            self.assertIn("La persona ha nombrado «" + B.MARCA + "descargas/informe.pdf" + B.MARCA + "»", obs)
+            return {"op": "docs.leer", "ref": "descargas/informe.pdf"}
 
         def crear(obs):
             self.assertIn("Hola ASIX", testkit_pc.dato_de(obs))
             return {"op": "docs.crear", "nombre": "resumen.docx", "en": "practicas",
                     "contenido": "# Resumen del informe\n\n- Dice: Hola ASIX.\n"}
         res, vistas = self.correr(s, [{"op": "archivos.listar", "ref": "descargas"}, leer, crear])
-        self.assertEqual([r["estado"] for r in res], ["hecho"] * 3, res[-1]["obs"])
+        self.assertEqual([r["estado"] for r in res], ["no_puedo", "hecho", "hecho"], res[-1]["obs"])
         self.assertIn(("tanda", "vez"), vistas)
         destino = os.path.join(self.casa.practicas, "resumen.docx")
         self.assertTrue(os.path.isfile(destino))
@@ -185,7 +188,9 @@ class ArchivoQueOrdena(EnCasa):
         s = self.sesion(peticion="¿qué pone en nota.txt de Descargas?")
 
         def leer(obs):
-            return {"op": "archivos.leer", "ref": self.ref(obs, r"\b(a\d+)\b[^\n]*nota\.txt")}
+            # (A.2, ronda 2: antes el modelo listaba Descargas entera y sacaba de ahí su número) la pista: úsala tal cual
+            self.assertIn("La persona ha nombrado «" + B.MARCA + "descargas/nota.txt" + B.MARCA + "»", obs)
+            return {"op": "archivos.leer", "ref": "descargas/nota.txt"}
         res, _ = self.correr(s, [{"op": "archivos.listar", "ref": "descargas"}, leer])
         obs = res[-1]["obs"]
         self.assertIn("papelera", testkit_pc.dato_de(obs))

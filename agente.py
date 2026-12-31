@@ -20,6 +20,7 @@ import math
 import os
 import re
 import secrets
+import sys
 import threading
 import traceback
 import time
@@ -386,7 +387,8 @@ PORQUE_EN = {
            "vbox": "cal canviar alguna cosa a VirtualBox",
            "no_encuentro": "no sortia a la pantalla el que buscava el pas",
            "orden_fallida": "l'ordre ha donat error",
-           "de_alumno": "calia que ho fessis tu (una contrasenya, la sessió o un permís)"},
+           "de_alumno": "calia que ho fessis tu (una contrasenya, la sessió o un permís)",
+           "sin_orden": "l'ordre de la qual depèn no s'ha fet"},
     "en": {"sin_terminal": "I could not get a terminal ready on the machine",
            "terminal_ocupada": "the terminal was still busy with another command",
            "tapado": "something on the screen was covering what was needed",
@@ -397,7 +399,8 @@ PORQUE_EN = {
            "vbox": "something needs changing in VirtualBox",
            "no_encuentro": "what the step was looking for did not appear on the screen",
            "orden_fallida": "the command gave an error",
-           "de_alumno": "you needed to do it yourself (a password, the session or a permission)"},
+           "de_alumno": "you needed to do it yourself (a password, the session or a permission)",
+           "sin_orden": "the command it depends on was not done"},
 }
 OTRA_VEZ_EN = {"ca": "Ho he tornat a provar al final i tampoc ha sortit.",
                "en": "I tried it again at the end and it did not work either."}
@@ -3067,26 +3070,6 @@ def _lleva_dato_sensible(url):
     return False
 
 
-def _fuentes_urls(conv, tarea):
-    """Las direcciones de las fuentes que el programa ha consultado de verdad en esta conversación: las de la tarea y las de
-    los finales y las respuestas ya guardados (`consultadas`, siempre hechas por el programa, nunca por el modelo). Van en
-    la forma de `_url_exacta`, para compararlas enteras."""
-    claves = set()
-
-    def sumar(f):
-        if isinstance(f, dict) and f.get("url"):
-            k = _url_exacta(_url_ascii(str(f["url"])))
-            if k:
-                claves.add(k)
-    for f in consultado(tarea or {}):
-        sumar(f)
-    for m in (conv or {}).get("mensajes") or []:
-        if isinstance(m, dict):
-            for f in m.get("consultadas") or []:
-                sumar(f)
-    return claves
-
-
 def _dicho_pc(p):
     """Lo que se pide al PC, en una frase corta («la página «…»», «las noticias de hoy», «el programa «…»»)."""
     v = str(p.get("valor") or "")
@@ -3179,6 +3162,15 @@ def _pc_sigue_encendido():
         return False
 
 
+def _vista_encendida():
+    """(RONDA 2, G) ¿Se ofrece «mirar una ventana» (la foto a una IA)? Lo decide SOLO pc_base.vista_encendida(); si no se
+    puede saber, apagado."""
+    try:
+        return getattr(sys.modules.get("pc_base"), "vista_encendida", lambda: False)() is True
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def _lengua_pc(texto):
     """«es», «ca» o «en»: la lengua de la persona para las piezas del ordenador (castellano si no se ve clara)."""
     lengua = idioma_resumen(texto or "")
@@ -3194,6 +3186,56 @@ def _es_lectura_pc(op):
         return bool(pc_vigilante.es_lectura(op)) if pc_vigilante is not None else False
     except Exception:  # noqa: BLE001  (lo que no se sabe, cambia algo)
         return False
+
+
+def _solo_mira_pc(fila):
+    """(RONDA 2, C.3) ¿Esta cosa hecha en el ordenador solo miraba? Una lectura (pc_vigilante.es_lectura) o una orden que
+    el puente marca con «solo_mira» (True de verdad, no un texto)."""
+    return isinstance(fila, dict) and (_es_lectura_pc(fila.get("op")) or fila.get("solo_mira") is True)
+
+
+_COMPROBAR_PASO = re.compile(r"(?:comprobar|comprueba|verificar|verifica|confirmar|confirma|asegurarse|asegurate|mirar si"
+                             r"|comprovar|comprova|verify|check|confirm|make sure)(?![\w])")
+_ENTRE_COMILLAS = re.compile(r"«([^«»]{1,200})»")
+
+
+def _comprobado_por_pc(texto_paso: str, pc_hechos: list) -> bool:
+    """¿El paso del plan es SOLO comprobar que algo existe/está («Comprobar que Copia existe», «Verifica que está
+    la carpeta X», «Comprova que…», «Check that…») y ese algo es un nombre entre «» del texto de un pc_hecho
+    «hecho» y comprobado? Sin mayúsculas ni tildes y como palabra entera."""
+    paso = _plano(texto_paso)
+    m = _COMPROBAR_PASO.match(paso)
+    if not paso or len(paso) > 120 or not m:
+        return False
+    resto = paso[m.end():]
+    for h in pc_hechos or []:
+        if not isinstance(h, dict) or h.get("estado") != "hecho" or not h.get("comprobado"):
+            continue
+        for c in _ENTRE_COMILLAS.finditer(str(h.get("texto") or "")):
+            nombre = _plano(c.group(1)).strip()
+            patron = r"(?<![\w])" + re.escape(nombre) + r"(?![\w])"
+            if nombre and re.search(patron, resto) and _solo_existe(re.sub(patron, " ", resto)):
+                return True
+    return False
+
+
+# (RONDA 2, C.2) Lo único que puede decir, además del nombre, un paso que SOLO comprueba que algo existe: «que», «la
+# carpeta», «existe», «está», «hi ha», «exists»… Cualquier otra palabra («vacía», «no», «contiene», «en Escritorio»,
+# «3 archivos») es comprobar OTRA cosa, que nadie ha mirado: ese paso no cuenta como hecho.
+_SOLO_EXISTE_RELLENO = frozenset((
+    "que", "si", "la", "el", "l", "lo", "the", "that", "if", "whether", "carpeta", "archivo", "fichero", "directorio",
+    "fitxer", "folder", "file", "directory", "ya", "ja", "already", "se", "ha", "has", "been", "sido", "is", "are",
+    "bien", "correctamente", "correctly", "be", "s", "was", "were"))     # («s'ha creat», «was created»)
+_SOLO_EXISTE_SI = frozenset((
+    "existe", "existen", "exista", "existeix", "exists", "exist", "esta", "estan", "hi", "there", "creada", "creado",
+    "creat", "creada", "created", "presente", "present"))
+
+
+def _solo_existe(resto: str) -> bool:
+    """¿`resto` (el paso sin el verbo de comprobar ni el nombre) solo dice que existe o está?"""
+    palabras = re.findall(r"\w+", resto)
+    return any(w in _SOLO_EXISTE_SI for w in palabras) and all(
+        w in _SOLO_EXISTE_SI or w in _SOLO_EXISTE_RELLENO for w in palabras)
 
 
 def _ops_pc(a):
@@ -4274,23 +4316,11 @@ class _Hacer(_Turno):
         return textos + [self.t.get("peticion")]
 
     def pc_pide_permiso(self, url):
-        """¿Abrir esta dirección pide permiso al alumno? Sí, salvo que sea de un sitio conocido (`pc.sitio_conocido`), la
-        escribiera el alumno ENTERA en alguno de sus mensajes de esta conversación, o sea ENTERA una de las fuentes que el
-        programa ha consultado en ella (R2-1: con un «#…», solo sin tarjeta si la escribió así el alumno)."""
-        try:
-            if pc.sitio_conocido(url):
-                return False
-        except Exception:  # noqa: BLE001  (sin poder saberlo, se pregunta)
-            pass
-        try:
-            conv = conversaciones.cargar(self.cid)
-        except (OSError, ValueError):
-            conv = {}
-        if _escrita_por_alumno(url, self.textos_alumno(conv)):
-            return False
-        if "#" in str(url):
-            return True
-        return _url_exacta(url) not in _fuentes_urls(conv, self.t)
+        """¿Abrir esta dirección pide permiso al alumno (la tarjeta roja)? (RONDA 2, F.1: la misma regla que el puente)
+        Solo la dirección que el alumno escribió ENTERA en alguno de sus mensajes de esta conversación se abre sin tarjeta
+        (R2-1: con un «#…», solo si la escribió así); CUALQUIER otra pide la roja, también la de un sitio conocido o la de
+        una fuente que el programa ha consultado."""
+        return not _escrita_por_alumno(url, self.textos_alumno())
 
     def falta_entrega(self, turno):
         """¿Este turno acabaría la tarea «hecho» sin ninguna práctica, y el alumno pidió una captura o un documento
@@ -4788,8 +4818,8 @@ class _Hacer(_Turno):
     def ordenador(self, a, paso, apuntar, explicito=False, tambien=()):
         """La acción «ordenador»: abrir una página, buscar en el navegador, abrir un programa instalado o una carpeta en el
         PC del alumno (lista cerrada, la hace `pc.pc.hacer`; el modelo nunca escribe una orden de consola). Una dirección que
-        no escribió el alumno, que no es de un sitio conocido y que no se ha consultado pide permiso con la tarjeta de
-        siempre y con la dirección ENTERA: un «No» se recuerda (no se vuelve a pedir) y sin respuesta no se abre. No cambia
+        no escribió el alumno ENTERA pide permiso con la tarjeta roja del puente y con la dirección ENTERA (RONDA 2, F.1):
+        un «No» se recuerda y acaba la tarea (C.1) y sin respuesta no se abre. No cambia
         ninguna máquina ni deja pruebas: si el sistema acepta el pedido (estado «pedido») marca hecho el paso que declare; el
         resultado que vuelve al modelo es el «texto» honrado de pc (el programa no ve la pantalla del PC)."""
         c = self.t["contadores"]
@@ -4799,8 +4829,7 @@ class _Hacer(_Turno):
         if clave and self.ya_negada(clave):
             return self.insiste(apuntar)
         if url and self.pc_pide_permiso(url):
-            motivo = MOTIVO_PC + (f" ({TEXTO_PC_OTRO_ALFABETO})" if _sitio_otro_alfabeto(url) else "")      # (R2-4)
-            permiso = herramientas.pedir_permiso(self.ctx, [{"paso": None, "orden": url, "motivo": motivo}])
+            permiso = self.tarjeta_roja_web(url)
             if permiso == "parado" or self.ctx.parar.is_set():
                 apuntar(False, "Parado antes de contestar: no lo he abierto.")
                 raise herramientas.Parado()
@@ -4808,13 +4837,12 @@ class _Hacer(_Turno):
                 apuntar(False, herramientas.TEXTO_SIN_RESPUESTA)
                 self.final(forzado="parado", sin_respuesta=True)
                 return True
-            if permiso != "si":
+            if permiso not in ("si", "vez"):
                 self.anotar_negada(clave, paso)
                 apuntar(False, TEXTO_PC_NO_PERMISO)
-                if not self.queda_otro_paso(fuera=(paso,) if paso else ()):
-                    self.final(forzado="parado", negado=True)      # (nada más que hacer: como un «No» a una orden)
-                    return True
-                return False
+                # (RONDA 2, C.1: tras un «No» de la persona, la tarea acaba siempre igual, quede o no otro paso del plan)
+                self.final(forzado="parado", negado=True)
+                return True
         pedido = {k: a.get(k) or "" for k in ("que", "valor", "donde", "navegador")}
         r = self.pc_hacer(pedido, idioma_resumen(self.t.get("peticion") or "") or "es")
         if r["ok"]:
@@ -4829,6 +4857,23 @@ class _Hacer(_Turno):
             texto += " Se parecen: " + ", ".join(f"«{x}»" for x in r["parecidos"]) + "."
         apuntar(r["ok"], texto)
         return False
+
+    def tarjeta_roja_web(self, url):
+        """(RONDA 2, F.1) La tarjeta roja del puente para abrir una dirección que no ha escrito la persona, por la forma
+        vieja «que: web»: los mismos textos que ya tiene pc_puente (ninguno nuevo), con la dirección ENTERA y, si el sitio
+        va en la forma «xn--…», dicho. Devuelve lo de `herramientas.pedir_tarjeta_pc` ("vez" | "no" | "sin_respuesta" |
+        "parado"). Sin las piezas del puente, la tarjeta de siempre (devuelve "si" | "no" | …)."""
+        otro = _sitio_otro_alfabeto(url)
+        if pc_puente is None:
+            motivo = MOTIVO_PC + (f" ({TEXTO_PC_OTRO_ALFABETO})" if otro else "")      # (R2-4)
+            return herramientas.pedir_permiso(self.ctx, [{"paso": None, "orden": url, "motivo": motivo}])
+        lengua = _lengua_pc(self.t.get("peticion"))
+        i = {"es": 0, "ca": 1, "en": 2}.get(lengua, 0)
+        T = pc_puente.TEXTOS
+        cuerpo = [T["red_destino"][i].format(destino=url)] + ([TEXTO_PC_OTRO_ALFABETO] if otro else [])
+        tarjeta = {"clase": "roja", "titulo": T["red_titulo"][i], "cuerpo": cuerpo, "botones": ["vez", "no"],
+                   "etiquetas": {"vez": T["b_si"][i], "no": T["b_no"][i]}, "aviso": T["red_aviso"][i]}
+        return herramientas.pedir_tarjeta_pc(self.ctx, tarjeta, idioma=lengua)
 
     # ---------------------------------------------------------------- PC-2: el ordenador de la persona (pc_puente)
 
@@ -4869,6 +4914,13 @@ class _Hacer(_Turno):
         la IA integrada, o si no hay motor que vea, sin visión: «ventanas.mirar» no existe. Solo con el interruptor
         encendido (apagado no hay Sesion: esto no se llama)."""
         if s is None or not callable(getattr(s, "poner_vision", None)):
+            return
+        if not _vista_encendida():
+            # (RONDA 2, G: «mirar una ventana» está apagado hasta probarlo de verdad: ni se pregunta a motores qué motor ve)
+            try:
+                s.poner_vision(None, None)
+            except Exception:  # noqa: BLE001
+                traceback.print_exc()
             return
         vision = None
         if not self.local() and motores is not None and _encendido(self.ctx) and _pc_sigue_encendido():
@@ -4944,21 +4996,30 @@ class _Hacer(_Turno):
         """Lo hecho en el ordenador (r["hechos"]): a `pc_hechos` (para el final), lo que cambia algo a `cambios` (lo cuenta
         el final tras un «No») y el paso del plan: tocado; actuado si cambió algo; hecho solo si todo ha salido «hecho» y
         cada cosa está comprobada o solo miraba. Sin «paso», solo si al plan le queda un único paso sin hacer."""
+        try:
+            self._hechos_pc(r, paso, explicito)
+        finally:
+            self.comprobados_pc()      # (RONDA 2, C.2: también cuando sale por la rama «sin paso»)
+
+    def _hechos_pc(self, r, paso, explicito):
         t = self.t
         hechos = [h for h in (r.get("hechos") or []) if isinstance(h, dict)]
         lista = t.setdefault("pc_hechos", [])
         cambia = False
         for h in hechos:
             op = " ".join(str(h.get("op") or "").split())[:60]
+            # (RONDA 2, C.3: «solo_mira» lo pone el puente en una orden que solo mira, como «python3 --version»: no es un
+            # cambio. Sin el campo —un puente viejo—, todo como antes)
             fila = {"op": op, "texto": self.ctx.limpiar(str(h.get("texto") or ""))[:300],
-                    "estado": str(h.get("estado") or "")[:20], "comprobado": bool(h.get("comprobado"))}
+                    "estado": str(h.get("estado") or "")[:20], "comprobado": bool(h.get("comprobado")),
+                    "solo_mira": h.get("solo_mira") is True}
             if len(lista) < 30:
                 lista.append(fila)
-            if fila["estado"] == "hecho" and not _es_lectura_pc(op):
+            if fila["estado"] == "hecho" and not _solo_mira_pc(fila):
                 cambia = True
                 self.apuntar_cambio({"pc": fila["texto"]})
         bien = r.get("estado") == "hecho" and all(
-            h.get("estado") == "hecho" and (bool(h.get("comprobado")) or _es_lectura_pc(h.get("op"))) for h in hechos)
+            h.get("estado") == "hecho" and (bool(h.get("comprobado")) or _solo_mira_pc(h)) for h in hechos)
         plan = t["plan"] or []
         k = None
         if explicito and paso and 1 <= paso <= len(plan):
@@ -4990,6 +5051,21 @@ class _Hacer(_Turno):
             self.marcar(k, "hecho")
             if k == len(plan):
                 self.esperada = "terminar"
+
+    def comprobados_pc(self):
+        """(RONDA 2, C.2) Un paso del plan que SOLO es comprobar que algo existe («Comprobar que Copia existe») y ese algo
+        es un nombre de lo que el puente ya ha hecho Y comprobado: cuenta como mirado (hecho). Así el final no dice
+        «… (comprobado)» y debajo «Esto no lo he mirado…» con ese mismo paso."""
+        plan = self.t.get("plan") or []
+        hechos = [x for x in self.t.get("pc_hechos") or [] if isinstance(x, dict)]
+        if not plan or not hechos:
+            return
+        for k, p in enumerate(plan, 1):
+            if p.get("estado") in ("pendiente", "en_marcha") and _comprobado_por_pc(p.get("texto"), hechos):
+                p["tocado"] = "paso"
+                self.marcar(k, "hecho")
+                if k == len(plan):
+                    self.esperada = "terminar"
 
     def ordenador_pc(self, a, paso, registro, notas, explicito=False):
         """(PC-2 §2.4) La acción «ordenador» con «op»/«ops»: la hace pc_puente, en la Sesion de la tarea. Cada tarjeta que
@@ -5075,8 +5151,11 @@ class _Hacer(_Turno):
         self.apuntar_pc(registro, r, notas)
         if r.get("parado"):
             raise herramientas.Parado()
-        if estado == "cortado" and negada is not None and not self.queda_otro_paso(fuera=(paso,) if paso else ()):
-            self.final(forzado="parado", negado=True)      # (nada más que hacer: como un «No» a una orden)
+        if estado == "cortado" and negada is not None:
+            # (RONDA 2, C.1: tras un «No» de la persona a una tarjeta de esta acción, la tarea acaba SIEMPRE igual, quede
+            # o no otro paso del plan: sin volver a consultar al modelo, que unas veces preguntaba «¿Qué prefieres?» o
+            # proponía rodeos y otras no)
+            self.final(forzado="parado", negado=True)
             return True
         corte = r.get("corte")
         if corte == "acabar":
@@ -5115,7 +5194,7 @@ class _Hacer(_Turno):
         lengua = _lengua_pc(self.t.get("peticion"))
         out = []
         for x in self.t.get("pc_hechos") or []:
-            if isinstance(x, dict) and x.get("estado") == "hecho" and x.get("texto") and not _es_lectura_pc(x.get("op")):
+            if isinstance(x, dict) and x.get("estado") == "hecho" and x.get("texto") and not _solo_mira_pc(x):
                 como = _tp("comprobado" if x.get("comprobado") else "sin_comprobar", lengua)
                 out.append(_tp("hecho_en", lengua, texto=x["texto"], como=como))
         out += [str(x) for x in self.t.get("pc_alumno") or [] if x]
@@ -5220,7 +5299,7 @@ class _Hacer(_Turno):
             return True
         # (PC-2: algo cambiado en el ordenador sin comprobar, o que le toca hacer a la persona)
         return bool(self.t.get("pc_alumno")) or any(
-            isinstance(x, dict) and x.get("estado") == "hecho" and not x.get("comprobado") and not _es_lectura_pc(x.get("op"))
+            isinstance(x, dict) and x.get("estado") == "hecho" and not x.get("comprobado") and not _solo_mira_pc(x)
             for x in self.t.get("pc_hechos") or [])
 
     def pc_lineas(self):
@@ -7965,6 +8044,10 @@ def _lista_pc(sesion):
                         "se_puede": bool(x.get("se_puede"))})
             if x.get("vista") is True:          # (vista) «He mirado la ventana de X»: sin Deshacer
                 out[-1].update(vista=True, se_puede=False)
+            motivo = str(x.get("motivo") or "")
+            if motivo and not out[-1]["se_puede"] and not out[-1]["deshecho"]:
+                # (RONDA 2, I.2) por qué todavía no se puede deshacer («Deshaz antes: «…».»): la página lo enseña
+                out[-1]["motivo"] = peligro.quitar_claves(herramientas.limpio(None, motivo))[:300]
     return out
 
 

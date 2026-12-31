@@ -780,6 +780,8 @@
 #tab-asistente .a-pc-fila.deshecho .a-pc-texto { color: var(--soft); text-decoration: line-through; }
 #tab-asistente .a-pc-deshecho { flex: none; font-size: 13px; color: var(--soft); }
 #tab-asistente .a-pc-fila button { min-height: 32px; }
+/* (I.2) por qué todavía no se puede deshacer esa fila: una línea entera debajo */
+#tab-asistente .a-pc-motivo { flex: 1 1 100%; font-size: 13px; color: var(--soft); overflow-wrap: anywhere; }
 #tab-asistente .a-pc-res { margin-top: 6px; font-size: 13.5px; overflow-wrap: anywhere; }
 #tab-asistente .a-pc-res:empty { display: none; }
 #tab-asistente .a-pc-res.bien { color: var(--ok); }

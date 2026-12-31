@@ -933,5 +933,59 @@ class IdiomasYTopes(Base):
             self.limpio(r, ctx)
 
 
+
+# ================================================================ ronda 2: lo que usa el puente (A.9)
+
+class RondaDos(Base):
+    def test_un_resultado_sin_recorrer_nada(self):
+        real = os.path.realpath(self.casa.ruta("Documentos/ASIX/apuntes.txt"))
+        with mock.patch.object(B, "entradas", side_effect=AssertionError("no se recorre nada")), \
+                mock.patch.object(os, "scandir", side_effect=AssertionError("no se recorre nada")):
+            r = A.un_resultado(real, self.ctx, "es")
+        self.limpio(r)
+        self.assertEqual(r["estado"], "hecho")
+        self.assertTrue(r["comprobado"])
+        self.assertEqual(len(r["refs"]), 1)
+        ref = next(iter(r["refs"]))
+        self.assertRegex(ref, r"^a\d+$")
+        self.assertEqual(os.path.realpath(self.ctx.refs.ver(ref)["valor"]), real)
+        self.assertIn("(ok) · 1 encontrados", r["obs"])
+        self.assertIn(ref + " apuntes.txt · en ~/Documentos/ASIX", r["obs"])
+        self.assertEqual(r["texto"], A._t("r_buscar", "es", n=1, vista="~/Documentos/ASIX"))
+        for otro in ("notas.csv", "datos.json", "UF1"):
+            self.assertNotIn(otro, r["obs"])
+        c = A.un_resultado(os.path.realpath(self.casa.ruta("Documentos/ASIX/UF1")), self.ctx, "ca")
+        self.assertRegex(next(iter(c["refs"])), r"^c\d+$")
+        self.assertEqual(c["texto"], A._t("r_buscar", "ca", n=1, vista="~/Documentos/ASIX"))
+
+    def test_carpetas_a_cambiar(self):
+        asix = os.path.realpath(self.casa.ruta("Documentos/ASIX"))
+        descargas = os.path.realpath(self.casa.ruta("Descargas"))
+        self.conceder(ASIX, "leer")
+        self.conceder("~/Descargas", "leer")
+        a = self.ref(ASIX + "/apuntes.txt")
+        z = self.ref("~/Descargas/paquete.zip")
+        c = self.ref(ASIX)
+        self.assertEqual(A.carpetas_a_cambiar("crear_carpeta", {"en": c, "nombre": "Nueva"}, self.ctx), [asix])
+        self.assertEqual(A.carpetas_a_cambiar("escribir", {"en": c, "nombre": "x.txt", "texto": "x"}, self.ctx), [asix])
+        self.assertEqual(A.carpetas_a_cambiar("descomprimir", {"ref": z}, self.ctx), [descargas])
+        self.assertEqual(A.carpetas_a_cambiar("renombrar", {"ref": a, "nuevo": "otro.txt"}, self.ctx), [asix])
+        self.assertEqual(A.carpetas_a_cambiar("papelera", {"refs": [a]}, self.ctx), [asix])
+        self.assertEqual(sorted(A.carpetas_a_cambiar("mover", {"refs": [a], "a": "descargas"}, self.ctx)),
+                         sorted([asix, descargas]))
+        self.assertEqual(A.carpetas_a_cambiar("copiar", {"refs": [a], "a": "descargas"}, self.ctx), [descargas])
+        self.assertEqual(A.carpetas_a_cambiar("listar", {"ref": c}, self.ctx), [])
+        self.assertEqual(A.carpetas_a_cambiar("ordenar", {"ref": c}, self.ctx), [])
+        # con el permiso de cambiar ya dado: ninguna
+        self.conceder(ASIX, "escribir")
+        self.assertEqual(A.carpetas_a_cambiar("crear_carpeta", {"en": c, "nombre": "Nueva"}, self.ctx), [])
+        # nunca lanza ni toca nada
+        antes = testkit_pc.arbol(self.casa.raiz)
+        for op, args in (("crear_carpeta", None), ("mover", {"refs": "x"}), ("inventada", {}), ("papelera", {"refs": [1]}),
+                         ("mover", {"refs": ["un texto suelto"], "a": "otro texto"}), ("copiar", {"a": "nada"})):
+            self.assertEqual(A.carpetas_a_cambiar(op, args, self.ctx), [])
+        self.assertEqual(testkit_pc.arbol(self.casa.raiz), antes)
+
+
 if __name__ == "__main__":
     unittest.main()

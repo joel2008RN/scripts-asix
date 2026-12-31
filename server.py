@@ -73,7 +73,7 @@ NO_VALE = "petición no válida"
 RESPUESTAS_PC = ("vez", "siempre", "no")
 RE_TARJETA_PC = re.compile(r"c-[0-9a-f]{12}")
 RE_DIARIO_PC = re.compile(r"[dg][0-9]{1,9}")
-CAMPOS_DIARIO_PC = ("id", "op", "texto", "cuando", "deshecho", "se_puede")
+CAMPOS_DIARIO_PC = ("id", "op", "texto", "cuando", "deshecho", "se_puede", "motivo")   # (I.2) motivo: por qué aún no
 NO_VALE_TARJETA = "Esa tarjeta ya no vale."
 NO_HAY_DIARIO = "No hay nada que deshacer en esta conversación."
 # (vista) los permisos «Siempre» de ver fotos de ventanas: se ven y se quitan en Ajustes (también con el interruptor apagado)
@@ -513,6 +513,10 @@ def _filas_pc(lista):
             f[k] = str(f.get(k) or "")
         f["texto"] = peligro.quitar_claves(f["texto"])
         f["deshecho"], f["se_puede"] = f.get("deshecho") is True, f.get("se_puede") is True
+        # (I.2) por qué todavía no se puede deshacer («Deshaz antes: «…».»): solo en una fila sin deshacer que no se puede
+        motivo = peligro.quitar_claves(str(f.pop("motivo", "") or ""))[:300]
+        if motivo and not f["se_puede"] and not f["deshecho"]:
+            f["motivo"] = motivo
         if x.get("vista") is True:          # (vista) «He mirado la ventana de X»: sin Deshacer
             f["vista"], f["se_puede"] = True, False
         out.append(f)

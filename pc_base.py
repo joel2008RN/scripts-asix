@@ -335,6 +335,9 @@ TEXTOS = {
               "Something unexpected failed; I can't be sure what was done."),
     # diario
     "deshecho": ("He deshecho: {texto}.", "He desfet: {texto}.", "Undone: {texto}."),
+    # (D, H18) lo que sobraba ha ido a la papelera (una carpeta vacía creada por el Asistente, en cambio, se quita)
+    "deshecho_papelera": ("He deshecho: {texto}. Lo he dejado en la papelera.", "He desfet: {texto}. Ho he deixat a la paperera.",
+                          "Undone: {texto}. I left it in the bin."),
     "ya_deshecho": ("Eso ya estaba deshecho.", "Això ja estava desfet.", "That was already undone."),
     "no_hay_entrada": ("No encuentro «{id}» en lo hecho.", "No trobo «{id}» en el que s'ha fet.",
                        "I can't find «{id}» in what was done."),
@@ -342,12 +345,31 @@ TEXTOS = {
     "deshacer_parcial": ("He deshecho una parte de «{texto}»; el resto no: {motivo}",
                          "He desfet una part de «{texto}»; la resta no: {motivo}",
                          "I undid part of «{texto}»; not the rest: {motivo}"),
-    "deshacer_cambiado": ("«{vista}» ha cambiado desde entonces: no lo toco.", "«{vista}» ha canviat des d'aleshores: no el toco.",
-                          "«{vista}» has changed since then: I won't touch it."),
-    "deshacer_ocupado": ("Ya hay otra cosa en «{vista}»: no la piso.", "Ja hi ha una altra cosa a «{vista}»: no la trepitjo.",
-                         "There is something else at «{vista}» now: I won't overwrite it."),
-    "deshacer_falta": ("«{vista}» ya no está donde lo dejé.", "«{vista}» ja no és on el vaig deixar.",
-                       "«{vista}» is no longer where I left it."),
+    # (I.1) antes de deshacer, cada cosa de la fila tiene que seguir EXACTAMENTE como la dejó; si no, no se toca nada
+    "deshacer_cambiado": ("No lo deshago: «{vista}» ya no está como lo dejé (se ha movido, se le ha cambiado el nombre o "
+                          "se ha cambiado por dentro).",
+                          "No ho desfaig: «{vista}» ja no està com ho vaig deixar (s'ha mogut, se li ha canviat el nom o "
+                          "s'ha canviat per dins).",
+                          "I'm not undoing it: «{vista}» is no longer as I left it (it was moved, renamed or changed "
+                          "inside)."),
+    "deshacer_ocupado": ("No lo deshago: ya hay otra cosa en «{vista}» y no la piso.",
+                         "No ho desfaig: ja hi ha una altra cosa a «{vista}» i no la trepitjo.",
+                         "I'm not undoing it: there is something else at «{vista}» now and I won't overwrite it."),
+    "deshacer_lleno": ("No la quito: dentro de «{vista}» hay {n} cosas. Deshaz antes lo que se metió en ella.",
+                       "No la trec: a dins de «{vista}» hi ha {n} coses. Desfés abans el que s'hi va posar.",
+                       "I'm not removing it: there are {n} things inside «{vista}». First undo what was put in it."),
+    "deshacer_lleno_1": ("No la quito: dentro de «{vista}» hay 1 cosa. Deshaz antes lo que se metió en ella.",
+                         "No la trec: a dins de «{vista}» hi ha 1 cosa. Desfés abans el que s'hi va posar.",
+                         "I'm not removing it: there is 1 thing inside «{vista}». First undo what was put in it."),
+    "deshacer_viejo": ("No lo deshago: «{vista}» es de antes y no puedo comprobar que sigue como lo dejé.",
+                       "No ho desfaig: «{vista}» és d'abans i no puc comprovar que segueix com ho vaig deixar.",
+                       "I'm not undoing it: «{vista}» is from before and I can't check it is still as I left it."),
+    "deshacer_sistema": ("No he podido deshacerlo: el sistema no me ha dejado.", "No ho he pogut desfer: el sistema no m'ho ha deixat.",
+                         "I couldn't undo it: the system didn't let me."),
+    # (I.2) una fila de la que depende otra posterior sin deshacer
+    "deshaz_antes": ("Deshaz antes: «{texto}».", "Desfés abans: «{texto}».", "Undo this first: «{texto}»."),
+    "deshacer_falta": ("No lo deshago: «{vista}» ya no está en la papelera.", "No ho desfaig: «{vista}» ja no és a la paperera.",
+                       "I'm not undoing it: «{vista}» is no longer in the bin."),
     "copia_perdida": ("La copia de antes de «{vista}» ya no está (se guardan como mucho 200 MB).",
                       "La còpia d'abans de «{vista}» ja no hi és (se'n guarden com a molt 200 MB).",
                       "The earlier copy of «{vista}» is gone (at most 200 MB are kept)."),
@@ -1227,7 +1249,7 @@ def permisos(idioma="es"):
             for e in g.get("apps", []) if isinstance(e, dict) and "id" in e and "modo" in e]
     fotos = [{"clave": e["id"], "vista": _plano(e.get("vista") or e["id"], 60), "motor": e["motor"],
               "nombre_motor": nombre_de_motor(e["motor"]), "desde": e.get("desde", "")}
-             for e in _fotos_guardadas(g)]
+             for e in _fotos_guardadas(g)] if vista_encendida() else []   # (G) apagada: no se enseña (ni se borra)
     return {"carpetas": carpetas, "apps": apps, "fotos": fotos}
 
 
@@ -1245,6 +1267,12 @@ FOTO_VIDA = 60                                   # segundos que vale una foto de
 _LLAVE_FOTOS = secrets.token_bytes(32)           # una por proceso; nunca se escribe ni se enseña
 _reloj = time.monotonic                          # las pruebas lo cambian para hacer vieja una foto
 _CERROJO_FOTOS = threading.Lock()
+
+
+def vista_encendida() -> bool:
+    """(G) ¿Se ofrece «mirar una ventana» (la foto a una IA)? Solo si la variable de entorno SCRIPTS_ASIX_VISTA vale
+    exactamente "1". Se mira en cada llamada (sin guardar nada). Es el ÚNICO sitio que lo decide."""
+    return os.environ.get("SCRIPTS_ASIX_VISTA") == "1"
 
 
 def nombre_de_motor(motor):
@@ -1682,9 +1710,13 @@ def escribir_archivo(ruta, contenido, ctx=None, *, pisar=False, sin_copia=False)
             except OSError:
                 pass
             raise
+        st = os.stat(ruta.nombre, dir_fd=fd, follow_symlinks=False)
         if actual is None:
-            st = os.stat(ruta.nombre, dir_fd=fd, follow_symlinks=False)
-            pasos.append({"tipo": "creado", "real": ruta.real, "carpeta": False, "bytes": st.st_size, "mtime": st.st_mtime_ns})
+            pasos.append({"tipo": "creado", "real": ruta.real, "carpeta": False, **_huella(st)})
+        else:
+            for p in pasos:                      # (I.1) cómo ha quedado: al deshacer, tiene que seguir siendo esto
+                if p.get("tipo") == "copia":
+                    p["despues"] = _huella(st)
         return pasos
     finally:
         os.close(fd)
@@ -1702,7 +1734,10 @@ def crear_carpeta(ruta, ctx=None):
             os.mkdir(ruta.nombre, 0o755, dir_fd=fd)
         except FileExistsError as e:
             raise NoSePuede("ya_existe", vista=ruta.vista) from e
-        return [{"tipo": "creado", "real": ruta.real, "carpeta": True, "bytes": 0, "mtime": 0}]
+        # (D) quién es esta carpeta: al deshacer, si sigue siendo ESTA y está vacía, se quita sin pasar por la papelera
+        st = os.stat(ruta.nombre, dir_fd=fd, follow_symlinks=False)
+        return [{"tipo": "creado", "real": ruta.real, "carpeta": True, "bytes": 0, "mtime": 0,
+                 "dev": st.st_dev, "ino": st.st_ino}]
     finally:
         os.close(fd)
 
@@ -1755,7 +1790,7 @@ def copiar_archivo(origen, destino, ctx=None):
                 pass
             raise
         nst = os.stat(destino.nombre, dir_fd=dfd, follow_symlinks=False)
-        return [{"tipo": "creado", "real": destino.real, "carpeta": False, "bytes": nst.st_size, "mtime": nst.st_mtime_ns}]
+        return [{"tipo": "creado", "real": destino.real, "carpeta": False, **_huella(nst)}]
     finally:
         os.close(src)
         if dfd is not None:
@@ -1791,7 +1826,13 @@ def mover(origen, destino, ctx=None):
                 if e.errno == errno.EXDEV:
                     raise NoSePuede("otro_disco", vista=origen.vista) from e
                 raise
-            return [{"tipo": "movido", "de": origen.real, "a": destino.real}]
+            # (I.1) quién es lo movido: una carpeta, por su inodo (renombrar no lo cambia); un archivo, por su tamaño y
+            # su fecha (si luego se deshace un cambio suyo, vuelve con otro inodo pero con su fecha)
+            if stat.S_ISDIR(ahora.st_mode):
+                quien = {"carpeta": True, "dev": ahora.st_dev, "ino": ahora.st_ino}
+            else:
+                quien = {"carpeta": False, **_huella(ahora)}
+            return [{"tipo": "movido", "de": origen.real, "a": destino.real, **quien}]
         finally:
             os.close(dfd)
     finally:
@@ -1824,7 +1865,9 @@ def a_papelera(ruta, ctx=None):
         apunte = PAPELERA.mandar(ruta.real)
     except SinPapelera as e:
         raise NoSePuede("sin_papelera", estado="necesita_alumno", vista=ruta.vista) from e
-    return [{"tipo": "en_papelera", "real": ruta.real, "apunte": apunte}]
+    # (Ronda 2, I.1) quién era lo tirado: al deshacer, solo se saca de la papelera si es eso (y no otro con su nombre)
+    quien = {"carpeta": stat.S_ISDIR(ahora.st_mode), "bytes": ahora.st_size, "mtime": ahora.st_mtime_ns}
+    return [{"tipo": "en_papelera", "real": ruta.real, "apunte": apunte, "quien": quien}]
 
 
 @_fs
@@ -1905,16 +1948,61 @@ class _PapeleraGio:
         return mejor
 
     def restaurar(self, apunte, real):
+        """Saca de la papelera LO QUE TIRÓ esa fila (y nada más) a `real`, si está libre. (Ronda 2) Sin su dirección
+        «trash:///…» no se sabe cuál es: nunca «la más nueva con ese nombre». Y antes de sacarlo se comprueba que es lo
+        suyo: el mismo sitio de origen, tirado cuando se tiró (no otro con el mismo nombre tirado después, al vaciarla
+        y volver a tirar) y, si la fila lo apuntó, del mismo tipo, tamaño y fecha. Si no: NoSePuede, sin tocar nada."""
         _, Gio, GLib = self._gio()
-        uri = (apunte or {}).get("uri") or self._buscar(Gio, real, 0)
-        if not uri:
+        apunte = apunte if isinstance(apunte, dict) else {}
+        uri = apunte.get("uri")
+        if not isinstance(uri, str) or not uri.startswith("trash:///"):
             raise FileNotFoundError(errno.ENOENT, "no está en la papelera")
         if os.path.lexists(real):
             raise FileExistsError(errno.EEXIST, "ocupado")
+        dentro = Gio.File.new_for_uri(uri)
         try:
-            Gio.File.new_for_uri(uri).move(Gio.File.new_for_path(real), Gio.FileCopyFlags.NOFOLLOW_SYMLINKS, None, None, None)
+            info = dentro.query_info(_ATRIBUTOS_PAPELERA, Gio.FileQueryInfoFlags.NOFOLLOW_SYMLINKS, None)
+        except GLib.Error as e:
+            raise FileNotFoundError(errno.ENOENT, "no está en la papelera") from e
+        if not _es_lo_tirado(info, apunte, real, Gio):
+            raise NoSePuede("deshacer_cambiado", vista=vista(real))
+        try:
+            dentro.move(Gio.File.new_for_path(real), Gio.FileCopyFlags.NOFOLLOW_SYMLINKS, None, None, None)
         except GLib.Error as e:
             raise OSError(errno.EIO, str(e.message)) from e
+
+
+_ATRIBUTOS_PAPELERA = "standard::type,standard::size,time::modified,trash::orig-path,trash::deletion-date"
+HOLGURA_PAPELERA = (5, 300)     # (Ronda 2) segundos antes y después de cuando se tiró en que puede caer su fecha de borrado
+
+
+def _es_lo_tirado(info, apunte, real, Gio):
+    """(Ronda 2, I.1) ¿Lo que hay en la papelera (`info` de Gio) es lo que tiró esa fila? El mismo sitio de origen, una
+    fecha de borrado de cuando se tiró y, si la fila apuntó `quien`, el mismo tipo y, en un archivo, el mismo tamaño y
+    la misma fecha. Si algo no se puede leer: no (mejor no deshacer que sacar otra cosa)."""
+    try:
+        orig = info.get_attribute_byte_string("trash::orig-path")
+        if isinstance(orig, bytes):
+            orig = os.fsdecode(orig)
+        if orig != real:
+            return False
+        cuando = apunte.get("cuando")
+        if isinstance(cuando, bool) or not isinstance(cuando, (int, float)):
+            return False
+        borrado = datetime.fromisoformat(str(info.get_attribute_as_string("trash::deletion-date") or "")).timestamp()
+        if not cuando - HOLGURA_PAPELERA[0] <= borrado <= cuando + HOLGURA_PAPELERA[1]:
+            return False
+        quien = apunte.get("quien")
+        if isinstance(quien, dict):
+            carpeta = info.get_file_type() == Gio.FileType.DIRECTORY
+            if carpeta != bool(quien.get("carpeta")):
+                return False
+            if not carpeta and (info.get_size() != quien.get("bytes")
+                                or info.get_attribute_uint64("time::modified") != int(quien.get("mtime", -1)) // 10 ** 9):
+                return False
+        return True
+    except Exception:  # noqa: BLE001
+        return False
 
 
 PAPELERA = _PapeleraGio()
@@ -1979,7 +2067,9 @@ def _guardar_copia(fd, ruta, actual):
                 os.close(dst)
         finally:
             os.close(src)
-    return {"tipo": "copia", "real": ruta.real, "copia": nombre, "modo": stat.S_IMODE(actual.st_mode)}
+    # (I.1) la fecha de antes: al deshacer, lo que vuelve queda como estaba (y la fila de antes lo reconoce)
+    return {"tipo": "copia", "real": ruta.real, "copia": nombre, "modo": stat.S_IMODE(actual.st_mode),
+            "antes": {**_huella(actual), "atime": actual.st_atime_ns}}
 
 
 def apuntar(ctx, op, texto, pasos):
@@ -2014,13 +2104,20 @@ def _tirar_copia(nombre):
 
 
 def lo_hecho(n=20):
-    """Lo último apuntado en el diario, lo más nuevo primero: [{"id","cuando","op","texto","deshecho","se_puede"}]."""
+    """Lo último apuntado en el diario, lo más nuevo primero: [{"id","cuando","op","texto","deshecho","se_puede"}] y,
+    en lo que todavía no se puede deshacer porque una fila posterior usa algo suyo (I.2), "antes": el id de esa fila."""
     with _CERROJO_DATOS:
         d = _leer_json("diario.json", {})
+    entradas = [e for e in d.get("entradas", []) if isinstance(e, dict)]
+    ultimas = entradas[-max(1, int(n)):]
+    bloq = _bloqueos(entradas, {e.get("id") for e in ultimas})
     out = []
-    for e in reversed([e for e in d.get("entradas", []) if isinstance(e, dict)][-max(1, int(n)):]):
+    for e in reversed(ultimas):
         out.append({"id": e.get("id"), "cuando": e.get("cuando", ""), "op": e.get("op", ""), "texto": e.get("texto", ""),
-                    "deshecho": bool(e.get("deshecho")), "se_puede": not e.get("deshecho") and bool(e.get("pasos"))})
+                    "deshecho": bool(e.get("deshecho")),
+                    "se_puede": not e.get("deshecho") and bool(e.get("pasos")) and e.get("id") not in bloq})
+        if e.get("id") in bloq:
+            out[-1]["antes"] = str(bloq[e.get("id")].get("id"))
     return out
 
 
@@ -2038,31 +2135,252 @@ def _real_valido(real):
     return padre, nombre
 
 
+def _huella(st):
+    """(I.1) Lo que se apunta de un archivo recién hecho para saber, al deshacer, que sigue siendo EL MISMO: su tamaño
+    y su fecha (con nanosegundos). (El inodo no: al deshacer un cambio posterior, el archivo vuelve con otro inodo,
+    pero con su tamaño y su fecha.)"""
+    return {"bytes": st.st_size, "mtime": st.st_mtime_ns}
+
+
+def _mirar(real):
+    """(I.1) Lo que hay ahora en `real` (una ruta del diario, otra vez comprobada): su stat SIN seguir enlaces, o None si
+    no está (o ya no está su carpeta)."""
+    padre, nombre = _real_valido(real)
+    try:
+        fd = _abrir_carpeta(padre)
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+    except OSError as e:
+        if e.errno == errno.ELOOP:              # (por el camino hay un enlace: eso ya no es lo que se dejó)
+            return None
+        raise
+    try:
+        return _lstat_en(fd, nombre)
+    finally:
+        os.close(fd)
+
+
+def _hijos(real):
+    """(I.1) Las rutas de lo que hay justo dentro de la carpeta `real` (sin seguir enlaces ni entrar más)."""
+    fd = _abrir_carpeta(real)
+    try:
+        with os.scandir(fd) as it:
+            return [os.path.join(real, e.name) for e in it]
+    finally:
+        os.close(fd)
+
+
+def _es_lo_mismo(st, h, archivo):
+    """(I.1) ¿`st` (lo de ahora) es lo que se apuntó en `h`? Archivo: archivo normal (no un enlace) con el mismo tamaño
+    y la misma fecha. Carpeta: carpeta (no un enlace) con el mismo disco e inodo (si es un paso viejo sin inodo, basta
+    con que sea una carpeta)."""
+    if st is None:
+        return False
+    if archivo:
+        return stat.S_ISREG(st.st_mode) and st.st_size == h.get("bytes") and st.st_mtime_ns == h.get("mtime")
+    if not stat.S_ISDIR(st.st_mode):
+        return False
+    if _con_inodo(h):
+        return (st.st_dev, st.st_ino) == (h["dev"], h["ino"])
+    return True
+
+
+def _movido_con_huella(p):
+    return _con_inodo(p) if p.get("carpeta") else isinstance(p.get("bytes"), int) and isinstance(p.get("mtime"), int)
+
+
+def _movido_igual(st, p):
+    """(I.1) ¿Lo que hay ahora en el destino de un «movido» es lo que se movió?"""
+    if st is None:
+        return False
+    if p.get("carpeta"):
+        return stat.S_ISDIR(st.st_mode) and (st.st_dev, st.st_ino) == (p["dev"], p["ino"])
+    return _es_lo_mismo(st, p, True)
+
+
+def _con_inodo(h):
+    return isinstance(h, dict) and isinstance(h.get("dev"), int) and isinstance(h.get("ino"), int) \
+        and not isinstance(h.get("dev"), bool) and not isinstance(h.get("ino"), bool)
+
+
+TOPE_HUELLA = 20000                   # cosas que se miran, como mucho, para la huella de una carpeta copiada o sacada
+
+
+def huella_arbol(real):
+    """(I.1) La huella de TODO lo que hay dentro de la carpeta `real` (nombres, tipos, tamaños, fechas e inodos; sin
+    seguir enlaces): sirve para saber, al deshacer una carpeta copiada o descomprimida, que dentro solo sigue lo que
+    creó esa misma fila, sin cambios. None si no se puede mirar o hay demasiado. De los archivos, sin el inodo (como
+    `_huella`): al deshacer un cambio posterior de un archivo de dentro, vuelve con su tamaño y su fecha pero con otro
+    inodo, y la carpeta tiene que poderse deshacer después (I.2)."""
+    try:
+        padre, nombre = _real_valido(real)
+        pfd = _abrir_carpeta(padre)
+    except (NoSePuede, OSError):
+        return None
+    try:
+        filas = []
+        try:
+            for raiz, carpetas, archivos, dfd in os.fwalk(nombre, dir_fd=pfd, follow_symlinks=False):
+                for n in carpetas + archivos:
+                    if len(filas) >= TOPE_HUELLA:
+                        return None
+                    try:
+                        st = os.stat(n, dir_fd=dfd, follow_symlinks=False)
+                    except OSError:
+                        return None
+                    tipo = "d" if stat.S_ISDIR(st.st_mode) else "f" if stat.S_ISREG(st.st_mode) else "o"
+                    filas.append(f"{os.path.relpath(os.path.join(raiz, n), nombre)}\0{tipo}\0"
+                                 f"{'' if tipo == 'f' else st.st_ino}\0"
+                                 + (f"{st.st_size}\0{st.st_mtime_ns}" if tipo == "f" else ""))
+        except OSError:
+            return None
+        return hashlib.sha256("\n".join(sorted(filas)).encode("utf-8", "surrogateescape")).hexdigest()
+    finally:
+        os.close(pfd)
+
+
+def anotar_arbol(id_diario, real):
+    """(I.1) Apunta en la fila `id_diario` la huella de lo que hay ahora dentro de la carpeta `real` que creó esa fila
+    (al acabar de copiarla o de sacar un comprimido en ella). Sin huella, esa carpeta solo se quitaría vacía."""
+    h = huella_arbol(real)
+    with _CERROJO_DATOS:
+        d = _leer_json("diario.json", {})
+        for e in d.get("entradas", []):
+            if isinstance(e, dict) and e.get("id") == id_diario:
+                for p in e.get("pasos", []):
+                    if p.get("tipo") == "creado" and p.get("carpeta") and p.get("real") == real:
+                        if h:
+                            p["arbol"] = h
+                        else:
+                            p.pop("arbol", None)
+                _escribir_json("diario.json", d)
+                return bool(h)
+    return False
+
+
+def _arbol_igual(p):
+    """(I.1) ¿La carpeta de este paso tiene una huella apuntada y lo de dentro sigue siendo exactamente eso?"""
+    return isinstance(p.get("arbol"), str) and huella_arbol(p.get("real")) == p["arbol"]
+
+
+def _lleno(real, n):
+    return NoSePuede("deshacer_lleno_1" if n == 1 else "deshacer_lleno", vista=vista(real), n=n)
+
+
+def _comprobar_fila(pasos):
+    """(I.1) ANTES de tocar nada: ¿cada cosa de la fila sigue EXACTAMENTE como la dejó? Mira los pasos del último al
+    primero (como se desharán), llevando la cuenta de lo que irán dejando libre u ocupado los pasos de después de esa
+    misma fila (así «ordenar» o «separar en una carpeta nueva» se pueden deshacer enteros). Lanza NoSePuede con el
+    motivo de la primera cosa que no está como la dejó; no toca nada (solo mira)."""
+    luego = {}                                  # ruta -> True (estará) / False (no estará) al llegar a ese paso
+
+    def hay(real):
+        return luego[real] if real in luego else _mirar(real) is not None
+    for p in reversed(pasos):
+        tipo = p.get("tipo")
+        if tipo == "creado":
+            real = p.get("real")
+            carpeta = bool(p.get("carpeta"))
+            if luego.get(real) is False or (real not in luego and not _es_lo_mismo(_mirar(real), p, not carpeta)):
+                raise NoSePuede("deshacer_cambiado", vista=vista(real))
+            if carpeta:
+                dentro = set(_hijos(real)) if real not in luego else set()
+                quedan = {x for x in dentro if luego.get(x, True)}
+                quedan |= {x for x, v in luego.items() if v and os.path.dirname(x) == real}
+                if quedan and isinstance(p.get("arbol"), str):
+                    # (una carpeta copiada o sacada de un comprimido: se puede quitar entera solo si dentro sigue
+                    # EXACTAMENTE lo que puso esa misma fila)
+                    if not _arbol_igual(p):
+                        raise NoSePuede("deshacer_cambiado", vista=vista(real))
+                elif quedan:
+                    raise _lleno(real, len(quedan))
+            luego[real] = False
+        elif tipo == "movido":
+            de, a = p.get("de"), p.get("a")
+            _real_valido(de)
+            if not _movido_con_huella(p):
+                raise NoSePuede("deshacer_viejo", vista=vista(a))
+            if luego.get(a) is not True:        # (si un paso de después lo vuelve a dejar ahí, es lo suyo)
+                st = None if luego.get(a) is False else _mirar(a)
+                if not _movido_igual(st, p):
+                    raise NoSePuede("deshacer_cambiado", vista=vista(a))
+            if hay(de):
+                raise NoSePuede("deshacer_ocupado", vista=vista(de))
+            luego[a], luego[de] = False, True
+        elif tipo == "copia":
+            real = p.get("real")
+            _real_valido(real)
+            if not re.fullmatch(r"c[0-9a-f]{16}", str(p.get("copia"))) or \
+                    not os.path.isfile(os.path.join(_carpeta_copias(), str(p.get("copia")))):
+                raise NoSePuede("copia_perdida", vista=vista(real))
+            despues = p.get("despues")
+            if not isinstance(despues, dict):
+                # (una fila de antes de la ronda 2, sin «cómo quedó»: no hay con qué comprobar que lo de ahora es lo que
+                # dejó; solo se pone la copia si el sitio está libre: nunca va a la papelera algo que quizá no es suyo)
+                if hay(real):
+                    raise NoSePuede("deshacer_viejo", vista=vista(real))
+            elif luego.get(real) is not True:
+                if luego.get(real) is False or not _es_lo_mismo(_mirar(real), despues, True):
+                    raise NoSePuede("deshacer_cambiado", vista=vista(real))
+            luego[real] = True
+        elif tipo == "en_papelera":
+            real = p.get("real")
+            _real_valido(real)
+            if hay(real):
+                raise NoSePuede("deshacer_ocupado", vista=vista(real))
+            luego[real] = True
+        else:
+            raise NoSePuede("no_deshacible", texto=str(tipo))
+
+
 def _deshacer_paso(p, ctx):
+    """Deshace UN paso, comprobando OTRA VEZ justo antes que es lo mismo (I.1; `_comprobar_fila` ya lo ha mirado todo,
+    pero entre mirar y hacer puede cambiar algo). Devuelve "quitada" (una carpeta vacía que creó el Asistente, quitada
+    sin pasar por la papelera), "papelera" (lo que sobraba ha ido a la papelera) o None (lo demás). Nunca manda a la
+    papelera ni quita algo que no es lo que dejó ese paso."""
     tipo = p.get("tipo")
     if tipo == "creado":
         padre, nombre = _real_valido(p["real"])
         fd = _abrir_carpeta(padre)
         try:
             st = _lstat_en(fd, nombre)
-            if st is None:
-                return                                    # ya no está: no hay nada que quitar
-            if not p.get("carpeta") and (not stat.S_ISREG(st.st_mode) or st.st_size != p.get("bytes")
-                                         or st.st_mtime_ns != p.get("mtime")):
-                raise NoSePuede("deshacer_cambiado", vista=vista(p["real"]))
+            if not _es_lo_mismo(st, p, not p.get("carpeta")):
+                raise NoSePuede("deshacer_cambiado", vista=vista(p["real"]))   # (ya no está, o no es lo mismo)
+            if p.get("carpeta"):
+                # (D, H18) la carpeta que creó el Asistente, si sigue siendo LA MISMA (disco e inodo) y está vacía: se
+                # quita. (I.1) Con algo dentro, NUNCA a la papelera: se dice y no se toca.
+                if _con_inodo(p):
+                    try:
+                        os.rmdir(nombre, dir_fd=fd)
+                        return "quitada"
+                    except OSError as e:
+                        if e.errno not in (errno.ENOTEMPTY, errno.EEXIST):
+                            raise
+                        if isinstance(p.get("arbol"), str):
+                            if not _arbol_igual(p):   # (copiada o sacada: solo con lo suyo y sin cambios)
+                                raise NoSePuede("deshacer_cambiado", vista=vista(p["real"])) from e
+                        else:
+                            raise _lleno(p["real"], len(_hijos(p["real"]))) from e
+                else:
+                    n = len(_hijos(p["real"]))
+                    if n:                        # (un paso viejo, sin inodo: solo si está vacía, y a la papelera)
+                        raise _lleno(p["real"], n)
         finally:
             os.close(fd)
         try:
             PAPELERA.mandar(p["real"])
         except SinPapelera as e:
             raise NoSePuede("sin_papelera", estado="necesita_alumno", vista=vista(p["real"])) from e
+        return "papelera"
     elif tipo == "movido":
         pa, na = _real_valido(p["a"])
         pd, nd = _real_valido(p["de"])
+        if not _movido_con_huella(p):
+            raise NoSePuede("deshacer_viejo", vista=vista(p["a"]))
         afd = _abrir_carpeta(pa)
         try:
-            if _lstat_en(afd, na) is None:
-                raise NoSePuede("deshacer_falta", vista=vista(p["a"]))
+            if not _movido_igual(_lstat_en(afd, na), p):
+                raise NoSePuede("deshacer_cambiado", vista=vista(p["a"]))
             dfd = _abrir_carpeta(pd)
             try:
                 _renombrar_sin_pisar(afd, na, dfd, nd)
@@ -2079,11 +2397,16 @@ def _deshacer_paso(p, ctx):
             raise NoSePuede("copia_perdida", vista=vista(p["real"]))
         fd = _abrir_carpeta(padre)
         try:
-            if _lstat_en(fd, nombre) is not None:
-                try:
-                    PAPELERA.mandar(p["real"])            # lo de ahora no se pierde: a la papelera
-                except SinPapelera as e:
-                    raise NoSePuede("sin_papelera", estado="necesita_alumno", vista=vista(p["real"])) from e
+            ahora = _lstat_en(fd, nombre)
+            despues = p.get("despues")
+            if not isinstance(despues, dict):
+                if ahora is not None:            # (fila vieja: lo de ahora no se puede reconocer; ver _comprobar_fila)
+                    raise NoSePuede("deshacer_viejo", vista=vista(p["real"]))
+            elif not _es_lo_mismo(ahora, despues, True):
+                raise NoSePuede("deshacer_cambiado", vista=vista(p["real"]))
+            a_la_papelera = ahora is not None
+            # (la copia de antes se prepara ENTERA primero; lo de ahora solo va a la papelera cuando ya está lista: si
+            # algo falla antes, no se ha tocado nada)
             tmp, tfd = _temporal(fd, nombre)
             try:
                 os.fchmod(tfd, int(p.get("modo", 0o644)) & 0o7777)
@@ -2094,9 +2417,18 @@ def _deshacer_paso(p, ctx):
                             break
                         while b:
                             b = b[os.write(tfd, b):]
+                antes = p.get("antes")
+                if isinstance(antes, dict) and isinstance(antes.get("mtime"), int):
+                    # (I.1) vuelve con su fecha de antes: queda como estaba, y la fila anterior lo reconoce
+                    os.utime(tfd, ns=(int(antes.get("atime") or antes["mtime"]), antes["mtime"]))
                 os.fsync(tfd)
                 os.close(tfd)
                 tfd = None
+                if a_la_papelera:
+                    try:
+                        PAPELERA.mandar(p["real"])        # lo de ahora no se pierde: a la papelera
+                    except SinPapelera as e:
+                        raise NoSePuede("sin_papelera", estado="necesita_alumno", vista=vista(p["real"])) from e
                 try:
                     _renombrar_sin_pisar(fd, tmp, fd, nombre)
                 except FileExistsError as e:
@@ -2112,23 +2444,127 @@ def _deshacer_paso(p, ctx):
         finally:
             os.close(fd)
         _tirar_copia(p.get("copia"))
+        return "papelera" if a_la_papelera else None
     elif tipo == "en_papelera":
         _real_valido(p["real"])
         if os.path.lexists(p["real"]):
             raise NoSePuede("deshacer_ocupado", vista=vista(p["real"]))
+        apunte = dict(p.get("apunte")) if isinstance(p.get("apunte"), dict) else {}
+        if isinstance(p.get("quien"), dict):
+            apunte["quien"] = dict(p["quien"])   # (Ronda 2: para que la papelera compruebe que saca lo que se tiró)
         try:
-            PAPELERA.restaurar(p.get("apunte"), p["real"])
+            PAPELERA.restaurar(apunte, p["real"])
         except FileExistsError as e:
             raise NoSePuede("deshacer_ocupado", vista=vista(p["real"])) from e
         except FileNotFoundError as e:
             raise NoSePuede("deshacer_falta", vista=vista(p["real"])) from e
     else:
         raise NoSePuede("no_deshacible", texto=str(tipo))
+    return None
+
+
+# ---------------------------------------------------------------- (I.2) el orden entre filas
+
+def _huella_fila(e):
+    """(I.2) (lo que deja la fila, lo que deja libre, lo que usa), como conjuntos de rutas reales."""
+    deja, libera, usa = set(), set(), set()
+    for p in e.get("pasos") or []:
+        if not isinstance(p, dict):
+            continue
+        tipo = p.get("tipo")
+        real, de, a = p.get("real"), p.get("de"), p.get("a")
+        if tipo == "creado" and isinstance(real, str):
+            deja.add(real)
+            usa.add(os.path.dirname(real))       # (hacer algo DENTRO de una carpeta es usarla)
+        elif tipo == "movido" and isinstance(de, str) and isinstance(a, str):
+            deja.add(a)
+            libera.add(de)
+            usa |= {de, os.path.dirname(a)}
+        elif tipo == "copia" and isinstance(real, str):
+            deja.add(real)
+            usa.add(real)
+        elif tipo == "en_papelera" and isinstance(real, str):
+            libera.add(real)
+            usa.add(real)
+    return deja, libera, usa
+
+
+def _depende(despues, antes):
+    """(I.2) ¿La fila `despues` usa algo que creó, movió o cambió la fila `antes`, o ocupa un sitio que `antes` dejó
+    libre? (Entonces `antes` no se puede deshacer mientras `despues` siga hecha.) `despues`/`antes`: sus huellas."""
+    deja, libera, _ = antes
+    deja2, libera2, usa2 = despues
+    return (any(_dentro(u, r) for u in usa2 for r in deja) or bool(deja2 & libera)
+            # (la de después movió, renombró o tiró una carpeta de arriba de lo que dejó la de antes)
+            or any(_dentro(r, l) for l in libera2 for r in deja))
+
+
+def _arriba(p):
+    """`p` y sus carpetas de arriba (sin la raíz «/» sola), como las compara `_dentro`: `_dentro(x, r)` es lo mismo que
+    `r` (sin «/» al final) esté en `_arriba(x)`."""
+    p = p.rstrip(os.sep) or os.sep
+    out = [p]
+    while True:
+        q = os.path.dirname(p)
+        if not q or q == p or q == os.sep:
+            return out
+        out.append(q)
+        p = q
+
+
+def _bloqueos(entradas, ids=None):
+    """{id: la entrada posterior (la más nueva) sin deshacer que depende de ella} para las entradas sin deshacer que
+    todavía no se pueden deshacer (solo las de `ids`, si se dan). Lo mismo que mirar `_depende` con cada fila
+    posterior, pero con índices (cada ruta y sus carpetas de arriba, una vez): con un diario grande, el panel y
+    «Deshacer» no se quedan esperando (antes, filas × filas × rutas × rutas)."""
+    vivas = [e for e in entradas if not e.get("deshecho") and e.get("pasos")]
+    huellas = [_huella_fila(e) for e in vivas]
+    usa_en, deja_en, libera_en = {}, {}, {}     # ruta -> la fila más nueva (índice) que la usa / deja / deja libre
+    for j, (deja, libera, usa) in enumerate(huellas):
+        for u in usa:
+            for a in _arriba(u):                # (usar algo de DENTRO de una ruta es usar esa ruta)
+                usa_en[a] = j
+        for r in deja:
+            deja_en[r] = j
+        for l in libera:
+            libera_en[l.rstrip(os.sep) or os.sep] = j
+    out = {}
+    for k, e in enumerate(vivas):
+        if ids is not None and e.get("id") not in ids:
+            continue
+        deja, libera, _ = huellas[k]
+        j = -1
+        for r in deja:
+            j = max(j, usa_en.get(r.rstrip(os.sep) or os.sep, -1))       # usa algo que dejó esta
+            for a in _arriba(r):
+                j = max(j, libera_en.get(a, -1))   # movió, renombró o tiró una carpeta de arriba de lo que dejó esta
+        for l in libera:
+            j = max(j, deja_en.get(l, -1))        # ocupa un sitio que esta dejó libre
+        if j > k:
+            out[e.get("id")] = vivas[j]
+    return out
+
+
+def bloqueos(ids=None):
+    """(I.2) {id: {"id", "texto"}} de las filas del diario que todavía no se pueden deshacer porque una posterior sin
+    deshacer usa algo suyo (la que hay que deshacer antes). Solo mira el diario: no toca el disco."""
+    with _CERROJO_DATOS:
+        d = _leer_json("diario.json", {})
+    entradas = [e for e in d.get("entradas", []) if isinstance(e, dict)]
+    ids = None if ids is None else {str(i) for i in ids}
+    return {k: {"id": str(v.get("id")), "texto": str(v.get("texto", ""))} for k, v in _bloqueos(entradas, ids).items()}
+
+
+def _sin_punto(texto):
+    """(I.4) El texto de una fila sin el punto (o los puntos) del final: «He deshecho: …» pone el suyo."""
+    return re.sub(r"[\s.]+$", "", str(texto or ""))
 
 
 def deshacer(id_diario, ctx=None):
-    """Deshace lo apuntado con ese id (los pasos, del último al primero). Todo lo que «sobra» va a la papelera; nunca se
-    pisa nada. Devuelve el resultado de siempre; si solo se deshace una parte, «fallo» con lo que falta."""
+    """Deshace lo apuntado con ese id: o TODO lo de la fila o nada (I.1). Antes de tocar nada: (I.2) si una fila
+    posterior sin deshacer usa algo suyo, «Deshaz antes: …»; (I.1) cada cosa tiene que seguir exactamente como la dejó.
+    Luego los pasos, del último al primero; nunca se pisa nada. Si a pesar de todo algo cambia a medias (justo entre
+    mirar y hacer), «fallo» con lo que falta: jamás «hecho» si no se ha deshecho todo."""
     idioma = idioma_de(ctx)
     id_diario = str(id_diario or "").strip().lower()
     with _CERROJO_DATOS:
@@ -2140,37 +2576,57 @@ def deshacer(id_diario, ctx=None):
                              f"rechazado: {id_diario} no está en el diario.")
         if e.get("deshecho"):
             return resultado("ya_estaba", t("ya_deshecho", idioma), f"{id_diario}: ya estaba deshecho.")
+        texto_op = _sin_punto(e.get("texto", ""))
+        if _parado(ctx):
+            return resultado("no_puedo", t("parado", idioma), f"deshacer {id_diario} (rechazado): parado.")
+        otra = _bloqueos(entradas, {id_diario}).get(id_diario)
+        if otra is not None:
+            ot = _sin_punto(otra.get("texto", ""))
+            return resultado("no_puedo", t("deshaz_antes", idioma, texto=ot),
+                             f"deshacer {id_diario} (rechazado): antes hay que deshacer {otra.get('id')} ({ot}). "
+                             "No se ha tocado nada.")
         pasos = list(e.get("pasos", []))
+        try:
+            _comprobar_fila(pasos)
+        except PruebaTocaOrdenador:
+            raise
+        except NoSePuede as x:
+            return resultado("no_puedo", x.texto(idioma), f"deshacer {id_diario} (rechazado): {x.texto('es')} "
+                             "No se ha tocado nada.")
+        except OSError:
+            return resultado("no_puedo", t("deshacer_sistema", idioma),
+                             f"deshacer {id_diario} (rechazado): {t('deshacer_sistema', 'es')} No se ha tocado nada.")
         hechos = 0
-        motivo = ""
+        motivo = motivo_es = ""
+        papelera = False
         while pasos:
             if _parado(ctx):
-                motivo = t("parado", idioma)
+                motivo, motivo_es = t("parado", idioma), t("parado", "es")
                 break
             p = pasos[-1]
             try:
-                _deshacer_paso(p, ctx)
+                papelera = (_deshacer_paso(p, ctx) == "papelera") or papelera
             except PruebaTocaOrdenador:
                 raise
             except NoSePuede as x:
-                motivo = x.texto(idioma)
+                motivo, motivo_es = x.texto(idioma), x.texto("es")
                 break
-            except OSError as x:
-                motivo = _error_sistema(x).texto(idioma)
+            except OSError:
+                motivo, motivo_es = t("deshacer_sistema", idioma), t("deshacer_sistema", "es")   # (sin códigos)
                 break
             pasos.pop()
             hechos += 1
         e["pasos"] = pasos
         e["deshecho"] = not pasos
         _escribir_json("diario.json", {"n": d.get("n", 0), "entradas": entradas})
-    texto_op = e.get("texto", "")
     if not pasos:
-        return resultado("hecho", t("deshecho", idioma, texto=texto_op), f"deshacer {id_diario} (ok) · {texto_op}",
-                         comprobado=True)
+        return resultado("hecho", t("deshecho_papelera" if papelera else "deshecho", idioma, texto=texto_op),
+                         f"deshacer {id_diario} (ok) · {texto_op}" + (" (lo que sobraba está en la papelera)" if papelera
+                                                                       else ""), comprobado=True)
     if hechos:
         return resultado("fallo", t("deshacer_parcial", idioma, texto=texto_op, motivo=motivo),
-                         f"deshacer {id_diario} (a medias): {len(pasos)} pasos sin deshacer.")
-    return resultado("no_puedo", motivo, f"deshacer {id_diario} (rechazado): {motivo}")
+                         f"deshacer {id_diario} (a medias): {len(pasos)} pasos sin deshacer: {motivo_es}")
+    return resultado("no_puedo", motivo, f"deshacer {id_diario} (rechazado): {motivo_es}")
 
 
 # ================================================================ 11. EJECUTAR: la única puerta a subprocess
@@ -2910,7 +3366,7 @@ def hacer(op, args, ctx):
     if not lista:
         return resultado("hecho", t("nada_hecho", idioma), "lo_hecho (ok) · nada apuntado todavía", comprobado=True)
     filas = [f"{e['id']} {e['cuando'][5:16].replace('T', ' ')} · {e['texto']}" + (" · deshecho" if e["deshecho"] else "")
-             for e in lista]
+             + (f" · antes hay que deshacer {e['antes']}" if e.get("antes") else "") for e in lista]
     texto = t("lo_hecho", idioma) + "\n" + "\n".join(filas)
     return resultado("hecho", texto, obs(f"lo_hecho (ok) · {len(lista)} apuntes; se deshacen por id", "\n".join(filas),
                                          origen="diario del Asistente", ctx=ctx), comprobado=True)

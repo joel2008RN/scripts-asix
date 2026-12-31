@@ -1080,7 +1080,9 @@ TEXTO_ROTO = "El archivo de claves está estropeado: arréglalo o bórralo y vue
 class ServidorGuion(BaseHTTPRequestHandler):
     """Servidor de mentira que sirve la página de verdad y contesta según `guion` (lo pone cada prueba); apunta los POST
     y, con la hora, los GET de /api/. Con `borrada` la conversación ya no existe (404, como server.py); con `caida`, la
-    app no contesta (corta la conexión sin respuesta, como si se hubiera cerrado)."""
+    app no contesta (corta la conexión sin respuesta, como si se hubiera cerrado). Con `estado_lento` (segundos), cada
+    GET de /api/asistente/estado espera eso antes de contestar (o de caerse): llega siempre DESPUÉS de lo que haga la
+    prueba mientras tanto (RONDA 2, H.2)."""
     protocol_version = "HTTP/1.1"
     guion = {}
     posts = []
@@ -1107,6 +1109,8 @@ class ServidorGuion(BaseHTTPRequestHandler):
         q = {k: v[0] for k, v in parse_qs(u.query).items()}
         if u.path.startswith("/api/"):
             ServidorGuion.gets.append((time.monotonic(), u.path))
+            if u.path == "/api/asistente/estado" and g.get("estado_lento"):
+                time.sleep(float(g["estado_lento"]))
             if g.get("caida"):
                 return self.caida()
             if g.get("borrada") and u.path in ("/api/asistente/eventos", "/api/asistente/conversacion"):
@@ -2477,6 +2481,23 @@ class PaginaOrdenador(unittest.TestCase):
             time.sleep(0.1)
         self.assertEqual(self.posts("/api/asistente/confirmar")[1:], [{"conv": CONV, "id": "c-000000000002", "respuesta": "no"}])
 
+    def test_ronda2_b_tanda_con_siempre_en_esta_carpeta(self):
+        """RONDA 2, B.4: la tarjeta de UNA acción que lleva el permiso de la carpeta (clase «tanda» con «vez», «siempre» y
+        «no») sale con sus tres botones y sus etiquetas, y el segundo manda «siempre». Fija lo que YA funciona (la página
+        pinta los botones que trae la tarjeta; solo quita «siempre» en la roja): no hay arreglo que quitar."""
+        cuerpo = ["Crear la carpeta «Parada» en ~/Documentos/ASIX", "Es la primera vez que cambio algo en ~/Documentos/ASIX."]
+        t = tarjeta_pc(1, "tanda", ["vez", "siempre", "no"], titulo="Voy a hacer esto en tu ordenador. ¿Lo hago?",
+                       cuerpo=cuerpo, etiquetas={"vez": "Sí, hazlo", "siempre": "Siempre en esta carpeta", "no": "No"})
+        self.abrir({"conv": {"mensajes": [t], "tarea": {"id": T1, "estado": "abierta"}}})
+        v = self.tarjetas(1)[0]
+        self.assertIn("a-tc-pc-tanda", v["clases"].split())
+        self.assertEqual(v["cuerpo"], cuerpo)
+        self.assertEqual([b[:2] for b in v["botones"]], [["Sí, hazlo", "vez"], ["Siempre en esta carpeta", "siempre"],
+                                                         ["No", "no"]])
+        self.assertTrue(self.ch.js("(() => { const b = document.querySelectorAll('#a-mensajes .a-tc-pc')[0]"
+                                   ".querySelectorAll('.a-tc-botones button')[1]; b.click(); return true; })()"))
+        self.assertEqual(self.esperar_post("/api/asistente/confirmar"), [{"conv": CONV, "id": "c-000000000001", "respuesta": "siempre"}])
+
     def test_si_falla_vuelve_a_dejar_contestar_mientras_espere(self):
         self.abrir({"conv": {"mensajes": [tarjeta_pc(1, "tanda", ["vez", "no"])], "tarea": {"id": T1, "estado": "abierta"}},
                     "ocupada": True, "confirmar_400": "Esa tarjeta ya no vale."})
@@ -2613,6 +2634,18 @@ class PaginaOrdenador(unittest.TestCase):
         p = self.ch.esperar("(() => { const p = " + LEE_PANEL + "; return p.ver && p; })()")
         self.assertEqual((p["filas"][0]["texto"], p["filas"][0]["boton"], p["imgs"]), (malo, ["Deshacer", True], 0))
         self.assertIsNone(self.ch.js("window.__pd === undefined ? null : window.__pd"))
+
+    def test_fila_que_aun_no_se_puede_dice_por_que(self):
+        # (I.2) «Deshaz antes: «…».»: a la vista debajo de la fila (y en el botón apagado), como texto
+        motivo = "Deshaz antes: «Mover «foto.png» a «Fotos»»."
+        filas = [dict(DIARIO[0], id="d13", texto="Mover «foto.png» a «Fotos»"),
+                 dict(DIARIO[0], texto="Crear la carpeta «Fotos»", se_puede=False, motivo=motivo)]
+        self.abrir({"conv": {"mensajes": [], "tarea": None}, "diario": filas})
+        self.ch.esperar("(() => { const p = " + LEE_PANEL + "; return p.ver && p.filas.length === 2; })()")
+        leido = self.ch.js("""[...document.querySelectorAll('#a-pc-lista > li')].map((li) => [
+          (li.querySelector('.a-pc-motivo') || {}).textContent || '', li.querySelector('button').disabled,
+          li.querySelector('button').title])""")
+        self.assertEqual(leido, [["", False, ""], [motivo, True, motivo]])
 
     def test_si_deshacer_falla_lo_dice_y_deja_otra_vez(self):
         self.abrir({"conv": {"mensajes": [], "tarea": None}, "diario": [dict(DIARIO[0])], "deshacer_400": "Ya no se puede deshacer."})
@@ -2800,9 +2833,22 @@ class PaginaIaIntegrada(unittest.TestCase):
                 out.append(prm["entry"].get("text", ""))
         return out
 
-    def abrir_ajustes(self):
+    def estados_pedidos(self):
+        return len([1 for _, r in ServidorGuion.gets if r == "/api/asistente/estado"])
+
+    def abrir_ajustes(self, esperar_estado=True):
+        """Abre Ajustes. Abrirlo pide /api/asistente/estado: con `esperar_estado`, no se vuelve hasta que el servidor de
+        mentira lo ha recibido (y, sin `estado_lento`, contestado). (RONDA 2, H.2: antes la prueba tiraba el servidor con
+        esa petición a medias y, con el ordenador cargado, llegaba después de la caída)"""
+        import time
+        antes = self.estados_pedidos()
         self.ch.js("document.getElementById('btn-ajustes').click(); 1")
         self.ch.esperar("document.getElementById('ajustes').open")
+        if esperar_estado:
+            fin = time.monotonic() + 8
+            while self.estados_pedidos() <= antes:
+                self.assertLess(time.monotonic(), fin, "abrir Ajustes no ha pedido el estado")
+                time.sleep(0.02)
 
     def un_solo_sondeo(self):
         t = self.sondeos()
@@ -3036,6 +3082,24 @@ class PaginaIaIntegrada(unittest.TestCase):
         self.ch.esperar("document.querySelector('#ajustes [data-servicio=gemini] .aj-res').textContent === "
                         + json.dumps("⚠ " + SIN_APP))
         self.assertNotIn("Failed", self.ch.js("document.getElementById('ajustes').textContent"))
+
+    def test_h2_una_consulta_del_estado_que_falla_no_borra_la_tarjeta(self):
+        """RONDA 2, H.2 (la carrera de test_b2, forzada): la consulta del estado que pide abrir Ajustes llega SIEMPRE
+        después de la caída de la app y falla (la barra de arriba dice «Sin conexión»); luego la persona pulsa Instalar.
+        La tarjeta sigue ahí y dice la frase llana (antes desaparecía: la página borraba lo que sabía de la IA integrada
+        por UNA consulta fallida)."""
+        g = {"ia_local": il()}
+        self.abrir(g)
+        self.ch.esperar(f"!document.querySelector('{AJ_LOCAL}').hidden")
+        g["estado_lento"] = 0.3
+        self.abrir_ajustes(esperar_estado=False)
+        ServidorGuion.guion["caida"] = True
+        self.ch.esperar("document.querySelector('#motorchip .nombre').textContent === 'Sin conexión'")
+        self.assertTrue(self.ch.js(pulsa_local(AJ_LOCAL, "Instalar (baja 5,6 GB)")))
+        self.ch.esperar(f"({lee_local(AJ_LOCAL)}).texto === {json.dumps(SIN_APP)}")
+        c = self.ch.js(lee_local(AJ_LOCAL))
+        self.assertTrue(c["ver"])
+        self.assertEqual(c["botones"], [["Instalar (baja 5,6 GB)", False]])
 
     def test_b3_el_aviso_rojo_de_quitar_se_va_solo(self):
         """B-3: «Ahora mismo el Asistente está trabajando…» se quedaba para siempre (la fase no cambia)."""

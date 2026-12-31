@@ -5191,6 +5191,29 @@ class XLoQueNoSale(Base):
         self.assertIn(H.TEXTO_TE_TOCO.format(que=self.TEXTO), [a["texto"] for a in self.de_tipo("aviso")])
         self.assertIn(H.TEXTO_ESPERE_ALUMNO.format(lista=H.ajeno(self.TEXTO)), r["texto"])
 
+    def test_ronda2_te_toca_lleva_entero_un_texto_largo_de_dos_lineas(self):
+        # (RONDA 2, F.3: antes, solo la primera línea y como mucho 220 letras: lo que pedía la tarjeta salía cortado)
+        linea1 = "Abre el gestor de usuarios de la máquina y crea el usuario de prueba con su carpeta personal " * 2
+        linea2 = "Después entra con ese usuario, comprueba que ve su escritorio y vuelve a la sesión de antes " * 2
+        texto = linea1.strip() + "\n" + linea2.strip() + "."
+        self.assertGreater(len(texto), 360)
+        self.assertLess(len(texto), H.TOPE_TE_TOCA)
+
+        class R:
+            status, prompt = "waiting", {"kind": "espera", "text": texto}
+        H._seguir_run(self.ctx, R(), {"esperas": []})
+        entero = " ".join(texto.split())
+        self.assertIn(H.TEXTO_TE_TOCA.format(que=entero), [a["texto"] for a in self.de_tipo("aviso")])
+        # (y si no cabe ni en TOPE_TE_TOCA letras, dice que está entero en la tarjeta)
+        largo = "Escribe esta lista de pasos en la máquina sin saltarte ninguno. " * 15
+
+        class L:
+            status, prompt = "waiting", {"kind": "espera", "text": largo}
+        H._seguir_run(self.ctx, L(), {"esperas": []})
+        ultimo = self.de_tipo("aviso")[-1]["texto"]
+        self.assertIn(H.TEXTO_TE_TOCA_CORTADO, ultimo)
+        self.assertLess(len(ultimo), H.TOPE_TE_TOCA + 120)
+
     def test_sin_contrasenas_en_lo_que_dice(self):
         self.runs_falsos(tarjeta={"kind": "espera", "text": "Escribe Secreta99 en la máquina.", "en": 5},
                          secretos=("Secreta99",))

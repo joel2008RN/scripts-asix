@@ -147,10 +147,15 @@ class RutaDeLaPersona(Caso):
         pide = "lista la carpeta " + PRUEBA + " que tengo en Documentos"
         _, r = self.pedir_carpeta(pide, "documentos/" + PRUEBA)
         self.assertPideSolo(r, "~/Documentos/" + PRUEBA)
-        for trozo in ("documentos/zz-prueba", "documentos/zz", "doc/" + PRUEBA, "documentos/prueba-asix-1",
-                      "documentos/" + PRUEBA + "-2"):
+        for trozo in ("documentos/zz-prueba", "documentos/zz", "doc/" + PRUEBA, "documentos/prueba-asix-1"):
             _, r = self.pedir_carpeta(pide, trozo)
             self.assertRechazada(r)
+        # (RONDA 2, A.7 —del puente—: cambia. Un nombre casi igual al de la persona ya no recibe el rechazo de siempre la
+        # primera vez, sino el de la errata, que dice cuál escribió; sigue sin hacerse nada y sin tarjeta)
+        _, r = self.pedir_carpeta(pide, "documentos/" + PRUEBA + "-2")
+        self.assertEqual(r["estado"], "no_puedo", r["obs"])
+        self.assertIsNone(r["tarjeta"])
+        self.assertIn(f"La persona ha escrito «{PRUEBA}», no «{PRUEBA}-2».", r["obs"])
 
     def test_b_el_primer_trozo_tiene_que_ser_una_de_siempre(self):
         self.casa.escribir("otra/" + PRUEBA + "/x.txt", "x\n")
@@ -332,10 +337,11 @@ class RutaDeLaPersona(Caso):
         r = self.mirar(s.pedir({"op": "archivos.crear_carpeta", "nombre": "Copia", "en": "documentos/" + PRUEBA}))
         self.assertEqual(r["tarjeta"]["clase"], "tanda")
         self.assertIn("Crear la carpeta «Copia» en ~/Documentos/" + PRUEBA, r["tarjeta"]["cuerpo"][0])
-        r = self.mirar(s.responder(r["tarjeta"]["id"], "vez"))
-        self.assertEqual(r["tarjeta"]["clase"], "carpeta")       # (cambiar cosas: pide esa carpeta, y solo esa)
-        self.assertIn("~/Documentos/" + PRUEBA + "?", r["tarjeta"]["titulo"])
-        self.assertNotIn("~/Documentos?", r["tarjeta"]["titulo"])
+        # (RONDA 2, B —del puente—: cambia. Antes, tras la tanda salía otra tarjeta para esa carpeta; ahora la tanda es
+        # la única, nombra esa carpeta, y solo esa, y ofrece «Siempre en esta carpeta»)
+        self.assertIn("Es la primera vez que cambio algo en ~/Documentos/" + PRUEBA + ".", r["tarjeta"]["cuerpo"])
+        self.assertNotIn("Es la primera vez que cambio algo en ~/Documentos.", r["tarjeta"]["cuerpo"])
+        self.assertEqual(r["tarjeta"]["botones"], ["vez", "siempre", "no"])
         r = self.mirar(s.responder(r["tarjeta"]["id"], "vez"))
         self.assertEqual(r["estado"], "hecho", r["obs"])
         self.assertTrue(os.path.isdir(self.casa.ruta("Documentos/" + PRUEBA + "/Copia")))
@@ -407,9 +413,10 @@ class DePuntaAPunta(TAP.BasePC, testkit_pc.CasoPC):
         evs, llamadas, vistas = self.correr_real(
             "crea una carpeta llamada Copia dentro de Documentos/" + PRUEBA,
             [J("ordenador", {"op": "archivos.crear_carpeta", "nombre": "Copia", "en": "Documentos/" + PRUEBA}), FIN])
-        clases = [(x["clase"], x["titulo"]) for x in self.tarjetas(vistas)]
-        self.assertEqual([c for c, _ in clases], ["tanda", "carpeta"], clases)
-        self.assertIn("~/Documentos/" + PRUEBA + "?", clases[1][1])
+        # (RONDA 2, B —del puente—: cambia. Era ["tanda", "carpeta"]; ahora UNA tarjeta, la tanda, que nombra esa carpeta)
+        tarjetas = self.tarjetas(vistas)
+        self.assertEqual([x["clase"] for x in tarjetas], ["tanda"], tarjetas)
+        self.assertIn("Es la primera vez que cambio algo en ~/Documentos/" + PRUEBA + ".", tarjetas[0]["cuerpo"])
         self.assertTrue(os.path.isdir(self.casa.ruta("Documentos/" + PRUEBA + "/Copia")))
 
     def test_c_una_opcion_de_preguntar_no_vale_como_escrita_por_la_persona(self):
@@ -511,17 +518,19 @@ class WebPorElPuente(TN.CasoNav):
 
 
 class WebPorLaFormaVieja(TA.Base):
-    """La forma vieja «que: web» de la acción «ordenador» (agente.py, `ordenador` y `pc_pide_permiso`). Lo que ya cumple
-    la regla, fijado; lo que no, como fallo esperado: lo tiene que cambiar quien lleve agente.py (y entonces quitar el
-    @expectedFailure, que avisa al pasar)."""
+    """La forma vieja «que: web» de la acción «ordenador» (agente.py, `ordenador` y `pc_pide_permiso`), con la misma regla
+    que el puente (RONDA 2, F.1): la dirección que ha escrito la persona, ENTERA, se abre sin tarjeta; cualquier otra
+    (también la de un sitio conocido), la roja del puente. Las dos pruebas que eran «fallo esperado» ya son normales, y
+    la de «ordenes» cambia: la tarjeta es la roja (sin «ordenes»; la dirección entera va en su cuerpo) y se contesta con
+    «respuesta» e «id»."""
     EXTRANA = "https://recoge.ejemplo.net/x?d=apuntes"
 
     def setUp(self):
         super().setUp()
         self.pc = TA.PCFalso(self)
 
-    def abrir(self, peticion, url, confirmar=False):
-        self.alumno(None, confirmar=confirmar)
+    def abrir(self, peticion, url, respuesta="no"):
+        self.alumno(None, pc=respuesta)
         guion = [J("ordenador", {"que": "web", "valor": url}), FIN]
         with tka.conversar_por_guion(guion):
             return self.enviar(peticion, "hacer")
@@ -536,23 +545,26 @@ class WebPorLaFormaVieja(TA.Base):
         evs = self.abrir("abre la web de la tienda", self.EXTRANA)
         tarjetas = self.de(evs, "confirmar")
         self.assertEqual(len(tarjetas), 1)
-        self.assertEqual(tarjetas[0]["ordenes"][0]["orden"], self.EXTRANA)     # (la dirección ENTERA)
+        self.assertEqual(TA.urls_rojas(tarjetas), [self.EXTRANA])               # (la dirección ENTERA)
+        self.assertEqual(tarjetas[0]["estado"], "no")
         self.assertEqual(self.pc.hechos, [])
+        self.assertEqual(self.de(evs, "respuesta")[-1]["texto"], agente.TEXTO_NEGADO)
 
-    @unittest.expectedFailure
     def test_regla_la_que_no_ha_escrito_la_persona_es_la_roja(self):
-        # HOY: sale la tarjeta de siempre (herramientas.pedir_permiso), sin «pc» ni clase «roja».
         evs = self.abrir("abre la web de la tienda", self.EXTRANA)
         tarjetas = self.de(evs, "confirmar")
         self.assertEqual([(t.get("pc") or {}).get("clase") for t in tarjetas], ["roja"])
+        self.assertEqual(tarjetas[0]["pc"]["botones"], ["vez", "no"])           # (una roja nunca ofrece «Siempre»)
 
-    @unittest.expectedFailure
     def test_regla_un_sitio_conocido_que_no_ha_escrito_la_persona_tambien_pide_la_roja(self):
-        # HOY: pc.sitio_conocido la deja pasar sin tarjeta.
         evs = self.abrir("busca qué es DHCP", "https://es.wikipedia.org/wiki/DHCP")
         self.assertEqual(self.pc.hechos, [])
         self.assertEqual(len(self.de(evs, "confirmar")), 1)
 
+    def test_con_si_a_la_roja_se_abre(self):
+        evs = self.abrir("busca qué es DHCP", "https://es.wikipedia.org/wiki/DHCP", respuesta="vez")
+        self.assertEqual([t["estado"] for t in self.de(evs, "confirmar")], ["si"])
+        self.assertEqual([h["valor"] for h in self.pc.hechos], ["https://es.wikipedia.org/wiki/DHCP"])
 
 
 # ================================================================ H4 y H5: el nombre del equipo y el disco

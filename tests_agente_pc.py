@@ -284,6 +284,8 @@ class Tarjetas(BasePC):
         self.assertEqual(len(llamadas), 1)      # (nada más que hacer: se acaba sin otra consulta)
 
     def test_insistir_tras_un_no(self):
+        # (RONDA 2, C.1: cambia. Antes, con otro paso en el plan, el modelo seguía y podía insistir dos veces; ahora,
+        # tras el «No» de la persona la tarea acaba enseguida, sin otra consulta: ya no hay insistencias en esa tarea)
         tarjeta = tka.tarjeta_pc()
         guion = [tka.resp_pc("necesita_permiso", tarjeta=tarjeta), tka.resp_pc("cortado", obs="RESULTADO (cortado) · no"),
                  tka.resp_pc("cortado", obs="RESULTADO (cortado) · ya dijo que no"),
@@ -292,9 +294,29 @@ class Tarjetas(BasePC):
         modelo = [J("ordenador", MOVER, plan=plan, paso=1), J("ordenador", MOVER, paso=1), J("ordenador", MOVER, paso=1)]
         evs, ses, llamadas, _ = self.correr("mueve el informe de la carpeta Descargas a Documentos", modelo, guion,
                                             respuestas=["no"])
-        self.assertEqual(self.tarea()["insistencias"], 2)
-        self.assertTrue(self.final(evs)["negado"])
-        self.assertIn(agente.TEXTO_YA_NEGADO, self.ultimo_user(llamadas[2]))
+        self.assertEqual(len(llamadas), 1)
+        self.assertEqual(int(self.tarea().get("insistencias") or 0), 0)
+        fin = self.final(evs)
+        self.assertEqual((fin["estado"], fin["negado"]), ("parado", True))
+        self.assertEqual(self.de(evs, "respuesta")[-1]["texto"], agente.TEXTO_NEGADO)
+        self.assertEqual(len(ses[0].pedidas), 1)
+
+    def test_ronda2_b_la_tanda_con_siempre_en_esta_carpeta(self):
+        # (RONDA 2, B.4: fija lo que YA funciona —no hay arreglo que quitar—: una tanda con «vez», «siempre» y «no», y la
+        # persona pulsa el segundo: el agente le pasa «siempre» al puente, y la tarjeta sale con sus tres botones)
+        tarjeta = tka.tarjeta_pc("tanda", titulo="Voy a hacer esto en tu ordenador. ¿Lo hago?",
+                                 botones=["vez", "siempre", "no"])
+        tarjeta["etiquetas"] = {"vez": "Sí, hazlo", "siempre": "Siempre en esta carpeta", "no": "No"}
+        guion = [tka.resp_pc("necesita_permiso", obs="pide-permiso", tarjeta=tarjeta),
+                 tka.resp_pc("hecho", texto="Movido.", hechos=[HECHO_MOVER])]
+        evs, ses, llamadas, vistas = self.correr("mueve el informe de la carpeta Descargas a Documentos",
+                                                 [J("ordenador", MOVER), FIN], guion, respuestas=["siempre"])
+        self.assertEqual(ses[0].respuestas, [(tarjeta["id"], "siempre")])
+        conf = self.de(evs, "confirmar")[0]
+        self.assertEqual((conf["estado"], conf["pc"]["clase"], conf["pc"]["botones"]), ("siempre", "tanda", ["vez", "siempre", "no"]))
+        self.assertEqual(conf["pc"]["etiquetas"]["siempre"], "Siempre en esta carpeta")
+        self.assertIs(vistas[0][2], True)
+        self.assertEqual(self.final(evs)["estado"], "hecho")
 
     def test_doble_clic_vale_el_primero(self):
         def dos(ev):

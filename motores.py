@@ -92,7 +92,12 @@ MIN_MINUTO = 30            # un 429 del minuto aparta ese modelo al menos esto
 ESPERA_MAX = 90            # si todo está apartado solo por el minuto y se libera antes de esto, se espera
 ESPERAS_MAX = 3            # (y como mucho tantas veces en una misma llamada)
 APARTAR = {"nvidia_429": 900, "404": 86400, "servicio": 120, "red": 600, "clave": 30 * 86400,
-           "local": 60}      # la IA integrada nunca se aparta más que esto: sus fallos son de este PC, no de la red
+           "local": 60,      # la IA integrada nunca se aparta más que esto: sus fallos son de este PC, no de la red
+           # (RONDA 2, E) un servicio que no da ni un trozo a tiempo, habiendo otro listo: fuera para TODA la app
+           "no_contesta": 300}
+# (RONDA 2, E) segundos hasta el primer trozo en el PRIMER intento de una llamada cuando hay otro servicio listo al que
+# pasar: así un motor que no contesta cuesta medio minuto, no dos (visto de verdad: 130 s y 66 s en blanco)
+PRIMER_BYTE_CORTO = {"charla": 20, "resumen": 20, "compactar": 20, "agente": 30, "escritor": 45}
 RPM = {"gemini": 8, "nvidia": 30, "local": 0}      # peticiones por minuto si la entrada no dice «rpm» (0 = sin límite)
 # IA integrada: plazos propios (un PC sin gráfica NVIDIA tarda en leer una petición larga), el tope de la llamada es
 # TOPE_LOCAL veces el del papel y «Probar» puede tardar PLAZO_PROBAR_LOCAL (la primera carga del modelo).
@@ -132,6 +137,7 @@ CAMBIO = {"dia": "{a} se ha quedado sin cupo por hoy. Sigo con {b}.",
 CAMBIO["verificar"] = CAMBIO["pais"] = CAMBIO["clave"]      # también son cosa de la clave o de su cuenta
 CAMBIO["vacia"] = "{a} ha contestado en blanco. Sigo con {b}."
 CAMBIO["bloqueo"] = "{a} no contesta esta pregunta (su filtro la ha bloqueado). Sigo con {b}."
+CAMBIO["no_contesta"] = CAMBIO["red"]      # (RONDA 2, E: el mismo aviso, y una sola vez por servicio y día con «red»)
 # Los motivos propios de la IA integrada (solo pasan cuando ella es la preferida y se sigue con otro motor).
 CAMBIO.update({"sin_instalar": "La {a} no está instalada del todo. Sigo con {b}.",
                "memoria": "La {a} no cabe ahora en la memoria de este PC. Sigo con {b}.",
@@ -151,7 +157,8 @@ CORTO = {"dia": "Sin cupo por hoy: se renueva a las 09:00.", "minuto": "Sin cupo
          "404": "Sus modelos no están disponibles para tu cuenta.", "https": "Su dirección no empieza por https://.",
          "apagado": "Apagado: pulsa «Usar este motor».", "reserva": "Hoy ya se han gastado casi todas las consultas.",
          "vacia": "Ha contestado en blanco: vuelve a probar en un rato.",
-         "bloqueo": "Su filtro ha bloqueado la pregunta de prueba."}
+         "bloqueo": "Su filtro ha bloqueado la pregunta de prueba.",
+         "no_contesta": "No contesta: lo vuelvo a probar en unos minutos."}
 # Lo mismo para la IA integrada (en femenino y sin hablar de internet ni de claves: vive en este PC).
 CORTO_LOCAL = {"sin_instalar": "No está instalada del todo: pulsa Instalar.",
                "memoria": "Ahora no hay memoria libre para ella: cierra alguna máquina virtual.",
@@ -504,8 +511,8 @@ def _apartar(s, modelo, motivo, hasta, por_que, todo=False, detalle=""):
             pass
 
 
-def _soltar(url, motivos=("clave", "red")):
-    """Al cambiar la clave, lo apartado por la clave o la red de ese servicio deja de valer."""
+def _soltar(url, motivos=("clave", "red", "no_contesta")):
+    """Al cambiar la clave, lo apartado por la clave, la red o por no contestar de ese servicio deja de valer."""
     with _lock:
         cupos = _leer_cupos()
         quedan = {k: v for k, v in cupos.items() if not (k.split("|", 1)[0] == url and v.get("motivo") in motivos)}
@@ -606,11 +613,11 @@ def _apuntar_tokens(servicio, modelo, papel, tokens, segundos):
 class _Red(Exception):
     """No se ha podido hablar con el servicio. `texto`: una frase llana para el alumno. `todo`: ni siquiera se ha podido
     conectar (vale para el servicio entero). `apartar`: False si se ha acabado el tiempo de la llamada (no es culpa del
-    modelo: no se le aparta)."""
+    modelo: no se le aparta). `tarde` (RONDA 2, E): no ha llegado ni un trozo de texto antes del plazo del primero."""
 
-    def __init__(self, texto, todo=False, apartar=True):
+    def __init__(self, texto, todo=False, apartar=True, tarde=False):
         super().__init__(texto)
-        self.todo, self.apartar = todo, apartar
+        self.todo, self.apartar, self.tarde = todo, apartar, tarde
 
 
 class _Corte(Exception):
@@ -785,7 +792,7 @@ class _Lector:
             if self.trozos == 0 and primer_limite is not None:
                 queda = primer_limite - time.monotonic()
                 if queda <= 0:
-                    raise _Red("no contesta a tiempo")
+                    raise _Red("no contesta a tiempo", tarde=True)
                 if sock is not None:
                     sock.settimeout(queda)
             elif not entre and sock is not None:
@@ -823,7 +830,7 @@ class _Lector:
             if self.trozos == 0 and primer_limite is not None:
                 queda = primer_limite - time.monotonic()
                 if queda <= 0:
-                    raise _Red("no contesta a tiempo")
+                    raise _Red("no contesta a tiempo", tarde=True)
                 if sock is not None:
                     sock.settimeout(queda)
             elif not entre and sock is not None:
@@ -962,7 +969,7 @@ def _hablar(url, cuerpo, cabeceras, clave, nativa, stream, primer_byte, cola, ct
                   else _Red("se ha cortado la conexión")))
     except (TimeoutError, socket.timeout):
         cola.put(("error", _Corte(lector.texto, lector.tokens, lector.eventos) if lector and lector.trozos
-                  else _Red("no contesta a tiempo")))
+                  else _Red("no contesta a tiempo", tarde=True)))
     except (http.client.HTTPException, OSError) as e:
         if not isinstance(e, urllib.error.HTTPError):
             _registrar(f"red: {type(e).__name__}: {_tapar(e, clave)}")
@@ -1113,7 +1120,8 @@ def _intentar(s, modelo, papel, mensajes, sistema, json_mode, imagen, max_tokens
     contador de ai.py (las de la IA integrada no: no gasta nada). Devuelve el lector."""
     clave_sin = (s["url"], modelo)
     local = s["_s"] == "local"
-    primer_byte = s.get("_primer_byte") or PAPEL[papel]["primer_byte"]
+    # (RONDA 2, E: el plazo corto del primer intento, si lo ha puesto `_conversar`, vale solo para esta petición)
+    primer_byte = ctx.pop("primer_byte_corto", None) or s.get("_primer_byte") or PAPEL[papel]["primer_byte"]
     doble = False
     while True:
         quitar = set(_sin.get(clave_sin, ()))
@@ -1390,6 +1398,15 @@ def conversar(mensajes: list, papel: str, sistema: str = "", *, json: bool = Fal
     return _conversar(mensajes, papel, sistema, json, imagen, al_trozo, al_aviso, cancelar, max_tokens, solo)
 
 
+def _vista_encendida():
+    """(RONDA 2, G) ¿Está encendido «mirar una ventana»? Lo decide SOLO pc_base.vista_encendida() (se mira en
+    sys.modules: motores no importa las piezas); si no está cargado o no se sabe, apagado."""
+    try:
+        return getattr(sys.modules.get("pc_base"), "vista_encendida", lambda: False)() is True
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def _clase_foto():
     """La clase FotoVentana de pc_base, si está cargado (se mira en sys.modules: motores no importa las piezas)."""
     return getattr(sys.modules.get("pc_base"), "FotoVentana", None)
@@ -1410,6 +1427,9 @@ def _conversar_foto(mensajes, papel, sistema, json_mode, foto, al_trozo, cancela
     imagen = datos = None
     salida = False
     try:
+        if not _vista_encendida():
+            # (RONDA 2, G: apagado hasta probarlo de verdad: ni configuración, ni cupos, ni red)
+            raise SinMotor(TEXTO_IMAGEN_BLOQUEADA, motivo="imagen_bloqueada")
         # EXCEPCIÓN DE LA BARRERA DE IMÁGENES (vista): el único camino por el que sale una imagen del ordenador. No mira
         # `_imagenes_vedadas()` (esa marca la pone la propia captura de la pieza): lo que cubre, y todo lo demás, lo
         # comprueba `foto.vale(servicio)` justo antes de montar la petición (de verdad, sellada, sin usar, de este
@@ -1512,7 +1532,10 @@ def _una_peticion(s, modelo, papel, mensajes, sistema, json_mode, imagen, max_to
 
 def motor_vision():
     """(vista) El motor que vería la foto de una ventana, sin llamar a nadie: el primero de `candidatos("charla",
-    imagen=True)` que no es la IA integrada, tiene clave y ve imágenes. {"servicio", "nombre", "modelo"} o None."""
+    imagen=True)` que no es la IA integrada, tiene clave y ve imágenes. {"servicio", "nombre", "modelo"} o None.
+    (RONDA 2, G) Con «mirar» apagado, None sin leer la configuración."""
+    if not _vista_encendida():
+        return None
     try:
         lista = candidatos("charla", imagen=True)
         data = _conf()
@@ -1565,6 +1588,9 @@ def _conversar(mensajes, papel, sistema, json_mode, imagen, al_trozo, al_aviso, 
     # servicios fuera para el resto de la llamada → (motivo, hasta): la clave, https, sin presupuesto, el filtro, el 429
     # de NVIDIA (que cuenta como «minuto»: no impide esperar a que se libere otro)…
     fuera = {}
+    # (RONDA 2, E) los que no han dado ni un trozo en el plazo CORTO: [(s, modelo, por_que)]. Se apartan cinco minutos
+    # para toda la app solo si luego contesta OTRO; si no contesta nadie, se les vuelve a probar con el plazo normal
+    tarde_en = []
 
     def anotar(serv, motivo, texto):
         if serv not in porque or porque[serv][0] in ("404", "apagado"):
@@ -1625,6 +1651,10 @@ def _conversar(mensajes, papel, sistema, json_mode, imagen, al_trozo, al_aviso, 
                 dormir(espera)
                 t0 = time.time()
                 ctx.pop("t0", None)
+                ctx.pop("primer_byte_corto", None)
+                if serv != "local" and ctx["consultas"] == 0 and not forzar and _otro_listo(serv, fases, fuera, cupos,
+                                                                                          papel):
+                    ctx["primer_byte_corto"] = PRIMER_BYTE_CORTO[papel]      # (RONDA 2, E: el primer intento, corto)
                 try:
                     if serv == "local":
                         lector = _intentar_local(s, modelo, papel, mensajes, sistema, json_mode, max_tokens, al_trozo,
@@ -1655,6 +1685,16 @@ def _conversar(mensajes, papel, sistema, json_mode, imagen, al_trozo, al_aviso, 
                     continue
                 except _Red as e:
                     por_que = POR_QUE_LOCAL["red"] if serv == "local" else f"{NOMBRES[serv]}: {e}"
+                    if e.tarde and serv != "local" and not forzar and _otro_listo(serv, fases, fuera, _leer_cupos(),
+                                                                                    papel):
+                        # (RONDA 2, E) ni un trozo a tiempo y hay otro servicio listo: se sigue con el otro. Si el otro
+                        # contesta, fuera el servicio ENTERO unos minutos, para toda la app (cupos.json; lo hace
+                        # `_ganado`), no solo este modelo ni solo esta tarea
+                        tarde_en.append((s, modelo, por_que))
+                        anotar(serv, "no_contesta", por_que)
+                        fuera[serv] = ("no_contesta", 0)
+                        otros += 1
+                        continue
                     if e.apartar:      # (la IA integrada, solo un minuto: lo recorta `_apartar`)
                         _apartar(s, modelo, "red", time.time() + APARTAR["red"], por_que, todo=e.todo)
                     anotar(serv, "red", por_que)
@@ -1685,7 +1725,8 @@ def _conversar(mensajes, papel, sistema, json_mode, imagen, al_trozo, al_aviso, 
                         continue
                     lector = e      # lo enseñado se queda: respuesta cortada
                     lector.fin = "corte"
-                return _exito(s, modelo, papel, lector, inicio, ctx.pop("t0", t0), ctx, porque, al_aviso, todos)
+                return _ganado(_exito(s, modelo, papel, lector, inicio, ctx.pop("t0", t0), ctx, porque, al_aviso,
+                                      todos), serv, tarde_en)
             if pasado and all(time.time() >= limite(x[0]["_s"]) for x in lista):
                 tarde = True
             if (not tarde and minutos and not otros and esperas < ESPERAS_MAX
@@ -1697,6 +1738,40 @@ def _conversar(mensajes, papel, sistema, json_mode, imagen, al_trozo, al_aviso, 
                 dormir(min(minutos) - time.time() + 0.05)
                 continue
             break
+    for s, modelo, por_que in list(tarde_en):
+        # (RONDA 2, E) no ha contestado nadie: el que solo tardaba más que el plazo corto se vuelve a probar UNA vez con
+        # su plazo normal (sin apartarlo): un motor lento que funciona es mejor que ninguno
+        serv = s["_s"]
+        if cancelar is not None and cancelar.is_set():
+            raise Cancelado()
+        if time.time() >= limite(serv):
+            break
+        tarde_en.remove((s, modelo, por_que))
+        dormir(_turno(s))
+        t0 = time.time()
+        ctx.pop("t0", None)
+        ctx.pop("primer_byte_corto", None)
+        try:
+            lector = _intentar(s, modelo, papel, mensajes, sistema, json_mode, imagen, max_tokens, al_trozo, cancelar,
+                               ctx)
+        except urllib.error.HTTPError as e:
+            motivo, _, por_que2 = _tratar_http(s, modelo, e)
+            anotar(serv, motivo, por_que2)
+            continue
+        except _Red as e:
+            if e.apartar:
+                _apartar(s, modelo, "red", time.time() + APARTAR["red"], por_que, todo=e.todo)
+            porque[serv] = ("red", por_que)
+            continue
+        except (ai.Refused, _Bloqueo, _Vacia):
+            continue
+        except _Corte as e:
+            if not e.texto:
+                continue
+            lector = e
+            lector.fin = "corte"
+        return _ganado(_exito(s, modelo, papel, lector, inicio, ctx.pop("t0", t0), ctx, porque, al_aviso, todos),
+                       serv, tarde_en)
     if bloqueo:
         texto = TEXTO_BLOQUEO.format(a=NOMBRES[bloqueo])
         demas = [porque[s["_s"]][1].rstrip(".") for s in con_clave if s["_s"] != bloqueo and s["_s"] in porque]
@@ -1720,9 +1795,42 @@ def _conversar(mensajes, papel, sistema, json_mode, imagen, al_trozo, al_aviso, 
     raise err
 
 
+def _ganado(res, serv, tarde_en):
+    """(RONDA 2, E) Ha contestado `serv`: los OTROS servicios que no dieron ni un trozo en el plazo corto quedan fuera
+    cinco minutos para toda la app (cupos.json). Devuelve `res` tal cual."""
+    for s, modelo, por_que in tarde_en:
+        if s["_s"] != serv:
+            _apartar(s, modelo, "no_contesta", time.time() + APARTAR["no_contesta"], por_que, todo=True)
+    return res
+
+
+def _otro_listo(serv: str, fases: list, fuera: dict, cupos: dict, papel: str | None = None) -> bool:
+    """¿Hay en esta llamada otro servicio con clave (nunca «local» ni `serv`), encendido, no apartado, no fuera y
+    sin «cupo agotado» simulado, al que pasar? Sin red: solo mira lo que ya se sabe. Con `papel`, tampoco cuenta uno
+    al que el presupuesto del día ya no deja gastar en ese papel (reserva o agotado): no contestaría."""
+    for lista in fases or ():
+        for s, modelo in lista or ():
+            otro = s.get("_s")
+            if otro in ("local", serv) or otro in fuera or _simulado(otro):
+                continue
+            if not (s.get("on") and _tiene_motor(s)):
+                continue
+            if _apartado(s, modelo, cupos):
+                continue
+            if papel and _presupuesto(s, papel):
+                continue
+            return True
+    return False
+
+
 def _texto_apagado(serv):
     """Por qué no contesta un servicio apagado en Ajustes (la IA integrada, en femenino)."""
     return POR_QUE_LOCAL["apagado"] if serv == "local" else f"{NOMBRES[serv]}: está apagado en Ajustes"
+
+
+def _motivo_aviso(motivo):
+    """El motivo con el que se recuerda un aviso de cambio ya dado: «no contesta» y «red» son el mismo aviso."""
+    return "red" if motivo == "no_contesta" else motivo
 
 
 def _exito(s, modelo, papel, lector, inicio, t0, ctx, porque, al_aviso, todos):
@@ -1742,8 +1850,8 @@ def _exito(s, modelo, papel, lector, inicio, t0, ctx, porque, al_aviso, todos):
             b = "la " + NOMBRES[serv] if serv == "local" else NOMBRES[serv]      # «Sigo con la IA integrada.»
             if motivo == "bloqueo":      # depende de la pregunta: se dice siempre
                 al_aviso(plantilla.format(a=NOMBRES[otro["_s"]], b=b), "cambio", 0)
-            elif plantilla and (otro["_s"], motivo, hoy) not in _avisados:
-                _avisados.add((otro["_s"], motivo, hoy))
+            elif plantilla and (otro["_s"], _motivo_aviso(motivo), hoy) not in _avisados:
+                _avisados.add((otro["_s"], _motivo_aviso(motivo), hoy))
                 al_aviso(plantilla.format(a=NOMBRES[otro["_s"]], b=b), "cambio", 0)
         if fin in FIN_BLOQUEO:      # ha empezado a contestar y su filtro lo ha cortado: se dice en llano
             al_aviso(TEXTO_FILTRO_CORTE.format(a=NOMBRES[serv]), "cambio", 0)
@@ -1830,7 +1938,7 @@ def probar(servicio: str) -> dict:
         r = _conversar([{"role": "user", "content": "Contesta solo con la palabra: listo"}], "charla", "", False, None,
                        None, None, None, 16, servicio, forzar=True, uno=True,
                        tope=PLAZO_PROBAR_LOCAL if local else PLAZO_PROBAR)
-        _soltar(_servicio(servicio)["url"], motivos=("clave", "red", "servicio", "sin_instalar"))
+        _soltar(_servicio(servicio)["url"], motivos=("clave", "red", "servicio", "sin_instalar", "no_contesta"))
         return {"ok": True, "segundos": round(r.segundos, 1), "modelo": ia_local.NOMBRE_MODELO if local else r.modelo,
                 "por_que": ""}
     except SinMotor as e:

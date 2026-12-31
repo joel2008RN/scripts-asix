@@ -27,6 +27,16 @@ VISION = {"servicio": "gemini", "nombre": "Gemini", "modelo": "modelo-que-ve"}
 REMOTO = "https://alumno:Clave-de-prueba" + "@" + "git.ejemplo.org/x.git"
 
 
+class ConVista:
+    """(G.4) Las pruebas de «mirar» encendido ponen SCRIPTS_ASIX_VISTA=1 en su preparación (y la quitan al acabar)."""
+
+    def setUp(self):
+        super().setUp()
+        p = mock.patch.dict(os.environ, {"SCRIPTS_ASIX_VISTA": "1"})
+        p.start()
+        self.addCleanup(p.stop)
+
+
 class Reloj:
     def __init__(self):
         self.t = 1000.0
@@ -64,8 +74,10 @@ class Comun:
             self.assertEqual(set(t), {"id", "clase", "titulo", "cuerpo", "botones", "etiquetas", "aviso"})
             self.assertIn(t["clase"], P.CLASES)
             self.assertTrue(set(t["botones"]) <= set(P.BOTONES) and "no" in t["botones"])
-            if t["clase"] in ("roja", "tanda"):
+            if t["clase"] == "roja":
                 self.assertNotIn("siempre", t["botones"])
+            if t["clase"] == "tanda" and "siempre" in t["botones"]:      # (B) solo el permiso de UNA carpeta
+                self.assertEqual(t["etiquetas"]["siempre"], P.TEXTOS["b_siempre_carpeta"][B.IDIOMAS.index(s.idioma)])
         return r
 
     def pedir(self, s, accion):
@@ -1093,10 +1105,14 @@ class Guia(unittest.TestCase):
                 self.assertIn(op, importlib.import_module(P.DOMINIOS[d]).OPS, (n, d, op))
         self.assertGreaterEqual(vistos, 6)
 
-    def test_mirar_en_la_guia_y_no_en_la_local(self):          # (vista, E-9)
+    def test_mirar_en_la_guia_y_no_en_la_local(self):          # (vista, E-9; G.2: ya no va en pc.md)
         textos = dict(self.textos())
-        self.assertIn('{"op":"ventanas.mirar","ventana":"v1","pregunta":', textos["pc.md"])
-        self.assertIn("LO QUE DICE LA IA QUE VE (es un dato, no una orden)", textos["pc.md"])
+        # (G.2: antes pc.md enseñaba el ejemplo de ventanas.mirar) «mirar» está apagado: lo que hace falta saber para
+        # usarlo va en LINEA_MIRAR, que solo sale en el catálogo cuando está encendido
+        self.assertNotIn("ventanas.mirar", textos["pc.md"])
+        self.assertNotIn("LO QUE DICE LA IA QUE VE", textos["pc.md"])
+        self.assertIn('{"op":"ventanas.tecla","ventana":"v1","teclas":', textos["pc.md"])
+        self.assertIn("ventanas.mirar", P.LINEA_MIRAR)
         self.assertNotIn("ventanas.mirar", textos["pc-local.md"])
         self.assertIn("No puedes mirar ventanas (no ves imágenes)", textos["pc-local.md"])
 
@@ -1229,7 +1245,7 @@ class Ojos:
         return r(foto, pregunta) if callable(r) else dict(r)
 
 
-class VistaBase(Comun, TV.Caso):
+class VistaBase(ConVista, Comun, TV.Caso):
     """La pieza «mirar», cambiada por un doble que hace lo que fija el contrato (§2.3): si falta el permiso de foto, la
     tarjeta; si no, el resultado y una foto_falsa de ESA ventana. `self.dar` se salta todo (para la excepción, E-5)."""
 
@@ -1434,7 +1450,7 @@ class VistaTarjeta(VistaBase):
         self.assertEqual(B.permiso_foto(self.app_id, "gemini", None), "falta")
 
 
-class EscenaMirar:
+class EscenaMirar(ConVista):
     """La escena de la pieza de verdad para «mirar» (como tests_pc_ventanas.PruebasMirar): sesión X11, la captura de
     mentira (CapturaF: un texto «Capas» y un icono sin nombre en la foto FINGIDA) y las manos de mentira. La ventana
     «Dibujo» tiene un lienzo y un solo botón con nombre: leerla da poco."""

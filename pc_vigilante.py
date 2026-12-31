@@ -113,9 +113,10 @@ TEXTOS = {
     "lotes": ("Mis últimas tandas no han conseguido nada: paro para preguntarte o para acabar.",
               "Les meves darreres tandes no han aconseguit res: paro per preguntar-te o per acabar.",
               "My last batches achieved nothing: I'll stop to ask you or finish."),
-    "rechazos_datos": ("Lo que pedía no cuadraba varias veces seguidas: paro para preguntarte o para acabar.",
-                       "El que demanava no quadrava diverses vegades seguides: paro per preguntar-te o per acabar.",
-                       "What I asked for didn't fit several times in a row: I'll stop to ask you or finish."),
+    # (RONDA 2, F.4: encaja con el rechazo de siempre, «Así no se podía: no he tocado nada.»)
+    "rechazos_datos": ("Así no se podía varias veces seguidas: paro para preguntarte o para acabar.",
+                       "Així no es podia diverses vegades seguides: paro per preguntar-te o per acabar.",
+                       "That couldn't be done that way several times in a row: I'll stop to ask you or finish."),
     "insiste": ("Seguía sin avanzar: paro aquí y te cuento lo hecho.",
                 "Continuava sense avançar: paro aquí i t'explico el que he fet.",
                 "Still no progress: I'm stopping here and telling you what was done."),

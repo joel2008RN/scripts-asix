@@ -192,6 +192,11 @@ TEXTOS = {
     "d_sacar": ("Sacar las páginas {paginas} de {vista} a un PDF nuevo, {destino}.",
                 "Treure les pàgines {paginas} de {vista} a un PDF nou, {destino}.",
                 "Take pages {paginas} of {vista} into a new PDF, {destino}."),
+    # (I.4, H20) una sola: «la página 1»
+    "d_sacar_1": ("Sacar la página {paginas} de {vista} a un PDF nuevo, {destino}.",
+                  "Treure la pàgina {paginas} de {vista} a un PDF nou, {destino}.",
+                  "Take page {paginas} of {vista} into a new PDF, {destino}."),
+    "y": (" y ", " i ", " and "),
     "d_separar": ("Separar {vista} en un PDF por página, dentro de la carpeta nueva {destino}.",
                   "Separar {vista} en un PDF per pàgina, dins de la carpeta nova {destino}.",
                   "Split {vista} into one PDF per page, inside the new folder {destino}."),
@@ -199,12 +204,42 @@ TEXTOS = {
     "r_tablas": ("{n} tablas", "{n} taules", "{n} tables"),
     "r_palabras": ("{n} palabras", "{n} paraules", "{n} words"),
     "r_diapos": ("{n} diapositivas", "{n} diapositives", "{n} slides"),
+    # (I.4, H19) en singular cuando es una
+    "r_titulos_1": ("1 título", "1 títol", "1 heading"),
+    "r_tablas_1": ("1 tabla", "1 taula", "1 table"),
+    "r_palabras_1": ("1 palabra", "1 paraula", "1 word"),
+    "r_diapos_1": ("1 diapositiva", "1 diapositiva", "1 slide"),
     "hoja": ("Hoja", "Full", "Sheet"),
 }
 
 
 def _t(clave, idioma, **datos):
     return B.t(clave, idioma, tabla=TEXTOS, **datos)
+
+
+def _cuantos(clave, n, idioma):
+    """(I.4, H19) «1 título», «3 títulos»: el singular cuando es uno."""
+    return _t(clave + "_1", idioma) if n == 1 else _t(clave, idioma, n=n)
+
+
+def _tramos(paginas):
+    """[1, 2, 3, 5] -> ["1-3", "5"]: las páginas seguidas, juntas."""
+    out, k = [], 0
+    while k < len(paginas):
+        j = k
+        while j + 1 < len(paginas) and paginas[j + 1] == paginas[j] + 1:
+            j += 1
+        out.append(str(paginas[k]) if j == k else f"{paginas[k]}-{paginas[j]}")
+        k = j + 1
+    return out
+
+
+def _paginas_texto(paginas, idioma):
+    """(I.4, H20) Las páginas para la persona: «1», «1 y 3», «1-3, 5 y 7» (nunca «[1]»)."""
+    t = _tramos(paginas)
+    if len(t) <= 1:
+        return "".join(t)
+    return ", ".join(t[:-1]) + _t("y", idioma) + t[-1]
 
 
 def _no(clave, estado="no_puedo", **datos):
@@ -2378,7 +2413,8 @@ def validar(op, args, ctx):
             return None, "«paginas» como «2-5» o «1,3,7-9»"
         if len(paginas) > MAX_PAGINAS_PARTIR:
             return None, f"como mucho {MAX_PAGINAS_PARTIR} páginas de golpe"
-        out["paginas"], texto_pags = paginas, str(a.get("paginas")).replace(" ", "")
+        # (I.4, H20) «1-3,5», salga de lo que escribió el modelo o de la lista de una pasada anterior (nunca «[1]»)
+        out["paginas"], texto_pags = paginas, ",".join(_tramos(paginas))
         out["_paginas"] = texto_pags
         destino = a.get("destino")
         if destino:
@@ -2416,13 +2452,13 @@ def describir(op, args, idioma="es"):
         return _t("d_formatos", idioma)
     if op == "crear":
         r = a.get("_resumen") or {}
-        partes = [_t("r_palabras", idioma, n=r.get("palabras", 0))]
+        partes = [_cuantos("r_palabras", r.get("palabras", 0), idioma)]
         if r.get("titulos"):
-            partes.insert(0, _t("r_titulos", idioma, n=r["titulos"]))
+            partes.insert(0, _cuantos("r_titulos", r["titulos"], idioma))
         if r.get("tablas"):
-            partes.append(_t("r_tablas", idioma, n=r["tablas"]))
+            partes.append(_cuantos("r_tablas", r["tablas"], idioma))
         if a.get("formato") == "diapositivas":
-            partes.insert(0, _t("r_diapos", idioma, n=r.get("diapositivas", 0)))
+            partes.insert(0, _cuantos("r_diapos", r.get("diapositivas", 0), idioma))
         frase = _t("d_crear", idioma, tipo=_t("t_" + str(a.get("formato", "txt")), idioma), vista=v, resumen=", ".join(partes))
         return frase + (_t("d_reemplazar", idioma) if a.get("reemplazar") else "")
     if op == "convertir":
@@ -2432,7 +2468,10 @@ def describir(op, args, idioma="es"):
         vistas = [B.limpiar(x, 120, lineas=False) for x in a.get("_vistas", [])]
         return _t("d_juntar", idioma, n=len(vistas), destino=d, lista=", ".join(vistas))
     if op == "sacar_paginas":
-        return _t("d_sacar", idioma, paginas=B.limpiar(a.get("_paginas", ""), 40, lineas=False), vista=v, destino=d)
+        lista = _paginas(a.get("paginas")) or _paginas(a.get("_paginas")) or []
+        texto = _paginas_texto(lista, idioma) if lista else B.limpiar(a.get("_paginas", ""), 40, lineas=False)
+        return _t("d_sacar_1" if len(lista) == 1 else "d_sacar", idioma, paginas=B.limpiar(texto, 60, lineas=False),
+                  vista=v, destino=d)
     if op == "separar_pdf":
         return _t("d_separar", idioma, vista=v, destino=d)
     return _t("op_desconocida", idioma, op=B.limpiar(op, 30, lineas=False))

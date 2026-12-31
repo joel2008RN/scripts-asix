@@ -98,8 +98,9 @@ OPS = {
     "cambiar_texto": {"nivel": 1, "args": ("ref", "buscar", "poner", "todas"), "pide": ("ref", "buscar", "poner"),
                       "segundos": 10},
     "renombrar": {"nivel": 1, "args": ("ref", "nombre"), "pide": ("ref", "nombre"), "segundos": 5},
-    "mover": {"nivel": 1, "nivel_max": 2, "args": ("refs", "a"), "pide": ("refs", "a"), "segundos": 120},
-    "copiar": {"nivel": 1, "args": ("refs", "a"), "pide": ("refs", "a"), "segundos": 180},
+    # (I.3, H25) «nombre»: con una sola cosa, el nombre que tendrá en «a» (copiar con otro nombre es UNA operación)
+    "mover": {"nivel": 1, "nivel_max": 2, "args": ("refs", "a", "nombre"), "pide": ("refs", "a"), "segundos": 120},
+    "copiar": {"nivel": 1, "args": ("refs", "a", "nombre"), "pide": ("refs", "a"), "segundos": 180},
     "ordenar": {"nivel": 1, "args": ("ref", "por", "reglas"), "pide": ("ref",), "segundos": 120},
     "comprimir": {"nivel": 1, "args": ("refs", "nombre", "en", "formato"), "pide": ("refs",), "segundos": 180},
     "descomprimir": {"nivel": 1, "args": ("ref", "en"), "pide": ("ref",), "segundos": 180},
@@ -202,6 +203,13 @@ PROPIOS = {
     "d_copiar": ("Copiar {lista} a {destino}. No se pisa nada; se puede deshacer.",
                  "Copiar {lista} a {destino}. No es trepitja res; es pot desfer.",
                  "Copy {lista} to {destino}. Nothing is overwritten; it can be undone."),
+    # (I.3) con otro nombre
+    "d_mover_nombre": ("Mover {lista} a {destino} con el nombre «{nombre}». No se pisa nada; se puede deshacer.",
+                       "Moure {lista} a {destino} amb el nom «{nombre}». No es trepitja res; es pot desfer.",
+                       "Move {lista} to {destino} with the name «{nombre}». Nothing is overwritten; it can be undone."),
+    "d_copiar_nombre": ("Copiar {lista} a {destino} con el nombre «{nombre}». No se pisa nada; se puede deshacer.",
+                        "Copiar {lista} a {destino} amb el nom «{nombre}». No es trepitja res; es pot desfer.",
+                        "Copy {lista} to {destino} with the name «{nombre}». Nothing is overwritten; it can be undone."),
     "d_ordenar": ("Ordenar {vista} {como}. Antes te enseño la lista de lo que se moverá.",
                   "Ordenar {vista} {como}. Abans t'ensenyo la llista del que es mourà.",
                   "Tidy up {vista} {como}. First I show you the list of what will move."),
@@ -255,8 +263,21 @@ PROPIOS = {
                 "It was already like that: nothing changed."),
     "r_movidos": ("He movido {n} a {destino}.", "He mogut {n} a {destino}.", "I moved {n} to {destino}."),
     "r_copiados": ("He copiado {n} a {destino}.", "He copiat {n} a {destino}.", "I copied {n} to {destino}."),
-    "r_otro_nombre": ("{n} con otro nombre para no pisar nada.", "{n} amb un altre nom per no trepitjar res.",
-                      "{n} with another name so nothing is overwritten."),
+    # (I.3) con el nombre que se ha pedido
+    "r_movido_como": ("He movido {n} a {destino} con el nombre «{nombre}».", "He mogut {n} a {destino} amb el nom «{nombre}».",
+                      "I moved {n} to {destino} with the name «{nombre}»."),
+    "r_copiado_como": ("He copiado {n} a {destino} con el nombre «{nombre}».",
+                       "He copiat {n} a {destino} amb el nom «{nombre}».", "I copied {n} to {destino} with the name «{nombre}»."),
+    # (I.4, H26) qué se ha copiado o movido: «1 archivo», «2 archivos y 1 carpeta»
+    "n_archivo": ("1 archivo", "1 fitxer", "1 file"),
+    "n_archivos": ("{n} archivos", "{n} fitxers", "{n} files"),
+    "n_carpeta": ("1 carpeta", "1 carpeta", "1 folder"),
+    "n_carpetas": ("{n} carpetas", "{n} carpetes", "{n} folders"),
+    "n_y": ("{a} y {b}", "{a} i {b}", "{a} and {b}"),
+    "r_otro_nombre": ("{n} de ellos con otro nombre para no pisar nada.", "{n} d'ells amb un altre nom per no trepitjar res.",
+                      "{n} of them with another name so nothing is overwritten."),
+    "r_otro_nombre_1": ("Con otro nombre, «{nombre}», para no pisar nada.", "Amb un altre nom, «{nombre}», per no trepitjar res.",
+                        "With another name, «{nombre}», so nothing is overwritten."),
     "r_saltados": ("No he tocado {n} (ocultos, accesos directos, claves u otro disco).",
                    "No he tocat {n} (amagats, accessos directes, claus o un altre disc).",
                    "I left {n} untouched (hidden, shortcuts, keys or another disk)."),
@@ -378,6 +399,10 @@ PROPIOS = {
     "ap_renombrar": ("Renombrar {vista} a {nombre}", "Reanomenar {vista} a {nombre}", "Rename {vista} to {nombre}"),
     "ap_mover": ("Mover {lista} a {destino}", "Moure {lista} a {destino}", "Move {lista} to {destino}"),
     "ap_copiar": ("Copiar {lista} a {destino}", "Copiar {lista} a {destino}", "Copy {lista} to {destino}"),
+    "ap_mover_nombre": ("Mover {lista} a {destino} con el nombre «{nombre}»", "Moure {lista} a {destino} amb el nom «{nombre}»",
+                        "Move {lista} to {destino} with the name «{nombre}»"),
+    "ap_copiar_nombre": ("Copiar {lista} a {destino} con el nombre «{nombre}»",
+                         "Copiar {lista} a {destino} amb el nom «{nombre}»", "Copy {lista} to {destino} with the name «{nombre}»"),
     "ap_ordenar": ("Ordenar {vista} {como}", "Ordenar {vista} {como}", "Tidy up {vista} {como}"),
     "ap_comprimir": ("Comprimir en {vista}", "Comprimir a {vista}", "Compress into {vista}"),
     "ap_descomprimir": ("Descomprimir {vista} en {destino}", "Descomprimir {vista} a {destino}",
@@ -717,6 +742,7 @@ def _crear_con(ruta, rellenar):
                 except OSError:
                     pass
         st = os.stat(ruta.nombre, dir_fd=dfd, follow_symlinks=False)
+        # (I.1) tamaño y fecha: al deshacer, solo se quita si sigue siendo ESTE archivo
         return {"tipo": "creado", "real": ruta.real, "carpeta": False, "bytes": st.st_size, "mtime": st.st_mtime_ns}
     finally:
         os.close(dfd)
@@ -835,6 +861,20 @@ def _ref_de(ctx, real, tipo, vista_=None):
     return ctx.refs.poner("c" if tipo == "carpeta" else "a", real, vista_ or B.vista(real))
 
 
+def _cuantas_cosas(tipos, idioma):
+    """(I.4, H26) «1 archivo», «3 archivos», «1 carpeta», «2 archivos y 1 carpeta»: qué se ha copiado o movido."""
+    na = sum(1 for x in tipos if x != "carpeta")
+    nc = sum(1 for x in tipos if x == "carpeta")
+    partes = []
+    if na:
+        partes.append(_t("n_archivo", idioma) if na == 1 else _t("n_archivos", idioma, n=na))
+    if nc:
+        partes.append(_t("n_carpeta", idioma) if nc == 1 else _t("n_carpetas", idioma, n=nc))
+    if len(partes) == 2:
+        return _t("n_y", idioma, a=partes[0], b=partes[1])
+    return partes[0] if partes else _t("n_archivos", idioma, n=0)
+
+
 def _lista_vistas(vistas, idioma, n=4):
     vistas = [v for v in vistas if v]
     if len(vistas) <= n:
@@ -904,8 +944,22 @@ def _numero(v, nombre, minimo, maximo, entero=True):
     return B.numero(v, nombre, minimo, maximo, entero=entero)     # (el mismo en todas las piezas: sin nan ni inf)
 
 
+# (A.4, H10) «tipo» que quiere decir «todo»: sin filtro (nunca «vacía con ese tipo» por un filtro mal escrito)
+_TIPO_TODO = frozenset(("", "todos", "todo", "tots", "tot", "all", "any", "everything", "cualquiera", "qualsevol", "*"))
+MOTIVO_TIPO = ("«tipo» no vale «{v}»: carpeta, archivo, un tipo (imagenes, pdf, documentos, hojas, presentaciones, "
+               "comprimidos, musica, videos, discos, instaladores, codigo) o una extensión con punto («.iso»); para "
+               "verlo todo, no pongas «tipo»")
+
+
 def _tipo_filtro(v):
-    p = _plegar(v).replace(" ", "_").lstrip(".")
+    """El filtro de «tipo»: "" (sin filtro: «todos», «all», vacío…), "carpeta", "archivo", "cat:<tipo>" o
+    "ext:<extensión>"; None si no vale. (A.4) Una extensión vale con punto («.iso»), con «ext:» o si es conocida («pdf»,
+    «iso», «txt»…): una palabra cualquiera («cosas») no es una extensión."""
+    p = _plegar(v).replace(" ", "_")
+    if p in _TIPO_TODO:
+        return ""
+    con_punto = p.startswith(".")
+    p = p.lstrip(".")
     # (lo que ya sale de aquí vuelve a valer: `validar` tiene que poder pasar dos veces)
     previo = re.fullmatch(r"(cat|ext):(.+)", p)
     if previo:
@@ -919,7 +973,7 @@ def _tipo_filtro(v):
     p = _ALIAS_CAT.get(p, p)
     if any(p == c for c, _, _ in CATEGORIAS):
         return "cat:" + p
-    if re.fullmatch(r"[a-z0-9]{1,10}", p):
+    if re.fullmatch(r"[a-z0-9]{1,10}", p) and (con_punto or p in _EXT_CAT or p in TEXTO_EXT):
         return "ext:" + p
     return None
 
@@ -1133,8 +1187,9 @@ def validar(op, args, ctx):
         elif k == "tipo":
             f = _tipo_filtro(v)
             if f is None:
-                return None, "«tipo»: carpeta, archivo, una extensión («pdf») o un tipo (imagenes, documentos, codigo…)"
-            out[k] = f
+                return None, MOTIVO_TIPO.format(v=_corto(str(v), 30))
+            if f:                                    # ("" = «todos»: sin filtro)
+                out[k] = f
         elif k == "por":
             p = _plegar(v)
             p = {"extension": "tipo", "tipos": "tipo", "type": "tipo", "mes": "fecha", "date": "fecha",
@@ -1165,7 +1220,8 @@ def validar(op, args, ctx):
         out["en"], vistas["en"] = _valor_lugar("practicas", ctx, True, [])[0]
     if op == "buscar":
         if "en" not in out:
-            out["en"], vistas["en"] = _valor_lugar("personal", ctx, True, [])[0]
+            # (A.3, H11) sin «en» ya no es «toda la carpeta personal»: eso solo si se pide a propósito
+            return None, MOTIVO_SIN_EN
         if not any(k in out for k in ("nombre", "contiene", "tipo", "dias", "mayor_mb", "menor_mb")):
             return None, "di qué buscar: «nombre», «contiene», «tipo», «dias» o «mayor_mb»"
     if op == "ordenar":
@@ -1174,6 +1230,8 @@ def validar(op, args, ctx):
             return None, "para ordenar por reglas hacen falta «reglas» (como «pdf=Apuntes; jpg=Fotos»)"
         if out["por"] != "reglas":
             out.pop("reglas", None)
+    if op in ("mover", "copiar") and "nombre" in out and len(out.get("refs") or []) != 1:
+        return None, "«nombre» solo vale con una sola cosa en «refs» (el nombre que tendrá en «a»)"
     if op == "comprimir":
         out.setdefault("formato", "zip")
     if op == "escribir":
@@ -1193,6 +1251,12 @@ def validar(op, args, ctx):
     out["_vistas"] = vistas
     out["_lectura"] = sorted(set(lectura))
     return out, None
+
+
+# (A.3) buscar sin «en»
+MOTIVO_SIN_EN = ("di dónde buscar con «en»: la carpeta que ha dicho la persona, una carpeta de siempre (descargas, "
+                 "documentos, escritorio, imagenes, musica, videos, practicas) o una referencia (c3); toda la carpeta "
+                 'personal, solo con "en": "personal"')
 
 
 # ================================================================ 10. DESCRIBIR (la tarjeta y el registro)
@@ -1233,7 +1297,10 @@ def describir(op, args, idioma="es"):
     elif op == "renombrar":
         frase = _t("d_renombrar", idioma, vista=vista_, nombre=nombre)
     elif op in ("mover", "copiar"):
-        frase = _t("d_" + op, idioma, lista=lista, destino=destino)
+        if nombre:
+            frase = _t(f"d_{op}_nombre", idioma, lista=lista, destino=destino, nombre=nombre)
+        else:
+            frase = _t("d_" + op, idioma, lista=lista, destino=destino)
     elif op == "ordenar":
         frase = _t("d_ordenar", idioma, vista=vista_, como=_t("por_" + args.get("por", "tipo"), idioma))
     elif op == "comprimir":
@@ -1508,6 +1575,97 @@ def _buscar(a, ctx, idioma):
     if corte:
         texto += " " + _t("r_buscar_corte", idioma, motivo=motivo_corte)
     return B.resultado("hecho", texto, o, refs={r: refs[r] for r in [ref_raiz] + claves[:k]}, comprobado=corte is None)
+
+
+def un_resultado(real: str, ctx, idioma: str) -> dict:
+    """(A.1) El resultado de archivos.buscar con UNA sola coincidencia, con la misma forma que `_buscar` (obs
+    «buscar en … (ok) · 1 encontrados …», fila con su referencia, `refs`), sin recorrer nada. `real` es la ruta real de
+    algo que ya se sabe que existe (lo ha comprobado quien llama); solo se mira si es carpeta o archivo. (Ronda 2) Ni
+    tamaño ni fecha: es una carpeta para la que aún no hay permiso de mirar, y de dentro solo sale el nombre que
+    escribió la persona y dónde está (la tarjeta saldrá al usarlo)."""
+    idioma = idioma if idioma in B.IDIOMAS else "es"
+    B._guardia(real)
+    st = os.lstat(real)
+    tipo = "carpeta" if stat.S_ISDIR(st.st_mode) else "archivo"
+    padre = B.vista(os.path.dirname(real))
+    ref = _ref_de(ctx, real, tipo)
+    vista_ = B.vista(real)
+    fila = f"{ref} {_corto(os.path.basename(real), 60)} · en {_corto(padre, 40)}"
+    o = B.obs(f"buscar en {_m(padre)} (ok) · 1 encontrados", fila[:200], origen=f"búsqueda en {_m(padre)}", ctx=ctx)
+    return B.resultado("hecho", _t("r_buscar", idioma, n=1, vista=padre), o, refs={ref: vista_}, comprobado=True)
+
+
+def carpetas_a_cambiar(op: str, args: dict, ctx) -> list:
+    """(B) Las carpetas REALES para las que `hacer(op, args)` sacaría hoy la tarjeta de carpeta («¿Dejas que el
+    Asistente cambie…?» o la de mirar de esa misma carpeta). Sin pedir ni tocar nada: usa `B.resolver(…)` y, si da
+    «necesita_permiso», toma `permiso["clave"]`. [] si no hace falta ninguna o no se puede saber. Nunca lanza.
+    crear_carpeta, escribir → en · comprimir, descomprimir → donde va lo nuevo · renombrar, papelera → la carpeta de
+    ref · mover → la carpeta de cada ref y `a` · copiar → `a` · ordenar y lo demás → []."""
+    try:
+        return _carpetas_a_cambiar(_op(op), args if isinstance(args, dict) else {}, ctx)
+    except B.PruebaTocaOrdenador:
+        raise
+    except Exception:  # noqa: BLE001  (si no se puede saber: ninguna, y las tarjetas saldrán como hoy)
+        return []
+
+
+def _carpetas_a_cambiar(op, a, ctx):
+    out = []
+
+    def lista(v):
+        return [x for x in v if isinstance(x, str) and x] if isinstance(v, list) else []
+
+    def pide(entrada, para="escribir"):
+        # (solo referencias, carpetas de siempre o rutas enteras: un texto suelto no es ningún sitio)
+        if not isinstance(entrada, str) or not entrada or not (B.es_ref(entrada) or entrada in _CARPETAS.values()
+                                                         or entrada.startswith(("/", "~"))):
+            return
+        r, fallo = B.resolver(entrada, para, ctx)
+        if fallo is not None:
+            perm = fallo.get("permiso")
+            if fallo.get("estado") == "necesita_permiso" and isinstance(perm, dict) and perm.get("tipo") == "carpeta" \
+                    and isinstance(perm.get("clave"), str) and perm["clave"] not in out:
+                out.append(perm["clave"])
+            return
+
+    def real_de(ref):
+        e = ctx.refs.ver(ref, ("c", "a")) if B.es_ref(ref) else None
+        return e["valor"] if e and isinstance(e.get("valor"), str) else None
+
+    def con_su_carpeta(ref):
+        pide(_entrada(ref))                      # (si es una carpeta, la suya; si es un archivo, la de arriba)
+        real = real_de(_entrada(ref))
+        if real:
+            pide(os.path.dirname(os.path.realpath(real)))     # (cambiar algo cambia la carpeta donde está)
+    if op in ("crear_carpeta", "escribir"):
+        pide(_entrada(a.get("en") or "practicas"))
+    elif op == "comprimir":
+        if a.get("en"):
+            pide(_entrada(a["en"]))
+        else:
+            refs = lista(a.get("refs"))
+            real = real_de(_entrada(refs[0])) if refs else None
+            if real:
+                pide(os.path.dirname(os.path.realpath(real)))
+    elif op == "descomprimir":
+        if a.get("en"):
+            pide(_entrada(a["en"]))
+        else:
+            real = real_de(_entrada(a.get("ref") or ""))
+            if real:
+                pide(os.path.dirname(os.path.realpath(real)))
+    elif op == "renombrar":
+        con_su_carpeta(a.get("ref") or "")
+    elif op == "papelera":
+        for ref in lista(a.get("refs")):
+            con_su_carpeta(ref)
+    elif op == "mover":
+        pide(_entrada(a.get("a") or ""))
+        for ref in lista(a.get("refs")):
+            con_su_carpeta(ref)
+    elif op == "copiar":
+        pide(_entrada(a.get("a") or ""))
+    return out
 
 
 def _firma(b):
@@ -1807,15 +1965,26 @@ def _mover_copiar(op, a, ctx, idioma):
     mover = op == "mover"
     destino = _carpeta(a["a"], "escribir", ctx)
     fuentes = _fuentes(a, "escribir" if mover else "leer", ctx, cambiar=mover)
-    plan, reservados, ya, otro_nombre = [], set(), 0, 0
+    plan, reservados, ya, otro_nombre, ultimo_otro = [], set(), 0, 0, ""
     for f in fuentes:
         if f.tipo == "carpeta" and _dentro(destino.real, f.real):
             raise _no("dentro_de_si", vista=f.vista)
-        if mover and f.padre == destino.real:
+        pedido = a.get("nombre")                     # (I.3) el nombre que tendrá (solo con una sola cosa)
+        if mover and f.padre == destino.real and (not pedido or pedido == f.nombre):
             ya += 1
             continue
-        nuevo, nombre = _nombre_libre(destino, f.nombre, f.tipo == "carpeta", ctx, reservados)
-        otro_nombre += nombre != f.nombre
+        if pedido:
+            nuevo, fallo = B.hijo(destino, pedido, "escribir", ctx)
+            if fallo:
+                raise _Corta(fallo)
+            if nuevo.existe or os.path.lexists(nuevo.real):
+                raise B.NoSePuede("ya_existe", vista=nuevo.vista)   # (lo ha pedido con ese nombre: no se cambia solo)
+            nombre = pedido
+        else:
+            nuevo, nombre = _nombre_libre(destino, f.nombre, f.tipo == "carpeta", ctx, reservados)
+            otro_nombre += nombre != f.nombre
+            if nombre != f.nombre:
+                ultimo_otro = nombre
         otro_disco = mover and not _mismo_disco(f, destino)
         arbol, saltados, bytes_ = [], {}, f.bytes
         if f.tipo == "carpeta" and (not mover or otro_disco):
@@ -1863,12 +2032,21 @@ def _mover_copiar(op, a, ctx, idioma):
         return _final_a_medias(op, ctx, idioma, pasos, _t("ap_" + op, idioma, lista=_lista_vistas(
             [p["de"].vista for p in plan[:hechos + 1]], idioma), destino=destino.vista),
                                hechos, len(plan), error)
-    id_ = B.apuntar(ctx, op, _t("ap_" + op, idioma, lista=_lista_vistas([p["de"].vista for p in plan], idioma),
-                                destino=destino.vista), pasos)
+    pedido = a.get("nombre")
+    lista_ap = _lista_vistas([p["de"].vista for p in plan], idioma)
+    apunte = (_t(f"ap_{op}_nombre", idioma, lista=lista_ap, destino=destino.vista, nombre=pedido) if pedido
+              else _t("ap_" + op, idioma, lista=lista_ap, destino=destino.vista))
+    id_ = B.apuntar(ctx, op, apunte, pasos)
     bien = all(os.path.lexists(p["a"].real) and (not mover or not os.path.lexists(p["de"].real)) for p in plan)
     n = len(plan)
-    texto = _t("r_movidos" if mover else "r_copiados", idioma, n=n, destino=destino.vista)
-    if otro_nombre:
+    cosas = _cuantas_cosas([p["de"].tipo for p in plan], idioma)
+    if pedido:
+        texto = _t("r_movido_como" if mover else "r_copiado_como", idioma, n=cosas, destino=destino.vista, nombre=pedido)
+    else:
+        texto = _t("r_movidos" if mover else "r_copiados", idioma, n=cosas, destino=destino.vista)
+    if otro_nombre == 1 and n == 1:
+        texto += " " + _t("r_otro_nombre_1", idioma, nombre=ultimo_otro)
+    elif otro_nombre:
         texto += " " + _t("r_otro_nombre", idioma, n=otro_nombre)
     saltados = {}
     for p in plan:
@@ -1890,23 +2068,30 @@ def _mover_copiar(op, a, ctx, idioma):
 
 
 def _copiar_arbol(nuevo, arbol, ctx, pasos):
-    """Copia una carpeta (ya recorrida con _arbol) a `nuevo`. Para deshacer basta con su carpeta de arriba, que se
-    apunta en `pasos` lo primero: si se corta a medias, lo copiado se puede deshacer igual."""
-    pasos += B.crear_carpeta(nuevo, ctx)
-    raiz = _res_dentro(nuevo.real, "escribir", ctx)
-    mapa = {"": raiz}
-    for tipo, rel, r in arbol:
-        if ctx.parar():
-            raise B.NoSePuede("parado", estado="fallo")
-        padre = mapa.get(os.path.dirname(rel))
-        if padre is None:
-            continue
-        destino = _hijo_dentro(padre, os.path.basename(rel), "escribir", ctx)
-        if tipo == "carpeta":
-            B.crear_carpeta(destino, ctx)
-            mapa[rel] = _res_dentro(destino.real, "escribir", ctx)
-        else:
-            B.copiar_archivo(r, destino, ctx)
+    """Copia una carpeta (ya recorrida con _arbol) a `nuevo`. Para deshacer se apunta su carpeta de arriba, lo primero
+    (si se corta a medias, lo copiado se puede deshacer igual), y (I.1) al acabar, aunque sea a medias, la huella de lo
+    que ha quedado dentro: al deshacer, esa carpeta solo se quita si dentro sigue EXACTAMENTE eso."""
+    arriba = B.crear_carpeta(nuevo, ctx)
+    pasos += arriba
+    try:
+        raiz = _res_dentro(nuevo.real, "escribir", ctx)
+        mapa = {"": raiz}
+        for tipo, rel, r in arbol:
+            if ctx.parar():
+                raise B.NoSePuede("parado", estado="fallo")
+            padre = mapa.get(os.path.dirname(rel))
+            if padre is None:
+                continue
+            destino = _hijo_dentro(padre, os.path.basename(rel), "escribir", ctx)
+            if tipo == "carpeta":
+                B.crear_carpeta(destino, ctx)
+                mapa[rel] = _res_dentro(destino.real, "escribir", ctx)
+            else:
+                B.copiar_archivo(r, destino, ctx)
+    finally:
+        h = B.huella_arbol(nuevo.real)
+        if h:
+            arriba[0]["arbol"] = h
 
 
 def _mover(a, ctx, idioma):
@@ -2374,6 +2559,7 @@ def _sacar(z, formato, entradas, r, en, base, ctx, idioma):
             hechos += 1
     except B.NoSePuede as x:
         error = x
+    B.anotar_arbol(id_, raiz_nueva.real)          # (I.1) lo que ha quedado dentro, para deshacerlo solo si sigue igual
     if error is not None:
         agotado = getattr(ctx, "agotado", False)
         motivo = _t("tiempo", idioma) if agotado else error.texto(idioma)

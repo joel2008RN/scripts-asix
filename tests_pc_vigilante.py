@@ -794,6 +794,20 @@ class RechazosDeDatos(unittest.TestCase):
                     self.assertIsNone(c)
             self.assertEqual((c.motivo, c.que), ("rechazos_datos", "frenar"))
 
+    def test_ronda2_el_freno_habla_como_el_rechazo_de_siempre(self):
+        # (RONDA 2, F.4: decía «no cuadraba», la palabra que se quitó de los rechazos; ahora empieza como ellos)
+        import pc_puente as P
+        viejas = ("No he hecho nada", "no cuadraba", "No he fet res", "no quadrava", "I did nothing", "didn't fit",
+                  "did not make sense", "otra manera", "altra manera", "another way", "lo volverá", "ho tornarà", "will try")
+        es, ca, en = V.TEXTOS["rechazos_datos"]
+        for vieja in viejas:
+            self.assertNotIn(vieja, es + ca + en)
+        for frase, rechazo in zip((es, ca, en), P.TEXTOS["rechazo"]):
+            inicio = rechazo.split(":")[0]
+            self.assertTrue(frase.startswith(inicio), (frase, inicio))
+        self.assertEqual([f.split(":")[0] for f in P.TEXTOS["rechazo"]],
+                         ["Así no se podía", "Així no es podia", "That couldn't be done that way"])
+
     def test_lo_que_no_se_vio_entero_se_puede_volver_a_pedir(self):
         v = V.VigilantePC()
         a = {"ref": "a1"}

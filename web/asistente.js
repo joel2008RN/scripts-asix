@@ -215,7 +215,8 @@
   };
   // la IA integrada: lo que pasa en la página mientras llega el servidor (botones que no se pulsan dos veces, «Quitar» en
   // dos clics, la frase de un fallo al pedir) y la tarjeta del primer uso, si está pintada
-  const L = { pidiendo: false, probando: false, armado: null, aviso: null, avisoT: null };
+  // (ilVisto / servVisto: lo último que se supo de la IA integrada y de su servicio «local»; RONDA 2, H.2)
+  const L = { pidiendo: false, probando: false, armado: null, aviso: null, avisoT: null, ilVisto: null, servVisto: null };
   let piezasPrimerUso = null;
   // solo para el aspecto: el último estado visto de cada paso del plan y de los apartados (lo usa recien())
   const vistos = new Map();
@@ -1448,6 +1449,11 @@
         b.setAttribute("aria-label", tx.fila + String(f.texto || ""));
         b.addEventListener("click", () => deshacerPC(f, b));
         li.append(b);
+        // (I.2) por qué todavía no se puede («Deshaz antes: «…».»): a la vista, no solo en el botón apagado
+        if (f.se_puede !== true && typeof f.motivo === "string" && f.motivo) {
+          b.title = f.motivo;
+          li.append(nodo("span", "a-pc-motivo", recorta(f.motivo, 300)));
+        }
       }
       ul.append(li);
     }
@@ -2913,10 +2919,20 @@
   }
 
   // repinta las dos tarjetas y la opción del selector con el último estado conocido; si la instalación sigue, sondea
-  function pintarLocales() {
+  // (RONDA 2, H.2) Lo último que se sabe de la IA integrada: el del estado y, si UNA consulta del estado ha fallado
+  // (S.estado null: la app no ha contestado esa vez), el último que llegó. Así la tarjeta no desaparece, con lo que
+  // acaba de pasar al pulsar un botón, justo cuando la persona la está mirando
+  function ilConocido() {
     const e = S.estado;
-    const il = e ? e.ia_local : null;
-    const serv = e && e.servicios ? e.servicios.local : null;
+    if (e) {
+      L.ilVisto = e.ia_local || null;
+      L.servVisto = e.servicios ? e.servicios.local || null : null;
+    }
+    return { il: L.ilVisto, serv: L.servVisto };
+  }
+
+  function pintarLocales() {
+    const { il, serv } = ilConocido();
     if (L.aviso && il && il.fase !== L.aviso.fase) quitarAviso();          // otra fase: lo que decía ya no vale
     const ui = { pidiendo: L.pidiendo, probando: L.probando, armado: !!L.armado, aviso: L.aviso };
     const v = vistaLocal(il, serv, ui);
@@ -2971,7 +2987,7 @@
   function quitarAviso() { clearTimeout(L.avisoT); L.avisoT = null; L.aviso = null; }
   function ponerAviso(texto) {
     quitarAviso();
-    L.aviso = { fase: ((S.estado && S.estado.ia_local) || {}).fase, texto };
+    L.aviso = { fase: (ilConocido().il || {}).fase, texto };
     L.avisoT = setTimeout(() => { quitarAviso(); pintarLocales(); }, AVISO_LOCAL_MS);
   }
 

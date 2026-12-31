@@ -119,6 +119,9 @@ SERVICIOS_VISTA = ("gemini", "nvidia")
 FOTOS_SIN_VIGILANTE = 4         # (vista) fotos por tarea si no hay vigilante (el mismo tope que el suyo)
 NO_VE_LOCAL = "Con la IA integrada no puedo mirar ventanas: no ve imágenes. Díselo a la persona."
 NO_VE = "Tu servicio de IA no ve imágenes: no puedo mirar ventanas. Díselo a la persona."
+# (G) «mirar» está apagado hasta probarlo de verdad (lo decide SOLO pc_base.vista_encendida)
+NO_VISTA = ("Mirar ventanas (la foto) no está encendido en esta versión: lee la ventana (ventanas.leer) o pregunta a la "
+            "persona.")
 MIRAR_SOLA = "ventanas.mirar va sola, no en un lote."
 NO_CUADRA_FOTO = "No he mandado la foto: no cuadraba con lo pedido."
 # Tarjetas de permiso de «dónde» (carpeta, aplicación, sitio web): «Solo esta vez / Siempre / No».
@@ -167,10 +170,16 @@ REQUERIDOS = {("sistema", "ping"): ("destino",), ("orden", "orden"): ("orden",),
               ("ventanas", "cerrar"): ("ventana",), ("ventanas", "secuencia"): ("ventana", "pasos"),
               ("navegador", "abrir"): ("url",), ("navegador", "pulsar"): ("ref",), ("navegador", "escribir"): ("ref", "texto"),
               ("navegador", "elegir"): ("ref", "opcion"), ("navegador", "enviar"): ("ref",), ("navegador", "descargar"): ("ref",)}
-PISTAS = {("archivos", "listar"): "orden: nombre|fecha|tamaño", ("archivos", "ordenar"): "por: tipo|fecha|reglas",
+PISTAS = {("archivos", "listar"): "orden: nombre|fecha|tamaño · tipo: carpeta|archivo|pdf|imagenes… (sin tipo = todo)",
+          ("archivos", "ordenar"): "por: tipo|fecha|reglas",
           ("docs", "crear"): "formato: docx|odt|pdf|md|txt|csv|xlsx|diapositivas; contenido en Markdown",
-          ("navegador", "leer"): "que: todo|texto|elementos", ("archivos", "buscar"): "en: carpeta; nombre o contiene",
-          ("ventanas", "secuencia"): 'pasos: [{"que":"tecla","teclas":"Tab"}, {"que":"pulsar","elemento":"e5"}…]'}
+          ("navegador", "leer"): "que: todo|texto|elementos",
+          ("archivos", "buscar"): ("en: donde ha dicho la persona (obligatorio); nombre o contiene · si ha escrito la ruta, "
+                                   "no busques: usa documentos/Nombre"),
+          ("ventanas", "secuencia"): 'pasos: [{"que":"tecla","teclas":"Tab"}, {"que":"pulsar","elemento":"e5"}…]',
+          # (I.3, H25) copiar o mover con otro nombre es UNA operación (y UNA tarjeta)
+          ("archivos", "copiar"): "a: carpeta de destino (la misma, para una copia al lado) · nombre: otro nombre (una sola cosa)",
+          ("archivos", "mover"): "nombre: otro nombre al llegar (una sola cosa); solo cambiar el nombre: archivos.renombrar"}
 PISTAS[("sistema", "equipo")] = "nombre: true solo si la persona pregunta cómo se llama su equipo"     # (H4)
 _SECRETOS_EN = {"ventanas": ("texto", "opcion", "pregunta"), "navegador": ("texto", "opcion"), "orden": ("orden",)}
 _TEXTOS_LARGOS = ("texto", "contenido", "poner", "buscar", "orden")
@@ -268,7 +277,27 @@ TEXTOS = {
     "no_mirada": ("No he podido mirar la ventana: la foto no se ha mandado.",
                   "No he pogut mirar la finestra: la foto no s'ha enviat.",
                   "I couldn't look at the window: the photo was not sent."),
+    # (A.2, A.6) la pista al modelo en vez de la tarjeta de una carpeta grande
+    "pista_sitio": ("Miro solo donde has dicho.", "Miro només on has dit.", "I'll only look where you said."),
+    # (B) una sola tarjeta para un cambio: la de la tanda lleva el permiso de la carpeta
+    "primera_vez": ("Es la primera vez que cambio algo en {vista}.", "És la primera vegada que canvio alguna cosa a {vista}.",
+                    "This is the first time I change something in {vista}."),
+    "b_siempre_carpeta": ("Siempre en esta carpeta", "Sempre en aquesta carpeta", "Always in this folder"),
+    # (G) «mirar» apagado
+    "mirar_apagado": ("Mirar ventanas en foto no está disponible en esta versión.",
+                      "Mirar finestres en foto no està disponible en aquesta versió.",
+                      "Looking at windows in a photo is not available in this version."),
 }
+
+# (A.2) Cuántos trozos de lo que ha escrito la persona se miran, como mucho, para la pista de un nombre suelto (un texto
+# pegado muy largo no puede hacer que cada tarjeta de una carpeta grande tarde segundos)
+TOPE_NOMBRES_A2 = 300
+# (A.1) La nota para el modelo cuando el nombre que busca lo ha escrito la persona y está justo ahí.
+NOTA_ATAJO = "(es el nombre que ha escrito la persona y está justo ahí; no he mirado qué más hay)"
+# (C.3) Lo que dice la tarjeta de una orden y no hace falta repetir en lo hecho («En tu ordenador: Ejecutar en tu
+# ordenador: …»): (prefijo de pc_orden «d_orden», cómo empieza lo hecho)
+_ORDEN_HECHA = (("Ejecutar en tu ordenador: ", "Ejecutar"), ("Executar al teu ordinador: ", "Executar"),
+                ("Run on your computer: ", "Run"))
 
 # Lo que ve el modelo cuando una parte no cabe (lo dice la guía: instrucciones/pc.md).
 NO_CABE = " (no cabe aquí: pide esa operación otra vez, SOLA)"
@@ -555,7 +584,10 @@ class Sesion:
         self._llamadas = 0
         self._leido = False              # la tarea ya ha leído algo del ordenador
         self._cerrada = False
-        self.vision = None               # (vista) el motor que ve imágenes, o None: entonces «mirar» no existe
+        self._pistas = set()             # (A.2, A.6, A.7) las pistas ya dadas en esta tarea: cada una sale UNA vez
+        self._memo = {}                  # (A) lo calculado de lo que ha escrito la persona; se vacía con cada texto suyo
+        #                                  y al empezar cada pedir()/responder() (nunca guarda nada del disco)
+        self.vision = None              # (vista) el motor que ve imágenes, o None: entonces «mirar» no existe
         self._ojos = None                # (vista) quien manda la foto a ese motor (lo da el agente)
         self._fotos_ok = set()           # (vista) ids de las fotos que se pueden mandar AHORA (solo durante `ojos`)
         self._miradas = 0
@@ -568,9 +600,10 @@ class Sesion:
     def poner_vision(self, vision, ojos):
         """(vista) El motor que ve imágenes para esta tarea ({"servicio": "gemini"|"nvidia", "nombre", "modelo"}, de
         motores.motor_vision()) y la función que le manda la foto (`ojos(foto, pregunta)`), o None. El agente lo llama
-        antes de cada pedir()/responder(). Con la IA integrada, siempre None: no ve imágenes."""
-        ok = (not self.local and isinstance(vision, dict) and vision.get("servicio") in SERVICIOS_VISTA
-              and callable(ojos))
+        antes de cada pedir()/responder(). Con la IA integrada, siempre None: no ve imágenes. (G) Con «mirar» apagado
+        (pc_base.vista_encendida), también None: ni catálogo, ni pistas, ni foto."""
+        ok = (B.vista_encendida() and not self.local and isinstance(vision, dict)
+              and vision.get("servicio") in SERVICIOS_VISTA and callable(ojos))
         with self._cerrojo:
             self.vision = {"servicio": str(vision["servicio"]), "nombre": _plano(vision.get("nombre") or "", 40),
                            "modelo": str(vision.get("modelo") or "")} if ok else None
@@ -596,6 +629,7 @@ class Sesion:
         if not texto.strip():
             return
         with self._cerrojo:
+            self._memo = {}
             self._textos = (self._textos + [texto])[-20:]
             trozos = _trozos_de(texto)
             self._trozos |= trozos
@@ -629,52 +663,87 @@ class Sesion:
           b) compuesta: una carpeta de siempre y, detrás, trozos que salen cada uno seguido y entero en un mismo texto
              de lo que ella ha escrito en ESTA tarea (`alumno`: nunca lo que escribe el modelo ni lo leído; ver `_piezas`).
         None si no es de la persona (entonces se rechaza como siempre); si lo es, (valor, motivo) como `_lugar`."""
+        r = self._ruta_de_la_persona(s)
+        if r is None:
+            return None
+        valor, motivo = r
+        if motivo or not valor:
+            return None, motivo
+        if not os.path.isabs(valor):
+            return valor, None                       # (la carpeta de siempre sola: como su alias)
+        return self._poner_ref(valor)
+
+    def _siempre(self, trozo):
+        """`_de_siempre(trozo)`, guardado en `_memo` (con un texto largo pegado, cada trozo se mira UNA vez)."""
+        memo = self._memo.setdefault("siempre", {})
+        if trozo not in memo:
+            memo[trozo] = _de_siempre(trozo)
+        return memo[trozo]
+
+    def _mias(self):
+        """Las rutas que ha escrito la persona ENTERAS, en la forma con que se comparan (alias como «@clave», sin
+        mayúsculas ni tildes). Se calcula una vez por texto suyo / por pedir() o responder() (`_memo`)."""
+        if "mias" not in self._memo:
+            mias = set()
+            for x in self._trozos:
+                t = _partir_ruta(x) if ("/" in x or x.startswith("~")) else None
+                if t:
+                    c = self._siempre(t[0])
+                    mias.add("/".join(_doblar(y) for y in ((["@" + c] if c else []) + (t[1:] if c else t))))
+            self._memo["mias"] = mias
+        return self._memo["mias"]
+
+    def _ruta_de_la_persona(self, s, listados=None):
+        """(A.8) Lo mismo que `_de_la_persona` pero SIN crear referencia: (ruta_real, None) | (clave_de_siempre, None)
+        cuando es una carpeta de siempre sola | (None, motivo) | None. `listados`: como en `_buscar_en_disco`."""
         trozos = _partir_ruta(s)
         if not trozos:
             return None
-        clave = _de_siempre(trozos[0])
+        clave = self._siempre(trozos[0])
         resto = trozos[1:] if clave else trozos
         escrita = "/".join(_doblar(t) for t in ((["@" + clave] if clave else []) + resto))
-        mias = set()
-        for x in self._trozos:
-            t = _partir_ruta(x) if ("/" in x or x.startswith("~")) else None
-            if t:
-                c = _de_siempre(t[0])
-                mias.add("/".join(_doblar(y) for y in ((["@" + c] if c else []) + (t[1:] if c else t))))
-        if escrita not in mias:
-            listas = [_piezas(x) for x in self._textos if len(x) <= _TOPE_TEXTO]
-            if not clave or not all(_seguidas(t, listas) for t in resto):
+        if escrita not in self._mias():
+            if not clave or not all(_seguidas(t, self._listas()) for t in resto):
                 return None
         if clave and not resto:
             return clave, None                       # (la carpeta de siempre sola: como su alias)
         base = B.carpeta_conocida(clave) if clave else B.casa()
         if not base or not os.path.isdir(base):
             return None, f"«{_plano(s, 60)}» no existe."
-        real, motivo = self._buscar_en_disco(os.path.realpath(base), resto, s)
+        real, motivo = self._buscar_en_disco(os.path.realpath(base), resto, s, listados)
         if motivo:
             return None, motivo
-        return self._poner_ref(real)
+        return real, None
 
-    def _buscar_en_disco(self, base, trozos, s):
+    def _buscar_en_disco(self, base, trozos, s, listados=None):
         """(H1) La ruta de `trozos` dentro de `base`: cada trozo, primero tal cual; si no está, la ÚNICA entrada de su
         carpeta que se escribe igual sin mirar mayúsculas ni tildes (lo mira el programa por dentro: al modelo no se le
         enseña qué más hay; y nunca se mira dentro de un enlace que sale de `base`). Tiene que existir entera (lo nuevo
         va en «nombre», nunca en un sitio). Los enlaces, las zonas vedadas y los permisos los decide pc_base al usarla,
-        como con cualquier ruta. (ruta, None) o (None, motivo para el modelo, sin listar nada)."""
+        como con cualquier ruta. (ruta, None) o (None, motivo para el modelo, sin listar nada). `listados` (un dict que
+        da quien llama muchas veces seguidas): cada carpeta se lee una sola vez."""
         actual = base
         for t in trozos:
             cand = os.path.join(actual, t)
             if os.path.lexists(cand) or os.path.lexists(unicodedata.normalize("NFD", cand)):
                 actual = cand if os.path.lexists(cand) else unicodedata.normalize("NFD", cand)
                 continue
-            nombres = []
-            if os.path.isdir(actual) and B._dentro(os.path.realpath(actual), base):
-                B._guardia(actual)
-                try:
-                    nombres = os.listdir(actual)
-                except OSError:
-                    nombres = []
-            iguales = [n for n in nombres if _doblar(unicodedata.normalize("NFC", n)) == _doblar(t)]
+            if listados is not None and actual in listados:
+                doblados = listados[actual]
+            else:
+                nombres = []
+                if os.path.isdir(actual) and B._dentro(os.path.realpath(actual), base):
+                    B._guardia(actual)
+                    try:
+                        nombres = os.listdir(actual)
+                    except OSError:
+                        nombres = []
+                doblados = {}
+                for n in nombres:
+                    doblados.setdefault(_doblar(unicodedata.normalize("NFC", n)), []).append(n)
+                if listados is not None:
+                    listados[actual] = doblados
+            iguales = doblados.get(_doblar(t), [])
             if len(iguales) > 1:
                 return None, (f"«{_plano(s, 60)}»: hay más de una que se escribe así con otras mayúsculas o tildes; "
                               "pregunta a la persona cuál es.")
@@ -687,6 +756,268 @@ class Sesion:
 
     def _url_del_alumno(self, url):
         return any(_misma_web(x, url) for x in self._trozos if "." in x)      # (H3: la suya, entera)
+
+    # ------------------------------------------------------------ (A) no mirar más de lo que ha dicho la persona
+    # Todo lo de aquí sale SOLO de lo que ha escrito la persona en esta tarea (`_textos`, `_trozos`). Del disco solo se
+    # mira si existe un nombre suyo como hijo directo de una carpeta concreta (`_buscar_en_disco`): al modelo nunca le
+    # llega un listado, ni otros nombres, ni si «hay más».
+
+    def _listas(self):
+        if "listas" not in self._memo:
+            self._memo["listas"] = [_piezas(x) for x in self._textos if len(x) <= _TOPE_TEXTO]
+        return self._memo["listas"]
+
+    def _escrito(self, nombre):
+        """¿`nombre` lo ha escrito la persona (entero como trozo, o con sus piezas seguidas en un texto suyo)?"""
+        return isinstance(nombre, str) and (nombre in self._trozos or _seguidas(nombre, self._listas()))
+
+    def _nombre_suyo(self, nombre):
+        """(A.1, regla 2) Un nombre suelto escrito por la persona: 1 a 255 letras, sin «/» ni comodines, no «.» ni
+        «..», que no es solo relleno."""
+        if not isinstance(nombre, str) or not 1 <= len(nombre) <= 255 or "/" in nombre or _TROZO_RARO.search(nombre):
+            return False
+        if nombre.strip() in (".", "..") or not any(re.match(r"\w", w) and w not in _RELLENO for w in _piezas(nombre)):
+            return False
+        return self._escrito(nombre)
+
+    def _dichos_en_orden(self):
+        """Los trozos de lo que ha escrito la persona, en el orden en que salen (texto a texto, por su sitio)."""
+        if "dichos" in self._memo:
+            return list(self._memo["dichos"])
+        out, vistos = [], set()
+        for x in self._textos:
+            for t in sorted(_trozos_de(x), key=lambda t: (x.find(t), -len(t))):
+                if t not in vistos:
+                    vistos.add(t)
+                    out.append(t)
+        self._memo["dichos"] = list(out)
+        return out
+
+    def _rutas_suyas(self):
+        """Las rutas relativas que ha escrito la persona y existen, en orden y SIN crear referencias:
+        [(su forma con alias, como la acepta `_lugar`, ruta)]. La ruta, con su carpeta de arriba ya real. Con un texto
+        largo pegado (fechas «12/05/2026», «TCP/IP»…), como mucho las `TOPE_NOMBRES_A2` primeras (lo de después, como
+        hoy: la tarjeta), y cada carpeta se lee una sola vez."""
+        out = []
+        listados = {}
+        for x in [x for x in self._dichos_en_orden() if "/" in x][:TOPE_NOMBRES_A2]:
+            r = self._ruta_de_la_persona(x, listados)
+            if not r or r[1] or not r[0] or not os.path.isabs(r[0]):
+                continue
+            ruta = os.path.join(os.path.realpath(os.path.dirname(r[0])), os.path.basename(r[0]))
+            if B.zona_vedada(os.path.realpath(ruta), "leer"):
+                continue
+            t = _partir_ruta(x)
+            c = self._siempre(t[0])
+            forma = "/".join(([c] + t[1:]) if c else t)
+            if all(f != forma for f, _ in out):
+                out.append((forma, ruta))
+        return out
+
+    def _mapa_de_siempre(self):
+        """{palabra sin tildes: clave} de las carpetas de siempre (su alias y su nombre de verdad), sin la personal."""
+        mapa = {}
+        for clave, (_, _, palabras) in B._CONOCIDAS.items():
+            if clave == "personal":
+                continue
+            for w in palabras:
+                mapa.setdefault(_plegar(w), clave)
+            real = B.carpeta_conocida(clave)
+            if real:
+                mapa.setdefault(_plegar(os.path.basename(real)), clave)
+        return mapa
+
+    def _sitios_dichos(self):
+        """[(forma, cómo se enseña, clave de siempre, la palabra de esa carpeta tal como la escribió)] de los sitios que
+        ha nombrado la persona, en orden y sin repetir: una carpeta de siempre («prácticas» -> practicas) o una ruta suya
+        que empieza por una («Documentos/ASIX» -> documentos/ASIX)."""
+        mapa = self._mapa_de_siempre()
+        out = []
+        for x in self._dichos_en_orden():
+            if "/" in x or x.startswith("~"):
+                t = _partir_ruta(x)
+                c = mapa.get(_plegar(t[0])) if t else None
+                if not c:
+                    continue
+                forma = "/".join([c] + t[1:])
+                item = (forma, forma, c, t[0])
+            else:
+                c = mapa.get(_plegar(x))
+                if not c:
+                    continue
+                item = (c, x, c, x)
+            if all(f != item[0] for f, *_ in out):
+                out.append(item)
+        return out
+
+    def _donde_dijo(self) -> list:
+        """Los sitios que ha nombrado la persona en esta tarea, en el orden en que salen y sin repetir, en la forma que
+        acepta `_lugar`: la clave de una carpeta de siempre («practicas») o una ruta suya con alias («documentos/ASIX»).
+        Solo de `self._textos`/`self._trozos`; nunca mira el disco."""
+        return [f for f, *_ in self._sitios_dichos()]
+
+    def _real_de_en(self, v):
+        """La carpeta real de un «en» ya validado (alias, «personal» o referencia), o ""."""
+        if not isinstance(v, str) or not v:
+            return ""
+        if B.es_ref(v):
+            e = self.ctx.refs.ver(v, ("c",))
+            return os.path.realpath(e["valor"]) if e and isinstance(e.get("valor"), str) else ""
+        clave = B._alias(v) or ("personal" if v == "~" else None)
+        if clave == "personal":
+            return B.casa()
+        r = B.carpeta_conocida(clave) if clave else ""
+        return os.path.realpath(r) if r else ""
+
+    def _atajo_buscar(self, a: dict) -> "dict | None":
+        """(A.1) Si `a` (los argumentos ya validados de archivos.buscar) busca SOLO un `nombre` escrito por la persona
+        (como mucho con tipo carpeta|archivo) y ese nombre existe tal cual como hijo directo de `en` o es el último trozo
+        de una ruta que la persona escribió dentro de `en`, el resultado («hecho», una sola referencia) sin llamar a la
+        pieza y sin tarjeta. None: todo sigue como hoy."""
+        if not isinstance(a, dict):
+            return None
+        claves = {k for k in a if not str(k).startswith("_")}
+        if not claves <= {"en", "nombre", "tipo"} or not {"en", "nombre"} <= claves:
+            return None
+        tipo, nombre = a.get("tipo"), a.get("nombre")
+        if tipo not in (None, "carpeta", "archivo") or not self._nombre_suyo(nombre):
+            return None
+        real_en = self._real_de_en(a.get("en"))
+        if not real_en or not os.path.isdir(real_en):
+            return None
+        hallados = {}
+
+        def poner(r):
+            hallados.setdefault(os.path.realpath(r), r)
+
+        def hijo(base):
+            if os.path.isdir(base):
+                r, motivo = self._buscar_en_disco(base, [nombre], nombre)
+                if r and not motivo:
+                    poner(r)
+        rutas = [r for _, r in self._rutas_suyas() if B._dentro(r, real_en)]
+        for r in rutas:                              # a) el último trozo de una ruta suya
+            if r != real_en and _doblar(unicodedata.normalize("NFC", os.path.basename(r))) == _doblar(nombre):
+                poner(r)
+        hijo(real_en)                                # b) hijo directo de «en»
+        for r in rutas:                              # c) hijo directo de una carpeta de sus rutas
+            hijo(r)
+        if len(hallados) != 1:
+            return None
+        real, ruta = next(iter(hallados.items()))
+        if os.path.islink(ruta) or not os.path.lexists(ruta):
+            return None
+        if not (os.path.isdir(real) or os.path.isfile(real)):
+            return None
+        if (tipo == "carpeta" and not os.path.isdir(real)) or (tipo == "archivo" and not os.path.isfile(real)):
+            return None
+        if B.zona_vedada(real, "leer") or B.zona_vedada(ruta, "leer"):
+            return None
+        r = self._mod("archivos").un_resultado(real, self.ctx, self.idioma)
+        r["obs"] = str(r.get("obs") or "") + "\n" + NOTA_ATAJO
+        return r
+
+    def _pista_carpeta(self, p, perm) -> "str | None":
+        """(A.2 y A.6) La pista para el modelo, en vez de la tarjeta de una carpeta de siempre ENTERA o de la carpeta
+        personal, si la persona ha dicho algo más estrecho. None: la tarjeta de hoy."""
+        if not isinstance(perm, dict) or perm.get("tipo") != "carpeta" or not isinstance(perm.get("clave"), str):
+            return None
+        real = os.path.realpath(perm["clave"])
+        casa = B.casa()
+        es_casa = bool(casa) and real == os.path.realpath(casa)
+        alias = None
+        if not es_casa:
+            for k in B._CONOCIDAS:
+                r = B.carpeta_conocida(k) if k != "personal" else ""
+                if r and os.path.realpath(r) == real:
+                    alias = k
+                    break
+            if alias is None:
+                return None
+        if self._ya_es_estrecho(p, real):
+            return None                              # (ya pide algo que está DENTRO: esa tarjeta es la que toca)
+        if ("a2", real) not in self._pistas:          # A.2: ha nombrado algo de DENTRO de esa carpeta
+            ruta = self._dicho_dentro(real, alias)
+            if ruta:
+                self._pistas.add(("a2", real))
+                donde = "tu carpeta personal" if es_casa else f"la carpeta {os.path.basename(B.vista(real))}"
+                return f"La persona ha nombrado «{ruta}»: úsala tal cual; no hace falta mirar toda {donde}."
+        if ("a6",) not in self._pistas and ("a2", real) not in self._pistas:   # A.6: ha nombrado OTRA de siempre
+            mapa = self._mapa_de_siempre()
+            nombradas = {mapa.get(_plegar(w)) for x in self._textos for w in _piezas(x) if re.match(r"\w", w)}
+            nombradas |= {c for _, _, c, _ in self._sitios_dichos()}
+            if es_casa or alias not in nombradas:
+                otra = next(((c, dicho) for _, _, c, dicho in self._sitios_dichos() if c != alias), None)
+                if otra:
+                    self._pistas.add(("a6",))
+                    return f"La persona ha dicho «{otra[1]}»: mira ahí primero ({otra[0]})."
+        return None
+
+    def _ya_es_estrecho(self, p, real):
+        """¿La operación ya va sobre algo que existe DENTRO de `real` (un archivo o una carpeta de dentro), y no sobre la
+        carpeta grande en sí? Entonces la tarjeta de `real` es la de la carpeta de ESO, y no hay pista que dar."""
+        for k in LUGARES.get(p.dominio, ()) | {"ruta", "rutas"}:
+            v = p.args.get(k)
+            for x in (v if isinstance(v, list) else [v]):
+                if not isinstance(x, str) or not x:
+                    continue
+                if B.es_ref(x):
+                    e = self.ctx.refs.ver(x)
+                    x = e.get("valor") if e else None
+                elif not os.path.isabs(x):
+                    continue                         # (una carpeta de siempre: es la grande)
+                if isinstance(x, str) and os.path.isabs(x) and os.path.lexists(x):
+                    r = os.path.realpath(x)
+                    if r != real and B._dentro(r, real):
+                        return True
+        return False
+
+    def _dicho_dentro(self, real, alias):
+        """(A.2) Lo primero que ha escrito la persona y está DENTRO de `real` (una carpeta de siempre, o la personal si
+        `alias` es None), en la forma que acepta `_lugar`: una ruta suya («documentos/ASIX») o un nombre suelto suyo que
+        existe justo ahí («documentos/<nombre>»). None si no hay."""
+        for forma, r in self._rutas_suyas():
+            if r != real and B._dentro(r, real):
+                return forma
+        if alias is None:
+            return None                              # (un nombre suelto en la personal no tiene forma que valga)
+        mapa = self._mapa_de_siempre()
+        listados = {}                                # (la carpeta se lee UNA vez, aunque la persona escriba mucho)
+        for x in self._dichos_en_orden()[:TOPE_NOMBRES_A2]:
+            if "/" in x or len(x) < 3 or x.strip() in (".", "..") or _TROZO_RARO.search(x) or mapa.get(_plegar(x)):
+                continue
+            if B._alias(x) or not any(re.match(r"\w", w) and w not in _RELLENO for w in _piezas(x)):
+                continue
+            r, motivo = self._buscar_en_disco(real, [x], x, listados)
+            if r and not motivo and not B.zona_vedada(os.path.realpath(r), "leer"):
+                return f"{alias}/{x}"
+        return None
+
+    def _errata(self, nombre: str) -> "str | None":
+        """(A.7) El nombre que escribió la persona del que `nombre` es casi igual (uno solo), si ella NO escribió
+        `nombre`. Compara con cada pieza-palabra de `self._textos` y con cada `self._trozos`. None si no hay o hay dos."""
+        if not isinstance(nombre, str) or not nombre.strip() or self._escrito(nombre):
+            return None
+        suyos = {}                                   # {sin mayúsculas ni tildes: tal como lo escribió}
+        for x in self._textos:
+            if len(x) <= _TOPE_TEXTO:
+                for w in _PIEZA.findall(unicodedata.normalize("NFC", x)):
+                    if re.match(r"\w", w) and _doblar(w) not in _RELLENO:
+                        suyos.setdefault(_doblar(w), w)
+        for x in self._trozos:
+            for t in ((_partir_ruta(x) or []) if "/" in x else [x]):
+                if t and not _de_siempre(t):
+                    suyos[_doblar(t)] = t
+        casi = [v for k, v in suyos.items() if _casi_igual(k, nombre) and not _otra_cifra(k, nombre)]
+        return casi[0] if len(casi) == 1 else None
+
+    def _pista_errata(self, nombre):
+        """(A.7) El rechazo «La persona ha escrito «…», no «…».» la primera vez para ese nombre; None si no toca."""
+        suyo = self._errata(nombre)
+        if not suyo or ("a7", _doblar(nombre)) in self._pistas:
+            return None
+        self._pistas.add(("a7", _doblar(nombre)))
+        return f"La persona ha escrito «{_plano(suyo, 80)}», no «{_plano(nombre, 80)}»."
 
     # ------------------------------------------------------------ piezas
 
@@ -710,6 +1041,7 @@ class Sesion:
         """Lo que ha escrito el modelo: {"op": "dominio.operación", …argumentos planos} o {"ops": [ … ]}. Devuelve el
         dict de siempre (CLAVES). Una tarjeta que esperaba respuesta deja de valer. Nunca lanza."""
         with self._cerrojo:
+            self._memo = {}
             try:
                 return self._pedir(accion)
             except B.PruebaTocaOrdenador:
@@ -739,7 +1071,8 @@ class Sesion:
             tope = (B.TOPE_OBS_LOCAL if self.local else B.TOPE_OBS) - sum(len(n) + 1 for n in notas) - 60
             obs = "\n".join([f"RESULTADO ordenador (rechazado) · {_frase(_plano(motivo, max(80, tope)))} No se ha hecho nada."]
                             + notas)
-            return self._dict("no_puedo", obs, aviso or _t("rechazo", self.idioma), aviso=aviso, corte=corte)
+            texto = _t("mirar_apagado", self.idioma) if NO_VISTA in motivo else _t("rechazo", self.idioma)
+            return self._dict("no_puedo", obs, aviso or texto, aviso=aviso, corte=corte)
         corte = _llamar(self.vigilante, "antes", [(q.nombre, dict(q.crudos)) for q in pasos])
         if corte is not None:
             return self._dict("no_puedo", "RESULTADO ordenador (rechazado) · " + _plano(getattr(corte, "obs", ""), 300),
@@ -784,6 +1117,9 @@ class Sesion:
             if motivo:
                 return None, (f"operación {n}: " if len(items) > 1 else "") + motivo
             pasos.append(paso)
+        for paso in pasos:                         # (A.1) un nombre de la persona que está justo ahí: sin mirar más
+            if (paso.dominio, paso.op) == ("archivos", "buscar"):
+                paso.previo = self._atajo_buscar(paso.args)
         return pasos, None
 
     def _mirar_va(self, items):
@@ -802,15 +1138,20 @@ class Sesion:
                 continue
             if motivo or nombre != MIRAR:
                 continue
-            if self.vision is None or self._ojos is None:
-                return NO_VE_LOCAL if self.local else NO_VE
+            if self.vision is None or self._ojos is None or not B.vista_encendida():     # (G: también en vivo)
+                return _no_ve(self.local)
             if len(items) > 1:
                 return MIRAR_SOLA
         return None
 
     def _ops_vistas(self, dominio, ops):
         """Los nombres de las operaciones de un dominio que se enseñan al modelo (sin «mirar» si no hay visión)."""
-        return [k for k in ops if not ((dominio, k) == MIRAR and self.vision is None)]
+        return [k for k in ops if not ((dominio, k) == MIRAR and not self._con_vista())]
+
+    def _con_vista(self):
+        """(vista, G) ¿Existe «mirar» AHORA? Hay motor que ve y la vista está encendida (pc_base.vista_encendida, que
+        se mira en cada llamada: apagarla a media tarea la cierra ya, no a la próxima poner_vision)."""
+        return self.vision is not None and B.vista_encendida()
 
     def _nombre_op(self, crudo, dominio=None, vistos=(), con_mirar=False):
         """(dominio, op) o (None, motivo)."""
@@ -833,9 +1174,9 @@ class Sesion:
             if ops is None:
                 return None, f"«{_plano(crudo, 40)}»: esa parte («{d}») no se puede usar en este ordenador."
             op = self._op_en(d, o, ops)
-            if op is None or ((d, op) == MIRAR and self.vision is None and not con_mirar):
+            if op is None or ((d, op) == MIRAR and not self._con_vista() and not con_mirar):
                 if op is not None:          # (sin visión «mirar» no existe; con la IA integrada se dice por qué)
-                    return None, NO_VE_LOCAL if self.local else NO_VE
+                    return None, _no_ve(self.local)
                 return None, f"«{_plano(crudo, 40)}» no existe; en {d} valen: {', '.join(self._ops_vistas(d, ops))}."
             return (d, op), None
         o = partes[0]
@@ -843,7 +1184,7 @@ class Sesion:
         for d in DOMINIOS:
             ops = self._ops_de(d)
             op = self._op_en(d, o, ops) if ops is not None else None
-            if op and ((d, op) != MIRAR or self.vision is not None or con_mirar):
+            if op and ((d, op) != MIRAR or self._con_vista() or con_mirar):
                 hay.append((d, op))
         if len(hay) > 1 and MIRAR in hay:       # (vista: «mirar» a secas sigue siendo lo de antes, archivos.listar)
             hay.remove(MIRAR)
@@ -913,6 +1254,22 @@ class Sesion:
             if k3 in args:
                 return None, f"{d}.{op}: «{k3}» va dos veces."
             args[k3] = v
+        if (d, op) == ("archivos", "buscar"):
+            if isinstance(args.get("nombre"), str):     # (A.7) un nombre casi igual al de la persona: errata del modelo
+                m = self._pista_errata(args["nombre"])
+                if m:
+                    return None, f"{d}.{op}: {m}"
+            if not (isinstance(args.get("en"), str) and args["en"].strip()) and not isinstance(args.get("en"), list):
+                sitios = self._sitios_dichos()           # (A.3) sin «en»: donde ha dicho la persona, nunca toda la casa
+                if len(sitios) == 1:
+                    args["en"] = sitios[0][0]
+                elif len(sitios) > 1:
+                    vistas = [f"«{_plano(x[1], 60)}»" for x in sitios[:6]]
+                    lista = vistas[0] if len(vistas) == 1 else ", ".join(vistas[:-1]) + " y " + vistas[-1]
+                    return None, (f"{d}.{op}: la persona ha nombrado {lista}: busca en una de ellas con «en» (por ejemplo, "
+                                  f'"en": "{sitios[0][0]}").')
+                else:
+                    args.pop("en", None)
         # sitios: referencias o carpetas de siempre; una ruta, solo si la ha escrito el alumno ENTERA
         for k in list(args):
             if k in LUGARES.get(d, ()):
@@ -1021,6 +1378,11 @@ class Sesion:
                 return de_ella
             if self._del_alumno(s):
                 return self._ref_alumno(s)
+            for t in _partir_ruta(s) or ():            # (A.7) un trozo casi igual a uno de la persona: errata del modelo
+                if not _de_siempre(t):
+                    m = self._pista_errata(t)
+                    if m:
+                        return None, m
             return None, (f"«{_plano(s, 60)}» es una ruta que no ha escrito la persona: no escribas rutas. Usa una "
                           "referencia del RESULTADO (c1, a3), una carpeta de siempre (descargas, documentos, escritorio, "
                           "imagenes, practicas) o una carpeta de siempre seguida de nombres que la persona haya escrito "
@@ -1226,8 +1588,10 @@ class Sesion:
         """(vista) «ventanas.mirar»: la foto de la pieza va UNA vez a la IA que ve por `ojos` (la da el agente). Vuelve un
         resultado de la forma de siempre, solo con TEXTO: lo que dice la pieza, lo que se ve y qué marca responde."""
         idioma = self.idioma
-        if self.vision is None or self._ojos is None:
-            return B.resultado("no_puedo", _t("no_mirada", idioma), "rechazado: " + (NO_VE_LOCAL if self.local else NO_VE))
+        apagada = not B.vista_encendida()      # (G: se mira en vivo, no solo al poner la visión)
+        if self.vision is None or self._ojos is None or apagada:
+            return B.resultado("no_puedo", _t("mirar_apagado" if apagada else "no_mirada", idioma),
+                               "rechazado: " + _no_ve(self.local))
         r, foto = self._foto_de_la_pieza(p)
         if foto is None:
             return r if r.get("estado") != "hecho" else B.resultado("fallo", _t("no_mirada", idioma),
@@ -1391,6 +1755,8 @@ class Sesion:
                     return self._preguntar_roja(p)
                 return self._preguntar_modulo(p)
             p.resultado = r
+            if r["estado"] in ("hecho", "ya_estaba") and getattr(p, "marcas", None):
+                self._marcas -= p.marcas         # (B) el «Sí, hazlo» de la carpeta ya se ha usado: vale para la tarea
             _llamar(self.vigilante, "despues", p.nombre, dict(p.crudos), dict(r))
             self._apuntar(p, r)
             if r["estado"] in ("hecho", "ya_estaba") and p.dominio in LEEN_DEL_PC:
@@ -1438,9 +1804,40 @@ class Sesion:
         deshace = [_se_deshace(q) for q in grupo]
         pie = _t("tanda_pie", self.idioma) if all(deshace) else (
             _t("tanda_pie_parte", self.idioma) if any(deshace) and any(q.dominio == "orden" for q in grupo) else "")
+        carpeta = self._carpeta_de_la_tanda(grupo)
+        if carpeta:
+            # (B, H17) UNA tarjeta para el cambio: la de la tanda lleva el permiso de cambiar esa carpeta
+            casa = carpeta == os.path.realpath(B.casa() or "/")
+            cuerpo = self._cuerpo(grupo, pie, despues=[_t("primera_vez", self.idioma, vista=B.vista(carpeta))])
+            return self._preguntar({"tipo": "tanda", "grupo": grupo, "paso": grupo[0], "carpeta": carpeta}, "tanda",
+                                   _t("tanda_titulo", self.idioma), cuerpo,
+                                   ["vez", "no"] if casa else ["vez", "siempre", "no"],
+                                   B.t("aviso_casa", self.idioma) if casa else "")
         cuerpo = self._cuerpo(grupo, pie)
         return self._preguntar({"tipo": "tanda", "grupo": grupo, "paso": grupo[0]}, "tanda", _t("tanda_titulo", self.idioma),
                                cuerpo, ["vez", "no"], "")
+
+    def _carpeta_de_la_tanda(self, grupo):
+        """(B) La carpeta REAL que todo lo de archivos de la tanda (salvo lo que trae su propia tarjeta) necesita permiso
+        para cambiar, si es UNA sola y aún no lo tiene; si son dos o más, o ninguna, None (las tarjetas de hoy)."""
+        A = self._mod("archivos") if any(q.dominio == "archivos" for q in grupo) else None
+        if A is None or not hasattr(A, "carpetas_a_cambiar"):
+            return None
+        todas = []
+        for q in grupo:
+            if q.dominio == "archivos" and (q.dominio, q.op) not in PREVIA:
+                for c in A.carpetas_a_cambiar(q.op, dict(q.args), self.ctx) or []:
+                    c = os.path.realpath(c)
+                    if c not in todas:
+                        todas.append(c)
+        if len(todas) != 1:
+            return None
+        try:
+            return todas[0] if B.permiso_carpeta(todas[0], "escribir", self.ctx) == "preguntar" else None
+        except B.PruebaTocaOrdenador:
+            raise
+        except Exception:  # noqa: BLE001  (si no se sabe: las tarjetas de hoy)
+            return None
 
     def _cuerpo(self, grupo, pie, antes=(), despues=()):
         """Las líneas de una tarjeta: una por operación (entera, y con cuántos elementos lleva), los elementos y lo que
@@ -1482,6 +1879,10 @@ class Sesion:
         return principal, debajo
 
     def _ambito(self, p, perm):
+        pista = self._pista_carpeta(p, perm)          # (A.2, A.6) antes de la tarjeta de una carpeta grande
+        if pista:
+            p.resultado = B.resultado("no_puedo", _t("pista_sitio", self.idioma), "rechazado: " + pista)
+            return self._fin("no_puedo")
         clase = AMBITO.get(perm.get("tipo"), "carpeta")
         if (perm.get("tipo"), str(perm.get("clave"))) in self._negadas_ambito:
             self._negadas.add(p.clave)
@@ -1522,6 +1923,9 @@ class Sesion:
                    "botones": [b for b in BOTONES if b in botones],
                    "etiquetas": {}, "aviso": self._limpio(aviso, 300)}
         for b in tarjeta["botones"]:
+            if b == "siempre" and clase == "tanda":
+                tarjeta["etiquetas"][b] = _t("b_siempre_carpeta", self.idioma)        # (B)
+                continue
             tarjeta["etiquetas"][b] = _t("b_" + ("si" if b == "vez" and clase in ("tanda", "roja") else b), self.idioma)
         self._pendiente = dict(que, id=tarjeta["id"], hora=self._reloj(), botones=list(tarjeta["botones"]),
                                tarjeta=tarjeta)
@@ -1543,6 +1947,7 @@ class Sesion:
         """Lo que ha contestado el alumno en la tarjeta `id_tarjeta`: "vez" (o "si"), "siempre" (solo donde se ofrece) o
         "no". Sigue donde se quedó el lote y devuelve lo mismo que `pedir`. Nunca lanza."""
         with self._cerrojo:
+            self._memo = {}
             try:
                 return self._responder(id_tarjeta, respuesta)
             except B.PruebaTocaOrdenador:
@@ -1601,6 +2006,14 @@ class Sesion:
                 except Exception:  # noqa: BLE001
                     pass
         elif pend["tipo"] == "tanda":
+            if pend.get("carpeta"):              # (B) el permiso de la carpeta va en la misma tarjeta
+                antes = set(self.ctx.concedido)
+                if B.dar_carpeta(pend["carpeta"], "escribir", "siempre" if r == "siempre" else "vez", self.ctx) is None:
+                    return self._fin("fallo", sin_apuntar=True)
+                nuevas = set(self.ctx.concedido) - antes
+                self._marcas |= nuevas           # (si al final no se usa, `_retirar` lo quita)
+                for q in pend["grupo"]:
+                    q.marcas = set(nuevas)
             for q in pend["grupo"]:
                 q.permitido = True
                 if not q.lectura:
@@ -1712,7 +2125,9 @@ class Sesion:
             self._lote = None
         out = self._dict(estado, obs, texto, tarjeta=tarjeta, parado=parado, aviso=aviso, pendiente=resto, corte=corte)
         out["hechos"] = [{"op": q.nombre, "texto": _lo_hecho(q, q.resultado), "estado": "hecho" if q.resultado["estado"] in ("hecho", "ya_estaba") else q.resultado["estado"],
-                          "comprobado": bool(q.resultado.get("comprobado")), "deshacer": q.resultado.get("deshacer")}
+                          "comprobado": bool(q.resultado.get("comprobado")), "deshacer": q.resultado.get("deshacer"),
+                          # (C.3) una orden que solo mira no es un cambio
+                          "solo_mira": (q.dominio, q.op) == ("orden", "orden") and q.nivel == 0}
                          for q in hechos]
         return out
 
@@ -1793,7 +2208,7 @@ class Sesion:
                       f'Varias de una vez: {{"ops": [{{"op": …}}, …]}} (hasta {TOPE_LOTE}).']
             pie = ([f"Hay más (valen igual; si no aciertas, el RESULTADO te dice cuáles hay): {', '.join(otros)}."]
                    if otros else [])
-        enteros = {d: _lineas_catalogo(d, self.local, mirar=self.vision is not None) for d in dominios}
+        enteros = {d: _lineas_catalogo(d, self.local, mirar=self._con_vista()) for d in dominios}
         nombres = {d: f"{d} (más): " + ", ".join(self._ops_vistas(d, self._ops_de(d))) for d in dominios}
         elegidas = {}
         for k, d in enumerate(dominios):
@@ -1805,14 +2220,17 @@ class Sesion:
 
     def diario(self):
         """Lo hecho en ESTA tarea que se puede deshacer, lo más nuevo primero (para el panel «En tu ordenador»):
-        [{"id", "op", "texto", "cuando", "deshecho", "se_puede"}]."""
+        [{"id", "op", "texto", "cuando", "deshecho", "se_puede"}]. (I.2) Una fila de la que depende otra posterior sin
+        deshacer sale con `se_puede: False` y `motivo` («Deshaz antes: «…».»). Solo es una ayuda: al deshacer se vuelve
+        a comprobar todo (I.1)."""
         with self._cerrojo:
             try:
                 base = {e["id"]: e for e in B.lo_hecho(B.TOPE_DIARIO)}
+                bloq = B.bloqueos([e["id"] for e in self._diario if not e.get("vista")])
             except B.PruebaTocaOrdenador:
                 raise
             except Exception:  # noqa: BLE001
-                base = {}
+                base, bloq = {}, {}
             out = []
             for e in reversed(self._diario):
                 if e.get("vista"):          # (vista) «He mirado la ventana de X»: no se deshace
@@ -1820,8 +2238,16 @@ class Sesion:
                     continue
                 b = base.get(e["id"])
                 deshecho = e["id"] in self._deshechos or bool(b and b.get("deshecho"))
-                out.append(dict(e, deshecho=deshecho, se_puede=not deshecho))
+                fila = dict(e, deshecho=deshecho, se_puede=not deshecho)
+                if not deshecho and e["id"] in bloq:
+                    fila.update(se_puede=False, motivo=self._deshaz_antes(bloq[e["id"]]))
+                out.append(fila)
             return out
+
+    def _deshaz_antes(self, otra):
+        """(I.2) «Deshaz antes: «<lo que dice la otra fila en el panel>».» (si no es de esta tarea, lo del diario)."""
+        texto = next((x["texto"] for x in self._diario if x["id"] == otra.get("id")), None) or otra.get("texto", "")
+        return B.t("deshaz_antes", self.idioma, texto=re.sub(r"[\s.]+$", "", str(texto)))
 
     def deshacer(self, id_):
         """El botón «Deshacer» del panel (lo pulsa el ALUMNO: no hace falta otra tarjeta). Solo lo de esta tarea. Vale
@@ -1836,6 +2262,15 @@ class Sesion:
                                   _t("no_es_de_aqui", self.idioma))
             ctx = B.Ctx(idioma=self.idioma, parar=None, local=self.local, refs=self.ctx.refs,
                         concedido=self.ctx.concedido, tarea=self.ctx.tarea)
+            try:
+                otra = B.bloqueos([id_]).get(id_) if not id_.startswith("g") else None
+            except B.PruebaTocaOrdenador:
+                raise
+            except Exception:  # noqa: BLE001  (sin poder leerlo, lo dice B.deshacer, que lo vuelve a mirar)
+                otra = None
+            if otra is not None:            # (I.2) lo mismo que dice el panel, sin tocar nada
+                return self._dict("no_puedo", f"RESULTADO ordenador.deshacer (rechazado) · antes hay que deshacer "
+                                  f"{_plano(otra.get('id'), 20)}. No se ha tocado nada.", self._deshaz_antes(otra))
             try:
                 if id_.startswith("g"):
                     O = self._mod("orden")
@@ -1912,6 +2347,41 @@ def _aplanar(item):
     return item, None
 
 
+def _casi_igual(a: str, b: str) -> bool:
+    """¿`a` y `b` (sin mayúsculas ni tildes) se diferencian en 1 letra (si el más corto tiene 4 a 7) o en 1 o 2
+    (si tiene 8 o más)? Distancia de edición con tope; nunca iguales; menos de 4 letras, nunca."""
+    a, b = _doblar(unicodedata.normalize("NFC", str(a or ""))), _doblar(unicodedata.normalize("NFC", str(b or "")))
+    corto = min(len(a), len(b))
+    if a == b or corto < 4:
+        return False
+    tope = 1 if corto <= 7 else 2
+    if abs(len(a) - len(b)) > tope:
+        return False
+    previa = list(range(len(b) + 1))
+    for i, ca in enumerate(a, 1):
+        fila = [i]
+        for j, cb in enumerate(b, 1):
+            fila.append(min(previa[j] + 1, fila[j - 1] + 1, previa[j - 1] + (ca != cb)))
+        if min(fila) > tope:
+            return False
+        previa = fila
+    return previa[-1] <= tope
+
+
+def _otra_cifra(a: str, b: str) -> bool:
+    """(A.7) ¿`a` y `b` solo se diferencian en cifras puestas en el mismo sitio («practica1» / «practica2»)? Eso no es
+    una errata: es otro de la serie, y el modelo puede buscarlo con razón."""
+    a, b = _doblar(unicodedata.normalize("NFC", str(a or ""))), _doblar(unicodedata.normalize("NFC", str(b or "")))
+    return len(a) == len(b) and a != b and all(x == y or (x.isdigit() and y.isdigit()) for x, y in zip(a, b))
+
+
+def _no_ve(local):
+    """Por qué no se puede mirar una ventana: (G) apagado en esta versión; si no, la IA no ve imágenes."""
+    if not B.vista_encendida():
+        return NO_VISTA
+    return NO_VE_LOCAL if local else NO_VE
+
+
 def _attr(obj, nombre):
     try:
         return getattr(obj, nombre, None)
@@ -1969,6 +2439,9 @@ def _lo_hecho(p, r):
     del final y, al ordenar, con cuántos archivos ha movido («Ordenar ~/Descargas por tipo de archivo: 4 archivos en
     3 carpetas»)."""
     t = str(p.texto or "").strip()
+    for antes, ahora in _ORDEN_HECHA:              # (C.3) sin repetir «en tu ordenador»
+        if t.startswith(antes) and t[len(antes):].strip():
+            return f"{ahora} «{t[len(antes):].strip()}»"
     quitado = True
     while quitado:
         quitado = False

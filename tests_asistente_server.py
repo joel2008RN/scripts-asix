@@ -1576,6 +1576,25 @@ class OrdenadorPC(Base):
             self.assertEqual(self.call("/api/asistente/confirmar", {"conv": cid, "si": True})[0], 200)
         self.assertEqual(viejo, [(cid, True)])
 
+    def test_diario_con_el_motivo_de_por_que_aun_no(self):
+        # (I.2) una fila de la que depende otra posterior sin deshacer llega con se_puede false y su motivo; el motivo no
+        # sale en una fila que se puede deshacer o ya deshecha, pasa por el filtro de claves y va recortado
+        cid = self.conv()
+        motivo = "Deshaz antes: «Mover «foto.png» a «Fotos»»."
+        filas = [dict(FILAS_PC[0], se_puede=False, motivo=motivo + " " + CLAVE),
+                 dict(FILAS_PC[0], id="d13", se_puede=True, motivo="no sale"),
+                 dict(FILAS_PC[1], motivo="tampoco"),
+                 dict(FILAS_PC[0], id="d14", se_puede=False, motivo="x" * 900)]
+        self.agente.diarios[cid] = {"tarea": "3c4d5e6f7a8b", "lista": filas}
+        code, r, _ = self.call("/api/asistente/pc/diario", {"conv": cid})
+        self.assertEqual(code, 200)
+        self.assertEqual(r["lista"][0]["motivo"], motivo + " (clave quitada)")
+        self.assertFalse(r["lista"][0]["se_puede"])
+        self.assertNotIn("motivo", r["lista"][1])
+        self.assertNotIn("motivo", r["lista"][2])
+        self.assertEqual(len(r["lista"][3]["motivo"]), 300)
+        self.assertNotIn(CLAVE, json.dumps(r))
+
     def test_diario_sin_sesion_y_con_filas(self):
         cid = self.conv()
         code, r, _ = self.call("/api/asistente/pc/diario", {"conv": cid})
@@ -2012,6 +2031,10 @@ class VistaPermisosFoto(Base, testkit_pc.CasoPC):
     def setUp(self):
         testkit_pc.CasoPC.setUp(self)
         Base.setUp(self)
+        # (RONDA 2, G.4: «mirar una ventana» está apagado de fábrica —pc_base.vista_encendida—: estas pruebas lo encienden)
+        p = mock.patch.dict(os.environ, {"SCRIPTS_ASIX_VISTA": "1"})
+        p.start()
+        self.addCleanup(p.stop)
 
     def dar(self, app, motor, vista):
         self.assertIsNotNone(pc_base.dar_foto(app, motor, "siempre", None, vista))

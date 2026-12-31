@@ -13,6 +13,7 @@ import stat
 import threading
 import time
 import unittest
+from datetime import datetime
 from pathlib import Path
 from unittest import mock
 
@@ -497,6 +498,127 @@ class Lectura(Base):
         with mock.patch.object(motores, "PERMITIR_HTTP_LOCAL", False):
             with self.assertRaises(motores.SinMotor):
                 motores.conversar(HOLA, "charla")
+
+
+class NoContesta(Base):
+    """RONDA 2, E: un servicio que no da ni un trozo a tiempo en el primer intento, habiendo otro listo, cuesta poco y
+    queda fuera unos minutos para TODA la app (cupos.json), con el mismo aviso de siempre."""
+
+    def cupos(self):
+        ruta = motores._datos() / "asistente" / "cupos.json"
+        return json.loads(ruta.read_text(encoding="utf-8")) if ruta.exists() else {}
+
+    def tarde(self):
+        fake = self.motor(nvidia=[{"espera": 3, "texto": "tarde"}, "ya contesta"], gemini=["de Gemini", "otra de Gemini"])
+        p = mock.patch.dict(motores.PRIMER_BYTE_CORTO, {"charla": 0.4})
+        p.start()
+        self.addCleanup(p.stop)
+        return fake
+
+    def test_no_contesta_aparta_el_servicio_para_toda_la_app(self):
+        fake = self.tarde()
+        avisos = Avisos()
+        t0 = time.time()
+        r = motores.conversar(HOLA, "charla", al_aviso=avisos)
+        self.assertEqual(r.servicio, "gemini")
+        self.assertLess(time.time() - t0, 2.5)          # (medio segundo de espera, no los 45 del papel)
+        self.assertEqual(avisos.de("cambio"), [("NVIDIA (Nemotron) no contesta. Sigo con Gemini.", "cambio", 0)])
+        c = self.cupos()
+        self.assertEqual([(k.endswith("|*"), v["motivo"]) for k, v in c.items()], [(True, "no_contesta")])
+        hasta = datetime.fromisoformat(list(c.values())[0]["hasta"]).timestamp()
+        self.assertAlmostEqual(hasta - time.time(), 300, delta=5)
+        # (otra llamada, de otra tarea: ni lo intenta, y el aviso no se repite)
+        avisos2 = Avisos()
+        self.assertEqual(motores.conversar(HOLA, "charla", al_aviso=avisos2).servicio, "gemini")
+        self.assertEqual(len(fake.de("nvidia")), 1)
+        self.assertEqual(avisos2.de("cambio"), [])
+
+    def test_el_lento_que_contesta_no_se_pierde_si_el_otro_falla(self):
+        # (arreglo final) NVIDIA tarda más que el plazo corto pero menos que el normal; Gemini da error: no se queda la
+        # llamada sin motor ni se aparta NVIDIA cinco minutos: se le vuelve a probar con su plazo normal y contesta
+        fake = self.motor(nvidia=[{"espera": 1, "texto": "tarde pero bien"}, "ya contesta"],
+                          gemini=[{"status": 500}] * 6)
+        with mock.patch.dict(motores.PAPEL["charla"], {"primer_byte": 4}), \
+                mock.patch.dict(motores.PRIMER_BYTE_CORTO, {"charla": 0.4}):
+            r = motores.conversar(HOLA, "charla")
+        self.assertEqual(r.servicio, "nvidia")
+        self.assertEqual(len(fake.de("nvidia")), 2)
+        self.assertNotIn("no_contesta", [v.get("motivo") for v in self.cupos().values()])
+        self.assertTrue(motores.estado()["servicios"]["nvidia"]["listo"])
+
+    def test_el_aviso_es_el_de_red_y_no_se_repite(self):
+        # (si hoy ya se ha dicho «NVIDIA (Nemotron) no contesta. Sigo con Gemini.» por la red, no se dice otra vez)
+        self.tarde()
+        motores._avisados.add(("nvidia", "red", time.strftime("%Y-%m-%d")))
+        avisos = Avisos()
+        self.assertEqual(motores.conversar(HOLA, "charla", al_aviso=avisos).servicio, "gemini")
+        self.assertEqual(avisos.de("cambio"), [])
+
+    def test_corto_en_ajustes(self):
+        self.tarde()
+        motores.conversar(HOLA, "charla")
+        e = motores.estado()["servicios"]["nvidia"]
+        self.assertFalse(e["listo"])
+        self.assertEqual(e["por_que"], "No contesta: lo vuelvo a probar en unos minutos.")
+
+    def test_pasados_cinco_minutos_vuelve(self):
+        fake = self.tarde()
+        motores.conversar(HOLA, "charla")
+        ruta = motores._datos() / "asistente" / "cupos.json"
+        c = self.cupos()
+        for v in c.values():          # (como si ya hubieran pasado los cinco minutos)
+            v["hasta"] = datetime.fromtimestamp(time.time() - 1).isoformat(timespec="seconds")
+        ruta.write_text(json.dumps(c), encoding="utf-8")
+        r = motores.conversar(HOLA, "charla")
+        self.assertEqual((r.servicio, r.texto), ("nvidia", "ya contesta"))
+        self.assertEqual(len(fake.de("nvidia")), 2)
+
+    def test_guardar_clave_lo_suelta(self):
+        self.tarde()
+        motores.conversar(HOLA, "charla")
+        motores.guardar_clave("nvidia", "nvapi-" + "otra-clave-de-prueba-7777")
+        self.assertEqual(self.cupos(), {})
+        self.assertTrue(motores.estado()["servicios"]["nvidia"]["listo"])
+        self.assertEqual(motores.conversar(HOLA, "charla").servicio, "nvidia")
+
+    def plazos(self, claves):
+        vistos = []
+        real = motores._pedir
+
+        def espia(url, cuerpo, cabeceras, clave, nativa, stream, primer_byte, *a, **k):
+            vistos.append(primer_byte)
+            return real(url, cuerpo, cabeceras, clave, nativa, stream, primer_byte, *a, **k)
+        self.motor(nvidia=["{}"], gemini=["{}"], claves=claves)
+        with mock.patch.object(motores, "_pedir", espia):
+            motores.conversar(HOLA, "agente", json=True)
+        return vistos
+
+    def test_primer_intento_corto_si_hay_otro(self):
+        self.assertEqual(self.plazos(("gemini", "nvidia")), [30])
+        self.assertEqual(self.plazos(("nvidia",)), [60])          # (sin otro al que pasar, el plazo de siempre)
+
+    def test_sin_otro_listo_es_un_fallo_de_red_de_siempre(self):
+        # (con otro servicio, pero apagado: no hay a quién pasar; se aparta solo el modelo, por «red»)
+        self.motor(nvidia=[{"espera": 3, "texto": "tarde"}, "a tiempo"], gemini=["no"])
+        motores.usar("gemini", False)
+        with mock.patch.dict(motores.PAPEL["charla"], {"primer_byte": 0.5}):
+            r = motores.conversar(HOLA, "charla")
+        self.assertEqual(r.texto, "a tiempo")
+        self.assertEqual([v["motivo"] for v in self.cupos().values()], ["red"])
+
+    def test_otro_en_reserva_no_cuenta_como_listo(self):
+        # (remate de la ronda 2: si el otro servicio ya no puede gastar hoy en este papel —reserva—, no contestaría:
+        # NVIDIA no se aparta para toda la app; es el fallo de red de siempre, solo de ese modelo)
+        self.motor(nvidia=[{"espera": 3, "texto": "tarde"}, "a tiempo"], gemini=["no"])
+        poner_conf(Gemini={"max_dia": 10})
+        ai._use.clear()
+        ai._usage_file().write_text(json.dumps({"dia": ai._today(), "por_modelo": {"otro": 9}, "total": 9}),
+                                    encoding="utf-8")
+        with mock.patch.dict(motores.PAPEL["charla"], {"primer_byte": 0.5}), \
+                mock.patch.dict(motores.PRIMER_BYTE_CORTO, {"charla": 0.2}):
+            r = motores.conversar(HOLA, "charla")
+        self.assertEqual(r.texto, "a tiempo")
+        self.assertEqual([v["motivo"] for v in self.cupos().values()], ["red"])
 
 
 class Presupuesto(Base):
@@ -1915,9 +2037,17 @@ class _Revienta:
         raise AssertionError("no se tenía que llamar a la red")
 
 
+def vista_encendida(prueba):
+    """(RONDA 2, G.4) «Mirar una ventana» está apagado de fábrica (pc_base.vista_encendida): estas pruebas lo encienden."""
+    p = mock.patch.dict(os.environ, {"SCRIPTS_ASIX_VISTA": "1"})
+    p.start()
+    prueba.addCleanup(p.stop)
+
+
 class VistaBase(Base):
     def setUp(self):
         super().setUp()
+        vista_encendida(self)
         p = mock.patch.object(pc_ventanas, "pantalla_ajena", lambda: False, create=True)     # (la pantalla es nuestra)
         p.start()
         self.addCleanup(p.stop)
@@ -2165,6 +2295,7 @@ def _funcion(texto, pos):
 class VistaMotorVision(Base):
     def setUp(self):
         super().setUp()
+        vista_encendida(self)
         self.doble = _Revienta()
         p = mock.patch.object(motores, "_pedir", self.doble)
         p.start()

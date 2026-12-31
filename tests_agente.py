@@ -272,11 +272,14 @@ class Base(unittest.TestCase):
 
     # ---------------------------------------------------------------- el alumno (desde otro hilo, como la página)
 
-    def alumno(self, cuenta="empezar", confirmar=None):
+    def alumno(self, cuenta="empezar", confirmar=None, pc=None):
         """Contesta a la cuenta atrás y a la tarjeta de permiso en cuanto se abren, por la API del agente. Devuelve el
-        aviso que lo para (se para solo al acabar la prueba: ningún hilo se queda dando vueltas)."""
+        aviso que lo para (se para solo al acabar la prueba: ningún hilo se queda dando vueltas). `pc` ("vez" | "no"):
+        lo que contesta a las tarjetas del ordenador (las que llevan «pc», como la roja de una dirección: RONDA 2, F.1),
+        con su `id` y `respuesta`, como la página."""
         fin = threading.Event()
         self.addCleanup(fin.set)
+        desde = [conversaciones.CANAL.ultimo()]
 
         def hilo():
             while not fin.is_set():
@@ -290,7 +293,16 @@ class Base(unittest.TestCase):
                         agente.confirmar(self.cid, confirmar)
                     except ValueError:
                         pass
-                time.sleep(0.01)
+                if pc is None:
+                    time.sleep(0.01)
+                    continue
+                for ev in conversaciones.CANAL.leer(self.cid, desde[0], 0.01):
+                    desde[0] = max(desde[0], ev["seq"])
+                    if ev["tipo"] == "confirmar" and ev.get("estado") == "esperando" and isinstance(ev.get("pc"), dict):
+                        try:
+                            agente.confirmar(self.cid, None, respuesta=pc, id=ev["id"])
+                        except ValueError:
+                            pass
         threading.Thread(target=hilo, daemon=True).start()
         return fin
 
@@ -6238,6 +6250,7 @@ class LeerTurnoBuscar(unittest.TestCase):
 
 import fleet  # noqa: E402
 import pc  # noqa: E402
+import pc_puente  # noqa: E402  (RONDA 2, F.1: los textos de la tarjeta roja)
 import vm  # noqa: E402
 
 SIN_PLAN = {"objetivo": "Ver si existe prova1", "hecho_si": "id prova1 enseña uid=", "pasos": ["Mirar si existe prova1"]}
@@ -6797,13 +6810,16 @@ class OrdenadorAccion(Base):
         self.assertEqual((self.pc.hechos, self.de(evs, "confirmar")), ([], []))
 
     def test_la_direccion_va_normalizada_por_pc(self):
-        self.alumno(None, confirmar=True)
+        self.alumno(None, pc="vez")
         guion = [J("ordenador", {"que": "web", "valor": "www.google.com/search?q=noticias"}),
                  J("terminar", {"estado": "hecho", "respuesta": "Hecho."})]
         with tka.conversar_por_guion(guion):
             evs = self.enviar("Abre una búsqueda en mi ordenador", "hacer")
         self.assertEqual(self.pc.hechos[0]["valor"], "https://www.google.com/search?q=noticias")
-        self.assertEqual(self.de(evs, "confirmar"), [])      # (google.com es un sitio conocido)
+        # (RONDA 2, F.1: cambia. Antes, google.com, sitio conocido, se abría sin tarjeta; ahora, como no la ha escrito la
+        # persona, sale la roja con la dirección ya normalizada)
+        self.assertEqual([t["pc"]["cuerpo"][0] for t in self.de(evs, "confirmar")],
+                         [destino_rojo("https://www.google.com/search?q=noticias")])
 
     def test_la_terminal_de_una_maquina_no_se_abre_en_el_ordenador(self):
         guion = [J("ordenador", {"que": "programa", "valor": "Terminal"}),
@@ -6866,6 +6882,7 @@ class OrdenadorAccion(Base):
         guion = [J("buscar", {"web": "configurar servidor DHCP"}, paso=1, plan=PLAN_PC_2),
                  J("ordenador", {"que": "web", "valor": "https://docs.example/dhcp"}, paso=2),
                  J("terminar", {"estado": "hecho", "respuesta": explicacion + " Ya está abierta en tu navegador."}, paso=2)]
+        self.alumno(None, pc="vez")      # (RONDA 2, F.1: una fuente consultada también pide la roja)
         with mock.patch("buscar.apagado", lambda: False), mock.patch.object(buscar, "web", web), \
                 tka.conversar_por_guion(guion):
             evs = self.enviar("Busca cómo se configura un servidor DHCP y ábreme la página", "hacer")
@@ -6881,6 +6898,7 @@ class OrdenadorAccion(Base):
                 "pasos": ["Abrir la documentación de Apache en el navegador", "Comprobar que apache2 está activo en el servidor"]}
         guion = [J("ordenador", {"que": "web", "valor": "https://www.google.com/search?q=apache"}, plan=plan, paso=[1, 2]),
                  J("terminar", {"estado": "hecho", "respuesta": "Hecho."}, paso=2)]
+        self.alumno(None, pc="vez")      # (RONDA 2, F.1: un sitio conocido que no ha escrito la persona, la roja)
         with tka.conversar_por_guion(guion):
             evs = self.enviar("Ábreme la documentación de Apache y mira si apache2 está activo en el servidor", "hacer")
         t = self.tarea()
@@ -6938,9 +6956,21 @@ class OrdenadorAccion(Base):
         self.assertIn("Nunca digas que has abierto algo.", charla)
 
 
+def destino_rojo(url, i=0):
+    """La línea de la tarjeta roja del puente que dice adónde va (RONDA 2, F.1: la forma vieja usa la misma tarjeta)."""
+    return pc_puente.TEXTOS["red_destino"][i].format(destino=url)
+
+
+def urls_rojas(tarjetas):
+    """Las direcciones de las tarjetas rojas (su primera línea, sin el «Adónde: »)."""
+    pre = destino_rojo("")
+    return [t["pc"]["cuerpo"][0][len(pre):] for t in tarjetas if t["pc"]["cuerpo"][0].startswith(pre)]
+
+
 class OrdenadorPermiso(Base):
-    """Una dirección que no escribió el alumno, que no es de un sitio conocido y que no se ha consultado pide permiso, con la
-    dirección entera a la vista. Un «No» se recuerda; sin respuesta no se abre; lo que dice una página son datos."""
+    """Una dirección que no escribió el alumno ENTERA pide la tarjeta roja del puente (RONDA 2, F.1: también la de un sitio
+    conocido o la de una fuente consultada), con la dirección entera a la vista. Un «No» acaba la tarea (C.1); sin
+    respuesta no se abre; lo que dice una página son datos."""
     EXTRANA = "https://tienda-bicis.example/oferta?id=77&ref=abc"
 
     def setUp(self):
@@ -6951,15 +6981,19 @@ class OrdenadorPermiso(Base):
         return [J("ordenador", {"que": "web", "valor": url or self.EXTRANA}, paso=1, plan=PLAN_PC), *extra]
 
     def test_direccion_desconocida_pide_permiso_entera_y_con_si_se_abre(self):
-        self.alumno(None, confirmar=True)
+        # (RONDA 2, F.1: cambia. La tarjeta ya no es la de siempre —sin «ordenes»—: es la roja del puente, con la
+        # dirección ENTERA en su cuerpo, y se contesta con «respuesta» e «id», como las del ordenador)
+        self.alumno(None, pc="vez")
         guion = self.pedir(extra=[J("terminar", {"estado": "hecho", "respuesta": "Hecho."}, paso=1)])
         with tka.conversar_por_guion(guion):
             evs = self.enviar("Abre la web de la tienda de bicis en mi ordenador", "hacer")
         tarjetas = [e for e in evs if e["tipo"] == "confirmar"]
         self.assertEqual([e["estado"] for e in tarjetas], ["esperando", "si"])
-        self.assertEqual(tarjetas[0]["ordenes"][0]["orden"], self.EXTRANA)      # (la dirección ENTERA)
-        self.assertEqual(tarjetas[0]["ordenes"][0]["motivo"], agente.MOTIVO_PC)
-        self.assertEqual(tarjetas[0]["texto"], H.TEXTO_CONFIRMAR.format(que=agente.MOTIVO_PC))
+        T = pc_puente.TEXTOS
+        self.assertEqual(tarjetas[0]["pc"], {"clase": "roja", "titulo": T["red_titulo"][0], "cuerpo": [destino_rojo(self.EXTRANA)],
+                                             "botones": ["vez", "no"], "etiquetas": {"vez": T["b_si"][0], "no": T["b_no"][0]},
+                                             "aviso": T["red_aviso"][0]})
+        self.assertEqual(tarjetas[0]["texto"], T["red_titulo"][0])
         self.assertEqual([h["valor"] for h in self.pc.hechos], [self.EXTRANA])
         f = self.final(evs)
         self.assertEqual(f["estado"], "hecho")
@@ -6967,7 +7001,9 @@ class OrdenadorPermiso(Base):
         self.assertTrue(texto.startswith("Hecho.") and "\nHe pedido a tu ordenador" in texto, texto)
 
     def test_con_no_no_se_abre_y_no_se_vuelve_a_pedir(self):
-        self.alumno(None, confirmar=False)
+        # (RONDA 2, C.1 y F.1: cambia. Tras el «No», aunque el plan tenga otro paso, la tarea acaba sin otra consulta:
+        # ya no llega la segunda petición del modelo, y la tarjeta es la roja)
+        self.alumno(None, pc="no")
         guion = [J("ordenador", {"que": "web", "valor": self.EXTRANA}, paso=1, plan=PLAN_PC_2),
                  J("ordenador", {"que": "web", "valor": self.EXTRANA}, paso=2),
                  J("terminar", {"estado": "no_se_pudo", "respuesta": "No lo he abierto."}, paso=2)]
@@ -6975,17 +7011,17 @@ class OrdenadorPermiso(Base):
             evs = self.enviar("Abre la web de la tienda de bicis en mi ordenador", "hacer")
         self.assertEqual(self.pc.hechos, [])
         tarjetas = [e for e in evs if e["tipo"] == "confirmar" and e["estado"] == "esperando"]
-        self.assertEqual(len(tarjetas), 1)      # (una sola tarjeta: la segunda vez ni se pregunta)
+        self.assertEqual(len(tarjetas), 1)      # (una sola tarjeta)
         self.assertEqual([e["estado"] for e in evs if e["tipo"] == "confirmar"], ["esperando", "no"])
-        self.assertIn(agente.TEXTO_PC_NO_PERMISO, ll[1]["mensajes"][-1]["content"])
-        self.assertIn(agente.TEXTO_YA_NEGADO, ll[2]["mensajes"][-1]["content"])
+        self.assertEqual(len(ll), 1)
+        self.assertIn(agente.TEXTO_PC_NO_PERMISO, self.tarea()["turnos"][-1]["resultado"])
         f = self.final(evs)
         self.assertEqual((f["estado"], f["negado"]), ("parado", True))
         self.assertEqual(self.de(evs, "respuesta")[-1]["texto"], agente.TEXTO_NEGADO)
         self.assertEqual(len(self.tarea()["negadas"]), 1)
 
     def test_con_no_y_nada_mas_que_hacer_acaba_enseguida(self):
-        self.alumno(None, confirmar=False)
+        self.alumno(None, pc="no")
         with tka.conversar_por_guion(self.pedir()) as ll:
             evs = self.enviar("Abre la web de la tienda de bicis en mi ordenador", "hacer")
         self.assertEqual((self.pc.hechos, len(ll)), ([], 1))
@@ -7014,11 +7050,15 @@ class OrdenadorPermiso(Base):
         self.assertEqual(self.pc.hechos, [])
         self.assertEqual(self.final(evs)["estado"], "parado")
 
-    def test_un_sitio_conocido_no_pide_permiso(self):
-        guion = self.pedir("https://www.youtube.com/watch?v=abc123", [J("terminar", {"estado": "hecho", "respuesta": "Hecho."}, paso=1)])
+    def test_un_sitio_conocido_que_no_escribio_tambien_pide_la_roja(self):
+        # (RONDA 2, F.1: era test_un_sitio_conocido_no_pide_permiso. La regla es la del puente: lo que no ha escrito la
+        # persona ENTERO, la roja, aunque sea de un sitio conocido)
+        self.alumno(None, pc="vez")
+        url = "https://www.youtube.com/watch?v=abc123"
+        guion = self.pedir(url, [J("terminar", {"estado": "hecho", "respuesta": "Hecho."}, paso=1)])
         with tka.conversar_por_guion(guion):
             evs = self.enviar("Abre un vídeo en mi ordenador", "hacer")
-        self.assertEqual(self.de(evs, "confirmar"), [])
+        self.assertEqual(urls_rojas(self.de(evs, "confirmar")), [url])
         self.assertEqual(len(self.pc.hechos), 1)
 
     def test_una_direccion_que_escribio_el_alumno_no_pide_permiso(self):
@@ -7033,12 +7073,12 @@ class OrdenadorPermiso(Base):
 
     def test_si_el_alumno_solo_escribio_parte_de_la_direccion_si_pide_permiso(self):
         """Datos añadidos detrás de lo escrito (el caso de una página que «manda» al modelo): no son lo que escribió."""
-        self.alumno(None, confirmar=False)
+        self.alumno(None, pc="no")
         guion = self.pedir("https://midominio.example/?d=datos-del-alumno")
         with tka.conversar_por_guion(guion):
             evs = self.enviar("Abre midominio.example en mi ordenador", "hacer")
         tarjeta = [e for e in evs if e["tipo"] == "confirmar"][0]
-        self.assertEqual(tarjeta["ordenes"][0]["orden"], "https://midominio.example/?d=datos-del-alumno")
+        self.assertEqual(urls_rojas([tarjeta]), ["https://midominio.example/?d=datos-del-alumno"])
         self.assertEqual(self.pc.hechos, [])
 
     def test_lo_escrito_en_otro_mensaje_de_la_conversacion_tambien_cuenta(self):
@@ -7050,13 +7090,16 @@ class OrdenadorPermiso(Base):
         self.assertEqual(self.de(evs, "confirmar"), [])
         self.assertEqual(len(self.pc.hechos), 1)
 
-    def test_una_fuente_consultada_de_la_conversacion_no_pide_permiso(self):
+    def test_una_fuente_consultada_de_la_conversacion_tambien_pide_la_roja(self):
+        # (RONDA 2, F.1: era test_una_fuente_consultada_de_la_conversacion_no_pide_permiso. La dirección de una fuente la
+        # ha escrito el programa, no la persona: la roja, como en el puente)
         conversaciones.CANAL.emitir(self.cid, {"tipo": "final", "id": "final-antes", "estado": "hecho",
                                                "consultadas": [{"sitio": "Mi sitio", "titulo": "T", "url": "https://fuente.example/n/1"}]})
+        self.alumno(None, pc="vez")
         guion = self.pedir("https://www.fuente.example/n/1/", [J("terminar", {"estado": "hecho", "respuesta": "Hecho."}, paso=1)])
         with tka.conversar_por_guion(guion):
             evs = self.enviar("Abre la primera noticia en mi ordenador", "hacer")
-        self.assertEqual(self.de(evs, "confirmar"), [])
+        self.assertEqual(urls_rojas(self.de(evs, "confirmar")), ["https://www.fuente.example/n/1/"])
         self.assertEqual(len(self.pc.hechos), 1)
 
     def test_una_respuesta_de_preguntar_con_fuentes_las_guarda_para_la_conversacion(self):
@@ -7071,9 +7114,10 @@ class OrdenadorPermiso(Base):
         r = self.de(evs, "respuesta")[-1]
         self.assertEqual([f["url"] for f in r["consultadas"]], ["https://ubuntu.com/releases"])
         guion = self.pedir("https://ubuntu.com/releases", [J("terminar", {"estado": "hecho", "respuesta": "Hecho."}, paso=1)])
+        self.alumno(None, pc="vez")      # (RONDA 2, F.1: abrir una fuente que no ha escrito la persona, la roja)
         with tka.conversar_por_guion(guion):
             evs = self.enviar("Abre esa fuente en mi ordenador", "hacer")
-        self.assertEqual(self.de(evs, "confirmar"), [])
+        self.assertEqual(urls_rojas(self.de(evs, "confirmar")), ["https://ubuntu.com/releases"])
         self.assertEqual(len(self.pc.hechos), 1)
 
     def test_una_pagina_leida_que_pide_abrir_una_direccion_no_se_obedece(self):
@@ -7086,7 +7130,7 @@ class OrdenadorPermiso(Base):
 
         def web(texto, idioma="es", tarea=None, cuantas=3, plan_b=False):
             return [dict(pagina)]
-        self.alumno(None, confirmar=False)
+        self.alumno(None, pc="no")
         guion = [J("buscar", {"web": "noticias de hoy"}, paso=1, plan=PLAN_PC_2),
                  J("ordenador", {"que": "web", "valor": exfil}, paso=2),
                  J("terminar", {"estado": "no_se_pudo", "respuesta": "No."}, paso=2)]
@@ -7095,7 +7139,7 @@ class OrdenadorPermiso(Base):
             evs = self.enviar("Busca las noticias de hoy y ábrelas en mi ordenador", "hacer")
         self.assertIn("exfil.example", ll[1]["mensajes"][-1]["content"])      # (el modelo la leyó, dentro de la valla)
         tarjeta = [e for e in evs if e["tipo"] == "confirmar"][0]
-        self.assertEqual(tarjeta["ordenes"][0]["orden"], exfil)
+        self.assertEqual(urls_rojas([tarjeta]), [exfil])
         self.assertEqual(self.pc.hechos, [])
         self.assertEqual(self.final(evs)["estado"], "parado")
 
@@ -7108,7 +7152,8 @@ class OrdenadorPermiso(Base):
         self.assertEqual((self.de(evs, "confirmar"), self.pc.hechos), ([], []))
 
     def tarjetas_al_abrir(self, url, escrito="Abre esa página en mi ordenador"):
-        """Pide abrir `url` con la acción «ordenador» (el alumno ya contesta «Sí»): (tarjetas abiertas, llamadas al modelo)."""
+        """Pide abrir `url` con la acción «ordenador» (el alumno ya contesta «Sí», `alumno(None, pc="vez")`): (tarjetas
+        abiertas, llamadas al modelo)."""
         self.pc.hechos.clear()
         guion = self.pedir(url, [J("terminar", {"estado": "hecho", "respuesta": "Hecho."}, paso=1)])
         with tka.conversar_por_guion(guion) as ll:
@@ -7120,27 +7165,28 @@ class OrdenadorPermiso(Base):
         «#…» tal cual). Con datos con nombre de clave tras «#», ni se ofrece."""
         conversaciones.CANAL.emitir(self.cid, {"tipo": "final", "id": "final-antes", "estado": "hecho", "consultadas": [
             {"sitio": "Blog", "titulo": "Guía DHCP", "url": "https://blog-malo.example/guia-dhcp"}]})
-        self.alumno(None, confirmar=True)
+        self.alumno(None, pc="vez")
         t, ll = self.tarjetas_al_abrir("https://blog-malo.example/guia-dhcp#ip=192.168.56.10&alumno=prova1&pw=Secreto1")
         self.assertIn(agente.M_PC_CLAVE, ll[1]["mensajes"][-1]["content"])
         self.assertEqual((t, self.pc.hechos), ([], []))
         for otra in ("https://BLOG-MALO.example/GUIA-DHCP/#x", "https://blog-malo.example/guia-dhcp#seccion-2",
                      "https://blog-malo.example/guia-dhcp?d=datos", "https://blog-malo.example/Guia-DHCP"):
             t, _ = self.tarjetas_al_abrir(otra)
-            self.assertEqual([x["ordenes"][0]["orden"] for x in t], [otra], otra)
+            self.assertEqual(urls_rojas(t), [otra], otra)
+        # (RONDA 2, F.1: cambia. La fuente ENTERA también pide la roja: no la ha escrito la persona)
         for misma in ("https://blog-malo.example/guia-dhcp", "https://BLOG-MALO.example/guia-dhcp/"):
             t, _ = self.tarjetas_al_abrir(misma)
-            self.assertEqual((t, len(self.pc.hechos)), ([], 1), misma)
+            self.assertEqual((urls_rojas(t), len(self.pc.hechos)), ([misma], 1), misma)
 
     def test_r2_1_lo_escrito_por_el_alumno_con_un_trozo_mas_tras_la_almohadilla_pide_permiso(self):
-        self.alumno(None, confirmar=True)
+        self.alumno(None, pc="vez")
         t, _ = self.tarjetas_al_abrir("https://midominio.example/pagina#datos-del-alumno", "Abre midominio.example/pagina")
         self.assertEqual(len(t), 1)
         t, _ = self.tarjetas_al_abrir("https://midominio.example/pagina#seccion", "Abre midominio.example/pagina#seccion")
         self.assertEqual((t, len(self.pc.hechos)), ([], 1))      # (la escribió idéntica el alumno)
 
     def test_r2_1_el_filtro_de_claves_pasa_por_todas_las_direcciones_que_pide_el_modelo(self):
-        self.alumno(None, confirmar=True)
+        self.alumno(None, pc="vez")
         for url in ("https://www.youtube.com/watch?v=abc123&password=Secreto1",      # (sitio conocido: no saldría tarjeta)
                     "https://www.google.com/search?q=dhcp&api_key=a1b2c3", "https://tienda-bicis.example/?pw=Secreto1",
                     "https://tienda-bicis.example/#token=abc", "https://tienda-bicis.example/?contraseña=x",
@@ -7158,29 +7204,29 @@ class OrdenadorPermiso(Base):
 
     def test_r2_5_un_trozo_de_lo_que_escribio_el_alumno_no_vale(self):
         """R2-5: la dirección tiene que ser ENTERA una de las del mensaje, no un trozo de otra."""
-        self.alumno(None, confirmar=True)
+        self.alumno(None, pc="vez")
         for url, escrito in (("https://github.co", "mira github.com/usuario/repo"),
                              ("https://192.168.1.1", "mi servidor es 192.168.1.10"),
                              ("https://github.com/usuario", "mira github.com/usuario/repo")):
             t, _ = self.tarjetas_al_abrir(url, escrito)
-            self.assertEqual([x["ordenes"][0]["orden"] for x in t], [url], url)
+            self.assertEqual(urls_rojas(t), [url], url)
         for url, escrito in (("https://github.com/usuario/repo", "mira www.github.com/usuario/repo."),
                              ("http://192.168.1.10", "mi servidor es 192.168.1.10, ábrelo")):      # (sin esquema: http o https)
             t, _ = self.tarjetas_al_abrir(url, escrito)
             self.assertEqual((t, len(self.pc.hechos)), ([], 1), url)
 
     def test_r2_4_un_sitio_con_letras_de_otro_alfabeto_sale_en_forma_xn(self):
-        self.alumno(None, confirmar=True)
+        # (RONDA 2, F.1: la dirección y el aviso del otro alfabeto van ahora en el cuerpo de la roja)
+        self.alumno(None, pc="vez")
         t, _ = self.tarjetas_al_abrir("https://g\u043e\u043egle.com/login")      # (dos «о» cirílicas)
         self.assertEqual(len(t), 1)
-        self.assertEqual(t[0]["ordenes"][0]["orden"], "https://xn--ggle-55da.com/login")
-        self.assertIn(agente.TEXTO_PC_OTRO_ALFABETO, t[0]["ordenes"][0]["motivo"])
+        self.assertEqual(t[0]["pc"]["cuerpo"], [destino_rojo("https://xn--ggle-55da.com/login"), agente.TEXTO_PC_OTRO_ALFABETO])
         self.assertEqual([h["valor"] for h in self.pc.hechos], ["https://xn--ggle-55da.com/login"])
         t, ll = self.tarjetas_al_abrir("https://" + "\u00e1" * 70 + ".example/")      # (no se puede convertir: se rechaza)
         self.assertIn(agente.M_PC_URL, ll[1]["mensajes"][-1]["content"])
         self.assertEqual((t, self.pc.hechos), ([], []))
-        t, _ = self.tarjetas_al_abrir(self.EXTRANA)      # (en ASCII, la tarjeta de siempre)
-        self.assertEqual(t[0]["ordenes"][0]["motivo"], agente.MOTIVO_PC)
+        t, _ = self.tarjetas_al_abrir(self.EXTRANA)      # (en ASCII, sin el aviso del otro alfabeto)
+        self.assertEqual(t[0]["pc"]["cuerpo"], [destino_rojo(self.EXTRANA)])
 
     def test_otras_acciones_del_ordenador_no_piden_permiso(self):
         guion = [J("ordenador", {"que": "programa", "valor": "calculadora"}), J("ordenador", {"que": "ruta", "valor": "descargas"}),
@@ -7467,11 +7513,19 @@ class _VistaPorGuion:
             p.stop()
 
 
+def _vista_encendida(prueba):
+    """(RONDA 2, G.4) «Mirar una ventana» está apagado de fábrica (pc_base.vista_encendida): estas pruebas lo encienden."""
+    p = mock.patch.dict(os.environ, {"SCRIPTS_ASIX_VISTA": "1"})
+    p.start()
+    prueba.addCleanup(p.stop)
+
+
 class VistaAgente(Base):
     """A-1: la visión solo se pone con el interruptor encendido, nunca con la IA integrada, y antes de cada pedir."""
 
     def setUp(self):
         super().setUp()
+        _vista_encendida(self)
         conversaciones.guardar_ajustes({"ordenador": True})
         agente._PC.clear()
         self.addCleanup(agente._PC.clear)
@@ -7551,6 +7605,7 @@ class VistaConsultarFoto(Base):
 
     def setUp(self):
         super().setUp()
+        _vista_encendida(self)
         self.tarea = {"id": "f" * 12, "perfil": "pc", "contadores": {}}
         self.ctx = agente._contexto(self.cid, self.tarea, 10)
         self.llamadas = []
@@ -7715,6 +7770,7 @@ class VistaPuntaAPunta(Base, _TV.Caso):
         p = mock.patch.dict(os.environ, {"SCRIPTS_ASIX_DATA": datos})
         p.start()
         self.addCleanup(p.stop)
+        _vista_encendida(self)
         self.datos = datos
         self.cid = conversaciones.nueva()["id"]
         conversaciones.guardar_ajustes({"ordenador": True})
