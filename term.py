@@ -1859,3 +1859,140 @@ def pick(rows, kind, near=""):
             if v:
                 return v
     return None
+
+
+# ---------------------------------------------------------------- «orden no encontrada»
+# (integridad, tarea 1) Para UNA clase de error no hay duda de que la orden no ha hecho nada: el intérprete dice que el
+# PROGRAMA de la orden tecleada no existe. Solo cuentan los avisos del propio intérprete (bash, sh, dash, zsh, sudo, el
+# «command-not-found» de Ubuntu, cmd y PowerShell) y solo sobre un programa de ESA orden: un «not found» cualquiera de la
+# salida (un grep, un registro, apt, cat…) no vale. Los textos van como los deja `ocr.norm` (minúsculas, sin acentos).
+_Q = r"['\"«»“”‘’`´]"
+_P = r"(?P<p>[^\s:'\"«»“”‘’`´]+)"
+_NOT_FOUND = (r"command not found|orden no encontrada|no se encontro la orden|no se ha encontrado la orden|"
+              r"no s'ha trobat l'ordre|ordre no trobada|no s'ha trobat l'ordre")
+_SHELL = r"(?:-?(?:ba|da|k|z)?sh(?:: line \d+)?: (?:\d+: )?)"
+_MISSING_LINE = [re.compile(p) for p in (
+    # bash, sh, dash, sudo: «bash: X: command not found», «-bash: X: no se encontró la orden», «X: orden no encontrada»,
+    # «sudo: X: command not found»
+    r"^(?:%s)?(?:sudo: )?%s: (?:%s)$" % (_SHELL, _P, _NOT_FOUND),
+    # dash: «sh: 1: X: not found» (el «not found» a secas, solo con el intérprete delante)
+    r"^%s(?:sudo: )?%s: not found$" % (_SHELL, _P),
+    # zsh: «zsh: command not found: X»
+    r"^zsh: (?:%s): %s$" % (_NOT_FOUND, _P),
+    # el «command-not-found» de Ubuntu: «Command 'X' not found, did you mean:», «No se ha encontrado la orden «X»…»,
+    # «No s'ha trobat l'ordre «X»…»
+    r"^command %s%s%s not found\b" % (_Q, _P, _Q),
+    r"^no se ha encontrado la orden %s%s%s" % (_Q, _P, _Q),
+    r"^la orden %s%s%s no se ha encontrado" % (_Q, _P, _Q),
+    r"^no s'ha trobat l'ordre %s%s%s" % (_Q, _P, _Q),
+)]
+# cmd y PowerShell: el aviso puede ocupar varios renglones (se busca en todo el texto junto)
+_MISSING_TEXT = [re.compile(p) for p in (
+    r"(?:^|\s)%s?%s%s? (?:is not recognized as an internal or external command|no se reconoce como un comando interno o "
+    r"externo|no es reconeix com (?:a )?(?:una )?ordre interna o externa)" % (_Q, _P, _Q),
+    r"(?:^|\s)\S+ ?: (?:the term %s%s%s is not recognized as (?:the|a) name of a cmdlet|el termino %s%s%s no se reconoce "
+    r"como nombre de un cmdlet|el terme %s%s%s no es reconeix com a nom d'un cmdlet)"
+    % (_Q, _P, _Q, _Q, _P.replace("?P<p>", "?P<p2>"), _Q, _Q, _P.replace("?P<p>", "?P<p3>"), _Q),
+    r"(?:^|\s)(?:the term %s%s%s is not recognized as (?:the|a) name of a cmdlet|el termino %s%s%s no se reconoce como "
+    r"nombre de un cmdlet)" % (_Q, _P, _Q, _Q, _P.replace("?P<p>", "?P<p2>"), _Q),
+)]
+# lo que propone el aviso de Ubuntu («command 'mkdir' from deb coreutils», «la orden «mkdir» del paquete deb …»)
+_SUGGEST = re.compile(r"^(?:command|la orden|l'ordre) %s(?P<s>[^\s'\"«»“”‘’`´]+)%s (?:from|del paquete|del paquet|de) "
+                      % (_Q, _Q))
+# «… but can be installed with:» / «… pero se puede instalar con:» / «… però es pot instal·lar amb:»
+_CAN_INSTALL = re.compile(r"can be installed with|se puede instalar con|es pot instal\W?lar amb|puede instalarlo con")
+_SAYS_MISSING = re.compile(_NOT_FOUND + r"|not recognized|no se reconoce|no es reconeix")
+_INSTALL = re.compile(r"^(?:sudo )?(?:apt|apt-get|snap|dnf|yum|zypper|pacman) (?:install|-s) [\w.+-]+(?: [\w.+-]+)*$")
+
+
+# los separadores de los trozos de una orden (el «&» de «2>&1» o de «&>» no lo es)
+_PIECE_SEP = r"\|\||&&|\||;|(?<![<>])&(?!>)"
+
+
+def pieces(cmd):
+    """Los trozos de una orden (tuberías, `&&`, `||`, `;`, `&`), cada uno como sus palabras desde el programa: sin
+    `sudo`/`doas` (ni sus opciones), `env`, `VAR=valor`, `nohup`, `time`… delante. Tal como se teclearon."""
+    out = []
+    for part in re.split(_PIECE_SEP, str(cmd or "")):
+        try:
+            words = shlex.split(part)
+        except ValueError:
+            words = part.split()
+        words = _unwrap(words)
+        while words and _prog(words[0]) in _ROOTS:
+            words = words[1:]
+            while words and words[0].startswith("-"):
+                words = words[1:] if not re.fullmatch(r"-[ugCDhpRrTt]|--(user|group)", words[0]) else words[2:]
+            words = _unwrap(words)
+        if words and words[0] not in ("(", ")", "{", "}") and words[0].strip("()"):
+            out.append([words[0].strip("()"), *words[1:]])
+    return out
+
+
+def programs(cmd):
+    """Los programas de una orden: el de cada trozo (`pieces`). Tal como se teclearon."""
+    return [w[0] for w in pieces(cmd)]
+
+
+def _same_prog(seen, typed):
+    """¿El programa que nombra el aviso es el tecleado? (como lo deja `ocr.norm`; o, si no, como lo confunde el lector)"""
+    a, b = ocr.norm(seen), ocr.norm(typed)
+    base = b.rsplit("/", 1)[-1].rsplit("\\", 1)[-1]
+    return bool(a) and (a in (b, base) or ocr.fold(a) in (ocr.fold(b), ocr.fold(base)))
+
+
+def command_missing(cmd, text):
+    """(integridad) Si la salida `text` de la orden `cmd` dice que el programa de la orden (el de cualquiera de sus trozos)
+    no existe, {"prog" (como se tecleó), "line" (el renglón del aviso, tal cual), "propone" (la ÚNICA orden que propone
+    el propio aviso, o ""), "instalar" (cómo se instala, si el aviso lo dice, o "")}; si no, None."""
+    progs = programs(cmd)
+    if not progs or _SAYS_MISSING.search(ocr.norm(cmd)):      # (la orden misma escribe la frase: no se puede saber)
+        return None
+    lines = [ln.strip() for ln in str(text or "").splitlines() if ln.strip()]
+    found, at = None, -1
+    for n, ln in enumerate(lines):
+        t = ocr.norm(ln).replace("’", "'")
+        for rx in _MISSING_LINE:
+            m = rx.search(t)
+            if m:
+                prog = next((p for p in progs if _same_prog(m.group("p"), p)), None)
+                if prog:
+                    found, at = (prog, ln), n
+                    break
+        if found:
+            break
+    if not found:
+        flat = ocr.norm(" ".join(lines)).replace("’", "'")
+        for rx in _MISSING_TEXT:
+            for m in rx.finditer(flat):
+                names = [v for k, v in m.groupdict().items() if v]
+                prog = next((p for p in progs for v in names if _same_prog(v, p)), None)
+                if prog:
+                    word = ocr.norm(prog)
+                    at = next((n for n, ln in enumerate(lines) if word in ocr.norm(ln)), 0)
+                    found = (prog, lines[at])
+                    break
+            if found:
+                break
+    if not found:
+        return None
+    prog, line = found
+    after = [ocr.norm(ln).replace("’", "'") for ln in lines[at:at + 8]]
+    sugg = list(dict.fromkeys(m.group("s") for t in after[1:] for m in [_SUGGEST.search(t)] if m))
+    install = ""
+    if any(_CAN_INSTALL.search(t) for t in after):
+        install = next((ln.strip() for ln in lines[at:at + 8] if _INSTALL.match(ocr.norm(ln)) and "<" not in ln), "")
+        install = install or "sudo apt install " + prog.rsplit("/", 1)[-1]
+    return {"prog": prog, "line": line, "propone": sugg[0] if len(sugg) == 1 and not install else "", "instalar": install}
+
+
+def ran_nothing(cmd, prog):
+    """(integridad) Con el programa `prog` sin existir, ¿la orden no ha hecho NADA? Solo si `prog` es el programa del
+    primer trozo y lo de detrás va todo con `&&` (que no corre si el primero falla). Con `;`, `||`, `&` o una tubería,
+    los otros trozos sí se han ejecutado: la orden se ha quedado a medias. Ante la duda (comillas raras), no."""
+    parts = re.split("(" + _PIECE_SEP + ")", str(cmd or ""))
+    pieces, seps = parts[0::2], parts[1::2]
+    if not pieces or any(s != "&&" for s in seps):
+        return False
+    first = programs(pieces[0])
+    return bool(first) and _same_prog(ocr.norm(prog), first[0])

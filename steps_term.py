@@ -38,6 +38,10 @@ BG_ROWS = 40                                   # renglones de terminal donde se 
 REWRITES = 2                                   # una orden que no sale bien escrita se borra y se reescribe como mucho 2 veces
 ASK_QUIET = 2.0                                # segundos quieta con una pregunta clara antes de contestarla sola o cancelarla
 ASK_MAX = 8                                    # respuestas solas a una misma orden, como mucho
+# (integridad, tarea 2) una orden que al pasar su tiempo aún no ha escrito NADA: se espera la mitad de su tiempo más,
+# entre 5 y 20 s, mientras siga sin salir nada
+GRACE_SHARE, GRACE_MIN, GRACE_MAX = 0.5, 5.0, 20.0
+REVIEW_WAIT = 12                               # (tarea 3) lo más que se espera a la revisora para una orden con error
 RUN_BOX = "Ejecutar|Run|Executa"               # el título del cuadro «Ejecutar» de Windows (Win+R)
 CALM_CISCO = re.compile(r"^(no\s+sh|end$|exit$|clock\s+rate|copy\s+run|wr(ite)?$)", re.I)    # después llegan avisos
 # el «abecedario»: se teclea SIN Intro (y se borra) para aprender el dibujo de todas las letras de una terminal
@@ -360,8 +364,11 @@ def _una_vez(do):
         try:
             return do(self, a, st)
         except vmlib.VMError as e:
+            # (integridad) una orden cuyo programa no existe y que no ha hecho nada (`nada`: no se quedó a medias), o
+            # cuya corregida no repite nada que ya se hizo (`corregible`): volver a teclearla corregida no es repetirla
+            det = core.detalle_de(e)
             if isinstance(e, (vmlib.NoAPI, core.Misstep, core.Vetoed)) or self.ts().get("sent_i") != self.i \
-                    or self._repetible(st["fn"], a):
+                    or self._repetible(st["fn"], a) or det.get("nada") or det.get("corregible"):
                 raise
             raise self._tecleado(e) from None
     return run
@@ -641,6 +648,8 @@ class TermSteps:
             if ts["photo"] and ts["box"] and not mode and ts["photo"].seen(png, ts["box"]):
                 if self._grow(png, ts["box"]) or self._abc(png, ts["box"]):
                     continue      # (después de aprender, se vuelve a mirar)
+                if self._tarde(ts, png):
+                    continue      # (la orden de un paso anterior acabó tarde con su programa sin existir: ya arreglada)
                 ts["png"] = png      # el indicador de siempre, en el último renglón y sin nada detrás: lista
                 ts.pop("dejada", None)
                 return ts
@@ -678,6 +687,8 @@ class TermSteps:
                     ts["launch"] = None      # la terminal abierta ya está confirmada
                     if self._grow(png, box) or self._abc(png, box):
                         continue
+                    if self._tarde(ts, png):
+                        continue
                     ts.pop("dejada", None)
                     return ts
             elif w == "leftover":
@@ -696,6 +707,11 @@ class TermSteps:
                 continue
             elif w in ("yesno", "question"):
                 left = ts.get("dejada")
+                if left and left.get("contestada") and ocr.same(last.strip(), left["q"]):
+                    raise core.con_motivo(core.NoRetry(
+                        f"La terminal de «{self._label()}» sigue con «{left['cmd'][:50]}» (del paso {left['i'] + 1}): ya tiene "
+                        f"su respuesta y aún no ha terminado. No la corto: ya ha hecho cosas y no se puede repetir."),
+                        "terminal_ocupada", visto=last[:80])
                 if left and ocr.same(last.strip(), left["q"]):      # (1 bis) la que se dejó sin cancelar a propósito
                     raise core.con_motivo(core.NoRetry(
                         f"La terminal de «{self._label()}» sigue esperando la respuesta a «{left['q'][:80]}» (la pregunta "
@@ -738,6 +754,62 @@ class TermSteps:
                 m.key(fix)
             self.after_input(box)
         self.fail_step(f"La terminal de «{self._label()}» no queda lista para escribir.", motivo="terminal_ocupada")
+
+    def _tarde(self, ts, png):
+        """(integridad, tarea 2) Antes de teclear la orden de este paso: si la de un paso anterior no había terminado a su
+        tiempo («He seguido») y ahora la terminal está libre, se mira cómo acabó. Si su programa no existía
+        (`term.command_missing`), se arregla AHORA, antes de teclear lo nuevo, con la misma receta del desatasco (la misma
+        orden con el programa corregido, por su cerrojo); si no se puede, ese paso pasa de «hecho» a «no hecho» con su
+        porqué. True si ha tecleado algo (hay que volver a mirar la terminal)."""
+        late = ts.pop("sin_acabar", None)
+        if not late or late["i"] == self.i or self.on_pc() or not ts.get("box"):
+            return False
+        k, cmd = late["i"], late["cmd"]
+        out = self._read(late.get("sent"), png, cmd)
+        miss = term.command_missing(cmd, out["text"]) if out.get("found") else None
+        if not miss:
+            return False
+        import desatasco      # (dentro: el desatasco es del motor, que importa este archivo)
+        det = {"no_existe": miss["prog"], "propone": miss.get("propone") or "", "instalar": miss.get("instalar") or ""}
+        self.__dict__.setdefault("_sin_programa", {})[k] = dict(det, cmd=cmd)
+        self.note(f"«{cmd[:50]}» (paso {k + 1}) ha acabado después de que siguiera: el programa «{miss['prog']}» no existe "
+                  f"en la máquina («{miss['line'][:80]}»).", k)
+        nada = term.ran_nothing(cmd, miss["prog"])
+        hizo = "no hizo nada" if nada else "se quedó a medias"
+        if det["instalar"]:
+            return self._deshecho(k, f"Falta el programa «{miss['prog']}» en la máquina: se instala con "
+                                     f"«{det['instalar'][:60]}». No lo instalo yo; «{cmd[:50]}» {hizo}.")
+        new, why = self.orden_corregida(cmd, det) if k not in self.__dict__.setdefault("_tarde_hechos", set()) \
+            else ("", "ya la corregí una vez")
+        if not new:
+            return self._deshecho(k, f"«{cmd[:50]}» {hizo}: el programa «{miss['prog']}» no existe en la máquina"
+                                     + (f" (no la corrijo sola: {why})." if why else "."))
+        self._tarde_hechos.add(k)
+        self.say(f"La orden del paso {k + 1} estaba mal escrita («{miss['prog']}» no existe en la máquina): antes de seguir, "
+                 f"la tecleo corregida, «{new[:80]}».", "warn")
+        here = self.i
+        try:
+            self.i = k      # (la orden corregida es la del paso k: su salida, su revisión y sus avisos van a él)
+            self._exec(new)
+        except vmlib.VMError as e:
+            self.i = here
+            return self._deshecho(k, f"«{new[:50]}», la orden corregida del paso {k + 1}, tampoco ha salido: {e}")
+        finally:
+            self.i = here
+        self.swap[k] = new
+        self.__dict__.setdefault("_corregidas", {})[k] = new
+        self.note(f"La orden estaba mal escrita: he tecleado «{new[:80]}» en vez de «{cmd[:50]}».", k)
+        return True
+
+    def _deshecho(self, k, msg):
+        """El paso `k` contaba como hecho y no lo está: pasa a «no hecho» con su porqué (en el resumen, en la página, en el
+        Word y en el registro). True: la terminal se vuelve a mirar."""
+        if k in self.done_steps:
+            self.done_steps.remove(k)
+        if not any(f.get("i") == k for f in self.failed):
+            self.failed.append(self.no_hecho(k, msg, "orden_fallida"))
+        self.say(f"Paso {k + 1}: {msg} Lo cuento como no hecho.", "error", k)
+        return True
 
     def _ai_sees(self, said, rows):
         """Los renglones hasta el indicador que la IA dice ver libre (`reintenta "indicador"`), si es verdad: es uno de
@@ -1413,6 +1485,7 @@ class TermSteps:
             answered.append(asked_before)
         bg = not cisco and bool(re.search(r"(?<!&)&\s*$", cmd))
         self._pending = None
+        grace = None      # (integridad, tarea 2) la espera de más que se da a una orden que aún no ha escrito nada
         while True:
             now = time.time()
             back = ts["photo"] is not None and ts["photo"].seen(png, box)
@@ -1456,6 +1529,8 @@ class TermSteps:
                     # esa no se vuelve a contestar, y para darla por no contestada se espera el tiempo entero de la orden)
                     again = any(ocr.fold(ask).startswith(ocr.fold(a)) for a in answered)
                     clear = (w == "yesno" or term.default_enter(ask)) and not again      # (no puede ser otra cosa)
+                    if again and now >= end:
+                        self._answered_silent(cmd, ask, limit)      # (ya tiene su respuesta: no es «falta un escriu»)
                     if self._alone() and (now >= end or (clear and now - still >= ASK_QUIET)):
                         key = "" if again or len(answered) >= ASK_MAX else self._answer_alone(cmd, ask, out)
                         if key:
@@ -1485,8 +1560,16 @@ class TermSteps:
             if now - full_at >= 3:      # por si ha salido un aviso de administrador, una autenticación o un bloqueo
                 full_at = now
                 self.guard(allow=("password", "tty_password", "tty_login"))
+            if grace is not None and out is not None and (out["rows"] or out["waiting"] is not None):
+                end = min(end, now + 1.5)      # (en la espera de más ha salido algo: se trata como siempre, enseguida)
             if now >= end:
-                break
+                if grace is None and self._grace_ok(cmd, next_fn, out, stays, cisco):
+                    grace = min(GRACE_MAX, max(GRACE_MIN, limit * GRACE_SHARE))
+                    end = now + grace
+                    self.note(f"«{cmd[:50]}» aún no ha escrito nada en {int(limit)} s: espero hasta {int(grace)} s más.",
+                              interno=True)
+                else:
+                    break
             self.sleep(0.3)
             png = m.screenshot()
             if not self._still(prev, png, box):
@@ -1496,7 +1579,25 @@ class TermSteps:
         if win:
             self.say(f"La orden ha abierto una ventana{f' («{win[:60]}»)' if win.strip() else ''}: sigo.")
             out = dict(out, waiting="window", rows=[], text="", errors=[])
-        return self._done(cmd, sent, png, out, next_fn, limit, quiet)
+        return self._done(cmd, sent, png, out, next_fn, limit + (grace or 0), quiet)      # (con la espera de más)
+
+    @staticmethod
+    def _grace_ok(cmd, next_fn, out, stays, cisco):
+        """(integridad, tarea 2) ¿Se le da a la orden un poco más de tiempo? Solo si debajo de ella no ha salido NADA (el
+        último renglón de la terminal es la propia orden tecleada): el aviso «orden no encontrada» de Ubuntu tarda con el
+        equipo cargado. No a las que se quedan abiertas (`term.stays_open`), ni si el paso siguiente contesta una
+        pregunta, ni en Packet Tracer."""
+        return (not stays and not cisco and next_fn not in ANSWERS and out is not None and out.get("found")
+                and not out["rows"] and out["waiting"] is None)
+
+    def _answered_silent(self, cmd, ask, limit):
+        """(fleco d) El guion YA ha contestado la pregunta `ask` y la orden se ha quedado callada hasta agotar su tiempo:
+        no es que falte un escriu. El paso falla con eso dicho, y la orden se deja trabajar (`dejada`, «contestada»): el
+        paso siguiente no la corta a ciegas con Ctrl+C."""
+        ts = self.ts()
+        ts["dejada"] = {"q": ask, "cmd": cmd, "i": self.i, "contestada": True}
+        self.fail_step(f"«{cmd[:50]}» ya tiene su respuesta a «{ask[:80]}», pero en {int(limit)} s no ha terminado ni ha "
+                       "escrito nada más.", motivo="terminal_ocupada", visto=ask[:80])
 
     def _new_window(self, sent, png, box):
         """¿Ha salido delante una ventana nueva que tapa parte de la terminal (la orden era un programa con ventana
@@ -1590,12 +1691,20 @@ class TermSteps:
         ts, w = self.ts(), out["waiting"]
         back = w in ("prompt", "leftover")
         self.last_out = dict(out, cmd=cmd, png=png, sent=sent, i=self.i)
+        ts.pop("sin_acabar", None)
         if back:
             if not (ts["photo"] and ts["photo"].seen(png, ts["box"])):      # cd, su, enable…: el indicador ha cambiado
                 self._learn(png, ts["box"], term.tail(png, ts["box"], 3))
             if self.os_kind() == "cisco" and CALM_CISCO.match(cmd.strip()):
                 self._calm(ts["box"])
+        # (solo con el renglón de la orden encontrado: si no, `out` son todos los renglones, con restos de antes)
+        miss = None if quiet or self.os_kind() == "cisco" or not out.get("found") \
+            else term.command_missing(cmd, out["text"])
+        if miss and self._wanted_error(out):
+            miss = None      # (el paso siguiente comprueba justo ese error: es lo que buscaba el guion)
         if term.stays_open(cmd):      # un editor, un paginador u otra sesión
+            if miss:
+                self._no_existe(cmd, miss)
             if back and out["errors"] and not quiet:
                 w0 = cmd.split()
                 self._dead = w0[1] if w0[0] == "sudo" and len(w0) > 1 else w0[0]
@@ -1611,16 +1720,71 @@ class TermSteps:
                 if again:      # (M1) ni revisor ni aviso de esta: la que cuenta es la repetida con sudo (`do_executa`)
                     self._sudo_again = again
                     return self.last_out
-        elif w is None:
+        if miss:
+            self._no_existe(cmd, miss)
+        if w is None and not back:
             self.note(f"Pasados {int(limit)} s, «{cmd[:50]}» no había terminado: el último renglón de la terminal era "
                       f"«{out['last'][:80]}». He seguido.")
+            if not quiet:      # (tarea 2) el paso siguiente mira antes de teclear si acabó con «orden no encontrada»
+                ts["sin_acabar"] = {"cmd": cmd, "i": self.i, "sent": sent}
         if not quiet:
+            item = None
             if back or next_fn not in ANSWERS:
                 rows = [dict(r, w=r.get("w") or 0.0) for r in out["rows"]]
-                self.review_command(cmd, sent, png, ts["prompt"], out["errors"], rows)
+                item = self.review_command(cmd, sent, png, ts["prompt"], out["errors"], rows)
             if out["errors"]:
                 self.note(f"Después de «{cmd[:50]}» sale en la terminal: {', '.join(out['errors'])}.")
+                self._ask_reviewer(cmd, out, item)
         return self.last_out
+
+    def _wanted_error(self, out):
+        """¿El paso siguiente (`ha_de_sortir`, `espera_text`) comprueba justo lo que ha salido? Entonces el error es lo que
+        buscaba el guion."""
+        want = self.expect()
+        return bool(want["expect"]) and term.expected(out, want["expect"])
+
+    def _no_existe(self, cmd, miss):
+        """(integridad, tarea 1) El programa de la orden no existe: la orden no ha hecho nada y el paso falla (en los tres
+        modos de «si falla»), con lo que se ha visto. El de una orden mal escrita NO es de los que no se repiten
+        (`_una_vez` lo deja pasar): no llegó a hacer nada, y la receta del desatasco (o la IA, con su cerrojo) la teclea
+        corregida. Si el aviso dice cómo se instala el programa, no se instala nada: se dice, repetirla no lo arregla
+        (`NoRetry`) y el paso se deja para el final, por si un paso de después lo instala."""
+        prog, line = miss["prog"], miss["line"]
+        self._dead = prog      # (lo que iba dentro de ese programa no se teclea en la terminal: no se ha abierto)
+        det = {"no_existe": prog, "propone": miss.get("propone") or "", "instalar": miss.get("instalar") or ""}
+        self.__dict__.setdefault("_sin_programa", {})[self.i] = dict(det, cmd=cmd)
+        # (revisión del 31-12) solo «no ha hecho nada» si de verdad no corrió nada: con «echo … >> f && frobx» o
+        # «useradd bob; chmdo …», lo de antes del programa que falta sí se ejecutó
+        nada = term.ran_nothing(cmd, prog)
+        hizo = "no ha hecho nada" if nada else "se ha quedado a medias (lo de antes sí se ha ejecutado)"
+        det["corregible"] = not det["instalar"] and bool(self.orden_corregida(cmd, det)[0])
+        if det["instalar"]:      # (repetirla no lo arregla, ni la IA: no se instala nada solo; se deja para el final)
+            raise core.con_motivo(core.NoRetry(
+                f"Falta el programa «{prog}» en la máquina: se instala con «{det['instalar'][:60]}». No lo instalo yo; "
+                f"«{cmd[:50]}» {hizo}."), "orden_fallida", visto=line[:80], nada=nada, **det)
+        self.fail_step(f"«{cmd[:50]}» {hizo}: el programa «{prog}» no existe en la máquina («{line[:80]}»).",
+                       motivo="orden_fallida", visto=line[:80], nada=nada, **det)
+
+    def _ask_reviewer(self, cmd, out, item):
+        """(integridad, tarea 3) Solo con «si falla: IA» y la revisión activada: la orden ha dado un error que ve el programa
+        (`out["errors"]`). Antes de pasar al paso siguiente se espera el veredicto de la revisora para ESTA orden (como
+        mucho `REVIEW_WAIT` s; si no llega, se sigue como siempre). Si dice FALLO, el paso falla («orden_fallida») y entra en
+        la escalera de siempre. No cuenta lo que buscaba el guion (`must_ok`, el texto que espera el paso siguiente)."""
+        v = getattr(self, "verifier", None)
+        if item is None or not v or getattr(v, "off", False) or getattr(self, "onfail", "") != "ia" or self.on_pc():
+            return
+        if item.get("must_ok") or self._wanted_error(out):
+            return
+        seen = self.__dict__.setdefault("_revisora", {})
+        key = (self.i, " ".join(cmd.split()), tuple(out["errors"]))
+        if key not in seen:      # (la misma orden con el mismo error en el mismo paso: no se espera otra vez)
+            seen[key] = v.wait_for(item, REVIEW_WAIT) if hasattr(v, "wait_for") else None
+        got = seen[key]
+        if not got or got[0] != "FALLO":
+            return
+        why = got[1] or "no dice por qué"
+        self.fail_step(f"«{cmd[:50]}» no ha salido bien: sale «{out['errors'][0]}» y la IA revisora lo confirma ({why[:100]}).",
+                       motivo="orden_fallida", visto=out["errors"][0][:80], revisora=why[:120])
 
     def _exit(self, cmd, sent):
         """`exit` / `logout`: o se vuelve a la sesión de antes (su, ssh) o se cierra la terminal. Sin ninguna sesión

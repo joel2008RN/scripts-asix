@@ -3533,3 +3533,378 @@ class PreguntaSinRespuestaEnElGuion(unittest.TestCase):
         for cmd, ask in (("adduser bob", "¿Borrar su carpeta? [s/n]"), ("apt purge tree", "¿Desea seguir? [s/n]")):
             cons, errors, calls = self.ia(ask, "si", cmd)
             self.assertEqual((cons.ran, calls), ([cmd], []), cmd)
+
+
+# ---------------------------------------------------------------- integridad (tareas 1, 2 y 3) y flecos
+
+CNF_MKDRI = ["Command 'mkdri' not found, did you mean:", "  command 'mkdir' from deb coreutils (8.32-4.1ubuntu1)",
+             "Try: sudo apt install <deb name>"]
+CNF_TREE = ["Command 'tree' not found, but can be installed with:", "sudo apt install tree"]
+ROOT = "root@srv01:~#"
+
+
+class Tarda(Consola):
+    """Una consola de servidor en la que, cuando una orden la deja trabajando (sin indicador y sin escribir nada), a los
+    `delay` segundos (del reloj de mentira) del Intro sale `luego` (renglones, indicador). El reloj lo pone `practica`
+    (`con_reloj`)."""
+
+    def __init__(self, answers, luego, delay):
+        super().__init__(prompt=ROOT, answers=answers, name="Srv")
+        self.luego, self.delay, self.clock, self.at = luego, delay, None, None
+
+    def enter(self):
+        super().enter()
+        if self.prompt == "" and self.at is None and self.luego:
+            self.at = self.clock.now + self.delay
+
+    def screenshot(self):
+        if self.at is not None and self.clock.now >= self.at:
+            self.at, luego, self.luego = None, self.luego, None
+            self._stage(luego)
+        return super().screenshot()
+
+
+def con_reloj(cons, more=None):
+    """`setup` de `practica` que le da a la consola el reloj de mentira (y hace `more(run)` si se da)."""
+    def setup(run):
+        cons.clock = run.clock
+        if more:
+            more(run)
+    return setup
+
+
+def tarjetas(run):
+    """Las tarjetas de error o de espera que ha visto el alumno."""
+    return [a for a in run.asked if a[0] in ("error", "espera")]
+
+
+def said(run, text):
+    return [x["msg"] for x in run.log if text in str(x["msg"])]
+
+
+class OrdenQueNoExiste(unittest.TestCase):
+    """(integridad, tarea 1) El intérprete dice que el programa de la orden no existe: el paso falla en los tres modos y,
+    sin IA, se teclea la misma orden con el programa corregido (el que propone el aviso o uno corriente a 1–2 letras)."""
+
+    def test_mal_escrita_se_teclea_corregida_en_los_tres_modos(self):
+        for onfail in ("auto", "ia", "ask"):
+            cons = srv({"mkdri /tmp/b": (CNF_MKDRI, ROOT), "mkdir /tmp/b": ([], ROOT), "ls /tmp": (["b"], ROOT)})
+
+            def setup(run):
+                run.ai_help = run.reescribir = lambda *a: self.fail("no hace falta la IA")
+            run = practica(cons, 'executa "mkdri /tmp/b"\nexecuta "ls /tmp"\nha_de_sortir "b"', onfail=onfail, setup=setup)
+            self.assertEqual(cons.ran, ["mkdri /tmp/b", "mkdir /tmp/b", "ls /tmp"], onfail)
+            self.assertEqual((run.failed, run.status), ([], "done"), onfail)
+            self.assertEqual(run.corregidas(), {2: "mkdir /tmp/b"}, onfail)
+            self.assertIn(2, run.helped())
+            self.assertTrue(said(run, "La orden estaba mal escrita"), onfail)
+            self.assertEqual(tarjetas(run), [], onfail)
+            self.assertIn("PASOS CON LA ORDEN CORREGIDA: 3", (run.outdir / "registro.txt").read_text(encoding="utf-8"))
+            self.assertEqual(run.state()["corregidas"], {"2": "mkdir /tmp/b"})
+
+    def test_sin_que_lo_proponga_el_aviso_un_programa_corriente(self):
+        cons = srv({"ls /etc | gerp net": (["-bash: gerp: command not found"], ROOT), "ls /etc | grep net": (["netplan"], ROOT)})
+        run = practica(cons, 'executa "ls /etc | gerp net"')
+        self.assertEqual((cons.ran, run.failed), (["ls /etc | gerp net", "ls /etc | grep net"], []))
+
+    def test_la_que_no_se_puede_repetir_tambien_pero_una_vez_cada_una(self):
+        cons = srv({"usradd -m bob": (["bash: usradd: command not found"], ROOT), "useradd -m bob": ([], ROOT)})
+        run = practica(cons, 'executa "usradd -m bob"\ntitol "2" "Dos"\nexecuta "id"')
+        self.assertEqual(cons.ran, ["usradd -m bob", "useradd -m bob", "id"])
+        self.assertEqual(run.failed, [])
+
+    def test_nunca_lo_que_borra_aunque_lo_proponga_el_aviso(self):
+        cnf = ["Command 'rn' not found, did you mean:", "  command 'rm' from deb coreutils (8.32-4.1ubuntu1)"]
+        cons = srv({"rn /tmp/a.txt": (cnf, ROOT)})
+        run = practica(cons, 'executa "rn /tmp/a.txt"\ntitol "2" "Dos"\nexecuta "id"')
+        self.assertNotIn("rm /tmp/a.txt", cons.ran)
+        self.assertEqual(cons.ran.count("rn /tmp/a.txt"), 1)      # (ni repetida tal cual: no cambiaría nada)
+        f = next(f for f in run.failed if f["i"] == 2)
+        self.assertEqual((f["motivo"], f.get("porque")), ("orden_fallida", desatasco.NO_EXISTE))
+        self.assertIn("id", cons.ran)
+
+    def test_si_no_esta_instalado_no_se_instala_y_queda_para_el_final(self):
+        cons = srv({"tree /etc": (CNF_TREE, ROOT)})
+        run = practica(cons, 'executa "tree /etc"\ntitol "2" "Dos"\nexecuta "id"')
+        self.assertEqual(cons.ran, ["tree /etc", "id", "tree /etc"])      # (la segunda vuelta, por si ya estaba)
+        self.assertFalse([r for r in cons.ran if "install" in r])
+        f = next(f for f in run.failed if f["i"] == 2)
+        self.assertIn("Falta el programa «tree» en la máquina: se instala con «sudo apt install tree»", f["msg"])
+        self.assertEqual((f.get("porque"), f.get("otra_vez")), (desatasco.FALTA_PROGRAMA, True))
+
+    def test_si_un_paso_de_despues_lo_instala_sale_en_la_segunda_vuelta(self):
+        cons = srv({"tree /etc": lambda c, line: ((["/etc", "+-- hosts"], ROOT) if "apt-get install -y tree" in c.ran
+                                                  else (CNF_TREE, ROOT)),
+                    "apt-get install -y tree": (["Configurando tree"], ROOT)})
+        run = practica(cons, 'executa "tree /etc"\ntitol "2" "Dos"\nexecuta "apt-get install -y tree"')
+        self.assertEqual(cons.ran, ["tree /etc", "apt-get install -y tree", "tree /etc"])
+        self.assertEqual(run.failed, [])
+
+    def test_la_que_no_se_puede_repetir_tambien_vuelve_en_la_segunda_vuelta(self):
+        # (`no_corrio`) «ufw enable» no se repite nunca a ciegas; pero si su programa no existía, no llegó a hacer nada
+        cnf = ["Command 'ufw' not found, but can be installed with:", "sudo apt install ufw"]
+        cons = srv({"ufw enable": lambda c, line: ((["Firewall is active"], ROOT) if "apt-get install -y ufw" in c.ran
+                                                   else (cnf, ROOT)),
+                    "apt-get install -y ufw": (["Configurando ufw"], ROOT)})
+        run = practica(cons, 'executa "ufw enable"\ntitol "2" "Dos"\nexecuta "apt-get install -y ufw"')
+        self.assertEqual(cons.ran, ["ufw enable", "apt-get install -y ufw", "ufw enable"])
+        self.assertEqual(run.failed, [])
+
+    def test_lo_que_busca_el_guion_no_es_un_fallo(self):
+        for code in ('executa_error "mkdri /tmp/b" "command not found"',
+                     'executa "mkdri /tmp/b"\nha_de_sortir "command not found"',
+                     'neteja "mkdri /tmp/b"'):
+            cons = srv({"mkdri /tmp/b": (["bash: mkdri: command not found"], ROOT)})
+            run = practica(cons, code)
+            self.assertEqual((cons.ran, run.failed), (["mkdri /tmp/b"], []), code)
+
+    def test_el_editor_que_no_existe_tampoco_recibe_lo_de_dentro(self):
+        cons = srv({"nanoo a.txt": (["bash: nanoo: command not found"], ROOT), "nano a.txt": ([], "GNU nano 6.2")})
+        with ready('executa "nanoo a.txt"\ntecleja "hola"', cons) as (run, go):
+            errors = go()
+        self.assertEqual(len(errors), 1)
+        self.assertEqual(core.detalle_de(errors[0]).get("no_existe"), "nanoo")
+        self.assertEqual(typed(cons, "hola"), 0)
+
+
+class SalidaQueLlegaTarde(unittest.TestCase):
+    """(integridad, tarea 2) La orden que al pasar su tiempo aún no ha escrito nada: un poco más de espera; y si aun así se
+    sigue, el paso siguiente mira antes de teclear cómo acabó."""
+
+    def test_sin_nada_debajo_espera_un_poco_mas(self):
+        cons = Tarda({"mkdri /tmp/b": ([], ""), "mkdir /tmp/b": ([], ROOT)}, (["bash: mkdri: command not found"], ROOT), 15)
+        run = practica(cons, 'executa "mkdri /tmp/b"', setup=con_reloj(cons))
+        self.assertEqual((cons.ran, run.failed), (["mkdri /tmp/b", "mkdir /tmp/b"], []))
+        self.assertEqual(said(run, "He seguido"), [])
+        self.assertTrue(said(run, "aún no ha escrito nada en 12 s: espero hasta 6 s más"))
+
+    def test_si_sale_algo_o_se_queda_abierta_no_se_espera_de_mas(self):
+        for code, answers in (('executa "ping 10.0.0.9"', {"ping 10.0.0.9": (["PING 10.0.0.9 56(84) bytes"], "")}),
+                              ('executa "top"', {"top": ([], "")}),
+                              ('executa "mkdri /tmp/b"\nescriu "s"', {"mkdri /tmp/b": ([], "")})):
+            cons = srv(answers)
+            with ready(code, cons) as (run, go):
+                go()
+            self.assertEqual(said(run, "aún no ha escrito nada"), [], code)
+
+    def test_si_aun_asi_no_acaba_se_arregla_antes_de_la_orden_siguiente(self):
+        cons = Tarda({"mkdri /tmp/b": ([], ""), "mkdir /tmp/b": ([], ROOT), "ls /tmp": (["b"], ROOT)},
+                     (CNF_MKDRI, ROOT), 22)
+        run = practica(cons, 'executa "mkdri /tmp/b"\nexecuta "ls /tmp"', setup=con_reloj(cons))
+        self.assertTrue(said(run, "He seguido"))
+        self.assertEqual(cons.ran, ["mkdri /tmp/b", "mkdir /tmp/b", "ls /tmp"])      # (la corregida, ANTES de la nueva)
+        self.assertEqual(run.failed, [])
+        self.assertEqual(run.corregidas(), {2: "mkdir /tmp/b"})
+        self.assertTrue(said(run, "La orden del paso 3 estaba mal escrita"))
+
+    def test_si_no_se_puede_arreglar_el_paso_de_antes_pasa_a_no_hecho(self):
+        for luego, porque in ((["bash: frobx: command not found"], desatasco.NO_EXISTE), (CNF_TREE, desatasco.FALTA_PROGRAMA)):
+            prog = "frobx" if "frobx" in luego[0] else "tree"
+            cons = Tarda({f"{prog} /tmp/b": ([], ""), "ls /tmp": (["b"], ROOT)}, (luego, ROOT), 22)
+            run = practica(cons, f'executa "{prog} /tmp/b"\nexecuta "ls /tmp"', setup=con_reloj(cons))
+            self.assertEqual(cons.ran, [f"{prog} /tmp/b", "ls /tmp"], prog)
+            self.assertNotIn(2, run.done_steps, prog)
+            f = next(f for f in run.failed if f["i"] == 2)
+            self.assertEqual((f["motivo"], f.get("porque")), ("orden_fallida", porque), prog)
+            self.assertIn(3, run.done_steps, prog)
+
+
+class Revisora:
+    """Una revisora de mentira: apunta lo que le llega y, a quien espera, le da `verdict`."""
+    off, marks, fails = False, {}, []
+
+    def __init__(self, verdict):
+        self.verdict, self.items, self.waits = verdict, [], []
+
+    def add(self, i, kind, what, **more):
+        it = {"i": i, "kind": kind, "what": what, **more}
+        self.items.append(it)
+        return it
+
+    def wait_for(self, it, wait):
+        self.waits.append((it["i"], it["what"], wait))
+        return self.verdict
+
+    def news(self):
+        return []
+
+    def summary(self):
+        return ""
+
+    def flush(self, wait):
+        pass
+
+    def close(self):
+        pass
+
+
+class OrdenConErrorYRevisora(unittest.TestCase):
+    """(integridad, tarea 3) Con «si falla: IA» y la revisión: una orden con error que la revisora confirma no cuenta como
+    hecha; entra en la escalera y, si no sale, queda como no hecha con su porqué y se sigue (sin tarjeta)."""
+    CAT = {"cat /tmp/no.txt": (["cat: /tmp/no.txt: No such file or directory"], ROOT), "id": (["uid=0(root)"], ROOT)}
+
+    def go(self, verdict, code='executa "cat /tmp/no.txt"\ntitol "2" "Dos"\nexecuta "id"', onfail="ia"):
+        rev, cons = Revisora(verdict), srv(dict(self.CAT))
+
+        def setup(run):
+            run.verifier = rev
+            run.ai_help = run.ai_last = lambda *a: False
+            run.reescribir = lambda *a: False
+        return practica(cons, code, onfail=onfail, setup=setup), rev, cons
+
+    def test_si_la_revisora_dice_fallo_el_paso_no_cuenta_como_hecho(self):
+        run, rev, cons = self.go(("FALLO", "el archivo no existe"))
+        self.assertEqual(rev.waits[0], (2, "cat /tmp/no.txt", steps_term.REVIEW_WAIT))
+        self.assertEqual(len(rev.waits), 1)      # (la misma orden con el mismo error: no se espera otra vez)
+        f = next(f for f in run.failed if f["i"] == 2)
+        self.assertEqual((f["motivo"], f.get("otra_vez")), ("orden_fallida", True))
+        self.assertIn("la IA revisora lo confirma", f["msg"])
+        self.assertNotIn(2, run.done_steps)
+        self.assertIn(4, run.done_steps)
+        self.assertEqual(tarjetas(run), [])
+        self.assertGreater(cons.ran.count("cat /tmp/no.txt"), 1)      # (la escalera: se puede repetir sin miedo)
+
+    def test_sin_veredicto_o_con_ok_como_siempre(self):
+        for verdict in (None, ("OK", ""), ("DUDA", "no lo sé")):
+            run, rev, cons = self.go(verdict)
+            self.assertEqual((run.failed, len(rev.waits)), ([], 1), verdict)
+            self.assertTrue(any("sale en la terminal: no such file" in n["msg"] for n in run.notes), verdict)
+
+    def test_con_otro_modo_o_lo_que_buscaba_el_guion_ni_se_espera(self):
+        for code, onfail in (('executa "cat /tmp/no.txt"', "auto"), ('executa "cat /tmp/no.txt"', "ask"),
+                             ('executa "cat /tmp/no.txt"\nha_de_sortir "No such file"', "ia"),
+                             ('executa_error "cat /tmp/no.txt" "No such file"', "ia")):
+            run, rev, cons = self.go(("FALLO", "x"), code, onfail)
+            self.assertEqual((rev.waits, run.failed), ([], []), (code, onfail))
+
+
+class FlecosDeLaPreguntaSola(unittest.TestCase):
+    """Fleco (a): lo que la pregunta que el guion no contesta mira antes de contestar sola, con pruebas que muerden."""
+
+    def test_intro_no_contesta_el_aviso_que_hay_delante(self):
+        # `ai.answers_dialog("Return", …)`: con un aviso delante, Intro lo contestaría por el alumno
+        cons = srv({"adduser bob": lambda c, line: [([], "Nombre completo []:"), (["Hecho."], ROOT)]})
+        with mock.patch.object(steps_term.ai, "answers_dialog", lambda key, items, box=None: key == "Return"):
+            run = practica(cons, 'executa "adduser bob"')
+        self.assertEqual(cons.ran, ["adduser bob"])
+        self.assertTrue(run.failed)
+
+    def test_la_ia_solo_si_quedan_consultas_en_el_paso(self):
+        calls = []
+
+        def answer(q, c, choices=(), **k):
+            calls.append(q)
+            return "si", "Mía"
+        for spent in (True, False):
+            calls.clear()
+            cons = srv({"adduser bob": [([], "¿Añadir al grupo «alumnes»? [s/n]"), (["hecho"], ROOT)]})
+            with mock.patch.object(steps_term.ai, "ready", lambda: [{"name": "Mía"}]), \
+                    mock.patch.object(steps_term.ai, "answer_question", answer):
+                with ready('executa "adduser bob"', cons) as (run, go):
+                    run.onfail = "ia"
+                    per_step = recover.topes()[0]
+                    if spent:
+                        run._ai_calls = {0: per_step}      # (las consultas del paso ya gastadas)
+                    go()
+            self.assertEqual((len(calls), cons.ran), (0, ["adduser bob"]) if spent else (1, ["adduser bob", "s"]), spent)
+            if not spent:
+                self.assertEqual(run._ai_calls[0], 1)      # (y la que se usa, se gasta)
+
+    def test_la_ya_contestada_que_sigue_a_la_vista_espera_el_tiempo_entero(self):
+        # «and not again»: tras el Intro solo, la pregunta sigue en su renglón mientras la orden trabaja (9 s); no se da por
+        # no contestada a los 2 s de quietud (eso la cortaría o la dejaría colgada)
+        cons = Tarda({"adduser bob": [([], "¿Es correcta la información? [S/n]"), ([], "")], "id": (["uid=0"], ROOT)},
+                     (["Hecho."], ROOT), 9)
+        run = practica(cons, 'executa "adduser bob"\nexecuta "id"', setup=con_reloj(cons))
+        self.assertEqual((cons.ran, cons.keys, run.failed), (["adduser bob", "", "id"], [], []))
+
+    def test_la_dejada_se_olvida_en_cuanto_la_terminal_vuelve(self):
+        # `ts.pop("dejada")` en los dos sitios de `term_ready` donde la terminal está lista: una pregunta igual que salga
+        # después ya no es «la que se dejó» (se cancela con Ctrl+C como cualquier otra, no se para la práctica por ella)
+        old = {"q": "¿Qué grupo quieres?", "cmd": "adduser bob", "i": 0}
+        for first in (True, False):
+            cons = srv({"id": (["uid=0"], ROOT), "ls": (["a"], ROOT)})
+            with ready('executa "id"\nexecuta "ls"', cons) as (run, go):
+                if first:
+                    run.ts()["dejada"] = dict(old)      # (antes de que se conozca el indicador: la mirada entera)
+                    run.i = 0
+                    run.step(run.steps[0])
+                else:
+                    run.i = 0
+                    run.step(run.steps[0])
+                    run.ts()["dejada"] = dict(old)      # (con el indicador ya conocido: la mirada rápida)
+                    run.i = 1
+                    run.step(run.steps[1])
+                self.assertNotIn("dejada", run.ts(), first)
+
+
+class LaContestadaQueSeCalla(unittest.TestCase):
+    """Fleco (d): el guion YA ha contestado la pregunta y la orden se queda callada hasta agotar su tiempo: el mensaje no
+    dice «falta un escriu», y el paso siguiente no la corta a ciegas."""
+
+    def test_no_dice_que_falta_un_escriu(self):
+        for onfail in ("auto", "ask"):
+            cons = srv({"adduser bob": [([], "¿Es correcta la información? [S/n]"), ([], "")]})
+            with ready('executa "adduser bob"\nescriu "s"\nexecuta "id"', cons) as (run, go):
+                run.onfail = onfail
+                errors = go()
+            text = " ".join(str(e) for e in errors)
+            self.assertNotIn("falta un escriu", text, onfail)
+            self.assertIn("ya tiene su respuesta", text, onfail)
+            self.assertEqual((typed(cons, "s"), cons.keys), (1, []), onfail)
+            self.assertNotIn("id", cons.ran, onfail)
+
+
+class OrdenQueNoExisteRemate(unittest.TestCase):
+    """(revisión del 31-12) La orden corregida nunca repite lo que la de antes ya hizo, nunca cambia de programa sin una
+    errata clara, y el mensaje no dice «no ha hecho nada» cuando sí hizo algo."""
+
+    def test_lo_de_antes_del_programa_que_falta_no_se_repite(self):
+        for cmd, bad in (("echo 10.0.0.5 srv >> /etc/hosts && sytemctl restart ssh", "bash: sytemctl: command not found"),
+                         ("echo hola | tee -a /etc/motd | grpe hola", "grpe: orden no encontrada"),
+                         ("grpe hola /etc/motd; echo hola >> /etc/motd", "grpe: orden no encontrada")):
+            cons = srv({cmd: ([bad], ROOT), "id": (["uid=0(root)"], ROOT)})
+            run = practica(cons, f'executa "{cmd}"\ntitol "2" "Dos"\nexecuta "id"')
+            self.assertEqual(cons.ran.count(cmd), 1, cmd)
+            self.assertFalse([r for r in cons.ran if r not in (cmd, "id")], cmd)
+            self.assertEqual(run.corregidas(), {}, cmd)
+            f = next(f for f in run.failed if f["i"] == 2)
+            self.assertIn("se ha quedado a medias", f["msg"], cmd)
+            self.assertNotIn("no ha hecho nada", f["msg"], cmd)
+            self.assertIn(4, run.done_steps, cmd)
+
+    def test_en_la_segunda_vuelta_tampoco(self):
+        cmd = "echo hola >> /tmp/f && tree /etc"
+        cons = srv({cmd: lambda c, line: ((["/etc"], ROOT) if "apt-get install -y tree" in c.ran else (CNF_TREE, ROOT)),
+                    "apt-get install -y tree": (["Configurando tree"], ROOT)})
+        run = practica(cons, f'executa "{cmd}"\ntitol "2" "Dos"\nexecuta "apt-get install -y tree"')
+        self.assertEqual(cons.ran.count(cmd), 1)
+        f = next(f for f in run.failed if f["i"] == 2)
+        self.assertIn("se ha quedado a medias", f["msg"])
+
+    def test_otro_programa_no_es_corregir(self):
+        cons = srv({"whois example.com": (["bash: whois: command not found"], ROOT), "id": (["uid=0(root)"], ROOT)})
+        run = practica(cons, 'executa "whois example.com"\ntitol "2" "Dos"\nexecuta "id"')
+        self.assertEqual(cons.ran, ["whois example.com", "id"])
+        self.assertEqual((run.corregidas(), [f["i"] for f in run.failed]), ({}, [2]))
+        self.assertNotIn(2, run.helped())
+
+    def test_la_que_llega_tarde_a_medias_pasa_a_no_hecha(self):
+        cmd = "echo 1 >> /tmp/f && gerp x /tmp/f"
+        cons = Tarda({cmd: ([], ""), "ls /tmp": (["f"], ROOT)}, (["bash: gerp: command not found"], ROOT), 22)
+        run = practica(cons, f'executa "{cmd}"\nexecuta "ls /tmp"', setup=con_reloj(cons))
+        self.assertEqual(cons.ran, [cmd, "ls /tmp"])
+        f = next(f for f in run.failed if f["i"] == 2)
+        self.assertIn("se quedó a medias", f["msg"])
+        self.assertNotIn(2, run.done_steps)
+
+    def test_la_espera_de_mas_solo_sin_nada_debajo(self):
+        g = steps_term.TermSteps._grace_ok
+        nada = {"found": True, "rows": [], "waiting": None}
+        self.assertTrue(g("mkdri b", "executa", nada, False, False))
+        self.assertFalse(g("top", "executa", nada, True, False))           # (se queda abierta)
+        self.assertFalse(g("show run", "executa", nada, False, True))      # (Packet Tracer)
+        self.assertFalse(g("mkdri b", "escriu", nada, False, False))       # (el paso siguiente contesta)
+        self.assertFalse(g("mkdri b", "executa", dict(nada, found=False), False, False))
+        self.assertFalse(g("mkdri b", "executa", dict(nada, rows=[{"text": "x"}]), False, False))
+        self.assertFalse(g("mkdri b", "executa", dict(nada, waiting="prompt"), False, False))

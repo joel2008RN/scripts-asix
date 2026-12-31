@@ -1394,3 +1394,132 @@ class TarjetaSinCodigoHR15(unittest.TestCase):
         run, text = self.card("executa", ["systemctl status ssh --no-pager"])
         self.assertEqual(run.yours(0, "")[1], {"cmd": "systemctl status ssh --no-pager"})
         self.assertPlain(text, "executa")
+
+
+class TrampasALaContra(unittest.TestCase):
+    """(auditoría a la contra, 31-12) Maneras de que la IA de rescate dejara un paso como hecho (o «sin comprobar») sin
+    estarlo: `ya_esta` en lo que mira la pantalla, la orden «corregida» que trae el texto o esconde el error, `salta`, y lo
+    recordado que cambia lo que busca el paso."""
+
+    DIALOG = Consejero.DIALOG
+    ask = Consejero.ask
+
+    def test_ya_esta_en_la_pantalla_no_vale_si_lo_leido_no_se_le_parece(self):
+        # (antes: cualquier `espera_text` que no se veía quedaba «sin comprobar» con un ya_esta)
+        ok, vmx, run, tried, seen = self.ask(['{"accion": "ya_esta"}', '{"accion": "no_se"}'],
+                                             line='espera_text "Servicio iniciado" 3')
+        self.assertEqual((ok, getattr(run, "skip", set()), getattr(run, "dudosos", [])), (False, set(), []))
+        self.assertIn("→ " + recover.NOT_SEEN.format("Servicio iniciado"), seen[1]["body"]["messages"][1]["content"])
+        # (lo mismo con un ha_de_sortir que mira la pantalla, sin orden delante)
+        ok, vmx, run, tried, seen = self.ask(['{"accion": "ya_esta"}', '{"accion": "no_se"}'],
+                                             line='ha_de_sortir "Servicio iniciado"')
+        self.assertEqual((ok, getattr(run, "dudosos", [])), (False, []))
+
+    def test_ya_esta_en_la_pantalla_con_evidencia_o_sin_poder_saberlo_sigue_como_antes(self):
+        for screen, line in (
+                (self.DIALOG + [box("Servicio inciado", 300, 400, 140)], 'espera_text "Servicio iniciado" 3'),  # mal leído
+                (self.DIALOG + [box("Servicio", 300, 400, 70), box("web", 375, 402, 30), box("iniciado", 410, 400, 70)],
+                 'espera_text "Servicio web iniciado" 3'),                 # partido en trozos del mismo renglón
+                (self.DIALOG, 'espera_text "Hola" 3'),                     # un texto corto: puede ser pequeño
+                ([box("Más tarde", 300, 300, 80)], 'espera_text "Servicio iniciado" 3')):      # casi nada leído
+            ok, vmx, run, tried, seen = self.ask(['{"accion": "ya_esta"}'], line=line, screens={"a": screen})
+            self.assertEqual((ok, getattr(run, "skip", set())), (True, {0}), (line, [b["text"] for b in screen]))
+            self.assertEqual(len(getattr(run, "dudosos", [])), 1, line)
+
+    def test_salta_y_no_se_no_dan_nada_por_hecho(self):
+        for reply in ('{"accion": "salta"}', '{"accion": "no_se"}'):
+            ok, vmx, run, tried, seen = self.ask([reply], line='espera_text "Servicio iniciado" 3')
+            self.assertEqual((ok, getattr(run, "skip", set()), getattr(run, "dudosos", []), vmx.did),
+                             (False, set(), [], []), reply)
+
+    def retyped(self, code, i, new, out):
+        run, _ = fake_run(code, {"a": [box("alumne@srv:~$", 10, 10)]}, {})
+        run.last_kind, run.last_out = "orden", out
+        return run._ai_retype(i, new)
+
+    def test_la_orden_corregida_no_trae_el_texto_que_se_comprueba(self):
+        # (`cat /srv/hola.txt` para un `ha_de_sortir "hola"`: el error «No such file» con la ruta sacaría «hola»)
+        import consulta
+        code = 'executa "cat /srv/nota.txt"\nha_de_sortir "hola"'
+        out = {"cmd": "cat /srv/nota.txt", "i": 0, "text": "cat: /srv/nota.txt: No such file or directory"}
+        for new in ("cat /srv/hola.txt", "cat /srv/nota.txt /srv/hola", "sudo cat /srv/HOLA"):
+            self.assertEqual(self.retyped(code, 1, new, out), (None, consulta.TRAMPA), new)
+        self.assertEqual(self.retyped(code, 1, "cat /srv/notas.txt", out), ((0, "cat /srv/notas.txt"), ""))
+        # el texto que ya llevaba la orden del guion sí puede seguir en la corregida
+        code = 'executa "cat /srv/estado-activo.tx"\nha_de_sortir "activo"'
+        out = {"cmd": "cat /srv/estado-activo.tx", "i": 0, "text": "cat: /srv/estado-activo.tx: No such file or directory"}
+        self.assertEqual(self.retyped(code, 1, "cat /srv/estado-activo.txt", out)[1], "")
+
+    def test_la_orden_corregida_no_esconde_el_error_por_el_que_fallo(self):
+        code = 'executa "cat /srv/notas.txt"\nexecuta "ls"'
+        out = {"cmd": "cat /srv/notas.txt", "i": 0, "text": "cat: /srv/notas.txt: Permission denied",
+               "errors": ["cat: /srv/notas.txt: Permission denied"]}
+        for new in ("cat /srv/notas.txt 2>/dev/null", "cat /srv/notas.txt &>/dev/null"):
+            self.assertEqual(self.retyped(code, 0, new, out), (None, recover.ESCONDE), new)
+        self.assertEqual(self.retyped(code, 0, "sudo cat /srv/notas.txt", out), ((0, "sudo cat /srv/notas.txt"), ""))
+        # con una comprobación detrás (ella mira lo que tiene que salir) o sin error a la vista, como antes
+        self.assertEqual(self.retyped('executa "cat /srv/notas.txt"\nha_de_sortir "hola"', 0,
+                                      "sudo cat /srv/notas.txt 2>/dev/null", out)[1], "")
+        self.assertEqual(self.retyped(code, 0, "cat /srv/notas.txt 2>/dev/null", dict(out, errors=[], text=""))[1], "")
+        self.assertTrue(recover.hides_errors("Get-Content x -ErrorAction SilentlyContinue"))
+        self.assertFalse(recover.hides_errors("ls /srv > /srv/lista.txt"))
+
+    def test_lo_recordado_no_cambia_lo_que_busca_el_paso(self):
+        self.addCleanup(lambda: (core.MEM / "soluciones.json").unlink(missing_ok=True))
+        prompt = [box("alumne@srv:~$", 10, 10)]
+        run, vmx = ai_run('espera_text "Servicio iniciado" 3', {"a": prompt})
+        core.mem_save(run.key(0), ['igual "alumne@srv:~$"'])      # (un archivo tocado a mano)
+        with fake_screen({"a": prompt}):
+            self.assertFalse(run.remembered(0, []))
+        self.assertEqual(run.swap, {})
+        core.mem_save(run.key(0), ['igual "Servicio inciado"'])      # (el mismo texto, mal leído: sí)
+        with fake_screen({"a": prompt}):
+            self.assertTrue(run.remembered(0, []))
+        self.assertEqual(run.swap, {0: "Servicio inciado"})
+        # en un clic, el mismo botón en otro idioma sigue valiendo; uno de riesgo, nunca
+        run, vmx = ai_run('clic_text "Guardar"', {"a": prompt})
+        core.mem_save(run.key(0), ['igual "Eliminar"'])
+        with fake_screen({"a": prompt}):
+            self.assertFalse(run.remembered(0, []))
+        core.mem_save(run.key(0), ['igual "Save"'])
+        with fake_screen({"a": prompt}):
+            self.assertTrue(run.remembered(0, []))
+        self.assertEqual(run.swap, {0: "Save"})
+
+
+class OrdenCorregidaRemate(unittest.TestCase):
+    """(revisión del 31-12) La orden corregida de la IA: el programa que no existía, cambiado por una errata clara (tarea
+    1.4); y nada que deje de escribir, que invierta el sentido o que solo simule."""
+
+    def retyped(self, code, i, new, out, sin=None):
+        run, _ = fake_run(code, {"a": [box("alumne@srv:~$", 10, 10)]}, {})
+        run.last_kind, run.last_out = "orden", out
+        if sin is not None:
+            run._sin_programa = sin
+        return run._ai_retype(i, new)
+
+    def test_el_programa_que_no_existe_corregido_por_la_ia(self):
+        code = 'executa "mkdri /tmp/b"'
+        out = {"cmd": "mkdri /tmp/b", "i": 0, "text": "mkdri: orden no encontrada", "errors": []}
+        sin = {0: {"no_existe": "mkdri", "propone": "", "instalar": "", "cmd": "mkdri /tmp/b"}}
+        self.assertEqual(self.retyped(code, 0, "mkdir -p /tmp/b", out, sin), ((0, "mkdir -p /tmp/b"), ""))
+        self.assertIsNone(self.retyped(code, 0, "touch /tmp/b", out, sin)[0])      # (otro programa: otro camino)
+        self.assertIsNone(self.retyped(code, 0, "mkdir -p /tmp/b", out)[0])        # (sin el fallo apuntado, como antes)
+        sin = {0: dict(sin[0], instalar="sudo apt install mkdri")}
+        self.assertIsNone(self.retyped(code, 0, "mkdir -p /tmp/b", out, sin)[0])   # (no instalado: no se corrige)
+
+    def test_no_deja_de_escribir_ni_invierte_ni_simula(self):
+        for old, new in (("echo hola > /srv/a", "echo hola"), ("cp /srv/a /srv/b", "cp /srv/b /srv/a"),
+                         ("apt install -y nginx", "apt install -s -y nginx"),
+                         ("apt-get install -y nginx", "apt-get install --dry-run -y nginx"),
+                         ("rsync -a /srv/a/ /srv/b/", "rsync -an /srv/a/ /srv/b/")):
+            self.assertTrue(recover.retype_problem(old, new), (old, new))
+        for old, new in (("cp /srv/a /srv/b", "cp -r /srv/a /srv/b"), ("echo hola > /srv/a", "sudo echo hola > /srv/a"),
+                         ("apt install nginx", "apt install -y nginx")):
+            self.assertEqual(recover.retype_problem(old, new), "", (old, new))
+
+    def test_esconder_el_error_en_un_archivo_tambien_es_esconderlo(self):
+        for cmd in ("cat a 2>/tmp/e", "cat a 2> err.log", "cat a 2>>/dev/shm/e"):
+            self.assertTrue(recover.hides_errors(cmd), cmd)
+        for cmd in ("cat a 2>&1", "cat a 2>& 1", "ls /srv > /srv/lista.txt"):
+            self.assertFalse(recover.hides_errors(cmd), cmd)

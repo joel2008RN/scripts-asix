@@ -459,6 +459,11 @@ class Version2(unittest.TestCase):
         self.assertEqual(check('vm u "Ubuntu"\nconnecta_pont')[0], [])
         # un guion guardado antes con el nombre de la tarjeta: fallo claro, sin el error de Python
         from testkit import FakeVM, box, fake_screen, loop
+        # (el fallo «vbox» pasa por el desatasco, que mira la máquina en VirtualBox: la de mentira, sin máquinas; el
+        # cerrojo de las pruebas ya no se lo traga nadie)
+        import tempfile
+        from testkit_vbox import VirtualBoxFalsa
+        VirtualBoxFalsa(tempfile.mkdtemp()).instalar(self)
         desk = [box("Papelera", 10, 10)]
         with fake_screen({"a": desk}), loop('vm u "Ubuntu"\nconnecta_pont "enp0s3"',
                                             {"Ubuntu": FakeVM({"a": desk}, {}, name="Ubuntu", ostype="Ubuntu_64", os="linux")},

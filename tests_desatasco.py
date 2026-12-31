@@ -140,6 +140,8 @@ class Recetas(unittest.TestCase):
     def setUp(self):
         self.old_wake = fleet.wake
         fleet.wake = lambda m: m.did.append("despierta")
+        # (sin máquinas en la VirtualBox de mentira: antes el desatasco se tragaba el cerrojo de la de verdad)
+        VirtualBoxFalsa(tempfile.mkdtemp()).instalar(self)
 
     def tearDown(self):
         fleet.wake = self.old_wake
@@ -357,6 +359,9 @@ class Aparcar(unittest.TestCase):
     """Pieza 4: lo que no sale se deja para el final; la práctica sigue; UNA segunda vuelta."""
 
     CODE = 'titol "Uno"\ntecla "a"\ntecla "b"\ntitol "Dos"\ntecla "c"\ntext "fin"'
+
+    def setUp(self):
+        VirtualBoxFalsa(tempfile.mkdtemp()).instalar(self)      # (ninguna prueba llega a la de verdad)
 
     def practice(self, tecla, code=None, onfail="auto", answers=("Ana Pi",)):
         with fake_screen({"a": DESK}), loop(code or self.CODE, {"Kali": kali()}, list(answers), onfail=onfail) as run:
@@ -663,6 +668,8 @@ class Guardian(unittest.TestCase):
     def setUp(self):
         self.old_wake = fleet.wake
         fleet.wake = lambda m: m.did.append("despierta")
+        # (sin máquinas en la VirtualBox de mentira: antes el desatasco se tragaba el cerrojo de la de verdad)
+        VirtualBoxFalsa(tempfile.mkdtemp()).instalar(self)
 
     def tearDown(self):
         fleet.wake = self.old_wake
@@ -894,7 +901,7 @@ class VirtualBox(unittest.TestCase):
         self.falsa.maquina("Kali", estado=estado, **kw)
         run, m = fake_run(line, {"a": DESK}, {}, onfail=onfail)
         m.name = "Kali"
-        run.frozen = lambda: False
+        run.frozen = lambda: True      # (lo tecleado en este paso no sale: la prueba fresca de que sigue colgada)
         run.after_input = lambda *a, **k: m.screenshot()
         run.guard = lambda *a, **k: run.asked.append("arranque")
         script = list(answers)
@@ -1033,6 +1040,216 @@ class VirtualBox(unittest.TestCase):
         self.assertEqual(self.resets(), 1)
         self.assertEqual([a[0] for a in run.asked], ["pregunta", "vm"])      # (el nombre del alumno y el permiso)
         self.assertEqual(len(tries), 2)
+
+
+    def test_sin_una_prueba_fresca_no_reinicia(self):
+        # (fleco c) en la segunda vuelta lo visto en la primera ya no vale: sin que lo tecleado en ESTE paso deje de salir
+        # (`frozen`) ni la espera de `engine.hung` (`mirar`), no se reinicia; se repite el paso
+        desatasco.poner_permiso_reiniciar("siempre")
+        run, m = self.run_()
+        run.frozen = lambda: False
+        run._vuelta = 2
+        self.assertEqual(run.desatascar(0, core.con_motivo(vmlib.VMError("colgada"), "colgada"), None, "colgada"), "")
+        self.assertEqual(self.resets(), 0)
+        run.frozen = lambda: True      # (y si se vuelve a colgar en esta vuelta, entonces sí)
+        run.de_cero(0)
+        self.assertEqual(run.desatascar(0, None, [], "colgada"), "retry")
+        self.assertEqual(self.resets(), 1)
+
+    def test_si_vuelve_sola_mientras_se_pide_el_permiso_no_reinicia(self):
+        # (fleco c) la tarjeta del permiso puede tardar: justo antes de reiniciar se vuelve a mirar la máquina
+        run, m = self.run_(answers=[desatasco.SOLO_ESTA])
+        run.frozen = lambda: False
+        self.assertTrue(run.desatascar_aqui("colgada", lambda: True))      # (ha vuelto mientras estaba la tarjeta)
+        self.assertEqual(self.resets(), 0)
+        self.assertEqual(len([a for a in run.asked if isinstance(a, tuple)]), 1)      # (la tarjeta sí ha salido)
+        self.assertTrue(any("ha vuelto a responder sola" in x["msg"] for x in run.log))
+
+    def test_el_no_tengo_permiso_no_se_queda_rancio(self):
+        # (fleco c) «No la reinicio: no tengo tu permiso» solo si ESTA vez se ha negado el permiso
+        run, m = self.run_(answers=[desatasco.SOLO_ESTA])
+        run._sin_reiniciar = "Kali"      # (de una vez anterior)
+        self.assertEqual(run.desatascar(0, None, [], "colgada"), "retry")
+        self.assertNotIn("_sin_reiniciar", run.__dict__)
+        self.falsa.maquinas.clear()
+        run, m = self.run_()
+        run._reiniciadas = {"Kali"}      # (ya se reinició una vez en esta práctica: no se pregunta nada)
+        run._sin_reiniciar = "Kali"
+        self.assertEqual(run.desatascar(0, None, [], "colgada"), "")
+        self.assertNotIn("_sin_reiniciar", run.__dict__)
+
+
+class CerrojoDePruebas(unittest.TestCase):
+    """(fleco b) El cerrojo de las pruebas (un AssertionError: alguien ha llegado al VirtualBox de verdad) no se lo traga el
+    desatasco: la prueba tiene que fallar."""
+
+    def test_el_virtualbox_de_verdad_no_se_esconde(self):
+        for mot in ("negra", "colgada", "vbox"):
+            with self.subTest(mot=mot):
+                run, m = fake_run('tecla "Return"', {"a": DESK}, {})
+                m.name = "Kali"
+                run.frozen = lambda: True
+                run.after_input = lambda *a, **k: m.screenshot()
+                with self.assertRaises(AssertionError):
+                    run.desatascar(0, None, [], mot)
+        run, m = fake_run('tecla "Return"', {"a": DESK}, {})
+        m.name = "Kali"
+        with self.assertRaises(AssertionError):
+            run.vbox_sin_perder()
+
+    def test_el_raton_de_verdad_tampoco(self):
+        VirtualBoxFalsa(tempfile.mkdtemp()).instalar(self)
+
+        def wake(vm):
+            raise AssertionError("una prueba ha intentado usar el VirtualBox de verdad")
+
+        def cerrojo():
+            raise AssertionError("una prueba ha intentado usar el VirtualBox de verdad")
+        for mirar in (None, cerrojo):
+            run, m = fake_run('tecla "Return"', {"a": DESK}, {})
+            run.frozen = lambda: False
+            run.after_input = lambda *a, **k: m.screenshot()
+            with mock.patch.object(fleet, "wake", wake if mirar is None else (lambda vm: None)), \
+                    self.assertRaises(AssertionError):
+                run.desatascar_aqui("negra", mirar)
+
+
+class OrdenMalEscrita(unittest.TestCase):
+    """(integridad, tarea 1) La orden cuyo programa no existe: la receta SIN IA y su cerrojo."""
+
+    def test_el_programa_corriente_mas_parecido_si_es_uno_solo(self):
+        for prog, sistema, want in (("mkdri", "linux", "mkdir"), ("gerp", "linux", "grep"), ("sytemctl", "linux", "systemctl"),
+                                    ("cta", "linux", "cat"), ("ipconfgi", "windows", "ipconfig"),
+                                    ("Get-ChildItme", "windows", "Get-ChildItem"), ("pign", "windows", "ping"),
+                                    ("sl", "linux", ""), ("lss", "linux", ""), ("frobnicate", "linux", ""),
+                                    ("ls", "linux", ""), ("mkdri", "windows", "mkdir")):
+            self.assertEqual(desatasco.programa_parecido(prog, sistema), want, (prog, sistema))
+        self.assertEqual(desatasco._distancia("mkdri", "mkdir"), 1)      # (dos letras de al lado cambiadas: una)
+
+    def test_nunca_uno_que_borra_mata_o_corta(self):
+        import consulta
+        conocidos = {p.lower() for lista in desatasco.CONOCIDOS.values() for p in lista}
+        self.assertEqual(conocidos & consulta.NO_SOLA, set())
+        self.assertEqual(conocidos & {"rm", "rmdir", "del", "erase", "rd", "dd", "shred", "truncate", "mkfs", "fdisk",
+                                      "userdel", "taskkill", "remove-item", "stop-process", "format", "diskpart"}, set())
+
+    def test_solo_cambia_el_programa(self):
+        self.assertEqual(desatasco.cambia_programa("sudo mkdri -p /tmp/mkdri/b", "mkdri", "mkdir"),
+                         "sudo mkdir -p /tmp/mkdri/b")
+        self.assertEqual(desatasco.cambia_programa("ls /etc | /usr/bin/gerp net", "/usr/bin/gerp", "grep"),
+                         "ls /etc | /usr/bin/grep net")
+        self.assertEqual(desatasco.cambia_programa("ls", "mkdri", "mkdir"), "")
+
+    def run_(self, line):
+        run, m = fake_run(line, {"a": DESK}, {})
+        run.frozen = lambda: False
+        run.vm_os["vm"] = "linux"
+        return run, m
+
+    @staticmethod
+    def fallo(**det):
+        return core.con_motivo(vmlib.VMError("no existe"), "orden_fallida", tecleado=True, **det)
+
+    def test_la_receta_teclea_la_misma_orden_con_el_programa_corregido(self):
+        run, m = self.run_('executa "usradd -m bob"')      # (aunque no se pueda repetir: la de antes no hizo nada)
+        e = self.fallo(no_existe="usradd", propone="")
+        self.assertEqual(run.desatascar(0, e, [], "orden_fallida"), "retry")
+        self.assertEqual(run.swap[0], "useradd -m bob")
+        run, m = self.run_('executa "mkdri /tmp/b"')
+        self.assertEqual(run.desatascar(0, self.fallo(no_existe="mkdri", propone=""), [], "orden_fallida"), "retry")
+        self.assertEqual(run.swap[0], "mkdir /tmp/b")
+        self.assertEqual(run._corregidas, {0: "mkdir /tmp/b"})
+        self.assertTrue(any("estaba mal escrita" in x["msg"] for x in run.log))
+        run, m = self.run_('executa "rn /tmp/b"')      # (lo que propone el aviso pasa el mismo cerrojo: rm, nunca)
+        self.assertEqual(run.desatascar(0, self.fallo(no_existe="rn", propone="rm"), [], "orden_fallida"), "")
+        self.assertNotIn(0, run.swap)
+
+    def test_si_no_esta_instalado_no_se_instala_nada(self):
+        run, m = self.run_('executa "tree /etc"')
+        e = self.fallo(no_existe="tree", propone="", instalar="sudo apt install tree")
+        self.assertEqual(run.desatascar(0, e, [], "orden_fallida"), "")
+        self.assertEqual((run.swap, m.did), ({}, []))
+
+    def test_otro_fallo_de_orden_no_lo_toca(self):
+        run, m = self.run_('executa "cat /tmp/no"')
+        self.assertEqual(run.desatascar(0, core.con_motivo(vmlib.VMError("x"), "orden_fallida"), [], "orden_fallida"), "")
+        self.assertEqual(run.swap, {})
+
+    def test_el_cerrojo_de_la_ia_acepta_el_programa_corregido_y_nada_mas(self):
+        # (para `recover._ai_retype`) el programa que no existía, cambiado por el del aviso o por uno a 1–2 letras
+        run, m = self.run_('executa "mkdri /tmp/b"')
+        run._sin_programa = {0: {"no_existe": "mkdri", "propone": "", "instalar": ""}}
+        self.assertEqual(run.programa_cambiado(0, "mkdri /tmp/b", "mkdir -p /tmp/b"), "mkdir /tmp/b")
+        self.assertEqual(run.programa_cambiado(0, "mkdri /tmp/b", "touch /tmp/b"), "")       # (otro programa: otro camino)
+        self.assertEqual(run.programa_cambiado(0, "mkdri /tmp/b", "rm -rf /tmp/b"), "")
+        run._sin_programa = {0: {"no_existe": "mkdri", "propone": "", "instalar": "sudo apt install mkdri"}}
+        self.assertEqual(run.programa_cambiado(0, "mkdri /tmp/b", "mkdir /tmp/b"), "")       # (no instalado: no se corrige)
+        self.assertEqual(run.programa_cambiado(1, "mkdri /tmp/b", "mkdir /tmp/b"), "")       # (otro paso)
+
+    def test_el_porque_en_llano(self):
+        run, m = self.run_('executa "tree"')
+        f = run.no_hecho(0, "Falta el programa «tree» en la máquina: se instala con «sudo apt install tree».", "orden_fallida")
+        self.assertEqual(f["porque"], desatasco.FALTA_PROGRAMA)
+        f = run.no_hecho(0, "«mkdri b» no ha hecho nada: el programa «mkdri» no existe en la máquina (…).", "orden_fallida")
+        self.assertEqual(f["porque"], desatasco.NO_EXISTE)
+
+class OrdenMalEscritaRemate(unittest.TestCase):
+    """(revisión del 31-12) La corrección sin IA solo con una errata clara, solo en el programa y nunca repitiendo lo que
+    la orden de antes ya hizo."""
+
+    def test_otro_programa_no_es_una_errata(self):
+        for prog, sistema in (("mv", "windows"), ("cp", "windows"), ("dig", "windows"), ("ls", "windows"),
+                              ("nc", "linux"), ("whois", "linux"), ("dstat", "linux"), ("bat", "linux"),
+                              ("pstree", "linux")):
+            self.assertEqual(desatasco.programa_parecido(prog, sistema), "", (prog, sistema))
+        for mal, bien in (("mkdri", "mkdir"), ("nanoo", "nano"), ("usradd", "useradd"), ("systemctk", "systemctl")):
+            self.assertTrue(desatasco.es_errata(mal, bien), mal)
+        for mal, bien in (("whois", "who"), ("dstat", "stat"), ("bat", "cat"), ("mv", "md"), ("ls", "cls")):
+            self.assertFalse(desatasco.es_errata(mal, bien), mal)
+
+    def test_solo_cambia_el_nombre_donde_es_el_programa(self):
+        self.assertEqual(desatasco.cambia_programa("echo gerp > f; gerp net f", "gerp", "grep"), "echo gerp > f; grep net f")
+
+    def run_(self, line):
+        run, m = fake_run(line, {"a": DESK}, {})
+        run.frozen = lambda: False
+        run.vm_os["vm"] = "linux"
+        return run, m
+
+    def test_no_repite_lo_que_la_orden_de_antes_ya_hizo(self):
+        for cmd, prog in (("echo 10.0.0.5 srv >> /etc/hosts && sytemctl restart ssh", "sytemctl"),
+                          ("echo hola | tee -a /etc/motd | grpe hola", "grpe")):
+            run, m = self.run_(f'executa "{cmd}"')
+            new, why = run.orden_corregida(cmd, {"no_existe": prog, "propone": ""})
+            self.assertEqual(new, "", cmd)
+            self.assertIn("ya se ha ejecutado", why, cmd)
+        # (lo de antes se puede repetir sin miedo: sí)
+        run, m = self.run_('executa "ls /etc | gerp net"')
+        self.assertEqual(run.orden_corregida("ls /etc | gerp net", {"no_existe": "gerp", "propone": ""})[0],
+                         "ls /etc | grep net")
+
+    def test_lo_que_propone_el_aviso_tiene_que_parecerse(self):
+        run, m = self.run_('executa "mkdri /tmp/b"')
+        self.assertEqual(run.orden_corregida("mkdri /tmp/b", {"no_existe": "mkdri", "propone": "touch"})[0], "")
+        self.assertEqual(run.orden_corregida("mkdri /tmp/b", {"no_existe": "mkdri", "propone": "mkdir"})[0], "mkdir /tmp/b")
+
+    def test_el_cerrojo_de_la_corregida_uno_por_uno(self):
+        run, m = self.run_('executa "chmdo -R 777 /etc"')
+        c = run.cerrojo_corregida
+        self.assertIn("un renglón", c("mkdri a", "mkdir a\nrm -rf /", "mkdri", "mkdir"))
+        self.assertIn("tachado", c("mkdri •••", "mkdir •••", "mkdri", "mkdir"))
+        self.assertIn("no es de los programas", c("pkil x", "pkill x", "pkil", "pkill"))      # (consulta.NO_SOLA)
+        self.assertIn("no es de los programas", c("dd2 if=a of=b", "dd if=a of=b", "dd2", "dd"))      # (recover._DESTROY)
+        self.assertIn("puede estropear algo", c("chmdo -R 777 /etc", "chmod -R 777 /etc", "chmdo", "chmod"))
+        self.assertEqual(c("mkdri /tmp/b", "mkdir /tmp/b", "mkdri", "mkdir"), "")
+
+    def test_la_ia_tampoco_con_lo_de_antes_ya_hecho(self):
+        cmd = "echo 1 >> /etc/hosts && sytemctl restart ssh"
+        run, m = self.run_(f'executa "{cmd}"')
+        run._sin_programa = {0: {"no_existe": "sytemctl", "propone": "", "instalar": ""}}
+        self.assertEqual(run.programa_cambiado(0, cmd, "echo 1 >> /etc/hosts && systemctl restart ssh"), "")
+        run._sin_programa = {0: {"no_existe": "whois", "propone": "", "instalar": ""}}
+        self.assertEqual(run.programa_cambiado(0, "whois example.com", "who example.com"), "")
 
 
 @unittest.skipUnless(tests_engine.NODE, "sin node no se puede probar la página")

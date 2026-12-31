@@ -177,6 +177,12 @@ class Look(dict):
         return self["items"]
 
 
+# (integridad) el aviso en gris del Word para un paso cuya orden estaba mal escrita y se tecleó corregida
+FIXED_TEXT = {"ca": "Pas {n}: l'ordre estava mal escrita; s'ha teclejat corregida: «{cmd}».",
+              "es": "Paso {n}: la orden estaba mal escrita; se ha tecleado corregida: «{cmd}».",
+              "en": "Step {n}: the command was mistyped; it was typed corrected: «{cmd}»."}
+
+
 class Run(TermSteps, GuiSteps, PcSteps, Recovery, Review, Rectify, Desatasco, Consulta):
     verify, verifier = False, None      # la revisión con IA es opcional: sin ella, nada cambia
     autostart = True                    # las pruebas del bucle principal lo ponen a False y llaman a _main() ellas
@@ -286,16 +292,44 @@ class Run(TermSteps, GuiSteps, PcSteps, Recovery, Review, Rectify, Desatasco, Co
                 "ai": dict(self.verifier.marks) if self.verifier else {}, "ai_summary": self.verifier.summary() if self.verifier else "",
                 "vm": self.vms[self.cur].name if self.cur in self.vms else None,
                 "machines": self.machines(), "ia": self.ia_use(),
-                "pendientes": self.pendientes(), "vuelta": self.vuelta()}
+                "pendientes": self.pendientes(), "vuelta": self.vuelta(),
+                "corregidas": {str(k): v for k, v in self.corregidas().items()},
+                # (integridad, tarea 4) cada cosa en su lista: hecho por otro camino y «la revisora cree que no ha salido»
+                "otro_camino": {str(k): v for k, v in self.por_otro_camino().items()},
+                "revisora_no": self.revisora_no()}
 
     def helped(self):
         """(P3) Los pasos hechos (contando desde 0) que necesitaron alguna consulta de rescate a la IA y han salido bien: la
         tarjeta final lo dice en positivo («1 paso ha necesitado ayuda de la IA y ha salido bien»). Un paso que solo se dio
         por bueno porque lo dijo la IA (`dudosos`) no cuenta: no se sabe si ha salido."""
         calls = self.__dict__.get("_ai_calls") or {}
+        fixed = self.corregidas()      # (integridad) la orden mal escrita que se tecleó corregida (sin IA o con ella)
         failed = {f.get("i") for f in self.failed if isinstance(f, dict)}
         doubt = {d["i"] for d in self.doubts()}
-        return sorted({k for k in self.done_steps if calls.get(k, 0) > 0 and k not in failed and k not in doubt})
+        other = self.por_otro_camino()      # (tarea 4) lo hecho por otro camino tiene su lista: no se mezcla aquí
+        return sorted({k for k in self.done_steps if (calls.get(k, 0) > 0 or k in fixed) and k not in failed
+                       and k not in doubt and k not in other})
+
+    def revisora_no(self):
+        """(integridad, tarea 4) Los pasos (desde 0) que cuentan como hechos y la IA revisora cree que no han salido
+        (FALLO). Los que ya están como no hechos no: tienen su porqué en `failed`."""
+        marks = dict(self.verifier.marks) if self.verifier else {}
+        failed = {f.get("i") for f in self.failed if isinstance(f, dict)}
+        out = []
+        for k, v in marks.items():
+            try:
+                n = int(k)
+            except (TypeError, ValueError):
+                continue
+            if isinstance(v, (list, tuple)) and v and v[0] == "FALLO" and n not in failed:
+                out.append(n)
+        return sorted(out)
+
+    def corregidas(self):
+        """(integridad) Los pasos cuya orden estaba mal escrita (su programa no existía) y se tecleó corregida: {paso: la
+        orden que se tecleó de verdad}. Solo los que han salido."""
+        failed = {f.get("i") for f in self.failed if isinstance(f, dict)}
+        return {k: v for k, v in (self.__dict__.get("_corregidas") or {}).items() if k in self.done_steps and k not in failed}
 
     def doubts(self):
         """(A1) Los pasos «sin comprobar»: [{"i" (desde 0), "msg"}]. Uno que al final no ha salido ya no es una duda: es
@@ -1344,6 +1378,7 @@ class Run(TermSteps, GuiSteps, PcSteps, Recovery, Review, Rectify, Desatasco, Co
         ask = not self.automatico()
         if not fixed and not ask:      # (sin tarjeta) una espera acotada, por si vuelve sola
             fixed = self.wait_solo("hung", back, SOLO_HUNG_SECS)
+        self.__dict__.pop("_sin_reiniciar", None)      # (lo de una vez anterior no vale para esta: lo dice la de ahora)
         if not fixed:      # lo último: reiniciarla desde VirtualBox, con el permiso del alumno (desatasco.arreglo_vbox)
             fixed = self.desatascar_aqui("colgada", back)
         if not fixed and not ask:
@@ -1600,6 +1635,8 @@ class Run(TermSteps, GuiSteps, PcSteps, Recovery, Review, Rectify, Desatasco, Co
         nxt = self.steps[end + 1] if end + 1 < len(self.steps) else {}
         plan_b, manual_b = nxt.get("c") == "falla", nxt.get("c") == "falla" and nxt.get("fn") == "manual"
         hard = isinstance(e, (NoRetry, AppError))      # (un fallo de la propia app no lo arregla repetir ni la IA)
+        # (integridad) el programa de la orden no existe: repetirla tal cual no cambia nada (y el aviso puede tardar)
+        missing = bool(core.detalle_de(e).get("no_existe"))
         if self.left_off():
             return "fail"      # el alumno ya eligió seguir sin esta máquina: ni rescate ni otra pregunta
         if (dict.get(self._looks.get(self.cur) or {}, "state") or {}).get("kind") == "busy":
@@ -1608,7 +1645,7 @@ class Run(TermSteps, GuiSteps, PcSteps, Recovery, Review, Rectify, Desatasco, Co
             tried.append("(colgada)")      # ni reintentos ni IA: no puede arreglarlo nadie más que el alumno
             self.hung()
             return "retry"
-        if not hard and not isinstance(e, core.Misstep) and "(segunda mirada)" not in tried:
+        if not hard and not missing and not isinstance(e, core.Misstep) and "(segunda mirada)" not in tried:
             tried.append("(segunda mirada)")
             self.say(f"{e} Vuelvo a mirar dentro de 2 s.", "warn")
             self.sleep(2)
@@ -1641,7 +1678,7 @@ class Run(TermSteps, GuiSteps, PcSteps, Recovery, Review, Rectify, Desatasco, Co
                 return "retry"
             if isinstance(e, vmlib.VMError) and not vetoed and not again and self.try_unstick(i, tried):
                 return "retry"
-            if "(reintento)" not in tried and "(rescate)" not in tried and not vetoed:      # si ya se ha buscado de todas las maneras, repetir no aporta
+            if "(reintento)" not in tried and "(rescate)" not in tried and not vetoed and not missing:      # si ya se ha buscado de todas las maneras, repetir no aporta
                 tried.append("(reintento)")
                 self.say(f"{e} Reintento.", "warn")
                 self.sleep(3)
@@ -1937,6 +1974,10 @@ class Run(TermSteps, GuiSteps, PcSteps, Recovery, Review, Rectify, Desatasco, Co
                 why = f.get("porque") or desatasco.en_llano(f.get("motivo"))
                 rows.append(f"  · paso {f['i'] + 1}: {f['msg']}" + (f" (por qué: {why})" if why else "") +
                             (" · lo he vuelto a intentar al final" if f.get("otra_vez") else ""))
+            fixed = self.corregidas()
+            if fixed:      # (integridad) la orden estaba mal escrita: se tecleó corregida (lo que se tecleó de verdad)
+                rows.append("PASOS CON LA ORDEN CORREGIDA: " + ", ".join(str(k + 1) for k in sorted(fixed)))
+                rows += [f"  · paso {k + 1}: he tecleado «{fixed[k]}»" for k in sorted(fixed)]
             other = self.por_otro_camino()
             if other:      # (consulta.py) hechos con renglones que escribió la IA; la práctica del alumno no cambia
                 rows.append("PASOS HECHOS POR OTRO CAMINO: " + ", ".join(str(k + 1) for k in sorted(other)))
@@ -1944,6 +1985,11 @@ class Run(TermSteps, GuiSteps, PcSteps, Recovery, Review, Rectify, Desatasco, Co
             doubt = self.doubts()
             if doubt:      # (A1) dados por buenos solo porque lo dijo la IA
                 rows.append("PASOS SIN COMPROBAR: " + ", ".join(str(d["i"] + 1) for d in doubt))
+            bad = self.revisora_no()
+            if bad:      # (tarea 4) cuentan como hechos, pero la IA revisora cree que no han salido
+                marks = dict(self.verifier.marks) if self.verifier else {}
+                rows.append("LA REVISORA CREE QUE NO HA SALIDO: " + ", ".join(str(k + 1) for k in bad))
+                rows += [f"  · paso {k + 1}: {(marks.get(str(k)) or ['', ''])[1] or 'no dice por qué'}" for k in bad]
             self.outdir.mkdir(parents=True, exist_ok=True)
             (self.outdir / "registro.txt").write_text(ai.mask("\n".join(rows), self.secrets()), encoding="utf-8")
         except Exception:  # noqa: BLE001  (el registro es un extra)
@@ -1997,6 +2043,10 @@ class Run(TermSteps, GuiSteps, PcSteps, Recovery, Review, Rectify, Desatasco, Co
                                              or f.get("msg") or "")) for f in self.failed]
         # (consulta.py) lo hecho por otro camino: la captura es de lo que escribió la IA, no de la práctica tal cual
         notes += [(k, report.other_way_text(lang, k + 1)) for k in self.por_otro_camino()]
+        # (integridad) la orden estaba mal escrita y se tecleó corregida: la captura es de la orden corregida
+        fixed = self.corregidas()
+        notes += [(k, FIXED_TEXT.get(lang if lang in FIXED_TEXT else "ca").format(n=k + 1, cmd=fixed[k][:80]))
+                  for k in sorted(fixed)]
         for i, text in sorted(notes, key=lambda x: x[0]):
             k = next((n for n, e in enumerate(out) if e[0] > i), len(out))
             out.insert(k, (i, "note", text))

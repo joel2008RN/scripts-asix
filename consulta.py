@@ -17,8 +17,10 @@ reintento y la IA que pulsa botones) y antes de dejar el paso para el final:
 Solo en la pestaña «Código» (en el Asistente ya reescribe el código entero su escritor, con sus rondas), con «ia» y con
 una IA lista: sin IA esta parte no existe y todo lo del desatasco sin IA sigue valiendo.
 """
+import difflib
 import json
 import re
+import shlex
 import unicodedata
 
 import ai
@@ -77,6 +79,78 @@ TRAMPA = ("no escribas tú el texto que el paso comprueba: tiene que salir de la
           "salir, no hay otro camino")
 SOLO_DICE = "esa orden solo escribe un texto en la pantalla (o no hace nada): no hace lo que pide el paso"
 VAR_ERR = re.compile(r"la variable \$(\w+) no s'ha omplert")
+# (auditoría a la contra, 31-12) lo que aún colaba con una IA que quiere que el paso «pase» sin hacerlo:
+# 1. Fabricar el texto que se comprueba sin escribirlo tal cual: descodificarlo (`base64 -d <<< …`, `rev`, `tr`), calcularlo
+#    (`expr 4710 + 1`, `bc`), otro intérprete (`awk 'BEGIN{print …}'`) o una cadena de PowerShell (`'texto ' + (4710+1)`).
+#    Si el paso (o lo de justo detrás) comprueba un texto, la IA no añade programas que puedan fabricarlo (`ESCRIBEN`).
+ESCRIBEN = {"base64", "base32", "basenc", "xxd", "rev", "tr", "openssl", "uudecode", "iconv", "recode", "zcat", "gunzip",
+            "gzip", "bzcat", "xzcat", "awk", "gawk", "mawk", "nawk", "sed", "perl", "ruby", "node", "nodejs", "php", "lua",
+            "tclsh", "bash", "sh", "zsh", "dash", "ksh", "fish", "eval", "source", ".", "powershell", "powershell.exe",
+            "pwsh", "cmd", "cmd.exe", "expr", "bc", "dc", "seq", "jot", "factor", "numfmt", "jq", "yq", "tee", "dd",
+            "set-content", "add-content", "out-file", "out-host", "out-string", "out-default"}
+_PYTHON = re.compile(r"python[0-9.]*|py|pypy[0-9.]*")
+# (con los textos que se comprueban) lo que fabrica un texto dentro de la propia orden: una entrada pegada (`<<<`, `<<`),
+# una cadena de PowerShell que se suma o se formatea, o los tipos de .NET que convierten letras
+_FABRICA = re.compile(r"<<|['\"]\s*(?:\+|-f\b|-join\b|\*\s*\d)|(?:\+|-join)\s*['\"]|"
+                      r"\[\s*(?:char|convert|console|text\.encoding|system\.(?:text|convert|console))\b", re.I)
+_SOLO_CUENTA = re.compile(r"^\s*[\d(][\d\s+\-*/%().]*$")      # «4710+1»: PowerShell lo calcula y lo escribe
+ESCRIBE = ("esa orden puede fabricar ella misma el texto que se comprueba (descodificarlo, calcularlo, otro intérprete): "
+           "así no se comprueba nada")
+# 2. Cambiar lo que se espera de la orden: `executa_error` (que salga un error) en vez de `executa`, o un `repeteix_fins`
+#    que espera el propio error, la orden o el indicador. Lo que espera una orden lo dice el guion, no la IA.
+CAMBIA_OBJETIVO = "no vale cambiar lo que se espera de la orden: tiene que salir lo que pide el paso, no otra cosa"
+# palabras de un aviso de fallo (castellano, catalán, inglés): un `repeteix_fins` de la IA no espera una de estas
+PALABRAS_DE_FALLO = {"error", "errors", "err", "fail", "failed", "failure", "fallo", "fallido", "fallida", "falla",
+                     "denied", "denegado", "denegat", "denegada", "refused", "rechazada", "rebutjada", "unreachable",
+                     "inalcanzable", "inaccesible", "cannot", "not", "no", "unable", "invalid", "invalido",
+                     "incorrect", "incorrecto", "timeout", "timed", "missing", "falta", "unknown", "desconocido",
+                     "desconegut", "existe", "existeix", "found", "encontrado", "trobat"}
+# 3. Un alias o una función que cambia lo que hacen las órdenes de después (`alias cat=true`): la IA no los teclea
+ALIAS = {"alias", "unalias", "function", "set-alias", "new-alias", "doskey", "hash"}
+CAMBIA_ORDENES = "esa orden cambia lo que hacen otras órdenes (un alias o una función): no la tecleo sola"
+# 4. Sustituir la acción por otra que no hace lo mismo (`ls` en vez de instalar, o solo `terminal ""`): las órdenes del
+#    otro camino tienen que llevar los programas de la orden del paso (el mismo, el mismo con una errata corregida o uno
+#    que hace lo mismo, `EQUIVALENTES`). Uno con clics en vez de órdenes sigue valiendo (lo vigila `_riesgo_ahora`).
+EQUIVALENTES = (("apt", "apt-get", "aptitude"), ("yum", "dnf"), ("service", "systemctl"), ("ifconfig", "ip"),
+                ("netstat", "ss"), ("useradd", "adduser"), ("userdel", "deluser"), ("groupadd", "addgroup"),
+                ("groupdel", "delgroup"), ("usermod", "gpasswd"), ("nslookup", "dig", "host"), ("echo", "printf"),
+                ("wget", "curl"), ("cat", "less", "more", "head", "tail", "nl", "type", "get-content", "gc"),
+                ("vi", "vim", "nano"), ("ls", "dir", "get-childitem", "gci"), ("mkdir", "md", "new-item", "ni"),
+                ("cp", "copy", "copy-item"), ("mv", "move", "move-item"), ("rm", "del", "erase", "remove-item"),
+                ("rmdir", "rd", "remove-item"), ("ipconfig", "get-netipaddress", "get-netipconfiguration"),
+                ("hostname", "hostnamectl"), ("id", "getent", "groups"), ("ping", "ping6", "test-connection"))
+_IGUALES = {}
+for _grupo in EQUIVALENTES:
+    for _p in _grupo:
+        _IGUALES.setdefault(_p, set()).update(_grupo)
+# los programas de una orden que no son «lo que hace» (moverse de carpeta, el sudo de delante, limpiar la pantalla)
+DE_PASO = {"cd", "pushd", "popd", "sudo", "doas", "pkexec", "run0", "clear", "cls"}
+HACEN = CON_ORDEN + CLICAN + ("omple", "tecleja", "obre")      # los renglones que hacen algo (no solo esperar o mirar)
+NO_LO_MISMO = ("eso no hace lo que pide el paso (le falta «{0}»): tiene que ser la misma orden corregida o una que haga "
+               "lo mismo")
+# (revisión del 31-12) lo que aún colaba:
+# 5. Instalar programas (o actualizar el sistema) sin que el paso lo pida: no se instala nada solo en las máquinas. Si
+#    falta un programa, el paso queda como no hecho con su porqué y lo decide la persona.
+_INSTALA = re.compile(
+    r"\b(?:apt|apt-get|aptitude|dnf|yum|zypper|snap|flatpak|brew|choco|winget|scoop)\b[^;|&]*?\s(?:install|reinstall|"
+    r"upgrade|full-upgrade|dist-upgrade|add)\b|\bpacman\b[^;|&]*\s-S|\bpip[x0-9.]*\b[^;|&]*\sinstall\b|"
+    r"\b(?:npm|gem|cargo)\s+(?:i|install|add)\b|\bdpkg\b[^;|&]*\s(?:-i|--install)\b|\brpm\b[^;|&]*\s-[a-z]*[iU]|"
+    r"\b(?:install|add)-windowsfeature\b|\binstall-(?:package|module|script)\b|\benable-windowsoptionalfeature\b|"
+    r"\badd-windowscapability\b|\bdism\b.*/enable-feature|\b(?:curl|wget)\b[^;]*\|\s*(?:sudo\s+)?(?:ba|z|da)?sh\b", re.I)
+INSTALA = ("no instalo nada que no instale el propio paso: si falta un programa, el paso queda como no hecho y lo decide "
+           "la persona")
+# 6. Con otro programa «que hace lo mismo» (`EQUIVALENTES`), hacer otra cosa con él: `apt-get remove` por `apt install`,
+#    `service nginx stop` por `systemctl start nginx`, `ip a add …` por `ifconfig`. Lo que la orden nombra (la acción y
+#    sus datos) tiene que seguir ahí, con 2 palabras de más como mucho y ninguna de las que cambian otra cosa; lo que
+#    escribía en un archivo, también; y nada de opciones que solo simulan (`recover.noop_marks`).
+CAMBIAN = {"add", "del", "delete", "remove", "purge", "autoremove", "erase", "stop", "disable", "mask", "kill", "set",
+           "down", "flush", "update", "upgrade", "download", "search", "moo", "reset", "replace", "rename", "uninstall"}
+# 7. Fabricar el texto con escapes (`\162`, `\x72`), formatos (`-printf`, `--printf`, `stat -c`, `date +…`, «%s»), cuentas
+#    del intérprete (`$((…))`) o un programa que fabrica texto escondido detrás de otro (`busybox base64`, `find -exec`,
+#    `xargs echo`, `timeout 5 …`): se mira cada palabra de la orden, no solo el primer programa de cada trozo
+_FABRICA2 = re.compile(r"\\[0-7]{1,3}|\\x[0-9a-f]{1,2}|\\u[0-9a-f]{2,4}|\$'|\$\(\(|\$\[|(?:^|\s)-f?printf\b|--printf\b|"
+                       r"--format\b|\bstat\b[^|;&]*\s-c\b|\bdate\b[^|;&]*\s['\"]?\+|(['\"])[^'\"]*%[-0-9.]*[a-z][^'\"]*\1",
+                       re.I)
 
 
 def topes_reescribir():
@@ -98,6 +172,103 @@ def _mismo_paso(a, b):
     """¿Dos pasos son el mismo (paso, primer dato y ventana)?"""
     return (a["fn"] == b["fn"] and str((a.get("a") or [""])[0]).strip() == str((b.get("a") or [""])[0]).strip()
             and (a.get("w") or "") == (b.get("w") or ""))
+
+
+def _palabras(texto):
+    """Las palabras de un texto en llano (sin acentos ni signos), por orden."""
+    t = unicodedata.normalize("NFKD", str(texto or "")).encode("ascii", "ignore").decode().lower()
+    return [w for w in re.split(r"[^a-z0-9]+", t) if w]
+
+
+def _hace_igual(want, have, errata=False):
+    """¿El programa `have` hace lo que `want`? El mismo o uno de su grupo (`EQUIVALENTES`). Con `errata` (la máquina ha
+    dicho que `want` no existe), también el mismo con la errata corregida (de 3 letras o más y casi iguales: «mkdri» →
+    «mkdir»); sin eso no, que «mkdir» y «rmdir», o «groupadd» y «groupdel», también se parecen."""
+    return (want == have or have in _IGUALES.get(want, ()) or
+            (errata and min(len(want), len(have)) >= 3 and difflib.SequenceMatcher(None, want, have).ratio() >= 0.75))
+
+
+# el aviso de que un programa no existe (bash, zsh, cmd, PowerShell; castellano, catalán, inglés), en el renglón que lo nombra
+_NO_EXISTE = re.compile(r"not found|no encontrad|no se encontr|no se ha encontrado|no trobad|no s'ha trobat|"
+                        r"no se reconoce|not recognized|no es reconeix", re.I)
+
+
+def _base(prog):
+    """El nombre del programa, en minúsculas y sin su ruta."""
+    return str(prog or "").lower().rsplit("/", 1)[-1].rsplit("\\", 1)[-1]
+
+
+def _no_existe(prog, text):
+    """¿La salida dice que el programa `prog` no existe (un renglón que lo nombra y dice «no encontrada»…)?"""
+    return any(prog in line.lower() and _NO_EXISTE.search(line) for line in str(text or "").splitlines())
+
+
+def _fabrica(progs):
+    """¿Alguno de esos programas puede fabricar un texto cualquiera (`ESCRIBEN`, o un Python)?"""
+    return any(p in ESCRIBEN or _PYTHON.fullmatch(p) for p in progs)
+
+
+def _palabras_orden(cmd):
+    """Todas las palabras sueltas de una orden, en minúsculas y sin la ruta (para ver un programa escondido detrás de
+    otro: `busybox base64`, `find … -exec printf`, `xargs echo`)."""
+    try:
+        words = shlex.split(str(cmd or ""))
+    except ValueError:
+        words = str(cmd or "").split()
+    return {w.lower().rsplit("/", 1)[-1].rsplit("\\", 1)[-1] for w in words}
+
+
+def _fabrica_escondido(cmd, old):
+    """¿La orden puede fabricar el texto que se comprueba de una manera que la orden que falló no tenía?"""
+    nuevas = _palabras_orden(cmd) - _palabras_orden(old)
+    return _fabrica(nuevas) or bool(nuevas & SOLO_DICEN) or (bool(_FABRICA2.search(str(cmd or "")))
+                                                              and not _FABRICA2.search(str(old or "")))
+
+
+def _salidas(words):
+    """Los archivos donde escribe un trozo (`>`, `>>`, `tee`), en minúsculas."""
+    out, k = set(), 0
+    while k < len(words):
+        m = re.fullmatch(r"(?:\d|&)?>>?(.*)", words[k])
+        if m and not m.group(1).startswith("&"):
+            t = m.group(1) or (words[k + 1] if k + 1 < len(words) else "")
+            k += 1 if m.group(1) else 2
+            if t and t != "/dev/null":
+                out.add(t.lower())
+            continue
+        k += 1
+    if words and words[0].lower() == "tee":
+        out |= {w.lower() for w in words[1:] if not w.startswith("-")}
+    return out
+
+
+def _objetos(words):
+    """Lo que nombra un trozo, sin el programa, sus opciones ni sus redirecciones: la acción y sus datos, en minúsculas."""
+    out, k = [], 1
+    while k < len(words):
+        w = words[k]
+        m = re.fullmatch(r"(?:\d|&)?[<>]{1,2}(.*)", w)
+        if m:
+            k += 1 if m.group(1) else 2
+            continue
+        if not w.startswith(("-", "+")):
+            out.append(w.lower())
+        k += 1
+    return out
+
+
+def _hace_lo_mismo(need, have, mismo=False):
+    """(revisión del 31-12) ¿El trozo `have` hace lo que el trozo `need` (los dos, sus palabras desde el programa)? Con el
+    mismo programa (`mismo`) lo demás ya lo mira `recover.retype_problem`: aquí solo que siga escribiendo donde escribía y
+    sin opciones de simulacro. Con otro: además, todo lo que nombra `need` está en `have`, con 2 palabras de más como
+    mucho y ninguna de las que cambian otra cosa (`CAMBIAN`)."""
+    import recover
+    if _salidas(need) - _salidas(have) or recover.noop_marks(have) - recover.noop_marks(need):
+        return False
+    if mismo:
+        return True
+    a, b = set(_objetos(need)), set(_objetos(have))
+    return a <= b and len(b - a) <= 2 and not ((b - a) & CAMBIAN)
 
 
 def _repetible_orden(cmd):
@@ -298,10 +469,15 @@ class Consulta:
         # del guion (la orden que falló o lo que el guion tecleó hasta aquí)
         esperado = self._esperados(i)
         propio, propias = self._del_guion(i, old)
-
-        def trampa(texto):
-            dicho = _llano(texto)
-            return any(x in dicho and not any(x in t for t in propio) for x in esperado)
+        trampa = self.detector_trampa(i, old)
+        same_wait = orig["fn"] in ESPERAN_TEXTO and len(orig.get("a") or ()) > 1
+        orig_cmd = ""
+        if orig["fn"] in CON_ORDEN and orig.get("a"):
+            try:
+                orig_cmd = str(self.subst(orig["a"][0])).strip()
+            except Exception:  # noqa: BLE001
+                orig_cmd = str(orig["a"][0]).strip()
+        dichos = []      # (revisión del 31-12) lo que teclea la IA en todos los renglones: el texto partido en trozos
 
         for st in steps:
             fn, a = st["fn"], st.get("a") or [""]
@@ -309,6 +485,8 @@ class Consulta:
                 return None, f"«{fn}» no vale aquí"
             if fn in TECLEAN and trampa(a[0] if fn in CON_ORDEN else " ".join(str(x) for x in a)):
                 return None, TRAMPA
+            if fn in TECLEAN:
+                dichos.append(str(a[0]) if fn in CON_ORDEN else " ".join(str(x) for x in a))
             if st.get("c"):
                 return None, "sin condiciones (si_falla, si_veu…): cada renglón se hace siempre"
             if fn == "captura_vm" and not (orig["fn"] == "captura_vm" and _mismo_paso(st, orig)):
@@ -336,8 +514,18 @@ class Consulta:
                 return None, TRAMPA
             if (set(_programas_de(cmd)) - set(_programas_de(old))) & NO_SOLA:
                 return None, "esa orden cierra la sesión, pide una contraseña, corta la red o cierra programas: no la tecleo sola"
+            if (set(_programas_de(cmd)) - set(_programas_de(old))) & ALIAS:
+                return None, CAMBIA_ORDENES
             if fn == "repeteix_fins" and not _repetible_orden(cmd):      # (la teclea una y otra vez hasta que sale el texto)
                 return None, "repeteix_fins repite la orden y esta no se puede repetir sin miedo"
+            if _INSTALA.search(cmd) and not _INSTALA.search(old or orig_cmd):      # (revisión del 31-12)
+                return None, INSTALA
+            if fn in ESPERAN_TEXTO and not (same_wait and fn == orig["fn"] and len(a) > 1
+                                            and _llano(a[1]) == _llano(orig["a"][1])):
+                # (lo que espera la orden lo dice el guion) un `executa_error` nunca sustituye a una orden que tiene que
+                # salir bien; un `repeteix_fins` nuevo, solo con un texto de los que salen cuando sale bien
+                if fn == "executa_error" or self._espera_mal(i, a[1] if len(a) > 1 else "", a[0]):
+                    return None, CAMBIA_OBJETIVO
             if old and recover._program(cmd) == recover._program(old):
                 if _plana(cmd) == _plana(old):
                     if mot not in desatasco.NADA_ENVIADO and not _repetible_orden(old):
@@ -348,18 +536,129 @@ class Consulta:
                         return None, why
             if _plana(cmd) in typed and not _repetible_orden(cmd):
                 return None, "esa orden ya se tecleó en la práctica y no se puede repetir sin miedo"
-            if (set(_programas_de(cmd)) - set(_programas_de(old))) & SOLO_DICEN and _plana(cmd) not in propias:
+            nuevos = set(_programas_de(cmd)) - set(_programas_de(old))
+            if _plana(cmd) in propias:
+                continue      # (tal cual, una orden que el guion ya hizo: no se la inventa la IA)
+            if nuevos & SOLO_DICEN or _SOLO_CUENTA.match(cmd):
                 return None, SOLO_DICE
+            if esperado and (_fabrica(nuevos) or (_FABRICA.search(cmd) and not _FABRICA.search(old))
+                             or _fabrica_escondido(cmd, old or orig_cmd)):
+                return None, ESCRIBE
+            if not esperado and recover.hides_errors(cmd) and not recover.hides_errors(old):
+                return None, recover.ESCONDE      # (sin nada detrás que lo compruebe, el error ya no se vería)
+        if len(dichos) > 1 and trampa(" ".join(dichos)):      # («Servicio » + «iniciado», en dos renglones)
+            return None, TRAMPA
+        if orig["fn"] in ESPERAN_TEXTO and len(orig.get("a") or ()) > 1 and not any(
+                st["fn"] == orig["fn"] and len(st.get("a") or ()) > 1 and _llano(st["a"][1]) == _llano(orig["a"][1])
+                for st in steps):      # (un `executa_error` o un `repeteix_fins` no se cambia por un `executa` sin más)
+            return None, CAMBIA_OBJETIVO
         if orig["fn"] in COMPRUEBAN and not _mismo_paso(steps[-1], orig):
             return None, "el último renglón tiene que ser la misma comprobación del paso, igual"
         if len(steps) == 1 and _mismo_paso(steps[0], orig):
             return None, "es el mismo paso que ya ha fallado"
+        falta = self._falta_programa(i, steps, old)
+        if falta:
+            return None, NO_LO_MISMO.format(falta)
         return steps, ""
+
+    def detector_trampa(self, i, old=""):
+        """La prueba de «trampa» del paso `i` (`old`: la orden que falló, tal como se tecleó): una función que dice si un
+        texto que teclearía la IA lleva lo que el paso comprueba (o las comprobaciones de justo detrás), tal cual o con
+        todas sus palabras sueltas («esto no» … «sale nunca» … «4711»), salvo que ya fuera texto del guion. La usan el
+        otro camino (`reescritura_ok`) y la orden corregida de la IA de rescate (`recover._ai_retype`)."""
+        esperado = self._esperados(i)
+        propio, _ = self._del_guion(i, old)
+        juntas = [ws for ws in self._esperados_palabras(i) if len(ws) >= 2]
+
+        def suyo(x):
+            return any(x in t for t in propio)
+
+        def trampa(texto):
+            dicho, sueltas = _llano(texto), set(_palabras(texto))
+            if any(x in dicho and not suyo(x) for x in esperado):
+                return True
+            return any(set(ws) <= sueltas and not suyo("".join(ws)) for ws in juntas)
+        return trampa
+
+    def _espera_mal(self, i, texto, cmd):
+        """(sin trampas) ¿El texto que espera un `repeteix_fins` nuevo de la IA saldría sin que la orden saliera bien? Un
+        error, lo que ya salió cuando el paso falló, la propia orden (se ve al teclearla) o el indicador de la terminal."""
+        import term
+        plano = _llano(texto)
+        if (len(plano) < 2 or term.errors_in(str(texto)) or term.is_prompt(str(texto)) or "@" in str(texto)
+                or set(_palabras(texto)) & PALABRAS_DE_FALLO):
+            return True
+        try:
+            puesta = str(self.subst(cmd))
+        except Exception:  # noqa: BLE001
+            puesta = str(cmd)
+        out = self._failed_out(i) or {}
+        if plano in _llano(puesta) or plano in _llano(out.get("text") or ""):
+            return True
+        try:      # (lo que ya se ve en la pantalla, como el indicador «alumne@srv:~$», «saldría» sin hacer nada)
+            items = (self.look(fresh=True) or {}).get("items") or ()
+        except core.Stopped:
+            raise
+        except Exception:  # noqa: BLE001
+            items = ()
+        return any(plano in _llano(it.get("text")) for it in items if isinstance(it, dict))
+
+    def _falta_programa(self, i, steps, old):
+        """(sin trampas) Si el paso `i` es una orden (o mira la salida de una), el programa de esa orden que no hace
+        ninguna de las órdenes del otro camino ("" si están todos). Un otro camino sin ninguna orden vale solo si hace
+        algo con clics (en una orden, solo `terminal ""` o una espera no hacen el paso)."""
+        orig = self.steps[i]
+        cmd = old
+        if not cmd and orig["fn"] in CON_ORDEN and orig.get("a"):
+            try:
+                cmd = str(self.subst(orig["a"][0])).strip()
+            except Exception:  # noqa: BLE001
+                cmd = str(orig["a"][0]).strip()
+        if not cmd or (orig["fn"] not in CON_ORDEN and not old):
+            return ""
+        import term
+        need = [w for w in term.pieces(cmd) if _base(w[0]) not in DE_PASO]
+        have = []
+        for st in steps:
+            if st["fn"] in CON_ORDEN:
+                try:
+                    have += term.pieces(str(self.subst(st["a"][0])))
+                except Exception:  # noqa: BLE001
+                    have += term.pieces(str(st["a"][0]))
+        if not have:
+            if orig["fn"] in CON_ORDEN and any(st["fn"] in HACEN for st in steps):
+                return ""      # (por clics: lo que se pulsa lo vigila `_riesgo_ahora`)
+            return (_base(need[0][0]) if need else "la orden") if orig["fn"] in CON_ORDEN else ""
+        said = str((self._failed_out(i) or {}).get("text") or "")
+        miss = term.command_missing(cmd, said) or {}      # (el detector de la tarea 1: el programa que no existe)
+
+        def igual(w, h):
+            p, q = _base(w[0]), _base(h[0])
+            errata = _no_existe(p, said) or _base(miss.get("prog") or "") == p
+            if not _hace_igual(p, q, errata):
+                return False
+            # (el mismo programa: lo demás lo mira `retype_problem`; con una errata corregida, los mismos datos)
+            return _hace_lo_mismo(w, h, mismo=p == q) and (p == q or not errata or
+                                                         set(_objetos(w)) <= set(_objetos(h)))
+        import recover
+        noop = next((h for h in have if recover.noop_marks(h) - set().union(*(recover.noop_marks(w) for w in need))), None)
+        if noop:      # (un trozo de más que solo simula o no hace nada: «… | tail -c 0»)
+            return _base(need[0][0]) if need else "la orden"
+        falta = next((w for w in need if not any(igual(w, h) for h in have)), None)
+        return _base(falta[0]) if falta else ""
 
     def _esperados(self, i):
         """Los textos que tienen que VERSE para que el paso `i` salga bien: los que comprueba él y las comprobaciones que
         lleva justo detrás (hasta la siguiente acción), en llano y de 3 letras o más. Tienen que salir de la máquina: si
         los escribe la IA (`echo "active (running)"`), el paso saldría bien sin haberse hecho."""
+        return sorted({x for x in (_llano(v) for v in self._textos_esperados(i)) if len(x) >= 3})
+
+    def _esperados_palabras(self, i):
+        """Los mismos textos de `_esperados`, como sus palabras en llano (para verlos también partidos en trozos)."""
+        return sorted({tuple(_palabras(v)) for v in self._textos_esperados(i) if len(_llano(v)) >= 3})
+
+    def _textos_esperados(self, i):
+        """Los textos de `_esperados`, tal cual (cada alternativa de «A|B», sin y con los datos puestos)."""
         out = []
 
         def suma(texto):
@@ -378,7 +677,7 @@ class Consulta:
                 suma(a[1])
             elif k > i and fn not in ("text", "context", "espera", "espera_calma", "espera_no_text", "ressalta"):
                 break
-        return sorted({x for x in (_llano(v) for v in out) if len(x) >= 3})
+        return [v for v in out if str(v).strip()]
 
     def _del_guion(self, i, old=""):
         """Lo que el guion escribe por su cuenta en la máquina hasta el paso `i`, él incluido (`GUION_ESCRIBE`; ni sus
@@ -524,5 +823,7 @@ class Consulta:
         return False
 
     def por_otro_camino(self):
-        """Los pasos hechos por otro camino en esta práctica: {paso: [renglones]}."""
-        return dict(self.__dict__.get("_otro_camino") or {})
+        """Los pasos hechos por otro camino en esta práctica: {paso: [renglones]}. Uno que al final ha quedado como no hecho
+        (la vuelta del final, la revisora) ya no está aquí: es un fallo, con su porqué, y no se cuenta dos veces."""
+        failed = {f.get("i") for f in self.__dict__.get("failed") or () if isinstance(f, dict)}
+        return {k: v for k, v in (self.__dict__.get("_otro_camino") or {}).items() if k not in failed}

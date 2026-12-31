@@ -80,6 +80,34 @@ EN_LLANO = {
 # (una orden que preguntaba algo y se canceló porque el guion no traía la respuesta: su motivo es «orden_fallida», pero
 # dicho así se entiende mejor)
 PREGUNTA_SIN_RESPUESTA = "la orden preguntaba algo que el guion no contesta"
+# (integridad) una orden cuyo programa no existe en la máquina, o no está instalado
+NO_EXISTE = "el programa de la orden no existe en la máquina"
+FALTA_PROGRAMA = "falta un programa en la máquina"
+
+# (integridad, tarea 1) Programas corrientes de cada sistema, para corregir una orden mal escrita SIN IA («mkdri» →
+# «mkdir»): solo los que miran o crean cosas sin peligro. Ninguno de los que borran, matan programas, cortan la sesión
+# o la red, piden contraseñas o tocan discos (`consulta.NO_SOLA` y `peligro.peligrosa` lo vuelven a mirar al final).
+CONOCIDOS = {
+    "linux": ("ls", "cd", "pwd", "cat", "echo", "touch", "mkdir", "cp", "mv", "head", "tail", "less", "more", "grep",
+              "egrep", "find", "sort", "uniq", "wc", "cut", "tr", "sed", "awk", "diff", "file", "stat", "chmod", "chown",
+              "chgrp", "df", "du", "free", "uname", "hostname", "hostnamectl", "whoami", "id", "groups", "who", "date",
+              "uptime", "ps", "top", "htop", "ip", "ifconfig", "ping", "traceroute", "tracepath", "ss", "netstat", "dig",
+              "nslookup", "host", "curl", "wget", "ssh", "scp", "rsync", "tar", "gzip", "gunzip", "zip", "unzip", "apt",
+              "apt-get", "dpkg", "systemctl", "journalctl", "service", "useradd", "usermod", "groupadd", "gpasswd",
+              "getent", "lsblk", "blkid", "mount", "lscpu", "lsusb", "lspci", "history", "which", "whereis", "man",
+              "nano", "vim", "tree", "ln", "tee", "basename", "dirname", "realpath", "readlink", "printf", "sleep",
+              "crontab", "export", "alias", "clear", "sudo", "nmap", "netplan", "resolvectl", "timedatectl",
+              "localectl", "base64", "md5sum", "sha256sum", "openssl", "python3", "mysql", "a2ensite", "a2enmod"),
+    "windows": ("dir", "cd", "chdir", "copy", "xcopy", "robocopy", "move", "ren", "rename", "type", "echo", "mkdir", "md",
+                "cls", "ipconfig", "ping", "tracert", "pathping", "netstat", "nslookup", "hostname", "whoami", "tasklist",
+                "systeminfo", "ver", "set", "more", "find", "findstr", "sort", "tree", "attrib", "net", "sc", "getmac",
+                "route", "arp", "icacls", "gpupdate", "gpresult", "Get-ChildItem", "Get-Content", "Set-Content",
+                "Add-Content", "Set-Location", "Get-Location", "Get-Process", "Get-Service", "Start-Service",
+                "Get-NetIPAddress", "Get-NetAdapter", "Get-NetIPConfiguration", "Test-Connection", "Test-NetConnection",
+                "New-Item", "Copy-Item", "Move-Item", "Rename-Item", "Get-Item", "Get-Help", "Get-Command",
+                "Select-String", "Get-Date", "Get-ComputerInfo", "Get-LocalUser", "Get-LocalGroup",
+                "Get-LocalGroupMember", "Resolve-DnsName", "Get-Acl", "Get-WindowsFeature", "Get-ADUser"),
+}
 
 # lo que se deduce de la frase de un fallo que no trae su motivo apuntado (en orden: gana la primera que encaja)
 FRASES = (
@@ -155,6 +183,85 @@ class Reiniciada(core.Stuck):
     """La máquina se ha reiniciado (estaba colgada) y el paso no se puede repetir sin miedo: falla con esta frase."""
 
 
+def _distancia(a, b):
+    """Cuántas letras hay que cambiar, quitar, poner o intercambiar (dos de al lado) para pasar de `a` a `b`."""
+    d = [[0] * (len(b) + 1) for _ in range(len(a) + 1)]
+    for x in range(len(a) + 1):
+        d[x][0] = x
+    for y in range(len(b) + 1):
+        d[0][y] = y
+    for x in range(1, len(a) + 1):
+        for y in range(1, len(b) + 1):
+            d[x][y] = min(d[x - 1][y] + 1, d[x][y - 1] + 1, d[x - 1][y - 1] + (a[x - 1] != b[y - 1]))
+            if x > 1 and y > 1 and a[x - 1] == b[y - 2] and a[x - 2] == b[y - 1]:
+                d[x][y] = min(d[x][y], d[x - 2][y - 2] + 1)
+    return d[-1][-1]
+
+
+def es_errata(mal, bien):
+    """¿`mal` es `bien` con una errata CLARA de teclear? Dos letras de al lado cambiadas de sitio («mkdri», «gerp», «cta»),
+    una letra repetida de más («nanoo»), una que falta («sytemctl», «usradd»; nombres de 4 letras o más) o, en nombres de 5
+    o más, una sola letra cambiada. Nada más: «mv» → «md», «whois» → «who», «dstat» → «stat» o «bat» → «cat» son OTRO
+    programa, no una errata (revisión del 31-12). Sin mirar mayúsculas."""
+    a, b = str(mal or "").lower(), str(bien or "").lower()
+    if a == b or min(len(a), len(b)) < 3:
+        return False
+    if len(a) == len(b):
+        diff = [k for k in range(len(a)) if a[k] != b[k]]
+        if len(diff) == 2 and diff[1] == diff[0] + 1 and a[diff[0]] == b[diff[1]] and a[diff[1]] == b[diff[0]]:
+            return True
+        return len(diff) == 1 and len(a) >= 5
+    if len(a) == len(b) + 1:      # una de más: solo si repite la de al lado
+        return any(a[:k] + a[k + 1:] == b and ((k > 0 and a[k] == a[k - 1]) or (k + 1 < len(a) and a[k] == a[k + 1]))
+                   for k in range(len(a)))
+    if len(b) == len(a) + 1 and len(a) >= 4:      # una de menos
+        return any(b[:k] + b[k + 1:] == a for k in range(len(b)))
+    return False
+
+
+def programa_parecido(prog, os_kind="linux"):
+    """El programa corriente (`CONOCIDOS`) del que el que no existe es una errata clara (`es_errata`), si es UNO solo; si
+    no, "". En Windows sin mirar mayúsculas."""
+    name = str(prog or "").rsplit("/", 1)[-1].rsplit("\\", 1)[-1]
+    key = name.lower()
+    if not key:
+        return ""
+    best = []
+    for c in CONOCIDOS.get("windows" if os_kind == "windows" else "linux", ()):
+        if c.lower() == key:
+            return ""      # (existe con ese nombre: lo que falla es otra cosa)
+        if es_errata(key, c):
+            best.append(c)
+    return best[0] if len(best) == 1 else ""
+
+
+def cambia_programa(cmd, prog, nuevo):
+    """La misma orden con SOLO el programa `prog` cambiado por `nuevo` (con su ruta delante, solo el nombre), allí donde
+    está como PROGRAMA de un trozo (`term.programs`): no si sale como dato («echo gerp > f; gerp net f» cambia el segundo,
+    no el texto del echo). "" si no se encuentra."""
+    import term      # (como lo lee la terminal)
+    cmd = str(cmd or "")
+    rx = re.compile(r"(?<![\w.-])((?:[\w./\\-]*[/\\])?)" + re.escape(str(prog).rsplit("/", 1)[-1]) + r"(?![\w.-])")
+    before = term.programs(cmd)
+    for m in rx.finditer(cmd):
+        new = cmd[:m.start()] + m.group(1) + nuevo + cmd[m.end():]
+        after = term.programs(new)
+        changed = [k for k in range(min(len(before), len(after))) if before[k] != after[k]]
+        if len(before) == len(after) and len(changed) == 1:
+            return new
+    return ""
+
+
+def _sin_efecto(old, new, prog):
+    """¿Teclear `new` (la orden `old` con el programa `prog` corregido) no repite nada que ya se hizo? Sí si la orden de
+    antes no llegó a hacer nada (`term.ran_nothing`: el programa que falta es el primero y lo de detrás va con `&&`) o si
+    la corregida entera se puede repetir sin miedo. Con «echo … >> /etc/hosts && sytemctl …» o «… | tee -a f | grpe x»,
+    lo de antes del programa que falta YA se ejecutó: no se vuelve a teclear."""
+    import consulta      # (dentro: consulta importa este archivo)
+    import term
+    return term.ran_nothing(old, prog) or consulta._repetible_orden(new)
+
+
 def en_llano(mot):
     """El motivo dicho en llano ("" si no se sabe)."""
     return EN_LLANO.get(mot or "", "")
@@ -202,14 +309,17 @@ class Desatasco:
         got = ""
         # (un paso que ya tecleó su orden, y esa orden no se puede repetir sin miedo: la receta puede arreglar la máquina
         # o la terminal, pero nunca acabar en «repite el paso», que la volvería a teclear)
-        ya = e is not None and core.detalle_de(e).get("tecleado") and not _repetible(self._paso(i))
+        # (integridad) salvo si su programa no existía: no llegó a hacer nada, y la receta la corrige (`swap`)
+        # (la receta solo la teclea corregida si no repite nada de lo que ya hizo: `_sin_efecto`)
+        ya = e is not None and core.detalle_de(e).get("tecleado") and not _repetible(self._paso(i)) \
+            and not core.detalle_de(e).get("no_existe")
         try:
             got = receta(i, e, mirar) or ""
             if ya and got == "retry":
                 self.note(f"Paso {i + 1}: la terminal ya está libre, pero no repito la orden: ya se tecleó y repetirla "
                           "podría hacer daño.", i, interno=True)
                 got = ""
-        except (core.Stopped, Reiniciada):
+        except (core.Stopped, Reiniciada, AssertionError):      # (AssertionError: el cerrojo de las pruebas)
             raise
         except Exception as x:  # noqa: BLE001  (desatascar es un extra: si algo falla, sigue lo de siempre)
             self.say("No he podido desatascarlo: sigo con lo de siempre.", "ia")
@@ -232,7 +342,7 @@ class Desatasco:
         en el paso de ahora. True si se ha arreglado."""
         try:
             return self.desatascar(self.i, None, None, mot, mirar) in ("retry", "hecho")
-        except (core.Stopped, Reiniciada):
+        except (core.Stopped, Reiniciada, AssertionError):
             raise
         except Exception:  # noqa: BLE001
             return False
@@ -249,7 +359,7 @@ class Desatasco:
             try:
                 if mirar():
                     return True
-            except core.Stopped:
+            except (core.Stopped, AssertionError):
                 raise
             except Exception:  # noqa: BLE001  (mirar puede fallar un momento: se vuelve a mirar)
                 pass
@@ -280,6 +390,8 @@ class Desatasco:
         self.sleep(1.5)
         try:
             fleet.wake(m)
+        except AssertionError:      # (el cerrojo de las pruebas: no se lo traga nadie)
+            raise
         except Exception:  # noqa: BLE001  (una máquina sin ratón: basta la tecla)
             pass
         check = mirar or (lambda: self.look(fresh=True)["state"]["kind"] != "off")
@@ -413,8 +525,96 @@ class Desatasco:
         self.guard()
         return "retry"
 
+    # ---------------------------------------------------------------- la orden cuyo programa no existe (integridad)
+
+    def _receta_orden_fallida(self, i, e, mirar):
+        """(integridad, tarea 1) La orden del paso `i` no ha hecho nada porque su programa no existe (`term.command_missing`,
+        apuntado en el detalle del fallo como `no_existe`). Sin IA: si el propio aviso propone UNA orden, o un programa
+        corriente de la máquina está a 1 o 2 letras (`programa_parecido`), se teclea la MISMA orden con solo ese nombre
+        cambiado, si pasa el cerrojo (`cerrojo_corregida`). La orden de antes no llegó a ejecutarse: teclearla corregida no
+        es repetirla. Si el programa no está instalado, no se instala nada: "" (el paso queda como no hecho, con su porqué).
+        Devuelve "retry" (el paso se repite ya con la orden corregida, `swap`) o ""."""
+        det = core.detalle_de(e) if e is not None else {}
+        if not det.get("no_existe") or det.get("instalar") or mirar is not None or self.on_pc():
+            return ""
+        old = self._orden(i)
+        new, why = self.orden_corregida(old, det)
+        if not new:
+            if why:
+                self.note(f"Paso {i + 1}: no corrijo «{old[:50]}» sola: {why}.", i, interno=True)
+            return ""
+        self.swap[i] = new
+        self.__dict__.setdefault("_corregidas", {})[i] = new
+        self.say(f"La orden estaba mal escrita («{det['no_existe']}» no existe en la máquina): la tecleo corregida, «{new[:80]}».",
+                 "warn")
+        return "retry"
+
+    def _no_corrio(self, i, e):
+        """¿El fallo `e` del paso `i` es una orden cuyo programa no existe y que, por eso, no llegó a hacer NADA
+        (`term.ran_nothing`)? Una que se quedó a medias («echo … >> f && frobx») sí hizo algo."""
+        import term
+        prog = core.detalle_de(e).get("no_existe") if e is not None else ""
+        return bool(prog) and term.ran_nothing(self._orden(i), prog)
+
+    def orden_corregida(self, old, det):
+        """(La orden corregida, "") o ("", por qué no). El programa nuevo: el que propone el aviso (`propone`) o el corriente
+        más parecido; el resto de la orden, igual."""
+        prog = det.get("no_existe") or ""
+        nuevo = det.get("propone") or programa_parecido(prog, self.os_kind())
+        if det.get("propone") and _distancia(str(prog).rsplit("/", 1)[-1].lower(), str(nuevo).lower()) > 2:
+            nuevo = ""      # (lo que propone el aviso es siempre un nombre parecido: si no, no me fío)
+        if not nuevo:
+            return "", "no sé qué programa quería decir"
+        new = cambia_programa(old, prog, nuevo)
+        if not new or new == old:
+            return "", "no encuentro el programa en la orden"
+        why = self.cerrojo_corregida(old, new, prog, nuevo)
+        return ("", why) if why else (new, "")
+
+    def cerrojo_corregida(self, old, new, prog, nuevo):
+        """El mismo cerrojo que la orden que corrige la IA (`recover._ai_retype`): por qué NO se teclea sola, o "". Un solo
+        renglón, sin datos tachados, sin contraseñas, nada que pida permiso al alumno (`peligro`), ningún programa de los que
+        nunca van solos (`consulta.NO_SOLA`), y que no repita lo que ya hizo la orden de antes (`_sin_efecto`). Lo demás
+        de la orden es igual por construcción (`cambia_programa` solo toca el nombre del programa)."""
+        import consulta      # (dentro: consulta importa este archivo)
+        import peligro
+        if not new or "\n" in new or "\r" in new or len(new) > 200:
+            return "tiene que ser una sola orden, en un renglón"
+        if "•••" in new:
+            return "lleva un dato tachado"
+        base = str(nuevo).rsplit("/", 1)[-1].lower()
+        if base in consulta.NO_SOLA or base in recover._DESTROY - {"cp", "mv", "ln", "tee", "touch", "chmod", "chown",
+                                                                  "chgrp"} or base in ("rm", "rmdir", "del", "erase", "rd"):
+            return f"«{nuevo}» no es de los programas que tecleo sola"
+        if peligro.clave_en_orden(new) or peligro.peligrosa(new):
+            return "esa orden no la tecleo sola: lleva una contraseña o puede estropear algo"
+        if not _sin_efecto(old, new, prog):
+            return "una parte de la orden ya se ha ejecutado y no se puede repetir sin miedo"
+        return ""
+
+    def programa_cambiado(self, k, old, new):
+        """(Para el cerrojo de la IA, `recover._ai_retype`) Si el paso `k` falló porque el programa de su orden no existe y
+        la orden `new` que propone la IA cambia ese programa por el que propone el aviso o por uno corriente a 1–2 letras,
+        la orden vieja con ese programa ya cambiado (para comparar lo demás con las reglas de siempre); si no, ""."""
+        det = (self.__dict__.get("_sin_programa") or {}).get(k) or {}
+        prog = det.get("no_existe")
+        if not prog or det.get("instalar"):
+            return ""
+        import term      # (como lo lee la terminal)
+        nuevos = [p for p in term.programs(new) if p.lower() != str(prog).lower()]
+        viejos = {p.lower() for p in term.programs(old)}
+        for nuevo in nuevos:
+            if nuevo.lower() in viejos:
+                continue
+            base = nuevo.rsplit("/", 1)[-1]
+            ok = (det.get("propone") and base.lower() == str(det["propone"]).lower()) or \
+                es_errata(str(prog).rsplit("/", 1)[-1], base)
+            if ok and not self.cerrojo_corregida(old, cambia_programa(old, prog, base), prog, base):
+                return cambia_programa(old, prog, base)
+        return ""
+
     def _receta_colgada(self, i, e, mirar):
-        return self.arreglo_vbox(i, e, "colgada")
+        return self.arreglo_vbox(i, e, "colgada", mirar=mirar)
 
     def _receta_vbox(self, i, e, mirar):
         return self.arreglo_vbox(i, e, "vbox")
@@ -439,13 +639,13 @@ class Desatasco:
         """`arreglo_vbox` sin reiniciar; si VirtualBox no contesta (o no está), "" sin más."""
         try:
             return self.arreglo_vbox(i, e, mot, reiniciar=False)
-        except (core.Stopped, Reiniciada):
+        except (core.Stopped, Reiniciada, AssertionError):      # (AssertionError: el cerrojo de las pruebas)
             raise
         except Exception as x:  # noqa: BLE001  (VirtualBox es un extra: si no se puede mirar, lo de siempre)
             self.note(f"VirtualBox, paso {i + 1}: {type(x).__name__}: {x}", i, interno=True)
             return ""
 
-    def arreglo_vbox(self, i, e, mot, reiniciar=True):
+    def arreglo_vbox(self, i, e, mot, reiniciar=True, mirar=None):
         """Lo que se arregla desde VirtualBox, de menos a más, y solo con las operaciones de `vbox.py`:
         - en pausa: se reanuda (no se pierde nada, no se pregunta);
         - apagada, abortada o con el estado guardado: se enciende por el camino de siempre del motor (la puesta a punto:
@@ -455,7 +655,8 @@ class Desatasco:
           repetir el paso no es seguro (una orden que no se repite sin miedo, algo tecleado a ciegas), el paso falla con su
           frase (`Reiniciada`) en vez de repetirse.
         Con «colgada» o «vbox», además, el consejo para el resumen final si la máquina mejoraría con otro ajuste (nada se
-        cambia en mitad de la práctica). Devuelve "retry" si ha cambiado algo, o ""."""
+        cambia en mitad de la práctica). `mirar`: la comprobación de que la máquina ha vuelto (desde `engine.hung`), que se
+        mira otra vez justo antes de reiniciar. Devuelve "retry" si ha cambiado algo, o ""."""
         name = self._nombre_vbox()
         if not name:
             return ""
@@ -477,7 +678,7 @@ class Desatasco:
             self._consejos_vbox(name)
         if mot != "colgada" or not reiniciar or clase not in ("encendida", "colgada"):
             return ""
-        return self._reiniciar_colgada(i, name, clase)
+        return self._reiniciar_colgada(i, name, clase, mirar)
 
     def _pantalla_nueva(self):
         """Lo que se sabía de la pantalla y la terminal de la máquina de ahora ya no vale."""
@@ -518,15 +719,25 @@ class Desatasco:
             self.say("Me lo apunto: no reinicio ninguna máquina (se cambia en Ajustes).")
         return ans in (SI_SIEMPRE, SOLO_ESTA)
 
-    def _reiniciar_colgada(self, i, name, clase):
-        """Reinicia la máquina colgada (con permiso, una vez por máquina y práctica) y espera a que vuelva."""
+    def _reiniciar_colgada(self, i, name, clase, mirar=None):
+        """Reinicia la máquina colgada (con permiso, una vez por máquina y práctica) y espera a que vuelva. Antes vuelve a
+        mirarla: solo con una prueba fresca de que sigue colgada (lo tecleado en ESTE paso no sale, `frozen`, o la espera de
+        `engine.hung`, que trae su `mirar`); en la segunda vuelta, lo que se vio en la primera ya no vale: se repite el paso
+        y, si se vuelve a colgar, entonces. Y, si para el permiso ha hecho falta preguntar, se mira otra vez después."""
         d = self.__dict__
+        d.pop("_sin_reiniciar", None)      # (lo de una vez anterior no vale para esta)
         hechas = d.setdefault("_reiniciadas", set())
         if name in hechas:
+            return ""
+        if mirar is None and not self.frozen():
+            self.note(f"No reinicio «{name}»: ahora no hay señales de que siga colgada. Repito el paso.", i, interno=True)
             return ""
         if not self._permiso_reiniciar(name):
             d["_sin_reiniciar"] = name
             return ""
+        if mirar is not None and self._ha_vuelto(mirar):
+            self.say(f"«{name}» ha vuelto a responder sola: no la reinicio.", "warn")
+            return "retry"
         hechas.add(name)
         self.say(f"«{name}» no responde: la reinicio desde VirtualBox y espero a que arranque.", "warn")
         if clase == "colgada":      # (VirtualBox la ha dado por perdida: se apaga y se vuelve a encender)
@@ -546,6 +757,15 @@ class Desatasco:
                 f"He reiniciado «{name}», que no respondía. No repito este paso: ya se había tecleado y repetirlo podría "
                 "hacer daño o escribir donde no toca."), "colgada")
         return "retry"
+
+    def _ha_vuelto(self, mirar):
+        """¿La comprobación de `engine.hung` dice ya que la máquina responde? (si falla al mirar, no)"""
+        try:
+            return bool(mirar())
+        except (core.Stopped, AssertionError):
+            raise
+        except Exception:  # noqa: BLE001
+            return False
 
     def _consejos_vbox(self, name):
         """Una vez por máquina: lo que mejoraría en su configuración de VirtualBox, como consejo para el resumen final
@@ -634,12 +854,18 @@ class Desatasco:
                 or core.detalle_de(e).get("rectificado")):
             return False
         retry = isinstance(e, vmlib.VMError) and not isinstance(e, core.NoRetry)
-        if not (retry or mot in DE_MAQUINA):
-            return False
+        det = core.detalle_de(e)
+        if det.get("no_existe") and not det.get("instalar"):
+            return False      # (integridad) una orden mal escrita que no se ha podido corregir: esperar no la arregla
+        if not (retry or mot in DE_MAQUINA or det.get("instalar")):      # (falta un programa: un paso de después puede
+            return False                                                   # instalarlo)
         if self.ya_tecleo_a_ciegas(i, mot):      # (no se promete una segunda vez que no se va a dar)
             return False
         part, vid = self._mapa()[i]
-        self.__dict__.setdefault("_aparcados", []).append({"i": i, "msg": msg, "motivo": mot, "part": part, "vid": vid})
+        p = {"i": i, "msg": msg, "motivo": mot, "part": part, "vid": vid}
+        if self._no_corrio(i, e):
+            p["no_corrio"] = True      # (su programa no existía: la orden no llegó a hacer nada, se puede volver a teclear)
+        self.__dict__.setdefault("_aparcados", []).append(p)
         return True
 
     def detras_de_aparcado(self, i):
@@ -757,7 +983,7 @@ class Desatasco:
         st = self.steps[q["i"]]
         if self.ya_tecleo_a_ciegas(q["i"], q["motivo"]):
             return False
-        return st["fn"] not in ORDENES or q["motivo"] in NADA_ENVIADO or _repetible(st)
+        return st["fn"] not in ORDENES or q["motivo"] in NADA_ENVIADO or bool(q.get("no_corrio")) or _repetible(st)
 
     def no_hecho(self, i, msg, mot, otra_vez=None):
         """Lo que se apunta en `failed` de un paso que no ha salido: el mensaje y, si se sabe, por qué en llano. `otra_vez`
@@ -769,6 +995,10 @@ class Desatasco:
             llano = en_llano(mot)
             if mot == "orden_fallida" and "el guion no contesta" in msg:      # (una pregunta cancelada: no es un error)
                 llano = PREGUNTA_SIN_RESPUESTA
+            elif mot == "orden_fallida" and "falta el programa" in msg.lower():      # (integridad) no está instalado
+                llano = FALTA_PROGRAMA
+            elif mot == "orden_fallida" and "no existe en la máquina" in msg:      # (integridad) mal escrita
+                llano = NO_EXISTE
             if llano and llano.lower() not in msg.lower():
                 f["porque"] = llano
         if otra_vez is None:

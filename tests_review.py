@@ -603,5 +603,41 @@ class EngineHook(unittest.TestCase):
         self.assertTrue(core and fake_screen)
 
 
+class EsperarSuVeredicto(Base):
+    """(integridad, tarea 3) La revisora da el veredicto de UNA orden a quien lo espera (`Verifier.wait_for`), con tope."""
+
+    def test_el_veredicto_de_esa_orden(self):
+        run, v = self.revisor(judge_all(verdict=("FALLO", "orden no encontrada")))
+        it = v.add(3, "orden", "mkdri /tmp/b", screen="mkdri: orden no encontrada")
+        start = time.time()
+        self.assertEqual(v.wait_for(it, 12), ("FALLO", "orden no encontrada"))
+        self.assertLess(time.time() - start, 5)      # (no espera la tanda: la pide ya)
+        run2, v2 = self.revisor(judge_all(verdict=("FALLO", "x")))
+        it = v2.add(4, "orden", "ls /no", screen="ls: no existe", must_ok=True)
+        self.assertEqual(v2.wait_for(it, 12), ("OK", ""))      # (lo que buscaba el guion: un acierto)
+
+    def test_si_no_llega_se_sigue(self):
+        run, v = self.revisor(lambda items, hide=(), image=None, brief="": ({}, None, "no contesta"))
+        it = v.add(3, "orden", "ls", screen="x")
+        start = time.time()
+        self.assertIsNone(v.wait_for(it, 1))
+        self.assertLess(time.time() - start, 4)
+        run, v = self.revisor(judge_all())
+        v.rest_until = time.time() + 600      # (descansando más de lo que se puede esperar: ni se espera)
+        it = v.add(3, "orden", "ls", screen="x")
+        start = time.time()
+        self.assertIsNone(v.wait_for(it, 12))
+        self.assertLess(time.time() - start, 1)
+        self.assertIsNone(v.wait_for(None, 12))
+
+    def test_review_command_devuelve_lo_apuntado(self):
+        run, v = self.revisor(judge_all())
+        run.last_out = {"cmd": "ls", "text": "a", "back": True, "errors": [], "last": "$"}
+        got = run.review_command("ls", None, None, "$ ", [])
+        self.assertEqual((got["i"], got["what"]), (1, "ls"))
+        run.verifier = None
+        self.assertIsNone(run.review_command("ls", None, None, "$ ", []))
+
+
 if __name__ == "__main__":
     unittest.main()

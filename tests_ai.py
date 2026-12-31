@@ -2013,3 +2013,18 @@ class AvisosConBotonesR3(unittest.TestCase):
         sw = [_b("Apache2", 300, 110), _b("Servidor web Apache HTTP, con módulos para PHP y SSL.", 320, 150, 420),
               _b("Instalar", 560, 220, 90, 23), _b("Eliminar", 660, 220, 90, 23)]      # dos botones sin aviso: no es un aviso
         self.assertIsNone(ai.dialog(sw, (290, 100, 830, 560)))
+
+
+class TrampasEnLasInstrucciones(unittest.TestCase):
+    """(auditoría a la contra, 31-12) Lo que el programa rechaza también se le dice a la IA antes, en las instrucciones:
+    así no gasta consultas en caminos que no valen."""
+
+    def test_otro_camino_sin_fabricar_el_texto_ni_cambiar_lo_que_se_espera_ni_esconder_errores(self):
+        for words in ("base64", "expr", "executa_error", "repeteix_fins con otro texto", "2>/dev/null",
+                      "-ErrorAction", "haga lo mismo y nada más (apt-get por apt"):
+            self.assertIn(words, ai.REWRITE, words)
+
+    def test_la_orden_corregida_ni_esconde_el_error_ni_lleva_el_texto(self):
+        system = ai._system_retype(ai.SYSTEM)
+        self.assertIn("ni escondiendo el error (2>/dev/null)", system)
+        self.assertIn("ni con el texto que se comprueba metido en la orden", system)

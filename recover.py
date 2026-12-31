@@ -70,6 +70,53 @@ MUST_DO = "ese paso hay que hacerlo de verdad: no vale darlo por hecho; si la te
 STILL_SEEN = "no lo doy por hecho: «{0}» sigue a la vista en la pantalla"
 UNCHECKED = "No he podido comprobar «{0}»: la IA dice que ya está."
 NOT_THERE = "no lo doy por hecho: he leído la salida de la orden y «{0}» no está (sale: «{1}»)"
+# (auditoría a la contra, 31-12) `ya_esta` en un paso que mira la PANTALLA (`espera_text`, o `ha_de_sortir` sin orden
+# delante): antes se aceptaba siempre como «sin comprobar». Ahora, si el lector ha leído la pantalla (al menos
+# `READ_ITEMS` textos) y nada se le parece (`_alike`, también con los textos de un mismo renglón juntos), no vale. Un texto
+# corto (menos de `SMALL_TEXT` letras: «OK», «Hola», un símbolo) puede ser pequeño y el lector no verlo: ese sigue como antes
+NOT_SEEN = "no lo doy por hecho: he leído la pantalla y «{0}» no está ni se le parece nada"
+SMALL_TEXT = 6
+READ_ITEMS = 3
+# (auditoría a la contra) esconder los errores de una orden (`2>/dev/null`, `&>/dev/null`, `-ErrorAction SilentlyContinue`,
+# `| Out-Null`): si la orden falló por un error que se vio en la pantalla y nada detrás comprueba lo que tiene que salir,
+# la orden «corregida» saldría bien sin haber hecho nada
+_HIDES = re.compile(r"(?:^|[\s;|&])(?:2|&)>>?\s*(?:/dev/null|nul|\$null)(?![\w/])|2>&-|>&\s*/dev/null|"
+                    r"(?:^|[\s;|&])2>>?\s*(?!&|\s*&)[^\s;|&<>]+|"      # (revisión del 31-12: o a un archivo, «2>/tmp/e»)
+                    r">>?\s*(?:/dev/null|nul|\$null)\s+2>&1|-ErrorAction\s+:?\s*(?:SilentlyContinue|Ignore)|"
+                    r"-ea\s+(?:0|SilentlyContinue|Ignore)\b|\|\s*Out-Null\b|\bexec\s+2>", re.I)
+ESCONDE = "esa orden esconde los errores (2>/dev/null, -ErrorAction SilentlyContinue…): así no se ve si ha salido"
+
+
+# (revisión del 31-12) opciones que solo simulan o no hacen nada: la orden «corregida» parecería salir sin hacer lo suyo
+_NOOP_LONG = ("--dry-run", "--simulate", "--just-print", "--no-act", "--recon", "--download-only", "--print-uris",
+              "--assume-no", "--what-if", "-whatif", "--lines=0", "--bytes=0", "--max-count=0")
+_APT_LIKE = {"apt", "apt-get", "aptitude", "dnf", "yum", "zypper"}
+
+
+def noop_marks(words):
+    """Las opciones de una orden (sus palabras, el programa delante) que la dejan en simulacro o sin hacer nada:
+    `--dry-run`, `--simulate`, `-s`/`-d` de apt, `-n` de rsync y make, `-n 0`/`-c 0` de head y tail, `-WhatIf`…"""
+    words = [str(w) for w in words or ()]
+    prog = words[0].rsplit("/", 1)[-1].lower() if words else ""
+    marks = set()
+    for k, w in enumerate(words[1:], 1):
+        lw = w.lower()
+        nxt = words[k + 1] if k + 1 < len(words) else ""
+        if any(lw == x or lw.startswith(x + "=") for x in _NOOP_LONG):
+            marks.add(lw.split("=")[0] if not lw.endswith("=0") else lw)
+        elif re.fullmatch(r"-[a-z]+", lw) and prog in _APT_LIKE and set(lw[1:]) & set("sd"):
+            marks.add("simula")
+        elif re.fullmatch(r"-[a-z]+", lw) and prog in ("rsync", "make") and "n" in lw[1:]:
+            marks.add("simula")
+        elif prog in ("head", "tail", "grep") and (re.fullmatch(r"-[ncm]0+", lw) or (lw in ("-n", "-c", "-m") and
+                                                                                    re.fullmatch(r"0+", nxt))):
+            marks.add("cero")
+    return marks
+
+
+def hides_errors(cmd):
+    """¿La orden manda sus errores a ninguna parte (`_HIDES`)?"""
+    return bool(_HIDES.search(str(cmd or "")))
 ROLL_HINT = ('si está más arriba o más abajo en una lista, prueba roda_n "N amunt" o roda_n "N avall" (N, un elemento de '
              'esa lista)')
 LIST_TIME = 15      # segundos como mucho girando una lista en un sentido (el rescate entero, 75): que las demás se prueben
@@ -168,6 +215,23 @@ def _alike_piece(want, have, least):
             if all(_same_number(have, at, blocks, a, b) for a, b in numbers):
                 return True
     return False
+
+
+def _screen_rows(items):
+    """Los textos leídos de la pantalla, juntados por renglones (de arriba abajo y de izquierda a derecha): el lector
+    puede partir en varios trozos lo que es una sola frase."""
+    rows, cur, top = [], [], None
+    for it in sorted(items, key=lambda t: (float(t.get("y") or 0), float(t.get("x") or 0))):
+        y, h = float(it.get("y") or 0), float(it.get("h") or 16) or 16
+        if cur and abs(y - top) > h / 2:
+            rows.append(" ".join(cur))
+            cur = []
+        if not cur:
+            top = y
+        cur.append(str(it.get("text") or ""))
+    if cur:
+        rows.append(" ".join(cur))
+    return rows
 
 
 def _same_number(have, at, blocks, a, b):
@@ -424,6 +488,8 @@ def retype_problem(old, new):
         return "solo puede mandar la salida (> >>) a donde ya la mandaba la orden o a /dev/null"
     if any(t in outb and t not in _append_targets(new) for t in _append_targets(old)):
         return "no puede pasar de añadir (>>) a machacar (>) el mismo archivo"
+    if any(t != "/dev/null" and t not in outb for t in outa):      # (revisión del 31-12: «echo hola > f» → «echo hola»)
+        return "no puede dejar de escribir en el archivo donde escribía la orden"
     if inb and not ina:
         return "no puede añadir entradas (< << <<<) que la orden no tenía"
     old_words = {w for seg in sa for w in seg} | set(outa) | {t for _, t in ina}
@@ -444,6 +510,11 @@ def retype_problem(old, new):
             return "no puede quitar una opción que protege (-a de tee; -n o -i de cp, mv y rm)"
         if _write_marks(y) - _write_marks(x):
             return "no puede añadir opciones que escriben o mueven la salida (-i, -o, -O, -C, -t, --output…)"
+        if noop_marks(y) - noop_marks(x):      # (revisión del 31-12)
+            return "no puede añadir opciones que solo simulan o no hacen nada (--dry-run, -s de apt, -n 0…)"
+        px, py = _paths(x[1:]), _paths(y[1:])
+        if len(px) >= 2 and px != py and sorted(px) == sorted(py):      # («cp a b» → «cp b a»: al revés)
+            return "no puede cambiar el orden de las rutas: cambiaría de dónde a dónde va"
     return ""
 
 
@@ -575,6 +646,29 @@ class Recovery:
             return ai.safe_key(arg)
         return not (fn in ("clic_text", "doble_clic_text", "clic_dret_text") and _banned(arg))
 
+    def _same_goal(self, i, action):
+        """(auditoría a la contra) Lo recordado no cambia lo que busca el paso: un `igual "X"` (en esta máquina el texto
+        se llama X) nunca es un texto de riesgo y, si el paso solo mira (`LOOK_STEPS`), X tiene que ser el mismo texto
+        leído de otra manera (`_alike`, en los dos sentidos) o el mismo en otro idioma (`rescue.same`): si no, un archivo
+        de memoria tocado a mano haría «salir» una comprobación con cualquier texto de la pantalla."""
+        fn, _, arg = str(action).partition(" ")
+        if fn != "igual":
+            return True
+        new = arg.strip().strip('"').strip()
+        if not new or _banned(new):
+            return False
+        st = self.steps[i] if 0 <= i < len(self.steps) else {}
+        if st.get("fn") not in LOOK_STEPS:
+            return True
+        try:
+            wanted = str(self.subst((st.get("a") or [""])[0])).strip()
+        except Exception:  # noqa: BLE001
+            wanted = str((st.get("a") or [""])[0]).strip()
+        for alt in (x.strip() for x in wanted.split("|") if x.strip()):
+            if _alike(alt, [new]) and _alike(new, [alt]):
+                return True
+        return bool(rescue.same(wanted, [{"text": new, "x": 0, "y": 0}]))
+
     def remembered(self, i, tried):
         """Aplica la solución que funcionó otra vez para este mismo paso (con su número: el mismo texto en otro paso no vale).
         True si ha hecho algo. Una que ya se aplicó y el paso sigue fallando se apunta, y a la segunda vez se olvida."""
@@ -589,7 +683,7 @@ class Recovery:
             return False
         if screen.needs_student(self.look(fresh=True)["state"]):      # nunca se toca una pantalla del alumno con lo recordado
             return False
-        actions = [a for a in actions if self.mem_ok(a)]
+        actions = [a for a in actions if self.mem_ok(a) and self._same_goal(i, a)]
         if not actions:
             return False
         tried.append("(memoria)")
@@ -1764,14 +1858,41 @@ class Recovery:
             return None, "es la misma orden que ya ha fallado"
         if "•••" in new:
             return None, "lleva un dato tachado: copia la orden tal cual sale en el paso"
-        if _program(new) != _program(old):
+        # (integridad, tarea 1.4) si el paso falló porque el programa de su orden no existe, vale ese programa corregido
+        # (el que propone el aviso o una errata clara, `desatasco.programa_cambiado`, con su cerrojo): lo demás se compara
+        # con la orden vieja ya con el programa cambiado. Cualquier otro programa sigue yendo por «otro camino».
+        same = old
+        if hasattr(self, "programa_cambiado"):
+            same = self.programa_cambiado(k, old, new) or old
+        if _program(new) != _program(same):
             return None, f"tiene que ser la misma orden corregida (con «{_program(old)}»), no otra distinta"
-        why = retype_problem(old, new)      # (REV2) tuberías, salidas, entradas, rutas y opciones que escriben
+        why = retype_problem(same, new)      # (REV2) tuberías, salidas, entradas, rutas y opciones que escriben
         if why:
             return None, why
         if peligro.clave_en_orden(new) or peligro.peligrosa(new):
             return None, "esa orden no la tecleo sola: lleva una contraseña o puede estropear algo"
+        # (auditoría a la contra) la orden «corregida» no lleva el texto que se comprueba (`cat /srv/hola.txt` para un
+        # `ha_de_sortir "hola"`: el error «cat: /srv/hola.txt: No such file» lo traería a la pantalla), ni esconde el
+        # error por el que falló si nada detrás comprueba lo que tiene que salir
+        if hasattr(self, "detector_trampa"):      # (en el motor: consulta.py, con los pasos de justo detrás)
+            import consulta
+            if self.detector_trampa(i, old)(new):
+                return None, consulta.TRAMPA
+        if hides_errors(new) and not hides_errors(old) and self._error_seen(i) and not self._checked_after(i):
+            return None, ESCONDE
         return (k, new), ""
+
+    def _error_seen(self, i):
+        """¿El paso `i` falló por un error que salió en la pantalla (en la salida de su orden)?"""
+        out = self._failed_out(i) or {}
+        return bool(out.get("errors")) or bool(_error_row(out.get("text") or ""))
+
+    def _checked_after(self, i):
+        """¿El paso `i` comprueba un texto, o lo comprueba algo de justo detrás (`consulta._esperados`)?"""
+        try:
+            return bool(self._esperados(i)) if hasattr(self, "_esperados") else self.steps[i]["fn"] in SEE_STEPS
+        except Exception:  # noqa: BLE001  (sin poder saberlo, como si no)
+            return False
 
     def _ai_retyped(self, i, new):
         """(M2) Teclea la orden corregida. Si el paso que falla es el de la orden, se repite ya con ella (`swap`); si mira su
@@ -1911,6 +2032,8 @@ class Recovery:
         read = self._read_without(st, text)
         if read:      # (prueba real del 30-12) la salida se leyó y ese texto no está ni se le parece: no es el lector
             return False, NOT_THERE.format(text[:80], read[:100])
+        if self._screen_without(st, text):      # (auditoría a la contra) lo mismo con la pantalla
+            return False, NOT_SEEN.format(text[:80])
         self.__dict__.setdefault("skip", set()).add(i)
         getattr(self, "doubt", self.note)(UNCHECKED.format(text[:80]), i=i)
         return True, ""
@@ -1929,6 +2052,28 @@ class Recovery:
         if not lines or any(_alike(alt, lines) for alt in text.split("|") if alt.strip()):
             return ""
         return " / ".join(" ".join(str(x).split()) for x in lines[-3:])
+
+    def _screen_without(self, st, text):
+        """Para un paso que mira la PANTALLA (`espera_text`, o `ha_de_sortir` sin una orden delante): True si el lector ha
+        leído la pantalla (al menos `READ_ITEMS` textos) y nada de eso se parece al texto esperado, ni suelto ni con los
+        textos de cada renglón juntos. False si el texto es corto (`SMALL_TEXT`: el lector puede no ver algo pequeño), si
+        no se ha leído casi nada o si algo se le parece (ahí sí puede ser el lector)."""
+        if st["fn"] not in SEE_STEPS or (st["fn"] == "ha_de_sortir" and self.last_kind == "orden" and self.last_out):
+            return False
+        alts = [a for a in str(text or "").split("|") if a.strip()]
+        if not alts or any(len(_plain(a)) < SMALL_TEXT for a in alts):
+            return False
+        try:
+            items = [it for it in (self.look(fresh=True) or {}).get("items") or ()
+                     if isinstance(it, dict) and str(it.get("text") or "").strip()]
+        except core.Stopped:
+            raise
+        except Exception:  # noqa: BLE001  (sin poder leerla, como si no se hubiera leído)
+            return False
+        if len(items) < READ_ITEMS:
+            return False
+        lines = [str(it["text"]) for it in items] + _screen_rows(items)
+        return not any(_alike(a, lines) for a in alts)
 
     def _done_seen(self, st, text):
         """¿Se ve ahora el texto de un paso que comprueba? En la salida de la última orden (`ha_de_sortir` tras un

@@ -175,6 +175,10 @@ class Mirar(unittest.TestCase):
     def setUp(self):
         self.old_wake = fleet.wake
         fleet.wake = lambda m: m.did.append("despierta")
+        # (sin máquinas en la VirtualBox de mentira: antes el desatasco se tragaba el cerrojo de la de verdad)
+        import tempfile
+        from testkit_vbox import VirtualBoxFalsa
+        VirtualBoxFalsa(tempfile.mkdtemp()).instalar(self)
 
     def tearDown(self):
         fleet.wake = self.old_wake
@@ -641,6 +645,12 @@ class Preparar(unittest.TestCase):
 class Bucle(unittest.TestCase):
     """_main(): condiciones nuevas, tipo del último paso, el orden ante un fallo y el freno."""
 
+    def setUp(self):
+        # (sin máquinas en la VirtualBox de mentira: antes el desatasco se tragaba el cerrojo de la de verdad)
+        import tempfile
+        from testkit_vbox import VirtualBoxFalsa
+        VirtualBoxFalsa(tempfile.mkdtemp()).instalar(self)
+
     def test_condiciones_y_ultimo_tipo(self):
         code = ('si_no_veu "Papelera" tecla "a"\nsi_no_veu "Nada" tecla "b"\nsi_surt "hola" tecla "c"\n'
                 'si_surt "adios" tecla "d"\ntext "x"')
@@ -1056,6 +1066,12 @@ class PasosSueltos(unittest.TestCase):
     """Los pasos del motor que no pasan por la pantalla: `pregunta`, `espera`, el «Reintentar» del FRENO y los de red
     (`xarxa_nat`, `connecta_xarxa`, `connecta_pont`), cada uno con su camino normal y un fallo. VirtualBox, de mentira."""
 
+    def setUp(self):
+        # (sin máquinas en la VirtualBox de mentira: antes el desatasco se tragaba el cerrojo de la de verdad)
+        import tempfile
+        from testkit_vbox import VirtualBoxFalsa
+        VirtualBoxFalsa(tempfile.mkdtemp()).instalar(self)
+
     def kali(self):
         return FakeVM({"a": DESK}, {}, name="Kali", ostype="Debian_64", os="linux")
 
@@ -1448,6 +1464,10 @@ class SinAlumno(unittest.TestCase):
     def setUp(self):
         self.old_wake = fleet.wake
         fleet.wake = lambda m: m.did.append("despierta")
+        # (sin máquinas en la VirtualBox de mentira: antes el desatasco se tragaba el cerrojo de la de verdad)
+        import tempfile
+        from testkit_vbox import VirtualBoxFalsa
+        VirtualBoxFalsa(tempfile.mkdtemp()).instalar(self)
 
     def tearDown(self):
         fleet.wake = self.old_wake
@@ -1653,3 +1673,33 @@ class IdiomaDelDocumento(unittest.TestCase):
         self.assertEqual(f(["Apache DHCP SSH " * 20]), "ca")   # solo nombres propios
         self.assertEqual(f(["12 34 56 " * 30]), "ca")          # solo números
         self.assertEqual(f([None, 7, ""] + ES), "es")          # lo que no es texto no estorba
+
+
+class ResumenSinMezclas(unittest.TestCase):
+    """(integridad, tarea 4) El resumen distingue siempre: hecho, hecho por otro camino, sin comprobar, no hecho (con su
+    porqué) y «la revisora cree que no ha salido»; y el Word dice qué orden se tecleó corregida."""
+
+    def test_cada_cosa_en_su_lista(self):
+        class Rev:
+            marks = {"0": ["FALLO", "sale un error"], "1": ["FALLO", "no existe"], "2": ["OK", ""]}
+            off = False
+
+            def summary(self):
+                return ""
+        with loop('executa "ls"\nexecuta "id"\nexecuta "pwd"\nexecuta "cat a"', {}) as run:
+            run.verifier = Rev()
+            run.done_steps = [0, 2, 3]
+            run.failed = [{"i": 1, "msg": "no", "motivo": "orden_fallida"}]
+            run._otro_camino = {3: ['executa "less a"']}
+            run._ai_calls = {3: 1, 2: 1}
+            run._corregidas = {2: "pwd"}
+            st = run.state()
+            self.assertEqual(st["otro_camino"], {"3": ['executa "less a"']})
+            self.assertEqual(st["revisora_no"], [0])      # (el 1 ya es un no hecho: no se cuenta dos veces)
+            self.assertEqual(run.helped(), [2])      # (el 3 es «por otro camino»: no se mezcla con los ayudados)
+            run.write_record()
+            text = (run.outdir / "registro.txt").read_text(encoding="utf-8")
+            self.assertIn("LA REVISORA CREE QUE NO HA SALIDO: 1", text)
+            self.assertIn("paso 1: sale un error", text)
+            notes = [e for e in run.with_undone("es") if e[1] == "note"]
+            self.assertIn((2, "note", "Paso 3: la orden estaba mal escrita; se ha tecleado corregida: «pwd»."), notes)

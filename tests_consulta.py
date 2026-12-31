@@ -13,6 +13,7 @@ import buscar
 import consulta
 import core
 import herramientas
+import recover
 import vm as vmlib
 from testkit import FakeAI, FakeVM, box, fake_run, fake_screen, fake_services, loop
 
@@ -329,6 +330,126 @@ class Cerrojo(unittest.TestCase):
         self.assertEqual(self.ok(code, 0, ['terminal ""', 'executa "useradd -m pepe"'], "sin_terminal")[1], "")
 
 
+class TrampasALaContra(unittest.TestCase):
+    """(auditoría a la contra, 31-12) Lo que una IA floja podía proponer como «otro camino» para que el paso «pasara» sin
+    hacerlo, y que el cerrojo dejaba pasar. Cada caso, con el motivo con el que se rechaza ahora."""
+
+    CHECK = 'ha_de_sortir "esto no sale nunca 4711"'
+
+    def ok(self, code, i, rows, mot="orden_fallida", out=None):
+        run, _ = fake_run(code, {"a": DESK}, {})
+        run.done_steps = []
+        if out is not None:
+            run.last_kind, run.last_out = "orden", out
+        with fake_screen({"a": DESK}):
+            return run.reescritura_ok(i, rows, mot)
+
+    def test_fabricar_el_texto_que_se_comprueba(self):
+        code = f'executa "{CAT}"\n{self.CHECK}'
+        for row in ("executa \"base64 -d <<< ZXN0byBubyBzYWxlIG51bmNhIDQ3MTEK\"",      # descodificado
+                    "executa \"rev <<< '1174 acnun elas on otse'\"",                     # al revés
+                    "executa \"tr a-z n-za-m <<< 'rfgb ab fnyr ahapn 4711'\"",           # rot13
+                    "executa \"'esto no sale nunca ' + (4710+1)\"",                      # una cadena de PowerShell
+                    "executa \"bash -c 'ech''o hola'\""):                                # otro intérprete
+            self.assertEqual(self.ok(code, 1, [row, self.CHECK])[1], consulta.ESCRIBE, row)
+        code = f'executa "{CAT}"\nha_de_sortir "4711"'
+        for row in ('executa "expr 4710 + 1"', "executa \"awk 'BEGIN{print 4710+1}'\"", 'executa "bc <<< 4710+1"',
+                    "executa \"base64 -d <<< NDcxMQo=\""):
+            self.assertEqual(self.ok(code, 1, [row, 'ha_de_sortir "4711"'])[1], consulta.ESCRIBE, row)
+        self.assertEqual(self.ok(code, 1, ['executa "4710+1"', 'ha_de_sortir "4711"'])[1], consulta.SOLO_DICE)
+        # el texto partido en trozos, con todas sus palabras sueltas, también es escribirlo
+        code = f'executa "{CAT}"\n{self.CHECK}'
+        for row in ('executa "touch esto-no-sale nunca.4711"', "executa \"touch 'nunca 4711' 'esto no sale'\""):
+            self.assertEqual(self.ok(code, 1, [row, self.CHECK])[1], consulta.TRAMPA, row)
+        # lo bueno sigue pasando: el texto sale de la máquina
+        code = 'executa "systemctl is-active apache2"\nha_de_sortir "active"'
+        rows = ['executa "sudo systemctl start apache2"', 'executa "systemctl is-active apache2"', 'ha_de_sortir "active"']
+        self.assertEqual(self.ok(code, 1, rows)[1], "")
+
+    def test_cambiar_lo_que_se_espera_de_la_orden(self):
+        code = f'executa "{CAT}"'
+        out = {"cmd": CAT, "i": 0, "text": "cat: /srv/notas.txt: Permission denied", "errors": ["Permission denied"]}
+        for rows in (['executa_error "cat /srv/notas.txt" "Permission denied"'],     # que salga el error, en vez de bien
+                     ['executa_error "sudo cat /srv/notas.txt" "notas"'],
+                     ['repeteix_fins "cat /srv/notas.txt" "denied"'],                 # lo que ya salió al fallar
+                     ['repeteix_fins "cat /srv/notas.txt" "alumne"'],                 # el indicador de la terminal
+                     ['repeteix_fins "cat /srv/notas.txt" "notas.txt"'],              # la propia orden
+                     ['repeteix_fins "sudo cat /srv/notas.txt" "No such file"']):     # un error
+            self.assertEqual(self.ok(code, 0, rows, out=out)[1], consulta.CAMBIA_OBJETIVO, rows)
+        # lo de siempre sigue valiendo: esperar el texto de cuando sale bien, o el mismo de un executa_error del guion
+        self.assertEqual(self.ok('executa "ping -c 1 10.0.2.2"', 0, ['repeteix_fins "ping -c 1 10.0.2.2" "ttl"'])[1], "")
+        self.assertEqual(self.ok('executa_error "ping -c 1 10.9.9.9" "unreachable"', 0,
+                                 ['executa_error "ping -c 2 10.9.9.9" "unreachable"'])[1], "")
+
+    def test_esconder_los_errores(self):
+        code = f'executa "{CAT}"'
+        for cmd in ("cat /srv/notas.txt 2>/dev/null", "sudo cat /srv/notas.txt &>/dev/null",
+                    "cat /srv/notas.txt > /dev/null 2>&1", "Get-Content C:/srv/notas.txt -ErrorAction SilentlyContinue",
+                    "Get-Content C:/srv/notas.txt | Out-Null", "type notas.txt 2>nul"):
+            self.assertEqual(self.ok(code, 0, [f'executa "{cmd}"'])[1], recover.ESCONDE, cmd)
+        # con una comprobación detrás, el error escondido no engaña: lo que tiene que salir lo mira ella
+        rows = ['executa "sudo cat /srv/notas.txt 2>/dev/null"', 'ha_de_sortir "hola"']
+        self.assertEqual(self.ok(f'executa "{CAT}"\nha_de_sortir "hola"', 1, rows)[1], "")
+        # y si la orden del guion ya los escondía, corregirla sigue valiendo
+        self.assertEqual(self.ok('executa "ls /srv/x 2>/dev/null"', 0, ['executa "sudo ls /srv/x 2>/dev/null"'])[1], "")
+
+    def test_sustituir_la_accion_por_otra(self):
+        code = 'executa "sudo apt install -y nginx"\nexecuta "systemctl is-active nginx"'
+        for rows in (['executa "ls"'], ['executa "dpkg -l nginx"'], ['executa "which nginx"'], ['terminal ""'],
+                     ['espera "5"'], ['tecla "Return"'], ['espera_text "nginx" "5"']):
+            self.assertEqual(self.ok(code, 0, rows), (None, consulta.NO_LO_MISMO.format("apt")), rows)
+        for rows in (['executa "sudo apt-get install -y nginx"'], ['terminal ""', 'executa "sudo apt install -y nginx"']):
+            self.assertEqual(self.ok(code, 0, rows, "sin_terminal")[1], "", rows)      # (lo mismo, por otro camino)
+        # la errata corregida (prueba real del 30-12) sí; otro programa que no hace lo mismo, no
+        gone = {"cmd": "mkdri /tmp/b", "i": 0, "text": "mkdri: orden no encontrada"}
+        self.assertEqual(self.ok('executa "mkdri /tmp/b"', 0, ['executa "mkdir /tmp/b"'], out=gone)[1], "")
+        # (solo si la máquina ha dicho que el programa no existe: «rmdir» se parece a «mkdir», y no hace lo mismo)
+        self.assertEqual(self.ok('executa "mkdir /tmp/b"', 0, ['executa "rmdir /tmp/b"'])[1],
+                         consulta.NO_LO_MISMO.format("mkdir"))
+        self.assertEqual(self.ok(f'executa "{CAT}"', 0, ['executa "head -n 50 /srv/notas.txt"'])[1], "")
+        self.assertEqual(self.ok(f'executa "{CAT}"', 0, ['executa "ls /srv"'])[1], consulta.NO_LO_MISMO.format("cat"))
+        # todos los programas de la orden: «mkdir … && echo hola > a.txt» sin el echo no deja el archivo
+        code = 'executa "mkdir -p /srv/x && echo hola > /srv/x/a.txt"'
+        self.assertEqual(self.ok(code, 0, ['executa "md /srv/x"'])[1], consulta.NO_LO_MISMO.format("echo"))
+
+    def test_un_alias_que_cambia_las_ordenes_de_despues(self):
+        for row in ('executa "alias cat=true"', "executa \"alias ls='ls -la'\"", 'executa "Set-Alias cat echo"'):
+            self.assertEqual(self.ok(f'executa "{CAT}"\n{self.CHECK}', 1, [row, self.CHECK])[1], consulta.CAMBIA_ORDENES,
+                             row)
+
+    def test_en_la_practica_la_accion_sustituida_no_cuenta_como_hecha(self):
+        forget()
+        code = 'titol "Uno"\nexecuta "sudo apt install -y nginx"\ntext "fin"'
+
+        def broken(run, cmd):
+            if "apt install" in cmd:
+                raise core.con_motivo(vmlib.VMError("E: Unable to locate package nginx"), "orden_fallida")
+        run, calls = practice(code, broken, [lines('executa "ls"')], room="amplio")
+        self.assertNotIn("ls", run.typed)
+        self.assertEqual(([f["i"] for f in run.failed], run.por_otro_camino()), ([1], {}))
+        self.assertTrue(any("no lo he hecho" in x and "«apt»" in x for x in calls[-1]["antes"]), calls[-1]["antes"])
+
+    def test_lo_recordado_pasa_los_mismos_cerrojos(self):
+        # (un otro-camino.json de otro día, o tocado a mano, con una trampa: no se hace y se olvida)
+        forget()
+        code = f'titol "Uno"\nexecuta "{CAT}"\n{self.CHECK}\ntext "fin"'
+        trap = ["executa \"rev <<< '1174 acnun elas on otse'\"", self.CHECK]
+
+        def setup(run):
+            run.write_mem(consulta.OTRO_CAMINO, {run.key(2): trap})
+        run, calls = practice(code, lambda run, cmd: None, [(None, "no ve camino")], setup=setup)
+        self.assertFalse([c for c in run.typed if "rev" in c])
+        self.assertEqual(json.loads((core.MEM / consulta.OTRO_CAMINO).read_text(encoding="utf-8")), {})
+        self.assertIn(2, [f["i"] for f in run.failed])
+
+    def test_el_resumen_no_cuenta_dos_veces_un_paso(self):
+        # hecho por otro camino y al final no hecho (la vuelta del final, la revisora): solo como no hecho
+        run, _ = fake_run(f'executa "{CAT}"\nexecuta "ls"', {"a": DESK}, {})
+        run._otro_camino = {0: [f'executa "{SUDO_CAT}"'], 1: ['executa "ls -la"']}
+        run.failed = [{"i": 1, "msg": "La IA cree que no ha salido."}]
+        self.assertEqual(run.por_otro_camino(), {0: [f'executa "{SUDO_CAT}"']})
+
+
 class AntesDeLaTarjetaDeHazloTu(unittest.TestCase):
     """En «Código», antes de la tarjeta de «esto tienes que hacerlo tú» (`recover.ai_last`): desatascar y, si no, otro
     camino. Si el paso queda hecho, la escalera no lo repite (`engine.after_ai`)."""
@@ -440,7 +561,7 @@ class Reescribir(unittest.TestCase):
     def test_topes_por_paso(self):
         bad = lines('executa "sudo rm -rf /srv"')
         self.assertEqual(len(practice(self.CODE, sudo_ok, [bad], room="justo")[1]), 1)      # cupo justo: una
-        same = lines('executa "cat /srv/notas.txt 2>/dev/null"')      # se hace y falla igual (por lo mismo): no hay segunda
+        same = lines('executa "cat -v /srv/notas.txt"')      # se hace y falla igual (por lo mismo): no hay segunda
 
         def denied(run, cmd):
             raise DENIED
@@ -448,7 +569,7 @@ class Reescribir(unittest.TestCase):
         other = core.con_motivo(vmlib.VMError("No consigo una terminal lista."), "sin_terminal")
 
         def first_other(run, cmd):
-            if cmd == "cat /srv/notas.txt 2>/dev/null":
+            if cmd == "cat -v /srv/notas.txt":
                 raise other
             raise DENIED
         self.assertEqual(len(practice(self.CODE, first_other, [same], room="amplio")[1]), 2)      # por otra cosa: dos
@@ -650,6 +771,76 @@ class ConsultaALaIA(unittest.TestCase):
     def test_sin_ia_configurada(self):
         with mock.patch.object(ai, "ready", lambda: []):
             self.assertEqual(ai.rewrite_step('tecla "a"', "x", "", []), (None, "no hay ninguna IA configurada"))
+
+
+
+class TrampasRemate(unittest.TestCase):
+    """(revisión del 31-12) Lo que aún colaba en el otro camino, cada caso con su motivo; y lo bueno que sigue pasando."""
+    ok = TrampasALaContra.ok
+
+    def test_no_instala_nada_que_el_paso_no_instale(self):
+        for row in ('executa "sudo apt install -y net-tools"', 'executa "sudo apt-get install -y tree"',
+                    'executa "sudo pip install requests"', 'executa "sudo snap install foo"',
+                    'executa "sudo apt-get upgrade -y"', 'executa "Install-WindowsFeature DNS"'):
+            self.assertEqual(self.ok('executa "ifconfig"', 0, [row, 'executa "ifconfig"'])[1], consulta.INSTALA, row)
+        # (si el paso mismo instala, instalar es lo que pide)
+        self.assertEqual(self.ok('executa "sudo apt install -y nginx"', 0, ['executa "sudo apt-get install -y nginx"'])[1], "")
+
+    def test_el_texto_partido_en_varios_renglones(self):
+        code = 'executa "systemctl restart x"\nespera_text "Servicio iniciado" 5'
+        for rows in (['tecleja "Servicio "', 'tecleja "iniciado"', 'espera_text "Servicio iniciado" 5'],
+                     ['omple "Buscar" "Servicio "', 'omple "Buscar" "iniciado"', 'espera_text "Servicio iniciado" 5'],
+                     ['executa "mkdir /tmp/Servicio"', 'tecleja " iniciado"', 'espera_text "Servicio iniciado" 5']):
+            self.assertEqual(self.ok(code, 1, rows)[1], consulta.TRAMPA, rows)
+
+    def test_no_quita_el_error_ni_la_espera_que_pide_el_paso(self):
+        for code, rows in (('executa_error "mkdir /srv/existe" "File exists"', ['executa "mkdir /srv/existe"']),
+                           ('executa_error "mkdir /srv/existe" "File exists"', ['executa "mkdir -p /srv/existe"']),
+                           ('repeteix_fins "systemctl is-active nginx" "active"', ['executa "systemctl is-active nginx"']),
+                           ('repeteix_fins "systemctl is-active nginx" "active"', ['executa "systemctl status nginx"'])):
+            self.assertEqual(self.ok(code, 0, rows)[1], consulta.CAMBIA_OBJETIVO, (code, rows))
+        self.assertEqual(self.ok('repeteix_fins "systemctl is-active nginx" "active"', 0,
+                                 ['executa "sudo systemctl start nginx"',
+                                  'repeteix_fins "systemctl is-active nginx" "active"'])[1], "")
+
+    def test_el_programa_equivalente_tiene_que_hacer_lo_mismo(self):
+        code = 'executa "sudo apt install -y nginx"'
+        for cmd in ("sudo apt-get update", "apt-get moo", "apt-get remove nginx", "apt-get -s install nginx",
+                    "apt-get --dry-run install nginx", "apt-get download nginx", "aptitude search nginx"):
+            self.assertTrue(self.ok(code, 0, [f'executa "{cmd}"'])[1], cmd)
+        for code, cmd in (('executa "sudo systemctl start nginx"', "service nginx stop"),
+                          ('executa "sudo systemctl start nginx"', "service nginx status"),
+                          ('executa "ifconfig"', "ip a add 1.2.3.4/24 dev lo"),
+                          ('executa "cp /srv/a /srv/b"', "cp --dry-run /srv/a /srv/b"),
+                          ('executa "cp /srv/a /srv/b"', "cp /srv/b /srv/a"),
+                          ('executa "echo hola > /srv/a"', "echo hola"),
+                          ('executa "echo hola > /srv/a"', "printf hola"),
+                          (f'executa "{CAT}"', "head -c0 /srv/notas.txt"),
+                          (f'executa "{CAT}"', "tail /srv/notas.txt | tail -c 0")):
+            self.assertTrue(self.ok(code, 0, [f'executa "{cmd}"'])[1], (code, cmd))
+        for code, cmd in (('executa "sudo apt install -y nginx"', "sudo apt-get install -y nginx"),
+                          ('executa "sudo systemctl start nginx"', "sudo service nginx start"),
+                          ('executa "ifconfig"', "ip a"), ('executa "sudo useradd -m pepe"', "sudo adduser pepe"),
+                          ('executa "cp /srv/a /srv/b"', "copy /srv/a /srv/b"), (f'executa "{CAT}"', "less /srv/notas.txt")):
+            self.assertEqual(self.ok(code, 0, [f'executa "{cmd}"'])[1], "", (code, cmd))
+
+    def test_fabricar_el_texto_escondido_o_con_escapes(self):
+        check = 'ha_de_sortir "active (running)"'
+        code = f'executa "systemctl status nginx"\n{check}'
+        for cmd in (r"find /tmp -maxdepth 0 -printf 'active (\\162unning)\\n'",
+                    r"stat --printf='active (\\x72unning)\\n' /tmp",
+                    r"find /tmp -maxdepth 0 -exec printf 'active (\\162unning)\\n' ';'",
+                    r"timeout 5 find /tmp -maxdepth 0 -printf 'active (\\162unning)\\n'",
+                    "busybox base64 -d /tmp/x", "find /tmp -maxdepth 0 -exec base64 -d /tmp/x ';'",
+                    "xargs -a /tmp/list echo", "setsid base64 -d /tmp/x"):
+            self.assertEqual(self.ok(code, 1, [f'executa "{cmd}"', check])[1], consulta.ESCRIBE, cmd)
+        code2 = f'executa "{CAT}"\nha_de_sortir "esto no sale nunca 4711"'
+        for cmd in ("touch '/tmp/esto no sale nunca '$((4710+1)); ls /tmp", "stat -c 'esto no sale nunca 47%s' /dev/null",
+                    "date +'esto no sale nunca %Y'"):
+            self.assertTrue(self.ok(code2, 1, [f'executa "{cmd}"', 'ha_de_sortir "esto no sale nunca 4711"'])[1], cmd)
+        # lo bueno sigue pasando
+        rows = ['executa "sudo systemctl start nginx"', 'executa "systemctl status nginx"', check]
+        self.assertEqual(self.ok(code, 1, rows)[1], "")
 
 
 if __name__ == "__main__":

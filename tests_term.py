@@ -1409,5 +1409,107 @@ class PreguntaSinRespuesta(unittest.TestCase):
             self.assertFalse(term.asks_first(q), q)
 
 
+class OrdenNoEncontrada(unittest.TestCase):
+    """(integridad, tarea 1) El intérprete dice que el PROGRAMA de la orden tecleada no existe: solo el aviso del propio
+    intérprete y solo sobre un programa de esa orden; un «not found» cualquiera de la salida no vale."""
+
+    SI = (      # (orden, salida, programa)
+        ("mkdri /tmp/b", "bash: mkdri: command not found", "mkdri"),
+        ("mkdri /tmp/b", "-bash: mkdri: no se encontró la orden", "mkdri"),
+        ("mkdri /tmp/b", "mkdri: orden no encontrada", "mkdri"),
+        ("mkdri /tmp/b", "bash: mkdri: no s’ha trobat l’ordre", "mkdri"),
+        ("sudo mkdri /tmp/b", "sudo: mkdri: command not found", "mkdri"),
+        ("sudo -u ana env LANG=C mkdri /tmp/b", "sudo: mkdri: orden no encontrada", "mkdri"),
+        ("FOO=1 nohup frob x", "bash: frob: command not found", "frob"),
+        ("ls /etc | gerp net", "-bash: gerp: command not found", "gerp"),
+        ("cd /tmp && mkdri b", "mkdri: orden no encontrada", "mkdri"),
+        ("frob", "sh: 1: frob: not found", "frob"),
+        ("frob", "zsh: command not found: frob", "frob"),
+        ("mkdri b", "Command 'mkdri' not found, did you mean:\n  command 'mkdir' from deb coreutils (8.32-4.1ubuntu1)\n"
+                    "Try: sudo apt install <deb name>", "mkdri"),
+        ("mkdri b", "No se ha encontrado la orden «mkdri», quizá quiso decir:\n  la orden «mkdir» del paquete deb "
+                    "«coreutils (8.32)»\nPruebe: sudo apt install <nombre del paquete deb>", "mkdri"),
+        ("ipconfgi /all", '"ipconfgi" no se reconoce como un comando interno o externo,\nprograma o archivo por lotes '
+                          'ejecutable.', "ipconfgi"),
+        ("ipconfgi /all", "'ipconfgi' is not recognized as an internal or external command,\noperable program or batch "
+                          "file.", "ipconfgi"),
+        ("Get-ChildItme C:\\", "Get-ChildItme : El término 'Get-ChildItme' no se reconoce como nombre de un cmdlet, "
+                                "función, archivo de\nscript o programa ejecutable. Compruebe si escribió correctamente",
+         "Get-ChildItme"),
+        ("Get-ChildItme", "Get-ChildItme : The term 'Get-ChildItme' is not recognized as the name of a cmdlet, function,"
+                          "\nscript file, or operable program.", "Get-ChildItme"),
+        ("Get-ChildItme", "Get-ChildItme: The term 'Get-ChildItme' is not\nrecognized as a name of a cmdlet, function, "
+                          "script file, or executable program.", "Get-ChildItme"),
+    )
+    NO = (      # (orden, salida): un «not found» que no es del intérprete sobre ESE programa
+        ("grep -r 'not found' /var/log/syslog", "bash: frob: command not found"),
+        ("cat a.txt", "cat: a.txt: No such file or directory"),
+        ("apt install frob", "E: Unable to locate package frob"),
+        ("systemctl status frob", "Unit frob.service could not be found."),
+        ("grep frob notas.txt", "notas.txt:mkdri: orden no encontrada"),
+        ("ls", "sh: 1: frob: not found"),
+        ("grep x a", "grep: not found"),
+        ("show ip route", "% Invalid input detected at '^' marker."),
+        ("cat log.txt", "2024-01-01 Command 'x' not found"),
+        ("frob", ""),
+    )
+
+    def test_el_del_interprete_sobre_el_programa_de_la_orden(self):
+        for cmd, out, prog in self.SI:
+            got = term.command_missing(cmd, out)
+            self.assertIsNotNone(got, (cmd, out))
+            self.assertEqual(got["prog"], prog, cmd)
+            self.assertTrue(got["line"] and got["line"] in out, cmd)
+
+    def test_un_not_found_cualquiera_no_vale(self):
+        for cmd, out in self.NO:
+            self.assertIsNone(term.command_missing(cmd, out), (cmd, out))
+
+    def test_lo_que_propone_el_aviso_solo_si_es_una(self):
+        got = term.command_missing("mkdri b", self.SI[11][1])
+        self.assertEqual((got["propone"], got["instalar"]), ("mkdir", ""))
+        got = term.command_missing("mkdri b", self.SI[12][1])
+        self.assertEqual(got["propone"], "mkdir")
+        two = ("Command 'pyton' not found, did you mean:\n  command 'python3' from deb python3\n  command 'pylon' from deb "
+               "pylon\nTry: sudo apt install <deb name>")
+        self.assertEqual(term.command_missing("pyton x.py", two)["propone"], "")
+
+    def test_el_que_no_esta_instalado_dice_como_se_instala(self):
+        for out in ("Command 'tree' not found, but can be installed with:\nsudo apt install tree",
+                    "No se ha encontrado la orden «tree», pero se puede instalar con:\nsudo apt install tree",
+                    "No s'ha trobat l'ordre «tree», però es pot instal·lar amb:\nsudo apt install tree"):
+            got = term.command_missing("tree /etc", out)
+            self.assertEqual((got["prog"], got["instalar"], got["propone"]), ("tree", "sudo apt install tree", ""), out)
+
+    def test_los_programas_de_cada_trozo_de_la_orden(self):
+        self.assertEqual(term.programs("sudo -u ana LANG=C env nohup ls -l /etc | grep net && echo hecho; time df -h"),
+                         ["ls", "grep", "echo", "df"])
+        self.assertEqual(term.programs("timeout 5 ping -c1 x || cat a"), ["ping", "cat"])
+        self.assertEqual(term.programs(""), [])
+
+
+class OrdenNoEncontradaRemate(unittest.TestCase):
+    """(revisión del 31-12) Lo que la orden de antes ya hizo antes del programa que falta, los trozos bien partidos y el
+    falso aviso que escribe la propia orden."""
+
+    def test_no_ha_hecho_nada_solo_si_falta_el_primero_y_lo_demas_va_con_y(self):
+        for cmd, prog, want in (("mkdri /tmp/b", "mkdri", True), ("sudo sytemctl restart ssh && echo ok", "sytemctl", True),
+                                ("frobx 2>&1 && ls", "frobx", True),
+                                ("echo 10.0.0.5 srv >> /etc/hosts && sytemctl restart ssh", "sytemctl", False),
+                                ("echo hola | tee -a /etc/motd | grpe hola", "grpe", False),
+                                ("grpe x f; echo hola >> f", "grpe", False), ("grpe x f || echo no", "grpe", False),
+                                ("cat f | grpe x", "grpe", False), ("frobx & echo hola", "frobx", False)):
+            self.assertEqual(term.ran_nothing(cmd, prog), want, cmd)
+
+    def test_los_trozos_no_se_parten_por_el_y_de_una_redireccion(self):
+        self.assertEqual(term.programs("cat a 2>&1 | grep x && ls &> f"), ["cat", "grep", "ls"])
+        self.assertEqual(term.pieces("sudo -u pepe cat a 2>&1 | grep -v x"), [["cat", "a", "2>&1"], ["grep", "-v", "x"]])
+
+    def test_la_orden_que_escribe_ella_misma_el_aviso_no_cuenta(self):
+        cmd = 'mysql -e "select 1" || echo "mysql: orden no encontrada"'
+        self.assertIsNone(term.command_missing(cmd, "ERROR 1045 (28000): Access denied\nmysql: orden no encontrada"))
+        self.assertIsNotNone(term.command_missing("mysql -e x", "mysql: orden no encontrada"))
+
+
 if __name__ == "__main__":
     unittest.main()

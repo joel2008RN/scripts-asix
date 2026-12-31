@@ -37,20 +37,40 @@ class Verifier:
     def add(self, i, kind, what, screen=None, shots=None, **more):
         """Apunta un paso para revisar. `screen` es el texto ya leído; si no lo hay, `shots` = (captura de antes,
         captura de después) y el texto lo lee el propio revisor, en su hilo. En `more` van `expect` (lo que tenía que
-        verse), `must_fail` (el error que se busca a propósito) y `local` (lo que el programa ya ha comprobado)."""
+        verse), `must_fail` (el error que se busca a propósito) y `local` (lo que el programa ya ha comprobado).
+        Devuelve lo apuntado (en él se pone, cuando llega, su "veredicto": `wait_for`), o None si no se revisa."""
         if kind == "orden" and what.strip().lower() in self.QUIET:
-            return      # no hay nada que juzgar en un «clear»
+            return None      # no hay nada que juzgar en un «clear»
         if self.off or self.closed:
             self.count["sin"] += 1
-            return
+            return None
+        it = {"i": i, "n": i + 1, "kind": kind, "what": what, "screen": screen, "shots": shots, "t": time.time(), **more}
         with self.lock:
-            self.q = [it for it in self.q if it["i"] != i]      # si el paso se ha repetido, vale el último intento
-            self.q.append({"i": i, "n": i + 1, "kind": kind, "what": what, "screen": screen, "shots": shots,
-                           "t": time.time(), **more})
+            self.q = [x for x in self.q if x["i"] != i]      # si el paso se ha repetido, vale el último intento
+            self.q.append(it)
             while len(self.q) > self.QUEUE:      # descansando mucho rato: lo más antiguo se queda sin revisar
                 self.q.pop(0)
                 self.count["sin"] += 1
         self.wake.set()
+        return it
+
+    def wait_for(self, it, wait):
+        """(integridad, tarea 3) Pide revisar YA lo pendiente y espera el veredicto de `it` (lo que devolvió `add`) como
+        mucho `wait` segundos: ("OK" | "FALLO" | "DUDA", por qué), o None si no llega (descansa, se ha apagado, no
+        contesta…): entonces se sigue como siempre."""
+        if not it or self.off or self.closed:
+            return None
+        end = time.time() + wait
+        if self.rest_until > end:      # descansa más de lo que se puede esperar: no se espera
+            return it.get("veredicto")
+        self.urgent = True
+        self.wake.set()
+        try:
+            while not it.get("veredicto") and not self.off and time.time() < end and not it.get("perdido"):
+                self.run.sleep(0.2)
+        finally:
+            self.urgent = False
+        return it.get("veredicto")
 
     def pending(self):
         with self.lock:
@@ -145,9 +165,11 @@ class Verifier:
             verdict, why = verdicts.get(it["n"], ("", ""))
             if not verdict:
                 self.count["sin"] += 1
+                it["perdido"] = True
                 continue
             if verdict == "FALLO" and it.get("must_ok"):
                 verdict, why = "OK", ""      # el error que se buscaba a propósito ha salido (el programa lo ha visto): es un acierto
+            it["veredicto"] = (verdict, why)
             self.count[verdict] += 1
             self.marks[str(it["i"])] = [verdict, why]
             what = ("la captura «" if it["kind"] == "captura" else "«") + it["what"][:60] + "»"
@@ -327,18 +349,20 @@ class Review:
         return facts, got
 
     def review_command(self, cmd, sent, png, prompt, new, items=None, local=None):
-        """Apunta una orden para el revisor, con lo que se esperaba de ella y lo que el programa ya ha comprobado."""
+        """Apunta una orden para el revisor, con lo que se esperaba de ella y lo que el programa ya ha comprobado. Devuelve
+        lo apuntado (para esperar su veredicto: `Verifier.wait_for`), o None."""
         if not self.verifier:
-            return
+            return None
         want = self.expect()
         facts, must_ok = self.checked(cmd, new, want)
         out = self.last_out if isinstance(self.last_out, dict) and self.last_out.get("cmd") == cmd else None
         screen = None
         if out is not None and out.get("text") is not None:      # lo que ya leyó term.output vale más que volver a leerlo
             screen = "\n".join(x for x in (f"{prompt or ''}{cmd}", out["text"], out.get("last") if out.get("back") else "") if x)
-        self.verifier.add(self.i, "orden", cmd, screen=screen, shots=None if screen is not None else (sent, png), os=self.os_name(),
-                          ctx=self.context(), prompt=prompt, seen=", ".join(new or ()), items=items, expect=want["expect"],
-                          must_fail=want["must_fail"], local=[*(local or ()), *facts], must_ok=must_ok, brief=self.review_brief())
+        return self.verifier.add(self.i, "orden", cmd, screen=screen, shots=None if screen is not None else (sent, png),
+                                 os=self.os_name(), ctx=self.context(), prompt=prompt, seen=", ".join(new or ()), items=items,
+                                 expect=want["expect"], must_fail=want["must_fail"], local=[*(local or ()), *facts],
+                                 must_ok=must_ok, brief=self.review_brief())
 
     ACTIONS = {"obre": "Abrir el programa «{0}»", "obre_admin": "Abrir el programa «{0}» como administrador",
                "terminal": "Abrir una terminal {0}", "clic_text": "Hacer clic en «{0}»",
