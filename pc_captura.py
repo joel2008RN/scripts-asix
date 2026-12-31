@@ -27,6 +27,8 @@ import pc_base as B
 # ================================================================ 1. CONSTANTES (la cara pública)
 
 TOPE_PETICION = 10.0     # s: CreateSession, SelectSources, OpenPipeWireRemote y Properties.Get (sin cuadro)
+CREAR_INTENTOS = 3       # veces que se pide la sesión si el servicio contesta con un fallo (medido: tras un corte)
+CREAR_ESPERA = 1.0       # s entre un intento y el siguiente
 TOPE_CUADRO = 120.0      # s: lo que se espera a que la persona elija en el cuadro del sistema
 TOPE_FOTOGRAMA = 8.0     # s: lo que se espera a que llegue el fotograma de UNA mirada
 TOPE_LECTOR = 20.0       # s: lo que se espera al lector local sobre la imagen
@@ -509,7 +511,9 @@ def _pedir(bus, metodo, firma, args, extra, tope, parar, ses=None):
             if not bus.girar():
                 PUERTAS.dormir(SONDEO)
         if causa:
-            _ignorar(bus.llamar, _PETICION, "Close", "()", (), objeto=ruta)    # (cierra el cuadro, si lo había)
+            # MEDIDO en un escritorio de verdad (GNOME 46): cerrar la PETICIÓN (Request.Close) con el cuadro delante tumba
+            # el servicio del cuadro del sistema. Aquí no se cierra nada: quien llama cierra la SESIÓN en seguida
+            # (`_cerrar_sesion`), y eso quita el cuadro al instante y deja el servicio vivo.
             return None, causa
         params = respuesta[0]
         codigo = params[0] if len(params) > 0 else None
@@ -566,14 +570,31 @@ def _abrir_pasos(ses, parar, tope_cuadro, estado):
     bus = ses.bus
     # b · la sesión. Su ruta se sabe de antemano (la del portal, con nuestro token): si la respuesta no llega, se cierra
     # igual por esa ruta, por si el portal la llegó a crear.
-    token = "vista_" + secrets.token_hex(8)
-    ses.ruta = "/org/freedesktop/portal/desktop/session/" + bus.nombre_unico()[1:].replace(".", "_") + "/" + token
-    codigo, res = _pedir(bus, "CreateSession", "(a{sv})", (), {"session_handle_token": ("s", token)}, TOPE_PETICION,
-                         parar)
-    if codigo is None:
-        return "parado" if res == "parado" else "fallo"
-    ruta = res.get("session_handle")
-    if codigo != 0 or not isinstance(ruta, str) or not ruta:
+    # MEDIDO: justo después de un corte, el servicio del cuadro tarda ≈1 s en volver y el primer CreateSession contesta
+    # con un fallo en seguida: se reintenta (solo si contestó que no o dio error; si no contesta nada, no se insiste).
+    ruta = None
+    for intento in range(CREAR_INTENTOS):
+        token = "vista_" + secrets.token_hex(8)
+        ses.ruta = "/org/freedesktop/portal/desktop/session/" + bus.nombre_unico()[1:].replace(".", "_") + "/" + token
+        try:
+            codigo, res = _pedir(bus, "CreateSession", "(a{sv})", (), {"session_handle_token": ("s", token)},
+                                 TOPE_PETICION, parar)
+        except B.PruebaTocaOrdenador:
+            raise
+        except Exception:  # noqa: BLE001  (el servicio puede estar volviendo a arrancar)
+            codigo, res = 2, {}
+        if codigo is None:
+            return "parado" if res == "parado" else "fallo"
+        ruta = res.get("session_handle") if codigo == 0 and isinstance(res, dict) else None
+        if isinstance(ruta, str) and ruta:
+            break
+        ruta = None
+        _ignorar(bus.llamar, _SESION, "Close", "()", (), objeto=ses.ruta)     # (por si llegó a crearse)
+        if intento + 1 < CREAR_INTENTOS:
+            if parar():
+                return "parado"
+            PUERTAS.dormir(CREAR_ESPERA)
+    if ruta is None:
         return "fallo"
     ses.ruta = ruta
     with _ESTADO:

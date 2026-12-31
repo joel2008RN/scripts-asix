@@ -298,7 +298,8 @@ class Nos(Base):
                 self.assertGreaterEqual(p.t, tope)
                 self.assertLess(p.t, tope + 0.2)
                 inicio = next(a for (_, m, a) in p.portal.llamadas if m == "Start")
-                self.assertEqual(p.portal.cerradas_peticion, [RUTA_PETICION + inicio[2]["handle_token"][1]])
+                # (medido de verdad: cerrar la PETICIÓN tumba el servicio del cuadro; se corta cerrando la SESIÓN)
+                self.assertEqual(p.portal.cerradas_peticion, [])
                 self.assertEqual(p.portal.cerradas_sesion, [inicio[0]])
                 self.assertEqual(p.video.pedidos, [])
                 self.assertNadaVivo(p)
@@ -314,7 +315,7 @@ class Nos(Base):
             return si
         self.assertEqual(self.tomar(parar=parar), {"ok": False, "motivo": "parado", "cuadro": True})
         self.assertLess(p.t - marca["t"], 1.0)
-        self.assertEqual(len(p.portal.cerradas_peticion), 1)
+        self.assertEqual(p.portal.cerradas_peticion, [])     # (nunca la petición: se cierra la sesión)
         self.assertEqual(len(p.portal.cerradas_sesion), 1)
         self.assertNadaVivo(p)
 
@@ -371,9 +372,36 @@ class Nos(Base):
                 if nombre.endswith("sin respuesta"):
                     self.assertGreaterEqual(p.t, C.TOPE_PETICION)
                     self.assertLess(p.t, C.TOPE_PETICION + 0.2)
-                    self.assertEqual(len(p.portal.cerradas_peticion), 1)
+                self.assertEqual(p.portal.cerradas_peticion, [])     # (nunca se cierra una petición)
                 self.assertEqual(p.video.pedidos, [])
                 self.assertNadaVivo(p)
+
+    def test_c14b_crear_la_sesion_se_reintenta_si_el_servicio_falla_en_seguida(self):
+        # MEDIDO: tras un corte, el servicio del cuadro vuelve a arrancar y el primer CreateSession contesta 2
+        p = self.puertas(portal=PortalF(crear=[2, 0]))
+        r = self.tomar()
+        self.assertTrue(r["ok"], r)
+        self.assertEqual([m for (_, m, _a) in p.portal.llamadas].count("CreateSession"), 2)
+        self.assertGreaterEqual(p.t, C.CREAR_ESPERA)
+        C.cerrar_todas()
+        # … y también si la llamada da error; a la tercera sin suerte, «fallo» y nada vivo
+        p = self.puertas(portal=PortalF(crear=[2, 2, 2]))
+        r = self.tomar()
+        self.assertEqual((r["ok"], r["motivo"]), (False, "fallo"))
+        self.assertEqual([m for (_, m, _a) in p.portal.llamadas].count("CreateSession"), C.CREAR_INTENTOS)
+        self.assertEqual(p.portal.cuadros, 0)
+        self.assertNadaVivo(p)
+        # … y si pulsan Parar entre un intento y el siguiente, no se insiste
+        p = self.puertas(portal=PortalF(crear=[2, 0]))
+        veces = []
+
+        def parar():
+            veces.append(1)
+            return [m for (_, m, _a) in p.portal.llamadas].count("CreateSession") >= 1 and p.portal._cola == []
+        r = self.tomar(parar=parar)
+        self.assertEqual((r["ok"], r["motivo"]), (False, "parado"))
+        self.assertEqual([m for (_, m, _a) in p.portal.llamadas].count("CreateSession"), 1)
+        self.assertNadaVivo(p)
 
     def test_c15_el_fotograma(self):
         negro = (100, 100, bytes(100 * 100 * 4))

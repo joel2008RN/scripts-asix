@@ -1342,10 +1342,13 @@ class PortalF:
         ruta, devuelta = self._ruta_peticion(opciones)
         if metodo == "CreateSession":
             sesion = _RUTA_SESION_F + self._emisor() + "/" + opciones["session_handle_token"][1]
-            if self.crear == 0:
+            crear = self.crear
+            if isinstance(crear, list):      # (un código por llamada; el último se repite)
+                crear = crear.pop(0) if len(crear) > 1 else crear[0]
+            if crear == 0:
                 self._sesiones[sesion] = True
                 self.max_vivas = max(self.max_vivas, self.vivas())
-            self._responder(devuelta, self.crear, {"session_handle": sesion} if self.crear == 0 else {})
+            self._responder(devuelta, crear, {"session_handle": sesion} if crear == 0 else {})
         elif metodo == "SelectSources":
             if not self._viva(args[0]):
                 raise RuntimeError("SelectSources sobre una sesión que no está viva")
