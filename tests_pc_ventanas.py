@@ -310,6 +310,9 @@ class Ventanita:
 class Caso(testkit_pc.CasoPC):
     def setUp(self):
         super().setUp()
+        p = mock.patch.dict(os.environ, {"SCRIPTS_ASIX_VISTA": "1"})   # («mirar» encendido; apagado: PruebasVistaApagada)
+        p.start()
+        self.addCleanup(p.stop)
         self.sistema.typelibs.add("Atspi-2.0")
         self.sistema.entorno_.update(XDG_CURRENT_DESKTOP="GNOME", XDG_SESSION_TYPE="wayland")
         self.esc = EscritorioF()
@@ -3159,6 +3162,49 @@ TEXTOS_W_ES = {
     "sin_portal": "Tu escritorio no deja compartir ventanas con los programas: no puedo mirarlas.",
     "sin_ventanas": "Tu escritorio solo deja compartir la pantalla entera, y yo solo miro una ventana: no puedo mirarla.",
 }
+
+
+class PruebasVistaApagada(Caso):
+    """Con «mirar una ventana» apagado (así sale de fábrica): la lectura no lo ofrece y no hay foto, aunque todos los
+    permisos estén dados."""
+    dibujo, aid, todo_dado = PruebasMirar.dibujo, PruebasMirar.aid, PruebasMirar.todo_dado
+
+    def setUp(self):
+        super().setUp()
+        self.sistema.entorno_.update(XDG_SESSION_TYPE="x11")
+        self.ctx.vision = dict(VISTA_G)
+        self.cap = CapturaF([{"text": "Capas", "x": 300, "y": 200, "w": 50, "h": 16, "score": 0.9}])
+        self.esc.captura_ = self.cap
+        self.manos = self.esc.manos_ = ManosF(self.esc)
+
+    def apagar(self):
+        os.environ.pop("SCRIPTS_ASIX_VISTA", None)       # (lo restaura el `patch.dict` de Caso.setUp al acabar)
+        self.assertFalse(B.vista_encendida())
+
+    def test_va1_la_lectura_no_ofrece_mirar(self):
+        self.esc.captura_ = None
+        self.dibujo(hijos=[NodoF("canvas", ""), boton("Uno")])
+        self.permitir(3300, para="ver")
+        v = self.vref(app="Dibujo")
+        self.apagar()
+        obs = self.leer(v)["obs"]
+        self.assertIn("Hay poco que leer aquí: prueba con teclas (ventanas.tecla) o pregunta a la persona.", obs)
+        self.assertNotIn("mirar", obs)
+
+    def test_va2_no_hay_foto_aunque_este_todo_dado(self):
+        for sesion in ("x11", "wayland"):
+            with self.subTest(sesion=sesion):
+                self.sistema.entorno_.update(XDG_SESSION_TYPE=sesion)
+                self.dibujo()
+                self.todo_dado()
+                v = self.vref(app="Dibujo")
+                self.apagar()
+                r, foto = W.mirar({"ventana": v, "pregunta": PREGUNTA}, self.ctx)
+                self.assertEqual(r["estado"], "no_puedo", r["obs"])
+                self.assertIn("apagado", r["obs"])
+                self.assertIsNone(foto)
+                self.assertEqual(self.cap.fotos, [])
+                os.environ["SCRIPTS_ASIX_VISTA"] = "1"
 
 
 class PruebasMirarWayland(Caso):

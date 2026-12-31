@@ -3730,6 +3730,12 @@ def mirar(args, ctx):
     """(vista) La foto de UNA ventana para la IA que ve: (resultado, FotoVentana | None). Nunca lanza (salvo el cerrojo
     de pruebas). La primera comprobación que falla corta y no hay foto (CONTRATO-VISTA §2.3, pasos 1 a 15)."""
     idioma = B.idioma_de(ctx)
+    if not B.vista_encendida():
+        # «mirar una ventana» sale apagado de fábrica: el catálogo ya no lo ofrece, y aquí tampoco hay foto por si
+        # alguien llega por otro camino
+        return (B.resultado("no_puedo", _t("foto_fallo", idioma),
+                            "no-puedo: «mirar una ventana» está apagado en esta versión; no se ha hecho ninguna foto. "
+                            "Lee la ventana (ventanas.leer), prueba con teclas o pregunta a la persona."), None)
     try:
         if _sesion_wayland(ctx):
             # (CONTRATO-VISTA-WAYLAND) en Wayland TODAS las ventanas van por el cuadro del sistema; nada de recortes
@@ -3908,6 +3914,8 @@ def _pista_mirar(ctx, vref, v, rec):
         return ""
     if len([it for it in rec["items"] if it["nombre"].strip()]) >= 3:
         return ""
+    if not B.vista_encendida():      # (apagado de fábrica: no se ofrece lo que no existe)
+        return "Hay poco que leer aquí: prueba con teclas (ventanas.tecla) o pregunta a la persona."
     if getattr(ctx, "local", False):
         return ("Hay poco que leer aquí y la IA integrada no ve imágenes: prueba con teclas (ventanas.tecla) o pregunta "
                 "a la persona.")

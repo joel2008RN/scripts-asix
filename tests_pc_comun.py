@@ -110,8 +110,8 @@ class DosVeces(testkit_pc.CasoPC):
         z = A.ref_para("~/Descargas/paquete.zip", self.ctx, "leer")[0]
         return [
             (A, "listar", {"ref": c, "orden": "fecha", "tipo": "txt"}), (A, "listar", {"ref": "descargas", "desde": "2"}),
-            (A, "buscar", {"nombre": "ap", "contiene": "redes", "dias": "3", "mayor_mb": "0,5"}),
-            (A, "buscar", {"tipo": "imagenes"}), (A, "leer", {"ref": a, "desde": "2"}), (A, "info", {"ref": a}),
+            (A, "buscar", {"nombre": "ap", "contiene": "redes", "dias": "3", "mayor_mb": "0,5", "en": "descargas"}),
+            (A, "buscar", {"tipo": "imagenes", "en": "descargas"}), (A, "leer", {"ref": a, "desde": "2"}), (A, "info", {"ref": a}),
             (A, "crear_carpeta", {"nombre": "N", "en": c}), (A, "escribir", {"nombre": "x.txt", "texto": "h", "pisar": "si"}),
             (A, "añadir", {"ref": a, "texto": "x"}), (A, "cambiar_texto", {"ref": a, "buscar": "Tema", "poner": "T", "todas": "sí"}),
             (A, "renombrar", {"ref": a, "nombre": "b.txt"}), (A, "mover", {"refs": a + "," + z, "a": d}),
