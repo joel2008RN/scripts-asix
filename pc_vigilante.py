@@ -54,10 +54,12 @@ TOPES = {
     "lotes_sin_avance": (2, 2),   # lotes seguidos que no consiguen nada
     "rechazos": (3, 3),       # rechazos del vigilante en la tarea: al llegar, se acaba
     "rechazos_datos": (4, 3),  # acciones seguidas que solo traen rechazos (datos mal puestos): luego preguntar o terminar
+    "fotos": (4, 0),          # (vista) fotos de una ventana para la IA que ve, por tarea; ninguna con la IA integrada
 }
 
 # Lo que solo MIRA (no cambia lo que se lee después). Por el verbo de la operación, o por su dominio.
-LECTURAS = frozenset(("listar", "buscar", "info", "leer", "formatos", "abiertas", "esperar", "ver_ajustes", "lo_hecho"))
+LECTURAS = frozenset(("listar", "buscar", "info", "leer", "formatos", "abiertas", "esperar", "ver_ajustes", "lo_hecho",
+                      "mirar"))
 DOMINIOS_LECTURA = frozenset(("sistema",))
 ESPERAS = frozenset(("esperar",))           # esperar a que algo cambie: se puede repetir mientras el resultado cambie
 VAIVEN = 4                                  # ir y volver: se mira en las 4 últimas operaciones
@@ -126,6 +128,9 @@ TEXTOS = {
     "tope_ops": ("He llegado al tope de operaciones de esta tarea: paro aquí y te cuento lo hecho.",
                  "He arribat al límit d'operacions d'aquesta tasca: paro aquí i t'explico el que he fet.",
                  "I've reached the operation limit for this task: I'm stopping and telling you what was done."),
+    "fotos": ("Ya he mirado bastantes veces en esta tarea: no hago más fotos.",
+              "Ja he mirat prou vegades en aquesta tasca: no faig més fotos.",
+              "I've already looked enough times in this task: no more photos."),
 }
 
 # Lo que lee el modelo (siempre en castellano, como el resto de lo que le dice el programa). Nunca lleva los datos que
@@ -156,6 +161,7 @@ OBS = {
     "rechazos": "Llevas {n} acciones rechazadas por repetir o insistir. La tarea se cierra con lo hecho.",
     "tope_consultas": "Se ha acabado el tope de {n} consultas de esta tarea en el ordenador. Termina ya con lo hecho.",
     "tope_ops": "Se ha acabado el tope de {n} operaciones de esta tarea en el ordenador. Termina ya con lo hecho.",
+    "fotos": "Ya has mirado {n} veces en esta tarea: lee la ventana o pregunta a la persona.",
 }
 PREFIJO_OBS = {"rechazar": "vigilante (rechazado) · ", "frenar": "vigilante (para) · ", "acabar": "vigilante (fin) · "}
 
@@ -295,6 +301,7 @@ class VigilantePC:
         self.topes = {k: int(topes.get(k, v[i])) for k, v in TOPES.items()}
         self._cerrojo = threading.RLock()
         self._consultas = 0
+        self._fotos = 0             # (vista) fotos de una ventana mandadas a la IA que ve
         self._ops = 0
         self._epoca = 0             # cuántas veces ha cambiado algo (lo que se lee antes y después puede ser distinto)
         self._hechas = []           # [(firma, op, cambia, clave_resultado)] en orden
@@ -318,7 +325,7 @@ class VigilantePC:
             return {"consultas": self._consultas, "quedan_consultas": max(0, self.topes["consultas"] - self._consultas),
                     "ops": self._ops, "quedan_ops": max(0, self.topes["ops"] - self._ops), "lote": self.topes["lote"],
                     "rechazos": self._rechazos, "sin_novedad": self._sin_novedad, "frenado": self._frenado,
-                    "rechazos_datos": self._rech_seguidas,
+                    "rechazos_datos": self._rech_seguidas, "fotos": self._fotos,
                     "acabado": self._final is not None}
 
     @property
@@ -363,6 +370,24 @@ class VigilantePC:
                 return None
         except Exception:  # noqa: BLE001  (el vigilante nunca rompe la tarea: si falla, se acaba limpio)
             return _corte("tope_consultas", "acabar", self.idioma, n=self.topes["consultas"])
+
+    def foto(self):
+        """(vista) Llamar ANTES de mandar una foto de una ventana a la IA que ve (ya hecha la foto). None = se puede
+        mandar; un Corte = no se manda (quien llama la tira). Cuenta como una consulta más (mismo tope que `consulta`) y
+        como una foto: como mucho TOPES["fotos"] por tarea (4; ninguna con la IA integrada)."""
+        try:
+            with self._cerrojo:
+                if self._final is not None:
+                    return self._final
+                if self._fotos >= self.topes["fotos"]:
+                    return self._rechazar("fotos", n=self.topes["fotos"])
+                if self._consultas >= self.topes["consultas"]:
+                    return self._acabar("tope_consultas", n=self.topes["consultas"])
+                self._consultas += 1
+                self._fotos += 1
+                return None
+        except Exception:  # noqa: BLE001  (si el vigilante falla, la foto no sale: es lo seguro)
+            return _corte("fotos", "rechazar", self.idioma, n=self.topes.get("fotos", 0))
 
     # ------------------------------------------------------------ antes de hacer una acción (una operación o un lote)
 

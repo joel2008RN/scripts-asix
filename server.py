@@ -76,6 +76,10 @@ RE_DIARIO_PC = re.compile(r"[dg][0-9]{1,9}")
 CAMPOS_DIARIO_PC = ("id", "op", "texto", "cuando", "deshecho", "se_puede")
 NO_VALE_TARJETA = "Esa tarjeta ya no vale."
 NO_HAY_DIARIO = "No hay nada que deshacer en esta conversación."
+# (vista) los permisos «Siempre» de ver fotos de ventanas: se ven y se quitan en Ajustes (también con el interruptor apagado)
+NO_SE_QUITA_AQUI = "Eso no se quita aquí."
+MOTORES_FOTO = ("gemini", "nvidia")
+CAMPOS_FOTO = ("clave", "vista", "motor", "nombre_motor", "desde")
 
 # ---------------------------------------------------------------- lo que sabe la ventana del lenguaje
 
@@ -509,8 +513,35 @@ def _filas_pc(lista):
             f[k] = str(f.get(k) or "")
         f["texto"] = peligro.quitar_claves(f["texto"])
         f["deshecho"], f["se_puede"] = f.get("deshecho") is True, f.get("se_puede") is True
+        if x.get("vista") is True:          # (vista) «He mirado la ventana de X»: sin Deshacer
+            f["vista"], f["se_puede"] = True, False
         out.append(f)
     return out
+
+
+def _fotos_pc():
+    """(vista) La lista de Ajustes: las ventanas que la IA puede ver siempre, solo con sus campos y sin claves."""
+    import pc_base
+    fotos = (pc_base.permisos("es") or {}).get("fotos") or []
+    out = []
+    for x in fotos if isinstance(fotos, list) else []:
+        if isinstance(x, dict):
+            out.append({k: peligro.quitar_claves(str(x.get(k) or "")) for k in CAMPOS_FOTO})
+    return out
+
+
+def _quitar_permiso_pc(d):
+    """(vista) POST /api/asistente/pc/quitar_permiso: quita el «Siempre» de ver fotos de una aplicación con un motor."""
+    if d.get("tipo") != "foto":
+        raise ValueError(NO_SE_QUITA_AQUI)
+    clave, motor = d.get("clave"), d.get("motor")
+    if not isinstance(clave, str) or not clave or len(clave) > 200 or any(c in clave for c in "/\\\x00\n"):
+        raise ValueError(NO_VALE)
+    if motor is not None and motor not in MOTORES_FOTO:
+        raise ValueError(NO_VALE)
+    import pc_base
+    n = pc_base.quitar_foto(clave, motor)
+    return {"ok": True, "quitados": int(n or 0), "fotos": _fotos_pc()}
 
 
 def _diario_pc(cid):
@@ -907,6 +938,10 @@ class Handler(BaseHTTPRequestHandler):
             return 200, _diario_pc(_id(d, "conv"))
         if path == "/api/asistente/pc/deshacer":
             return 200, _deshacer_pc(_id(d, "conv"), d)
+        if path == "/api/asistente/pc/permisos":
+            return 200, {"ok": True, "fotos": _fotos_pc()}
+        if path == "/api/asistente/pc/quitar_permiso":
+            return 200, _quitar_permiso_pc(d)
         if path == "/api/asistente/parar":
             agente.parar()
             return 200, ok

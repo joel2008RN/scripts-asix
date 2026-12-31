@@ -452,7 +452,8 @@ class Js(unittest.TestCase):
         validas = {"/api/asistente/" + r for r in ("estado", "conversaciones", "conversacion", "nueva", "renombrar", "borrar", "enviar",
                                                      "eventos", "cuenta", "confirmar", "parar", "reintentar", "adjunto", "claves", "probar",
                                                      "ajustes", "abrir", "abrir_resultado", "captura", "mira_texto", "ia_local", "ia_local/instalar",
-                                                     "ia_local/cancelar", "ia_local/quitar", "pc/diario", "pc/deshacer")} | {"/api/run", "/api/screen",
+                                                     "ia_local/cancelar", "ia_local/quitar", "pc/diario", "pc/deshacer",
+                                                     "pc/permisos", "pc/quitar_permiso")} | {"/api/run", "/api/screen",
                                                                                                             "/api/run/answer", "/api/adios"}
         self.assertTrue(rutas)
         self.assertLessEqual(rutas, validas)
@@ -1217,6 +1218,14 @@ class ServidorGuion(BaseHTTPRequestHandler):
             return self.manda(400, {"error": g["confirmar_400"]})
         if ruta == "/api/asistente/pc/diario":
             return self.manda(200, {"ok": True, "tarea": T1 if g.get("diario") else None, "lista": g.get("diario") or []})
+        if ruta == "/api/asistente/pc/permisos":          # (vista) los «Siempre» de ver fotos de ventanas
+            return self.manda(200, {"ok": True, "fotos": g.get("fotos") or []})
+        if ruta == "/api/asistente/pc/quitar_permiso":
+            c = cuerpo or {}
+            antes = g.get("fotos") or []
+            g["fotos"] = [f for f in antes if not (c.get("tipo") == "foto" and f["clave"] == c.get("clave")
+                                                   and (not c.get("motor") or f["motor"] == c.get("motor")))]
+            return self.manda(200, {"ok": True, "quitados": len(antes) - len(g["fotos"]), "fotos": g["fotos"]})
         if ruta == "/api/asistente/pc/deshacer":
             if g.get("deshacer_400"):
                 return self.manda(400, {"error": g["deshacer_400"]})
@@ -2637,6 +2646,85 @@ class PaginaOrdenador(unittest.TestCase):
         html = leer("index.html")
         self.assertIn("Dejar que el Asistente trabaje en mi ordenador (mis carpetas, documentos y programas). Lo que lea se manda "
                       "a mi servicio de IA. Siempre pide permiso antes de cambiar nada.", html)
+
+
+@unittest.skipUnless(CHROME, "sin Chrome no se puede mirar la página entera")
+class PaginaVista(unittest.TestCase):
+    """(vista, W-1) La tarjeta de la foto, la fila «He mirado…» sin Deshacer y la lista de Ajustes con «Quitar». Ningún
+    <img> sale de lo que traen los eventos del ordenador."""
+    setUpClass = PaginaConGuion.__dict__["setUpClass"]
+    tearDownClass = PaginaConGuion.__dict__["tearDownClass"]
+    abrir, posts, esperar_post = PaginaConGuion.abrir, PaginaConGuion.posts, PaginaConGuion.esperar_post
+    IMGS = "document.querySelectorAll('#a-mensajes img, #a-pc img, #ajustes img, #a-mensajes [src], #a-pc [src]').length"
+
+    def test_w1_tarjeta_de_foto(self):
+        malo = "<img src=x onerror=\"window.__pf=1\">"
+        evs = [tarjeta_pc(1, "vista", ["vez", "siempre", "no"], titulo="¿Dejo que la IA vea una foto de la ventana de «Dibujo»?",
+                          cuerpo=["La foto sale de tu ordenador hacia Gemini."],
+                          aviso="Solo esa ventana, con números encima. La foto no se guarda."),
+               tarjeta_pc(2, "vista", ["vez", "no"], titulo=malo, cuerpo=["data:image/png;base64,iVBORw0KGgo=", malo],
+                          imagen="data:image/png;base64,iVBORw0KGgo=", foto="iVBORw0KGgo=")]
+        self.abrir({"conv": {"mensajes": evs, "tarea": {"id": T1, "estado": "abierta"}}, "ocupada": True})
+        t = self.ch.esperar("(() => { const t = " + LEE_PC + "; return t.length === 2 && t; })()")
+        self.assertEqual([c for c in t[0]["clases"].split() if c != "con-bot"],
+                         ["a-tarjeta-chat", "a-confirmar", "a-tc-pc", "a-tc-pc-vista"])
+        self.assertEqual(t[0]["rotulo"], "Foto")
+        self.assertEqual(t[0]["titulo"], "¿Dejo que la IA vea una foto de la ventana de «Dibujo»?")
+        self.assertEqual(t[0]["cuerpo"], ["La foto sale de tu ordenador hacia Gemini."])
+        self.assertEqual(t[0]["aviso"], "Solo esa ventana, con números encima. La foto no se guarda.")
+        self.assertEqual([b[:2] for b in t[0]["botones"]], [["Solo esta vez", "vez"], ["Siempre", "siempre"], ["No", "no"]])
+        self.assertEqual(t[0]["borde"], 6)
+        acento = self.ch.js("(() => { const p = document.createElement('i'); p.style.color = 'var(--acc)';"
+                            " document.getElementById('tab-asistente').append(p); const c = getComputedStyle(p).color; p.remove();"
+                            " return [c, getComputedStyle(document.querySelector('#a-mensajes .a-tc-pc-vista')).borderLeftColor]; })()")
+        self.assertEqual(acento[0], acento[1])
+        self.assertEqual(t[1]["titulo"], malo)
+        self.assertEqual((t[0]["imgs"], t[1]["imgs"]), (0, 0))
+        self.assertEqual(self.ch.js(self.IMGS), 0)
+        self.assertIsNone(self.ch.js("window.__pf === undefined ? null : window.__pf"))
+
+    def test_w1_fila_de_mirar_sin_deshacer(self):
+        fila = {"id": "m1", "op": "ventanas.mirar", "texto": "He mirado la ventana de Dibujo", "cuando": "10:40", "deshecho": False,
+                "se_puede": False, "vista": True}
+        self.abrir({"conv": {"mensajes": [], "tarea": {"id": T1, "estado": "hecha"}}, "diario": [fila, dict(DIARIO[0])]})
+        p = self.ch.esperar("(() => { const p = " + LEE_PANEL + "; return p.ver && p.filas.length === 2 && p; })()")
+        self.assertEqual(p["filas"][0], {"texto": "He mirado la ventana de Dibujo", "cuando": "10:40", "deshecho": "", "boton": None})
+        self.assertEqual(p["filas"][1]["boton"], ["Deshacer", False])
+        self.assertEqual(p["imgs"], 0)
+        # (aunque llegara «se_puede», una fila de mirar no lleva Deshacer)
+        self.abrir({"conv": {"mensajes": [], "tarea": {"id": T1, "estado": "hecha"}}, "diario": [dict(fila, se_puede=True)]})
+        p = self.ch.esperar("(() => { const p = " + LEE_PANEL + "; return p.ver && p.filas.length === 1 && p; })()")
+        self.assertIsNone(p["filas"][0]["boton"])
+
+    def test_w1_lista_de_ajustes_con_quitar(self):
+        abre = "document.getElementById('btn-ajustes').click(); 1"
+        lee = ("(() => { const d = document.getElementById('aj-fotos'); return {ver: !d.hidden, filas: [...document.querySelectorAll("
+               "'#aj-fotos-lista li')].map((li) => [li.querySelector('.aj-foto-texto').textContent, li.querySelector('button').textContent]),"
+               " nota: d.querySelector('.aj-nota').textContent}; })()")
+        self.abrir({"conv": {"mensajes": [], "tarea": None}})
+        self.ch.js(abre)
+        self.ch.esperar("document.getElementById('ajustes').open")
+        self.esperar_post("/api/asistente/pc/permisos")
+        self.assertFalse(self.ch.js(lee)["ver"])                     # (sin ninguna, oculta)
+        self.ch.js("document.getElementById('ajustes').close(); 1")
+        fotos = [{"clave": "org.ejemplo.Dibujo", "vista": "Dibujo", "motor": "gemini", "nombre_motor": "Gemini", "desde": "2026-12-30"},
+                 {"clave": "org.ejemplo.Fotos", "vista": "<b>Fotos</b>", "motor": "nvidia", "nombre_motor": "NVIDIA (Nemotron)",
+                  "desde": "2026-12-29"}]
+        g = {"conv": {"mensajes": [], "tarea": None}, "fotos": fotos}
+        self.abrir(g)
+        self.ch.js(abre)
+        v = self.ch.esperar("(() => { const v = " + lee + "; return v.ver && v; })()")
+        self.assertEqual(v["nota"], "La IA puede ver siempre fotos de estas ventanas:")
+        self.assertEqual(v["filas"], [["Dibujo · hacia Gemini · desde 2026-12-30", "Quitar"],
+                                      ["<b>Fotos</b> · hacia NVIDIA (Nemotron) · desde 2026-12-29", "Quitar"]])
+        self.ch.js("document.querySelector('#aj-fotos-lista button').click(); 1")
+        self.assertEqual(self.esperar_post("/api/asistente/pc/quitar_permiso"),
+                         [{"tipo": "foto", "clave": "org.ejemplo.Dibujo", "motor": "gemini"}])
+        v = self.ch.esperar("(() => { const v = " + lee + "; return v.filas.length === 1 && v; })()")
+        self.assertEqual(v["filas"][0][1], "Quitar")
+        self.ch.js("document.querySelector('#aj-fotos-lista button').click(); 1")
+        self.ch.esperar("document.getElementById('aj-fotos').hidden")
+        self.assertEqual(self.ch.js("document.querySelectorAll('#ajustes img, #aj-fotos-lista b').length"), 0)
 
 
 # ---------------------------------------------------------------- la IA integrada en la página de verdad (Chrome sin ventana)

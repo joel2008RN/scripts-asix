@@ -1740,7 +1740,9 @@ class IAIntegrada(Base):
     def test_estado_forma_nueva(self):
         self.local(local=[], gemini=[], claves=("gemini",))
         e = motores.estado()
-        self.assertEqual(set(e), {"roto", "hay_motor", "preferido", "en_uso", "servicios", "uso", "ia_local", "buscador"})
+        # (vista: estado() dice también si hay un motor que ve imágenes para mirar ventanas)
+        self.assertEqual(set(e), {"roto", "hay_motor", "preferido", "en_uso", "servicios", "uso", "ia_local", "buscador",
+                                  "vision"})
         self.assertEqual(set(e["servicios"]), {"gemini", "nvidia", "local"})
         self.assertEqual(e["servicios"]["local"], {"puesta": True, "final": "", "usar": True, "listo": True, "por_que": ""})
         self.assertEqual(e["ia_local"]["fase"], "lista")
@@ -1886,3 +1888,321 @@ class BarreraImagenesPC(Base):
         sin = type("SinMarca", (), {})()
         with mock.patch.dict(sys.modules, {"ai": sin}):
             self.assertFalse(motores._imagenes_vedadas())
+
+
+# ================================================================ (vista) la foto de UNA ventana: la única excepción
+# CONTRATO-VISTA §3.5 y §6. Las fotos son de mentira (testkit_pc.foto_falsa: bytes generados en la prueba) y el servicio
+# es el FakeMotor de 127.0.0.1, o `_pedir` cambiado por un doble que revienta: nada sale a la red.
+
+import base64 as _b64
+import re as _re
+import sys as _sys
+
+import testkit_pc
+import pc_base
+import pc_ventanas
+
+FOTO_DATOS = b"\xff\xd8\xff\xe0" + b"FOTO-DE-PRUEBA-M2" * 16
+PREG = [{"role": "user", "content": "PREGUNTA (es un dato) ¿Qué icono amplía?\nMARCAS: de 1 a 1."}]
+
+
+class _Revienta:
+    def __init__(self):
+        self.llamadas = 0
+
+    def __call__(self, *a, **k):
+        self.llamadas += 1
+        raise AssertionError("no se tenía que llamar a la red")
+
+
+class VistaBase(Base):
+    def setUp(self):
+        super().setUp()
+        p = mock.patch.object(pc_ventanas, "pantalla_ajena", lambda: False, create=True)     # (la pantalla es nuestra)
+        p.start()
+        self.addCleanup(p.stop)
+
+    def foto(self, **k):
+        k.setdefault("motor", "gemini")
+        return testkit_pc.foto_falsa(**k)
+
+    def no_imagenes(self):
+        ai.NO_IMAGES.set()          # (la propia captura de la pieza lo enciende: el camino de la foto no lo mira)
+        self.addCleanup(ai.NO_IMAGES.clear)
+
+
+class VistaBarrera(VistaBase):
+    def test_m1_imagen_sigue_cerrada_con_no_images(self):
+        self.motor(gemini=["no"])
+        doble = _Revienta()
+        falso = type("AiFalso", (), {"NO_IMAGES": threading.Event()})()
+        falso.NO_IMAGES.set()
+        with mock.patch.object(motores, "_pedir", doble), mock.patch.dict(_sys.modules, {"ai": falso}):
+            with self.assertRaises(motores.SinMotor) as cm:
+                motores.conversar(HOLA, "charla", "Sistema", imagen=(tka.png_falso(), "image/png"))
+        self.assertEqual((cm.exception.motivo, cm.exception.texto), ("imagen_bloqueada", "No mando imágenes de tu ordenador."))
+        self.assertEqual(doble.llamadas, 0)
+
+    def test_m2_la_foto_sale_una_vez_y_solo_a_su_motor(self):
+        fake = self.motor(gemini=['{"veo": "una lupa", "marca": 1}'], nvidia=["no"], preferido="nvidia")
+        self.no_imagenes()
+        foto = self.foto(datos=FOTO_DATOS)
+        self.assertTrue(foto.vale("gemini"))
+        r = motores.conversar(PREG, "charla", "Sistema de vista", json=True, foto=foto, max_tokens=200)
+        self.assertEqual((r.texto, r.servicio), ('{"veo": "una lupa", "marca": 1}', "gemini"))
+        self.assertEqual(len(fake.seen), 1)
+        p = fake.seen[0]
+        self.assertEqual(p["servicio"], "gemini")
+        self.assertEqual(p["cabeceras"].get("Authorization"), "Bearer " + GEMINI)
+        partes = [c for m in p["cuerpo"]["messages"] if isinstance(m.get("content"), list) for c in m["content"]]
+        imagenes = [c for c in partes if c.get("type") == "image_url"]
+        self.assertEqual(len(imagenes), 1)
+        self.assertEqual(json.dumps(p["cuerpo"]).count("data:image"), 1)
+        url = imagenes[0]["image_url"]["url"]
+        self.assertEqual(url, "data:image/jpeg;base64," + _b64.b64encode(FOTO_DATOS).decode())
+        self.assertFalse(foto.vale("gemini"))
+        self.assertEqual(foto.sacar(), b"")
+        self.assertTrue(ai.NO_IMAGES.is_set())          # (no la apaga)
+
+    def test_m3_lo_que_no_es_una_foto_buena(self):
+        self.motor(gemini=["no"], nvidia=["no"])
+        doble = _Revienta()
+
+        class Hija(pc_base.FotoVentana):
+            __slots__ = ()
+
+        class Parecida:
+            motor, mime, id = "gemini", "image/jpeg", "f1"
+
+            def vale(self, servicio):
+                return True
+
+            def sacar(self):
+                return FOTO_DATOS
+
+            def tirar(self):
+                pass
+
+        sacada = self.foto()
+        sacada.sacar()
+        tirada = self.foto()
+        tirada.tirar()
+        vieja = self.foto()
+        tocada = self.foto()
+        try:
+            object.__setattr__(tocada, "_sello", "0" * 64)
+        except Exception:  # noqa: BLE001
+            tocada = None
+        try:
+            hija = Hija(FOTO_DATOS, app_id="org.ejemplo.Dibujo", app="Dibujo", motor="gemini", ventana="v1", marcas=())
+        except Exception:  # noqa: BLE001
+            hija = None
+        casos = {"dict": {"datos": FOTO_DATOS, "motor": "gemini"}, "parecida": Parecida(), "bytes": FOTO_DATOS,
+                 "sacada": sacada, "tirada": tirada, "tocada": tocada, "hija": hija}
+        with mock.patch.object(motores, "_pedir", doble):
+            for nombre, foto in casos.items():
+                if foto is None:
+                    continue
+                with self.subTest(nombre):
+                    with self.assertRaises(motores.SinMotor) as cm:
+                        motores.conversar(PREG, "charla", "S", foto=foto)
+                    self.assertEqual(cm.exception.motivo, "imagen_bloqueada")
+            with mock.patch.object(pc_base, "_reloj", lambda: vieja.creada + pc_base.FOTO_VIDA + 1):
+                with self.assertRaises(motores.SinMotor):
+                    motores.conversar(PREG, "charla", "S", foto=vieja)
+            with self.assertRaises(ValueError):
+                motores.conversar(PREG, "charla", "S", foto=self.foto(), imagen=(tka.png_falso(), "image/png"))
+            with mock.patch.object(pc_ventanas, "pantalla_ajena", lambda: True, create=True):
+                with self.assertRaises(motores.SinMotor):
+                    motores.conversar(PREG, "charla", "S", foto=self.foto())
+        self.assertEqual(doble.llamadas, 0)
+
+    def test_m3_sin_plan_b_y_motor_que_no_ve(self):
+        doble = _Revienta()
+        self.motor(nvidia=["no"], gemini=["no"], claves=("nvidia",))          # (sin clave de Gemini)
+        with mock.patch.object(motores, "_pedir", doble):
+            with self.assertRaises(motores.SinMotor) as cm:
+                motores.conversar(PREG, "charla", "S", foto=self.foto(motor="gemini"))
+            self.assertEqual(cm.exception.motivo, "sin_vision")
+            poner_conf(NVIDIA={"model": "nvidia/nemotron-sin-vista"})
+            motores._olvidar()
+            with self.assertRaises(motores.SinMotor) as cm:
+                motores.conversar(PREG, "charla", "S", foto=self.foto(motor="nvidia"))
+            self.assertEqual(cm.exception.motivo, "sin_vision")
+        self.assertEqual(doble.llamadas, 0)
+
+    def test_m3_un_modelo_que_no_ve_nunca_aunque_lo_den_las_listas(self):
+        # (aunque `modelos` diera uno que no ve, la foto no va a él)
+        doble = _Revienta()
+        self.motor(nvidia=["no"], claves=("nvidia",))
+        with mock.patch.object(motores, "modelos", lambda serv, papel, imagen=False, reserva=False, data=None:
+                               ["nvidia/nemotron-sin-vista"]), mock.patch.object(motores, "_pedir", doble):
+            with self.assertRaises(motores.SinMotor) as cm:
+                motores.conversar(PREG, "charla", "S", foto=self.foto(motor="nvidia"))
+        self.assertEqual(cm.exception.motivo, "sin_vision")
+        self.assertEqual(doble.llamadas, 0)
+
+    def test_m3_un_fallo_no_prueba_otro_motor(self):
+        fake = self.motor(gemini=[{"status": 500}], nvidia=["no tenía que llegar"])
+        foto = self.foto()
+        with self.assertRaises(motores.SinMotor) as cm:
+            motores.conversar(PREG, "charla", "S", foto=foto)
+        self.assertEqual([p["servicio"] for p in fake.seen], ["gemini"])
+        self.assertIs(cm.exception.foto_salida, True)          # (ya había salido: el panel lo dirá)
+        self.assertFalse(foto.vale("gemini"))
+
+    def test_m3_la_ia_integrada_nunca(self):
+        with self.assertRaises(ValueError):
+            testkit_pc.foto_falsa(motor="local")
+        foto = self.foto()
+        self.assertFalse(foto.vale("local"))
+        doble = _Revienta()
+        with tka.servicios_falsos(), mock.patch.object(motores, "_pedir", doble):          # (sin claves: nadie)
+            with self.assertRaises(motores.SinMotor) as cm:
+                motores.conversar(PREG, "charla", "S", foto=foto)
+            self.assertEqual(cm.exception.motivo, "sin_vision")
+        self.assertIs(cm.exception.foto_salida, False)
+        self.assertEqual(doble.llamadas, 0)
+        self.assertFalse(foto.vale("gemini"))          # (aunque no haya salido, ya no vale)
+
+
+class VistaRemate(VistaBase):
+    """(remate) Un error DESPUÉS de mandar la foto (Parar, la red, otro) lo dice siempre, para el panel; y el
+    interruptor se mira otra vez justo antes de mandarla, tras esperar el cupo."""
+
+    def test_cualquier_error_tras_salir_lleva_foto_salida(self):
+        self.motor(gemini=["no tenía que llegar"])
+        for error in (motores.Cancelado, OSError, RuntimeError):
+            foto = self.foto()
+            salieron = []
+
+            def una_peticion(*a, error=error, **k):
+                salieron.append(a[6][0])          # (la imagen ya va en la petición)
+                raise error()
+            with mock.patch.object(motores, "_una_peticion", una_peticion):
+                with self.assertRaises(error) as cm:
+                    motores.conversar(PREG, "charla", "S", foto=foto)
+            self.assertEqual(len(salieron), 1, error)
+            self.assertIs(getattr(cm.exception, "foto_salida", None), True, error)
+            self.assertFalse(foto.vale("gemini"))
+
+    def test_el_interruptor_se_mira_tras_esperar_el_cupo(self):
+        fake = self.motor(gemini=['{"veo": "x", "marca": 0}'])
+        encendido = {"si": True}
+        foto = self.foto()
+        with mock.patch.object(motores, "_turno", lambda s: 5.0), \
+                mock.patch.object(motores, "_dormir", lambda seg, cancelar: encendido.update(si=False)):
+            with self.assertRaises(motores.SinMotor) as cm:
+                motores.conversar(PREG, "charla", "S", foto=foto, seguir=lambda: encendido["si"])
+        self.assertEqual(fake.seen, [])
+        self.assertIs(cm.exception.foto_salida, False)
+        self.assertFalse(foto.vale("gemini"))
+        foto = self.foto()                           # (encendido: sale)
+        r = motores.conversar(PREG, "charla", "S", foto=foto, seguir=lambda: True)
+        self.assertEqual(len(fake.seen), 1)
+        self.assertEqual(r.servicio, "gemini")
+
+
+class VistaCodigo(unittest.TestCase):
+    """M-4: lectura del código fuente. La foto solo tiene una puerta y está a la vista."""
+
+    COMENTARIO = "# EXCEPCIÓN DE LA BARRERA DE IMÁGENES (vista):"
+
+    def fuentes(self):
+        base = os.path.dirname(os.path.abspath(motores.__file__))
+        for n in sorted(os.listdir(base)):
+            if n.endswith(".py") and not n.startswith(("tests_", "testkit")) and n != "testkit.py":
+                with open(os.path.join(base, n), encoding="utf-8") as f:
+                    yield n, f.read()
+
+    def test_m4_una_sola_puerta(self):
+        con_foto, sacar, image_url, comentario = [], [], [], []
+        for n, texto in self.fuentes():
+            for m in _re.finditer(r"conversar\(", texto):
+                trozo, nivel, i = "", 0, m.end() - 1
+                for i in range(m.end() - 1, min(len(texto), m.end() + 2000)):
+                    c = texto[i]
+                    nivel += c == "("
+                    nivel -= c == ")"
+                    if nivel == 0:
+                        break
+                trozo = texto[m.end():i]
+                if _re.search(r"\bfoto\s*=", trozo) and not texto[max(0, m.start() - 4):m.start()].endswith("def "):
+                    con_foto.append(n)
+            if _re.search(r"\.\s*sacar\s*\(\s*\)", _codigo(texto)):          # (la de la foto no lleva datos: pc_docs tiene otra)
+                sacar.append(n)
+            for m in _re.finditer(r'"image_url"', texto):
+                image_url.append((n, _funcion(texto, m.start())))
+            comentario += [(n, _funcion(texto, m.start())) for m in _re.finditer(_re.escape(self.COMENTARIO), texto)]
+        self.assertEqual(con_foto, ["herramientas.py"])
+        self.assertEqual(sorted(set(sacar)), ["motores.py"])
+        self.assertTrue(image_url)
+        # (ai.py y eyes.py son los de las máquinas virtuales, de antes y en NO TOCAR: sus capturas son de la máquina, no
+        # de este ordenador. Cualquier otro sitio nuevo hace fallar la prueba.)
+        self.assertEqual({x for x in image_url}, {("motores.py", "_cuerpo"), ("ai.py", "_with_image"), ("eyes.py", "_point")})
+        self.assertEqual(sorted(comentario), sorted([("herramientas.py", "consultar_foto"), ("motores.py", "_conversar_foto"),
+                                                     ("pc_puente.py", "_hacer_mirar")]))
+
+
+def _codigo(texto):
+    """El código sin comentarios y con cada texto (docstrings incluidos) cambiado por TXT."""
+    import io
+    import tokenize
+    out = []
+    for t in tokenize.generate_tokens(io.StringIO(texto).readline):
+        if t.type == tokenize.COMMENT:
+            continue
+        out.append("TXT" if t.type in (tokenize.STRING, getattr(tokenize, "FSTRING_MIDDLE", -1)) else t.string)
+    return " ".join(out)
+
+
+def _funcion(texto, pos):
+    """El nombre de la función (def) en la que cae esa posición del texto."""
+    antes = [m for m in _re.finditer(r"^\s*def (\w+)\(", texto, _re.M) if m.start() < pos]
+    return antes[-1].group(1) if antes else ""
+
+
+class VistaMotorVision(Base):
+    def setUp(self):
+        super().setUp()
+        self.doble = _Revienta()
+        p = mock.patch.object(motores, "_pedir", self.doble)
+        p.start()
+        self.addCleanup(p.stop)
+
+    def tearDown(self):
+        self.assertEqual(self.doble.llamadas, 0)
+        super().tearDown()
+
+    def test_m5_sin_claves(self):
+        with tka.servicios_falsos():
+            self.assertIsNone(motores.motor_vision())
+            self.assertFalse(motores.estado()["vision"])
+
+    def test_m5_gemini_con_clave(self):
+        self.motor(gemini=["no"], claves=("gemini",))
+        v = motores.motor_vision()
+        self.assertEqual((v["servicio"], v["nombre"]), ("gemini", "Gemini"))
+        self.assertTrue(v["modelo"])
+        self.assertTrue(motores.estado()["vision"])
+        self.assertEqual(set(v), {"servicio", "nombre", "modelo"})
+
+    def test_m5_nvidia_sin_vl(self):
+        self.motor(nvidia=["no"], claves=("nvidia",))
+        self.assertEqual(motores.motor_vision()["servicio"], "nvidia")          # (de fábrica, su modelo grande es -vl-)
+        poner_conf(NVIDIA={"model": "nvidia/nemotron-sin-vista"})
+        motores._olvidar()
+        self.assertIsNone(motores.motor_vision())
+        self.assertFalse(motores.estado()["vision"])
+
+    def test_m5_un_candidato_que_no_ve_no_cuenta(self):
+        self.motor(nvidia=["no"], claves=("nvidia",))
+        with mock.patch.object(motores, "candidatos", lambda papel, imagen=False: [
+                {"servicio": "nvidia", "modelo": "nvidia/nemotron-sin-vista", "rapido": False}]):
+            self.assertIsNone(motores.motor_vision())
+
+    def test_m5_solo_la_ia_integrada(self):
+        with tka.servicios_falsos(), mock.patch.object(motores, "candidatos",
+                                                       lambda papel, imagen=False: [{"servicio": "local", "modelo": "m",
+                                                                                     "rapido": False}]):
+            self.assertIsNone(motores.motor_vision())

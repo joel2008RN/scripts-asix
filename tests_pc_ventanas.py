@@ -7,8 +7,12 @@ el doble (y así fallarían).
 """
 import testkit  # noqa: F401
 import testkit_pc
+import hashlib
+import io
 import json
 import os
+import re
+import sys
 import threading
 import unittest
 from unittest import mock
@@ -16,322 +20,10 @@ from unittest import mock
 import pc_base as B
 import pc_ventanas as W
 
-LISTO = ("showing", "visible", "enabled", "sensitive")
-_NUMERO = iter(range(1, 10 ** 9))
+from testkit_pc import ESPACIO, LISTO, TAB, CapturaF, EscritorioF, ManosF, NodoF  # noqa: E402,F401  (los dobles)
 
 
-# ================================================================ los dobles
-
-class NodoF:
-    """Un elemento de accesibilidad de mentira, con la misma cara que pc_ventanas._NodoReal."""
-
-    def __init__(self, papel, nombre="", hijos=(), estados=LISTO, acciones=(), texto=None, editable=False,
-                 seleccion=False, valor=None, caja=None, al_accion=None, acepta_texto=True, pid=0, toolkit="gtk",
-                 ifs=None, desc="", etiquetas=(), enfoca=True, al_espacio=None):
-        self.papel_, self.nombre_ = papel, nombre
-        self.hijos = list(hijos)
-        self.estados_ = set(estados)
-        if editable:
-            self.estados_.add("editable")
-            texto = "" if texto is None else texto
-        self.acciones_ = list(acciones)
-        self.texto_ = texto
-        self.editable, self.seleccion, self.valor_, self.caja_ = editable, seleccion, valor, caja
-        self.al_accion, self.acepta_texto, self.pid_, self.toolkit_ = al_accion, acepta_texto, pid, toolkit
-        self.ifs = None if ifs is None else frozenset(ifs)       # (las interfaces EXACTAS del volcado, si se dan)
-        self.desc_, self.etiquetas_, self.enfoca, self.al_espacio = desc, list(etiquetas), enfoca, al_espacio
-        self.sel_fn = None                                       # (lo que devuelve Selection: si no, los hijos «selected»)
-        self.escena = None
-        self.n = next(_NUMERO)
-        self.elegidos = []
-        self.pulsado = []                                        # (las acciones hechas en ESTE nodo)
-        self.enfocado = False
-
-    def papel(self):
-        return self.papel_
-
-    def nombre(self):
-        return self.nombre_
-
-    def estados(self):
-        return frozenset(self.estados_)
-
-    def interfaces(self):
-        if self.ifs is not None:
-            return self.ifs
-        f = {"Component"}
-        if self.acciones_:
-            f.add("Action")
-        if self.texto_ is not None:
-            f.add("Text")
-        if self.editable:
-            f |= {"EditableText", "Text"}
-        if self.seleccion:
-            f.add("Selection")
-        if self.valor_ is not None:
-            f.add("Value")
-        return frozenset(f)
-
-    def n_hijos(self):
-        return len(self.hijos)
-
-    def hijo(self, i):
-        return self.hijos[i] if 0 <= i < len(self.hijos) else None
-
-    def acciones(self):
-        return list(self.acciones_)
-
-    def descripcion(self):
-        return self.desc_
-
-    def etiquetas(self):
-        return list(self.etiquetas_)
-
-    def seleccionados(self):
-        if self.sel_fn is not None:
-            return list(self.sel_fn())
-        return [h for h in self.hijos if "selected" in h.estados_]
-
-    def accion(self, i):
-        self.escena.hechas.append((self.nombre_, self.acciones_[i]))
-        self.pulsado.append(self.acciones_[i])
-        if self.al_accion:
-            self.al_accion(self)
-        return True
-
-    def n_letras(self):
-        return len(self.texto_ or "")
-
-    def texto(self, desde, hasta):
-        return (self.texto_ or "")[desde:hasta]
-
-    def valor(self):
-        return self.valor_
-
-    def poner_texto(self, s):
-        self.escena.hechas.append((self.nombre_, "poner_texto"))
-        if self.acepta_texto:
-            self.texto_ = s
-        return self.acepta_texto
-
-    def insertar(self, pos, s):
-        self.escena.hechas.append((self.nombre_, "insertar"))
-        if self.acepta_texto:
-            self.texto_ = self.texto_[:pos] + s + self.texto_[pos:]
-        return self.acepta_texto
-
-    def elegir_hijo(self, i):
-        self.escena.hechas.append((self.nombre_, f"elegir {i}"))
-        self.elegidos.append(i)
-        for k, h in enumerate(self.hijos):           # (como en GTK: la elegida queda «selected» y las demás no)
-            if "selectable" in h.estados_ or k == i:
-                h.estados_.discard("selected")
-        if 0 <= i < len(self.hijos):
-            self.hijos[i].estados_.add("selected")
-        return True
-
-    def enfocar(self):
-        if not self.enfoca:                          # (GTK 4: Component.grab_focus falla, «atspi_error (1)»)
-            return False
-        self.escena.poner_foco(self)
-        return True
-
-    def caja(self):
-        return self.caja_
-
-    def pid(self):
-        return self.pid_
-
-    def toolkit(self):
-        return self.toolkit_
-
-    def clave(self):
-        return f"/obj/{self.n}"
-
-
-TAB, ESPACIO = 0xff09, 0x20
-
-
-class ManosF:
-    """Teclado y ratón de mentira: apuntan todo. `al_letra(n)` se llama tras cada letra."""
-
-    raton = True
-
-    def __init__(self, escena):
-        self.escena = escena
-        self.letras, self.combos, self.clics = [], [], []
-        self.al_letra = None
-
-    def combinacion(self, mods, tecla):
-        self.combos.append((tuple(mods), tecla))
-        f = self.escena.foco
-        if f is not None and tecla == ord("a") and mods and f.editable:
-            self.escena.seleccion_todo = True
-        if tecla == TAB and not mods and f is not None and f.editable and "multi-line" in f.estados_:
-            f.texto_ += "\t"                         # (Tab a secas en un campo de varias líneas escribe un tabulador)
-        elif tecla == TAB:
-            self.escena.tab()
-        elif tecla == ESPACIO and not mods and f is not None:
-            if f.al_espacio is not None:
-                f.al_espacio(f)
-            elif not f.acciones_ and ("checkable" in f.estados_ or f.papel_ in ("check box", "radio button")):
-                f.estados_ ^= {"checked"}
-            elif f.al_accion is not None:
-                f.al_accion(f)
-
-    def letra(self, ch):
-        self.letras.append(ch)
-        f = self.escena.foco
-        if f is not None and f.editable:
-            if self.escena.seleccion_todo:
-                f.texto_, self.escena.seleccion_todo = "", False
-            f.texto_ += ch
-        if self.al_letra:
-            self.al_letra(len(self.letras))
-
-    def clic(self, x, y):
-        self.clics.append((x, y))
-
-
-class CapturaF:
-    def __init__(self, cajas):
-        self.cajas, self.veces = cajas, 0
-
-    def leer(self, caja):
-        self.veces += 1
-        return [dict(c) for c in self.cajas]
-
-
-class EscritorioF:
-    """El escritorio de mentira: aplicaciones, procesos, reloj, teclado, ratón, lector y programas instalados."""
-
-    def __init__(self):
-        self.apps_ = []
-        self.procesos = {1000: {"exe": "/usr/bin/python3", "linea": ["python3", "server.py"], "padre": 999},
-                         999: {"exe": "/usr/bin/python3", "linea": ["python3", "ventana.py"], "padre": 1}}
-        self.t = 0.0
-        self.tic = 0.0
-        self.hechas = []
-        self.foco = None
-        self.seleccion_todo = False
-        self.manos_ = None
-        self.captura_ = None
-        self.mutter_ = False
-        self.al_dormir = []
-        self.programas_ = {}
-        self.sueltos = 0
-
-    # -- montar
-    def app(self, nombre, pid, exe, ventanas, toolkit="gtk", linea=None, padre=1):
-        a = NodoF("application", nombre, ventanas, pid=pid, toolkit=toolkit)
-        self.apps_.append(a)
-        self.procesos[pid] = {"exe": exe, "linea": linea or [exe], "padre": padre}
-        self._atar(a)
-        return a
-
-    def _atar(self, n):
-        n.escena = self
-        for h in n.hijos:
-            self._atar(h)
-
-    def atar(self, n):
-        self._atar(n)
-        return n
-
-    # -- el foco del teclado (estado «focused», como lo da la accesibilidad de verdad)
-    def _todos(self, n):
-        yield n
-        for h in n.hijos:
-            yield from self._todos(h)
-
-    def poner_foco(self, nodo):
-        for a in self.apps_:
-            for x in self._todos(a):
-                x.estados_.discard("focused")
-        if nodo is not None:
-            nodo.estados_.add("focused")
-        self.foco = nodo
-
-    def delante(self):
-        for a in self.apps_:
-            for w in a.hijos:
-                if "active" in w.estados_:
-                    return w
-        return None
-
-    def orden_tab(self, ventana):
-        out = []
-
-        def ir(x):
-            if "showing" not in x.estados_ and x is not ventana:
-                return
-            if "focusable" in x.estados_ and x.estados_ & {"sensitive", "enabled"}:
-                out.append(x)
-                if x.papel_ in ("push button", "toggle button", "check box", "radio button", "text", "entry",
-                                "password text", "list item"):
-                    return
-            for h in x.hijos:
-                ir(h)
-        ir(ventana)
-        return [x for x in out if not self.fuera_de_tab(x)]
-
-    def fuera_de_tab(self, x):
-        return getattr(x, "sin_tab", False)
-
-    def tab(self):
-        w = self.delante()
-        if w is None:
-            return
-        orden = self.orden_tab(w)
-        if not orden:
-            return
-        k = orden.index(self.foco) if self.foco in orden else -1
-        self.poner_foco(orden[(k + 1) % len(orden)])
-
-    # -- la cara de pc_ventanas._EscritorioReal
-    def reloj(self):
-        self.t += self.tic
-        return self.t
-
-    def dormir(self, s):
-        self.t += s
-        for f in list(self.al_dormir):
-            f(self)
-
-    def a11y(self):
-        return self
-
-    def apps(self):
-        return list(self.apps_)
-
-    def exe(self, pid):
-        return self.procesos.get(pid, {}).get("exe", "")
-
-    def linea(self, pid):
-        return list(self.procesos.get(pid, {}).get("linea", []))
-
-    def padre(self, pid):
-        return self.procesos.get(pid, {}).get("padre", 0)
-
-    def yo(self):
-        return 1000
-
-    def buscar_programa(self, nombre, idioma):
-        e = self.programas_.get(nombre.lower())
-        return (dict(e), []) if e else (None, ["Editor X"])
-
-    def mutter(self):
-        return self.mutter_
-
-    def manos(self):
-        return self.manos_
-
-    def captura(self):
-        return self.captura_
-
-    def soltar(self):
-        self.sueltos += 1
-
+# ================================================================ los dobles: en testkit_pc (§10 de CONTRATO-VISTA)
 
 def boton(nombre, acciones=("click",), **k):
     return NodoF("push button", nombre, acciones=acciones, **k)
@@ -676,7 +368,7 @@ class Catalogo(Caso):
             self.assertGreater(d["segundos"], 0)
             for idioma in B.IDIOMAS:
                 self.assertTrue(W.describir(op, {"_app": "Editor X", "_elemento": "Guardar", "segundos": 5}, idioma))
-        self.assertEqual({o for o, d in W.OPS.items() if d["nivel"] == 0}, {"abiertas", "leer", "esperar"})
+        self.assertEqual({o for o, d in W.OPS.items() if d["nivel"] == 0}, {"abiertas", "leer", "esperar", "mirar"})
 
     def test_textos_en_tres_idiomas_y_sin_marcas_comerciales(self):
         for clave, trio in W.TEXTOS.items():
@@ -2577,6 +2269,851 @@ class Cerrojo(testkit_pc.CasoPC):
         with mock.patch.object(W, "ESCRITORIO", esc):
             W.soltar()
         self.assertEqual(esc.sueltos, 1)
+
+
+# ================================================================ (vista) mirar una ventana: su foto para la IA que ve
+# Todas con capturas FINGIDAS (imágenes generadas aquí por CapturaF de testkit_pc): ninguna foto de la pantalla.
+
+VISTA_G = {"servicio": "gemini", "nombre": "Gemini", "modelo": "modelo-de-prueba"}
+CAJA = (100, 80, 300, 200)
+PREGUNTA = "¿Dónde está el botón de capas?"
+
+
+class PruebasMirar(Caso):
+    def setUp(self):
+        super().setUp()
+        self.sistema.entorno_.update(XDG_SESSION_TYPE="x11")        # (en X11 el sitio de la ventana es de la pantalla)
+        self.ctx.vision = dict(VISTA_G)
+        self.cap = CapturaF([{"text": "Capas", "x": 300, "y": 200, "w": 50, "h": 16, "score": 0.9}],
+                            iconos=[(250, 150, 24, 24)])
+        self.esc.captura_ = self.cap
+        self.manos = self.esc.manos_ = ManosF(self.esc)
+
+    # -- ayudas
+    def dibujo(self, hijos=None, activa=True, caja=CAJA, nombre="Dibujo", pid=3300, exe="/usr/bin/dibujo"):
+        if hijos is None:
+            hijos = [boton("Guardar", caja=(110, 90, 60, 20)),
+                     NodoF("push button", "", acciones=("click",), caja=(180, 90, 20, 20)),    # (un botón sin nombre)
+                     etiqueta("Zoom", caja=(110, 250, 40, 14))]
+        self.win = ventana(f"Lienzo - {nombre}", hijos, activa=activa, caja=caja)
+        self.esc.app(nombre, pid, exe, [self.win])
+        return self.win
+
+    def aid(self, pid=3300):
+        return W.app_id(pid)
+
+    def todo_dado(self, pid=3300, para="ver", motor="gemini"):
+        self.permitir(pid, para=para)
+        B.dar_foto(self.aid(pid), motor, "vez", self.ctx)
+
+    def mirar(self, vref, pregunta=PREGUNTA, ctx=None):
+        r, foto = W.mirar({"ventana": vref, "pregunta": pregunta}, ctx or self.ctx)
+        self.assertEqual(set(r), set(B.CLAVES_RESULTADO))
+        texto = json.dumps(r, ensure_ascii=False)             # (solo texto: ni bytes ni objetos)
+        self.assertNotIn("FotoVentana", texto)
+        self.assertFalse(any(isinstance(x, (bytes, bytearray)) for x in r.values()))
+        if foto is not None:
+            self.assertIs(type(foto), B.FotoVentana)
+        return r, foto
+
+    def listo_foto(self, **k):
+        self.dibujo(**k)
+        self.todo_dado(k.get("pid", 3300))
+        return self.vref(app=k.get("nombre", "Dibujo"))
+
+    def sin_foto(self, r, foto, estado="no_puedo"):
+        self.assertEqual(r["estado"], estado, r["obs"])
+        self.assertIsNone(foto)
+
+    # -- P-1: sin visión o con la IA integrada, no existe
+    def test_p01_sin_vision_ni_ia_integrada(self):
+        v = self.listo_foto()
+        for vision, local in ((None, False), ({"servicio": "local"}, False), ({"servicio": "otro"}, False), (VISTA_G, True)):
+            ctx = B.Ctx(idioma="es", parar=lambda: False, local=local, refs=self.ctx.refs, concedido=self.ctx.concedido,
+                        vision=vision)
+            r, foto = self.mirar(v, ctx=ctx)
+            self.sin_foto(r, foto)
+            self.assertEqual(r["texto"], "Tu servicio de IA no ve imágenes: no puedo mirar ventanas.")
+        self.assertEqual(self.cap.fotos, [])
+        self.assertEqual(self.cap.encimas, [])
+        for args in ({"ventana": v, "pregunta": PREGUNTA}, {}, {"ventana": "v99"}):
+            r = W.hacer("mirar", args, self.ctx)
+            self.assertEqual(r["estado"], "no_puedo")
+            self.assertIn("mirar solo va por su puerta", r["obs"])
+        self.assertEqual(self.cap.fotos, [])
+
+    def test_p01b_validar_y_alias(self):
+        self.dibujo()
+        v = self.vref(app="Dibujo")
+        a, motivo = W.validar("mirar", {"ventana": v, "pregunta": "  algo  "}, self.ctx)
+        self.assertIsNone(motivo)
+        self.assertEqual((a["ventana"], a["pregunta"], a["_app"]), (v, "algo", "Dibujo"))
+        for malo in ({"ventana": v}, {"ventana": v, "pregunta": "x" * 161}, {"ventana": v, "pregunta": "a\nb"},
+                     {"ventana": "e1", "pregunta": "x"}, {"pregunta": "x"}):
+            self.assertIsNotNone(W.validar("mirar", malo, self.ctx)[1], malo)
+        self.assertIsNone(W.validar("mirar", {"ventana": v, "pregunta": "x" * 160}, self.ctx)[1])
+        self.assertEqual(W.ALIAS_OPS, {"ver": "mirar", "foto": "mirar", "captura": "mirar", "mira": "mirar"})
+        self.assertEqual(W.OPS["mirar"], {"nivel": 0, "args": ("ventana", "pregunta"), "segundos": 40})
+        self.assertEqual(W.nivel("mirar", a, self.ctx), 0)
+        self.assertEqual([W.describir("mirar", {"_app": "Dibujo"}, i) for i in ("es", "ca", "en")],
+                         ["Mirar la ventana de Dibujo", "Mirar la finestra de Dibujo", "Look at the Dibujo window"])
+
+    # -- P-2: sin permiso de leer la aplicación, su tarjeta (y ninguna foto)
+    def test_p02_sin_permiso_de_leer(self):
+        self.dibujo()
+        B.dar_foto(self.aid(), "gemini", "vez", self.ctx)        # (el de foto solo no basta)
+        v = self.vref(app="Dibujo")
+        with mock.patch.object(self.esc, "captura", wraps=self.esc.captura) as captura:
+            r, foto = self.mirar(v)
+            captura.assert_not_called()                          # (nada de la pantalla antes del paso 10)
+        self.sin_foto(r, foto, "necesita_permiso")
+        self.assertEqual((r["permiso"]["tipo"], r["permiso"]["para"]), ("app", "ver"))
+        self.assertEqual(self.cap.fotos, [])
+
+    # -- P-3: la tarjeta de foto, con sus textos en los tres idiomas
+    def test_p03_tarjeta_de_foto(self):
+        v = self.listo_foto()
+        self.ctx.concedido.discard(("foto", self.aid(), "gemini"))
+        esperado = {
+            "es": ("¿Dejo que la IA vea una foto de la ventana de «Dibujo»?", "La foto sale de tu ordenador hacia Gemini.",
+                   "Solo esa ventana, con números encima. La foto no se guarda."),
+            "ca": ("Deixo que la IA vegi una foto de la finestra de «Dibujo»?", "La foto surt del teu ordinador cap a Gemini.",
+                   "Només aquesta finestra, amb números a sobre. La foto no es desa."),
+            "en": ("Can the AI see a photo of the «Dibujo» window?", "The photo leaves your computer and goes to Gemini.",
+                   "Only that window, with numbers on it. The photo is not kept.")}
+        for idioma, (texto, sale, aviso) in esperado.items():
+            self.ctx.idioma = idioma
+            r, foto = self.mirar(v)
+            self.sin_foto(r, foto, "necesita_permiso")
+            p = r["permiso"]
+            self.assertEqual((p["texto"], p["sale"], p["aviso"], r["texto"]), (texto, sale, aviso, texto))
+            self.assertEqual({k: p[k] for k in ("tipo", "clave", "vista", "motor", "para", "toda_casa", "opciones")},
+                             {"tipo": "foto", "clave": self.aid(), "vista": "Dibujo", "motor": "gemini", "para": "foto",
+                              "toda_casa": False, "opciones": ["vez", "siempre", "no"]})
+        self.assertEqual(self.cap.fotos, [])
+        self.ctx.idioma = "es"
+        self.assertFalse(B.responder_tarjeta(p, "no", self.ctx))
+        self.sin_foto(*self.mirar(v), "necesita_permiso")
+        self.assertTrue(B.responder_tarjeta(p, "vez", self.ctx))
+        r, foto = self.mirar(v)
+        self.assertEqual(r["estado"], "hecho", r["obs"])
+        self.assertIsNotNone(foto)
+        self.assertEqual(r["texto"], "He hecho una foto de la ventana de Dibujo.")
+
+    # -- P-4: el permiso de foto es aparte, por aplicación Y motor
+    def test_p04_permisos_independientes(self):
+        aid = self.aid() if self.dibujo() else None
+        self.assertEqual(B.permiso_foto(aid, "gemini", self.ctx), "falta")
+        B.dar_app(aid, "manejar", "siempre", self.ctx)                    # (manejar no da foto)
+        self.assertEqual(B.permiso_foto(aid, "gemini", self.ctx), "falta")
+        B.quitar_app(aid)
+        self.assertEqual(B.dar_foto(aid, "gemini", "siempre", self.ctx, "Dibujo")["como"], "siempre")
+        self.assertEqual(B.permiso_foto(aid, "gemini", None), "si")
+        self.assertEqual(B.permiso_foto(aid, "nvidia", self.ctx), "falta")      # (un motor no da el otro)
+        self.assertEqual(B.permiso_app(aid, "ver", self.ctx), "preguntar")       # (foto no da leer)
+        for motor in ("local", "otro", "", None):
+            self.assertEqual(B.permiso_foto(aid, motor, self.ctx), "nunca")
+            self.assertIsNone(B.dar_foto(aid, motor, "vez", self.ctx))
+        for nunca in ("gnome-terminal-server-abc123", "org.gnome.seahorse-abc123", "kitty-abc123"):
+            self.assertEqual(B.permiso_foto(nunca, "gemini", self.ctx), "nunca")
+            self.assertIsNone(B.dar_foto(nunca, "gemini", "siempre", self.ctx))
+        B.dar_foto(aid, "gemini", "siempre", self.ctx, "Dibujo")                 # (sin repetir)
+        B.dar_foto(aid, "nvidia", "siempre", self.ctx, "Dibujo")
+        fotos = B.permisos()["fotos"]
+        self.assertEqual(sorted((f["clave"], f["motor"], f["vista"], f["nombre_motor"]) for f in fotos),
+                         [(aid, "gemini", "Dibujo", "Gemini"), (aid, "nvidia", "Dibujo", "NVIDIA (Nemotron)")])
+        self.assertTrue(all(len(f["desde"]) == 10 for f in fotos))
+        self.assertEqual(B.quitar_foto(aid, "nvidia"), 1)
+        self.assertEqual(B.permiso_foto(aid, "nvidia", None), "falta")
+        self.assertEqual(B.quitar_foto(aid), 1)
+        self.assertEqual(B.permiso_foto(aid, "gemini", None), "falta")
+        self.assertEqual(B.permisos()["fotos"], [])
+        self.assertIsNotNone(B.dar_foto(aid, "nvidia", "vez", self.ctx))         # («vez»: solo en esta tarea)
+        self.assertEqual(B.permiso_foto(aid, "nvidia", self.ctx), "si")
+        self.assertEqual(B.permiso_foto(aid, "nvidia", None), "falta")
+        self.assertEqual(B.permiso_foto(aid, "gemini", self.ctx), "falta")
+
+    # -- P-5: solo la ventana de delante, y la foto es de SU caja
+    def test_p05_solo_la_de_delante(self):
+        v = self.listo_foto(activa=False)
+        self.ctx.concedido.discard(("foto", self.aid(), "gemini"))
+        r, foto = self.mirar(v)                   # (lo de delante se mira antes que el permiso de foto)
+        self.sin_foto(r, foto, "necesita_alumno")
+        B.dar_foto(self.aid(), "gemini", "vez", self.ctx)
+        otra = ventana("Otra", [boton("Vale")], activa=True, caja=(0, 0, 800, 600))
+        self.esc.app("Otra", 3400, "/usr/bin/otra", [otra])
+        r, foto = self.mirar(v)
+        self.sin_foto(r, foto, "necesita_alumno")
+        self.assertEqual(r["texto"], "Pon delante la ventana de Dibujo y vuelve a pedírmelo.")
+        self.assertEqual(self.cap.fotos, [])
+        otra.estados_.discard("active")
+        self.win.estados_.add("active")
+        r, foto = self.mirar(v)
+        self.assertEqual(r["estado"], "hecho", r["obs"])
+        self.assertEqual(self.cap.fotos, [CAJA])                  # (nunca la de otra ventana ni la pantalla)
+
+    # -- P-6: el recorte, exacto
+    def test_p06_recorte_exacto(self):
+        from PIL import Image, ImageDraw
+        fondo = Image.new("RGB", (800, 600), (255, 0, 0))
+        ImageDraw.Draw(fondo).rectangle((100, 80, 399, 279), fill=(0, 0, 255))        # (la ventana: 300×200 en 100,80)
+        r = W._recortar(fondo, {"x": 0, "y": 0, "scale": 1}, CAJA)
+        self.assertEqual(r.size, (300, 200))
+        self.assertEqual(r.getcolors(), [(300 * 200, (0, 0, 255))])                  # (ni un píxel del fondo)
+        r2 = W._recortar(fondo, {"x": 1920, "y": 0, "scale": 1.0}, (2020, 80, 300, 200))   # (segundo monitor)
+        self.assertEqual(r2.getcolors(), [(300 * 200, (0, 0, 255))])
+        for mon, caja in (({"x": 0, "y": 0, "scale": 1}, (600, 80, 300, 200)),     # medio fuera
+                          ({"x": 0, "y": 0, "scale": 1}, (-10, 80, 300, 200)),
+                          ({"x": 0, "y": 0, "scale": 2}, CAJA),                      # escala 2
+                          ({"x": 0, "y": 0, "scale": 1.25}, CAJA),
+                          ({"x": 0, "y": 0, "scale": 1}, (100, 80, 19, 200)),        # menos de 20 px
+                          ({"x": 0, "y": 0, "scale": 1}, None)):
+            self.assertIsNone(W._recortar(fondo, mon, caja), (mon, caja))
+
+    # -- P-7: con algo encima (o sin saberlo), no
+    def test_p07_algo_encima(self):
+        v = self.listo_foto()
+        for encima in (["v9"], None):
+            self.cap.encima_ = encima
+            r, foto = self.mirar(v)
+            self.sin_foto(r, foto)
+            self.assertEqual(r["texto"], "Hay otra ventana encima: no hago la foto.")
+        self.assertEqual(self.cap.fotos, [])
+        self.esc.captura_ = None
+        r, foto = self.mirar(v)
+        self.sin_foto(r, foto)
+        self.assertEqual(r["texto"], "No he podido hacer la foto.")
+
+    def test_p07b_encima_de_verdad_puro(self):
+        pila = "_NET_CLIENT_LIST_STACKING(WINDOW): window id # 0x1a00003, 0x2200007, 0x2400001\n"
+        lista = ("0x01a00003  0 3300 100 80 300 200 equipo Dibujo\n"
+                 "0x02200007  0 3400 0 0 50 50 equipo Lejos\n"
+                 "0x02400001  0 3500 350 250 100 100 equipo Tapa\n")
+        self.assertEqual(W._encima_de(pila, lista, 3300, CAJA), ["0x2400001"])
+        self.assertEqual(W._encima_de(pila, lista.replace("350 250", "900 900"), 3300, CAJA), [])
+        self.assertIsNone(W._encima_de(pila, lista, 9999, CAJA))
+        pila2 = "_NET_CLIENT_LIST_STACKING(WINDOW): window id # 0x2400001, 0x1a00003\n"
+        self.assertEqual(W._encima_de(pila2, lista, 3300, CAJA), [])
+
+    # -- P-8: contraseñas y lo privado, nunca
+    def test_p08_contrasenas_y_privado(self):
+        etq = NodoF("label", "Contraseña", estados=VIS4, texto="Contraseña", ifs=I4T)
+        casos = {
+            "papel": [NodoF("password text", "Clave", editable=True)],
+            "nombre": [NodoF("entry", "Contraseña", editable=True)],
+            "etiqueta al lado": [etiqueta("Contraseña"), NodoF("entry", "", editable=True)],
+            "text de GTK 4": [etq, NodoF("text", "", estados=("editable", "focusable") + VIS4, ifs=I4E, editable=True,
+                                          texto="", etiquetas=[etq])],
+            "valor tapado": [NodoF("entry", "Nota", editable=True, texto="AIza" + "Q" * 35)],
+            "IBAN": [NodoF("entry", "IBAN", editable=True)],
+            "tarjeta": [etiqueta("Número de tarjeta"), NodoF("entry", "Número", editable=True)],
+        }
+        for k, (que, hijos) in enumerate(casos.items()):
+            pid = 3300 + k
+            self.dibujo([boton("Guardar", caja=(110, 90, 60, 20))] + hijos, nombre=f"Dibujo{k}", pid=pid,
+                        exe=f"/usr/bin/dibujo{k}")
+            self.todo_dado(pid)
+            v = self.vref(app=f"Dibujo{k}")
+            with mock.patch.object(self.esc, "captura", wraps=self.esc.captura) as captura:
+                r, foto = self.mirar(v)
+                captura.assert_not_called()
+            self.assertIsNone(foto, que)
+            self.assertIn(r["estado"], ("no_puedo",), (que, r["obs"]))
+            self.assertEqual(r["texto"], "Esa ventana tiene una contraseña o algo privado: no le hago fotos.", que)
+            self.win.estados_.discard("active")
+        self.assertEqual(self.cap.fotos, [])
+
+    def test_p08b_incierto_o_cortado(self):
+        v = self.listo_foto()
+        real = W.recorrer
+        for cambio, texto in (({"incierto": True}, "Esa ventana tiene una contraseña o algo privado: no le hago fotos."),
+                              ({"cortado": True}, "Esa ventana tiene demasiadas cosas para comprobarla entera: no le hago fotos.")):
+            with mock.patch.object(W, "recorrer", lambda *a, **k: {**real(*a, **k), **cambio}):
+                r, foto = self.mirar(v)
+            self.sin_foto(r, foto)
+            self.assertEqual(r["texto"], texto)
+        self.assertEqual(self.cap.fotos, [])
+
+    # -- P-9: lo que se VE en la foto (el lector local): con algo privado, la foto se tira
+    def test_p09_se_ve_algo_privado(self):
+        v = self.listo_foto()
+        for textos in ([{"text": "Contraseña: hunter22"}],
+                       [{"text": "Contraseña:"}, {"text": "hunter22", "x": 200}],
+                       [{"text": "ES91 2100 0418 4502 0005 1332"}],
+                       [{"text": "ES91 2100 0418"}, {"text": "4502 0005 1332", "x": 260}],     # (partido en dos cajas)
+                       [{"text": "Pago 4539 1488 0343 6467"}],
+                       [{"text": "clave AIza" + "Q" * 35}],
+                       [{"text": "IBAN"}]):
+            self.cap.cajas = [{"x": 120, "y": 120, "w": 60, "h": 14, **t} for t in textos]
+            antes = len(self.cap.fotos)
+            r, foto = self.mirar(v)
+            self.sin_foto(r, foto)
+            self.assertEqual(r["texto"], "En esa ventana se ve algo privado: no le hago fotos.", textos)
+            self.assertEqual(len(self.cap.fotos), antes + 1)          # (la foto se ha hecho… y se ha tirado)
+            self.assertNotIn("hunter22", json.dumps(r))
+        self.cap.cajas = [{"text": "Capas", "x": 300, "y": 200, "w": 50, "h": 16}]
+        self.assertEqual(self.mirar(v)[0]["estado"], "hecho")
+
+    # -- P-10: escritorio, paneles, ajustes, terminales y esta app, nunca
+    def test_p10_ventanas_que_nunca(self):
+        casos = (("Escritorio", "/usr/bin/ding", "A esa ventana no le hago fotos."),
+                 ("Panel", "/usr/bin/xfce4-panel", "A esa ventana no le hago fotos."),
+                 ("Configuración", "/usr/bin/gnome-control-center", "A esa ventana no le hago fotos."),
+                 ("Terminal", "/usr/libexec/gnome-terminal-server",
+                  "De una terminal no hago fotos: puede haber claves a la vista."))
+        for k, (nombre, exe, texto) in enumerate(casos):
+            pid = 3600 + k
+            w = ventana(nombre, [boton("Vale", caja=(110, 90, 60, 20))], caja=CAJA)
+            self.esc.app(nombre, pid, exe, [w])
+            self.permitir(pid, para="ver")
+            self.ctx.concedido.add(("foto", W.app_id(pid), "gemini"))
+            r, foto = self.mirar(self.vref(app=nombre))
+            self.sin_foto(r, foto)
+            self.assertEqual(r["texto"], texto, nombre)
+            w.estados_.discard("active")
+        v = self.listo_foto()
+        with mock.patch.object(W, "_es_propia", lambda pid, raices: True):       # (esta misma app)
+            r, foto = self.mirar(v)
+        self.sin_foto(r, foto)
+        with mock.patch.object(W, "_MARCA_PROPIA", re.compile("Lienzo")):
+            r, foto = self.mirar(v)
+        self.sin_foto(r, foto)
+        self.assertEqual(self.cap.fotos, [])
+
+    # -- P-11: con la pantalla compartida por otra parte de la app, nada
+    def test_p11_pantalla_ajena(self):
+        v = self.listo_foto()
+        foto0 = testkit_pc.foto_falsa()
+        self.assertTrue(foto0.vale("gemini"))
+        with testkit_pc.host_falso():
+            self.assertTrue(W.pantalla_ajena())
+            r, foto = self.mirar(v)
+            self.assertFalse(foto0.vale("gemini"))
+            self.assertFalse(testkit_pc.foto_falsa().vale("gemini"))
+        self.sin_foto(r, foto)
+        self.assertEqual(r["texto"], "Ahora tu pantalla se usa para otra cosa: no hago fotos.")
+        self.assertEqual(self.cap.fotos, [])
+        with testkit_pc.host_falso(sesion_abierta=False):
+            self.assertFalse(W.pantalla_ajena())
+        with testkit_pc.host_falso(), mock.patch.object(self.esc, "_sesion_nuestra", True, create=True):
+            self.assertFalse(W.pantalla_ajena())                   # (la sesión la abrió esta pieza)
+        with mock.patch.dict(sys.modules, {"pc_ventanas": None}):
+            self.assertFalse(foto0.vale("gemini"))                 # (sin pc_ventanas no se sabe: no vale)
+        self.assertTrue(foto0.vale("gemini"))
+
+    # -- P-12: el tamaño
+    def test_p12_tamano_y_sin_exif(self):
+        from PIL import Image
+        v = self.listo_foto(caja=(0, 0, 3000, 2000))
+        r, foto = self.mirar(v)
+        self.assertEqual(r["estado"], "hecho", r["obs"])
+        datos = foto.sacar()
+        self.assertLessEqual(len(datos), B.FOTO_MAX)
+        with Image.open(io.BytesIO(datos)) as img:
+            self.assertEqual((img.format, max(img.size)), ("JPEG", 1024))
+            self.assertEqual(img.size, (1024, 683))
+            self.assertEqual(dict(img.getexif()), {})
+        self.assertNotIn(b"Exif", datos)
+        self.win.estados_.discard("active")
+        v2 = self.listo_foto(caja=CAJA, nombre="Chico", pid=3301, exe="/usr/bin/chico")
+        r, foto = self.mirar(v2)
+        with Image.open(io.BytesIO(foto.sacar())) as img:
+            self.assertEqual(img.size, (300, 200))                  # (no se agranda)
+
+    def test_p12b_ruido_que_no_cabe(self):
+        from PIL import Image
+        self.cap.foto_ = lambda caja: Image.frombytes("RGB", (caja[2], caja[3]), os.urandom(caja[2] * caja[3] * 3))
+        v = self.listo_foto(caja=(0, 0, 1600, 1200))
+        with mock.patch.object(B, "FOTO_MAX", 40 * 1024):
+            r, foto = self.mirar(v)
+        self.sin_foto(r, foto)
+        self.assertEqual(r["texto"], "La foto sale demasiado grande: no la mando.")
+        with mock.patch.object(B, "FOTO_MAX", 4 * 1024 * 1024):
+            r, foto = self.mirar(v)
+        self.assertEqual(r["estado"], "hecho", r["obs"])
+
+    # -- P-13: las marcas
+    def test_p13_marcas(self):
+        from PIL import Image
+        v = self.listo_foto()
+        self.cap.cajas = [{"text": "Capas", "x": 300, "y": 200, "w": 50, "h": 16},
+                          {"text": "Título", "x": 250, "y": 81, "w": 40, "h": 8},         # (más arriba que los botones)
+                          {"text": "Guardar", "x": 112, "y": 91, "w": 50, "h": 18},       # (encima del botón: no cuenta)
+                          {"text": "Fuera", "x": 900, "y": 900, "w": 40, "h": 14}]       # (fuera de la ventana)
+        r, foto = self.mirar(v)
+        self.assertEqual(r["estado"], "hecho", r["obs"])
+        # orden de lectura (no el de prioridad): Título, la fila de los botones, el icono, Capas, Zoom
+        self.assertEqual([(m["n"], m["texto"]) for m in foto.marcas],
+                         [(1, "texto «Título»"), (2, "botón «Guardar»"), (3, "botón sin nombre"), (4, "icono sin nombre"),
+                          (5, "texto «Capas»"), (6, "texto «Zoom»")])
+        refs = list(r["refs"])
+        self.assertEqual([m["ref"] for m in foto.marcas], refs)
+        self.assertTrue(all(e.startswith("e") for e in refs))
+        lineas = r["obs"].split("\n")
+        self.assertEqual(lineas[0], f"Foto de la ventana {B.MARCA}Dibujo{B.MARCA} con 6 marcas (número = elemento):")
+        self.assertTrue(lineas[1].startswith(f"1 = {refs[0]} texto {B.MARCA}Título{B.MARCA} · 2 = {refs[1]} botón "
+                                             f"{B.MARCA}Guardar{B.MARCA} · 3 = {refs[2]} botón sin nombre · 4 = {refs[3]} "
+                                             f"icono sin nombre · 5 = {refs[4]} texto {B.MARCA}Capas{B.MARCA}"), lineas[1])
+        self.assertEqual((r["comprobado"], r["deshacer"], r["permiso"]), (False, None, None))
+        e4 = self.ctx.refs.ver(refs[3], "e")
+        self.assertEqual((e4["n"], e4["fuente"], e4["camino"], e4["tipo"], e4["nombre"], e4["via"], e4["caja"]),
+                         (4, "icono", None, "vista", "", "vista", (250, 150, 24, 24)))
+        self.assertEqual(self.ctx.refs.ver(refs[1], "e")["fuente"], "accesible")
+        self.assertEqual(self.ctx.refs.ver(v, "v")["via"], "vista")
+        with Image.open(io.BytesIO(foto.sacar())) as img:
+            px = img.convert("RGB").getpixel((250 - 100 + 12, 150 - 80 + 24 + 1))  # (el borde de abajo, por fuera)
+            dentro = img.convert("RGB").getpixel((250 - 100 + 12, 150 - 80 + 12))  # (el centro del icono)
+        self.assertTrue(px[0] > 190 and px[1] > 170 and px[2] < 110, px)           # (amarillo, no el fondo gris)
+        self.assertFalse(dentro[0] > 190 and dentro[1] > 170 and dentro[2] < 110, dentro)   # (dentro, sin tapar)
+        # más de 40: solo 40, primero los que se manejan
+        self.win.estados_.discard("active")
+        muchos = [boton(f"B{i}", caja=(10 + (i % 10) * 60, 10 + (i // 10) * 30, 50, 20)) for i in range(45)]
+        self.cap.cajas = [{"text": f"T{i}", "x": 10 + i * 30, "y": 400, "w": 20, "h": 12} for i in range(10)]
+        self.cap.iconos = []
+        v2 = self.listo_foto(hijos=muchos, caja=(0, 0, 700, 500), nombre="Mucho", pid=3301, exe="/usr/bin/mucho")
+        r, foto = self.mirar(v2)
+        self.assertEqual(len(foto.marcas), W.MAX_MARCAS)
+        self.assertTrue(all(m["texto"].startswith("botón") for m in foto.marcas))
+        self.assertEqual([m["n"] for m in foto.marcas], list(range(1, 41)))
+        self.assertLessEqual(len(r["obs"]), B.TOPE_OBS)
+        self.assertEqual(len(r["refs"]), 40)
+
+    # -- P-14: la FotoVentana
+    def test_p14_foto_ventana(self):
+        import copy
+        import pickle
+        f = testkit_pc.foto_falsa()
+        self.assertRegex(f.id, r"^f[0-9a-f]{12}$")
+        self.assertEqual(repr(f), f"FotoVentana({f.id}, Dibujo, 2 marcas)")
+        self.assertEqual(str(f), repr(f))
+        self.assertTrue(f.vale("gemini"))
+        self.assertFalse(f.vale("nvidia"))
+        self.assertFalse(f.vale("local"))
+        for malo in (lambda: setattr(f, "motor", "nvidia"), lambda: delattr(f, "_sello"), lambda: setattr(f, "x", 1)):
+            with self.assertRaises(AttributeError):
+                malo()
+        for malo in (lambda: pickle.dumps(f), lambda: copy.copy(f), lambda: copy.deepcopy(f)):
+            with self.assertRaises(TypeError):
+                malo()
+        with self.assertRaises(TypeError):
+            json.dumps({"f": f})
+        datos = f.sacar()
+        self.assertTrue(datos.startswith(b"\xff\xd8"))
+        self.assertEqual(f.huella, hashlib.sha256(datos).hexdigest())
+        self.assertEqual(f.sacar(), b"")
+        self.assertFalse(f.vale("gemini"))
+        f.tirar()
+        f.tirar()
+        # el sello: unos bytes cambiados por dentro ya no valen
+        g = testkit_pc.foto_falsa(motor="nvidia")
+        object.__setattr__(g, "_datos", b"otra cosa")
+        self.assertFalse(g.vale("nvidia"))
+        # la edad
+        h = testkit_pc.foto_falsa()
+        with mock.patch.object(B, "_reloj", lambda: h.creada + 60):
+            self.assertTrue(h.vale("gemini"))
+        with mock.patch.object(B, "_reloj", lambda: h.creada + 61):
+            self.assertFalse(h.vale("gemini"))
+        with mock.patch.object(B, "_reloj", lambda: h.creada - 1):
+            self.assertFalse(h.vale("gemini"))
+        # una subclase no vale
+        class Falsa(B.FotoVentana):
+            __slots__ = ()
+        self.assertFalse(Falsa(b"xx", app_id="a", app="A", motor="gemini", ventana="v1", marcas=()).vale("gemini"))
+        for malo in ({"motor": "local"}, {"motor": "otro"}, {"datos": b""}, {"datos": "texto"},
+                     {"datos": b"x" * (B.FOTO_MAX + 1)}):
+            with self.assertRaises(ValueError, msg=malo):
+                testkit_pc.foto_falsa(**malo)
+        with self.assertRaises(ValueError):
+            B.FotoVentana(b"xx", app_id="a", app="A", motor="gemini", ventana="v1", marcas=(), mime="image/gif")
+        self.assertNotEqual(testkit_pc.foto_falsa().huella, testkit_pc.foto_falsa().huella)   # (cada una, distinta)
+
+    # -- P-15: pulsar una marca de accesibilidad = su acción, sin ratón
+    def test_p15_marca_accesible(self):
+        self.dibujo()
+        self.todo_dado(para="manejar")
+        v = self.vref(app="Dibujo")
+        r, foto = self.mirar(v)
+        e = foto.marcas[0]["ref"]
+        self.assertEqual(W.nivel("pulsar", {"ventana": v, "elemento": e}, self.ctx), 1)
+        r2 = self.hacer("pulsar", {"ventana": v, "elemento": e})
+        self.assertEqual(r2["estado"], "hecho", r2["obs"])
+        self.assertEqual(self.esc.hechas, [("Guardar", "click")])
+        self.assertEqual(self.manos.clics, [])
+        self.assertNotEqual(self.ctx.refs.ver(v, "v")["via"], "vista")       # (después, una lectura de accesibilidad)
+        self.assertIn("lectura nueva", r2["obs"])
+        # con el número de la marca también
+        r, foto = self.mirar(v)
+        self.assertEqual(self.hacer("pulsar", {"ventana": v, "elemento": 1})["estado"], "hecho")
+
+    # -- P-16: una marca de texto, clic en el centro; un icono sin nombre, tarjeta roja; sin ratón o sin manejar, nada
+    def test_p16_marca_de_texto_e_icono(self):
+        self.dibujo()
+        self.todo_dado(para="manejar")
+        v = self.vref(app="Dibujo")
+        r, foto = self.mirar(v)
+        capas = next(m["ref"] for m in foto.marcas if m["texto"] == "texto «Capas»")
+        self.assertEqual(W.nivel("pulsar", {"ventana": v, "elemento": capas}, self.ctx), 1)
+        r2 = self.hacer("pulsar", {"ventana": v, "elemento": capas})
+        self.assertEqual(r2["estado"], "hecho", r2["obs"])
+        self.assertEqual(self.manos.clics, [(325, 208)])
+        # el icono
+        r, foto = self.mirar(v)
+        icono = next(m for m in foto.marcas if m["texto"] == "icono sin nombre")
+        args = {"ventana": v, "elemento": icono["ref"]}
+        self.assertEqual(W.nivel("pulsar", args, self.ctx), 2)
+        r3 = self.hacer("pulsar", args)
+        self.assertEqual(r3["estado"], "necesita_permiso", r3["obs"])
+        self.assertEqual(r3["texto"], f"Pulsar el icono {icono['n']} de la ventana de Dibujo. No tiene nombre: no sé "
+                                      "seguro qué hace.")
+        self.assertEqual(self.manos.clics, [(325, 208)])
+        self.assertTrue(B.responder_tarjeta(r3["permiso"], "si", self.ctx))
+        self.assertEqual(self.hacer("pulsar", args)["estado"], "hecho")
+        self.assertEqual(self.manos.clics[-1], (262, 162))
+        # el botón sin nombre (de accesibilidad): también nivel 2
+        r, foto = self.mirar(v)
+        mudo = next(m["ref"] for m in foto.marcas if m["texto"] == "botón sin nombre")
+        self.assertEqual(W.nivel("pulsar", {"ventana": v, "elemento": mudo}, self.ctx), 2)
+        for idioma, txt in (("ca", "Prémer la icona 2 de la finestra de Dibujo. No té nom: no sé segur què fa."),
+                            ("en", "Press icon 2 in the Dibujo window. It has no name: I'm not sure what it does.")):
+            self.ctx.idioma = idioma
+            self.assertEqual(self.hacer("pulsar", {"ventana": v, "elemento": mudo})["texto"], txt)
+        self.ctx.idioma = "es"
+        n_clics = len(self.manos.clics)
+        # sin ratón
+        r, foto = self.mirar(v)
+        capas = next(m["ref"] for m in foto.marcas if m["texto"] == "texto «Capas»")
+        self.manos.raton = False
+        self.assertEqual(self.hacer("pulsar", {"ventana": v, "elemento": capas})["estado"], "no_puedo")
+        self.assertEqual(len(self.manos.clics), n_clics)
+
+    def test_p16b_sin_permiso_de_manejar(self):
+        v = self.listo_foto()                       # (leer y foto, pero no manejar)
+        r, foto = self.mirar(v)
+        capas = next(m["ref"] for m in foto.marcas if m["texto"] == "texto «Capas»")
+        r2 = self.hacer("pulsar", {"ventana": v, "elemento": capas})
+        self.assertEqual(r2["estado"], "necesita_permiso")
+        self.assertEqual((r2["permiso"]["tipo"], r2["permiso"]["para"]), ("app", "manejar"))
+        self.assertEqual(self.manos.clics, [])
+        self.assertEqual(self.esc.hechas, [])
+
+    # -- P-17: si la ventana ha cambiado desde la foto, nada
+    def test_p17_caducidad(self):
+        self.dibujo()
+        self.todo_dado(para="manejar")
+        v = self.vref(app="Dibujo")
+        base = self.cap.huella_foto(CAJA)
+
+        def cambia_huella(bits):
+            self.cap.huella = base ^ ((1 << bits) - 1)
+
+        def cambia_caja():
+            self.win.caja_ = (105, 80, 300, 200)
+
+        def cambia_a11y():
+            self.win.hijos[0].hijos[0].nombre_ = "Guardar como"
+
+        parches = []
+
+        def envejece():
+            ahora = B._reloj()
+            parches.append(mock.patch.object(B, "_reloj", lambda: ahora + 121))
+            parches[-1].start()
+
+        for que, cambio in (("9 bits", lambda: cambia_huella(9)), ("caja", cambia_caja), ("accesibilidad", cambia_a11y),
+                            ("121 s", envejece), ("sin huella", lambda: setattr(self.cap, "huella", lambda caja: None))):
+            r, foto = self.mirar(v)
+            self.assertEqual(r["estado"], "hecho", (que, r["obs"]))
+            capas = next(m["ref"] for m in foto.marcas if m["texto"] == "texto «Capas»")
+            cambio()
+            r2 = self.hacer("pulsar", {"ventana": v, "elemento": capas})
+            self.assertEqual(r2["estado"], "no_puedo", que)
+            self.assertEqual(r2["texto"], "La ventana ha cambiado: no he pulsado nada.", que)
+            self.assertIn("La ventana ha cambiado desde la foto: vuelve a mirarla (ventanas.mirar) o léela.", r2["obs"])
+            self.assertIsNone(self.ctx.refs.ver(capas, "e"), que)          # (las marcas se olvidan)
+            self.assertEqual(self.manos.clics, [], que)
+            # (se deja como estaba para la siguiente)
+            self.cap.huella = None
+            self.win.caja_ = CAJA
+            self.win.hijos[0].hijos[0].nombre_ = "Guardar"
+            while parches:
+                parches.pop().stop()
+        # 8 bits todavía vale
+        r, foto = self.mirar(v)
+        capas = next(m["ref"] for m in foto.marcas if m["texto"] == "texto «Capas»")
+        cambia_huella(8)
+        self.assertEqual(self.hacer("pulsar", {"ventana": v, "elemento": capas})["estado"], "hecho")
+        self.assertEqual(len(self.manos.clics), 1)
+
+    # -- P-18: la foto no se guarda en ningún sitio
+    def test_p18_nada_en_disco(self):
+        v = self.listo_foto()
+        B.dar_foto(self.aid(), "gemini", "siempre", self.ctx, "Dibujo")
+        antes = testkit_pc.arbol(self.base)
+        r, foto = self.mirar(v)
+        self.assertEqual(r["estado"], "hecho")
+        despues = testkit_pc.arbol(self.base)
+        cambiados = {k for k in set(antes) | set(despues) if antes.get(k) != despues.get(k)}
+        self.assertTrue(all(os.path.basename(k) == "permisos.json" for k in cambiados), cambiados)
+        datos = foto.sacar()
+        for raiz, _, archivos in os.walk(self.base):
+            for n in archivos:
+                ruta = os.path.join(raiz, n)
+                if not os.path.isfile(ruta) or os.path.islink(ruta):
+                    continue                         # (la casa de mentira tiene un FIFO y enlaces: no se abren)
+                with open(ruta, "rb") as fh:
+                    contenido = fh.read()
+                self.assertNotIn(datos[200:264], contenido, n)
+
+    # -- extras: las puertas de verdad revientan; iconos y huella; la ventana se mueve justo antes; foto que no cuadra
+    def test_px_puertas_de_verdad_revientan(self):
+        cap = W._CapturaGnome()
+        for f in (lambda: cap.foto(CAJA), lambda: cap.huella_vista(CAJA), lambda: cap.encima({"nodo": None})):
+            with self.salta_cerrojo():
+                f()
+
+    def test_px_iconos_y_huella(self):
+        from PIL import Image, ImageDraw
+        img = Image.new("RGB", (300, 200), (240, 240, 240))
+        d = ImageDraw.Draw(img)
+        d.rectangle((20, 20, 43, 43), outline=(0, 0, 0), width=2)
+        d.rectangle((200, 100, 231, 131), fill=(10, 10, 10))
+        d.rectangle((60, 150, 290, 160), fill=(0, 0, 0))                 # (una raya: no es un icono)
+        cajas = W._iconos(img)
+        self.assertEqual(len(cajas), 2, cajas)
+        self.assertTrue(any(abs(x - 20) <= 3 and abs(y - 20) <= 3 for x, y, _, _ in cajas), cajas)
+        self.assertEqual(W._iconos(img, [{"x": 15, "y": 15, "w": 40, "h": 40}]).__len__(), 1)   # (sobre un texto, no)
+        h1 = W._ahash(img)
+        self.assertEqual(h1, W._ahash(img.copy()))
+        self.assertLess(h1.bit_length(), 257)
+        d.rectangle((0, 0, 150, 200), fill=(0, 0, 0))
+        self.assertGreater(W._bits_distintos(h1, W._ahash(img)), 8)
+
+    def test_px_se_mueve_justo_antes(self):
+        v = self.listo_foto()
+        real = W.recorrer
+
+        def y_se_mueve(*a, **k):
+            r = real(*a, **k)
+            self.win.caja_ = (103, 80, 300, 200)
+            return r
+        with mock.patch.object(W, "recorrer", y_se_mueve):
+            r, foto = self.mirar(v)
+        self.sin_foto(r, foto)
+        self.assertEqual(self.cap.fotos, [])
+        self.win.caja_ = (102, 80, 300, 200)                          # (2 px aún es el mismo sitio)
+        self.assertEqual(self.mirar(v)[0]["estado"], "hecho")
+
+    def test_px_foto_que_no_cuadra(self):
+        v = self.listo_foto()
+        from PIL import Image
+        for mala in (False, lambda caja: Image.new("RGB", (50, 50))):
+            self.cap.foto_ = mala
+            r, foto = self.mirar(v)
+            self.sin_foto(r, foto, "fallo")
+            self.assertEqual(r["texto"], "No he podido hacer la foto.")
+
+    # -- P-19: la pista al final de una lectura con poco
+    def test_p19_pista(self):
+        self.esc.captura_ = None                    # (sin lector de respaldo)
+        self.dibujo(hijos=[NodoF("canvas", ""), boton("Uno")])
+        self.permitir(3300, para="ver")
+        v = self.vref(app="Dibujo")
+        con = ('Hay poco que leer aquí. Puedes mirarla: {"op":"ventanas.mirar","ventana":"' + v +
+               '","pregunta":"<qué buscas>"} (pide permiso; la foto va a Gemini).')
+        self.assertIn(con, self.leer(v)["obs"])
+        self.ctx.vision = {"servicio": "nvidia", "nombre": "NVIDIA"}
+        self.assertIn(con.replace("Gemini", "NVIDIA (Nemotron)"), self.leer(v)["obs"])
+        self.ctx.vision = None
+        self.assertIn("Hay poco que leer aquí y tu servicio de IA no ve imágenes: prueba con teclas (ventanas.tecla) o "
+                      "pregunta a la persona.", self.leer(v)["obs"])
+        self.ctx.local, self.ctx.vision = True, dict(VISTA_G)
+        self.assertIn("Hay poco que leer aquí y la IA integrada no ve imágenes: prueba con teclas (ventanas.tecla) o "
+                      "pregunta a la persona.", self.leer(v)["obs"])
+        self.ctx.local = False
+        # con 3 elementos con nombre, no sale
+        self.win.hijos[0].hijos += [self.esc.atar(boton("Dos")), self.esc.atar(boton("Tres"))]
+        self.assertNotIn("Hay poco que leer", self.leer(v)["obs"])
+
+    def test_p19b_sin_pista_en_terminal(self):
+        self.esc.captura_ = None
+        w = ventana("Terminal", [NodoF("terminal", "", texto="$ ")])
+        self.esc.app("Terminal", 3700, "/usr/libexec/gnome-terminal-server", [w])
+        self.permitir(3700, para="ver")
+        r = self.leer(self.vref(app="Terminal"))
+        self.assertNotIn("Hay poco que leer", r["obs"])
+
+    # ============================================================ (remate) lo que encontraron los revisores
+    # -- lo que cambia MIENTRAS se hace la foto (abrir la pantalla puede tardar segundos): se vuelve a mirar todo
+    # DESPUÉS de la foto, y si algo ha cambiado la foto se tira
+    def test_rx_cambia_durante_la_foto(self):
+        from PIL import Image
+        v = self.listo_foto()
+        hijos = list(self.win.hijos[0].hijos)
+
+        def deja_de_estar_delante():
+            self.win.estados_.discard("active")
+
+        def sale_una_contrasena():
+            self.win.hijos[0].hijos.append(self.esc.atar(NodoF("password text", "Clave", editable=True)))
+
+        def se_mueve():
+            self.win.caja_ = (110, 80, 300, 200)
+
+        def sale_otra_encima():
+            self.cap.encima_ = ["0x9"]
+
+        def no_se_sabe_si_hay_encima():
+            self.cap.encima_ = None
+
+        for que, cambio in (("delante", deja_de_estar_delante), ("contraseña", sale_una_contrasena),
+                            ("se mueve", se_mueve), ("encima", sale_otra_encima), ("encima ?", no_se_sabe_si_hay_encima)):
+            def foto(caja, cambio=cambio):
+                cambio()                                  # (pasa mientras se hace la foto)
+                return Image.new("RGB", (caja[2], caja[3]), (235, 235, 235))
+            self.cap.foto_ = foto
+            n = len(self.cap.fotos)
+            r, f = self.mirar(v)
+            self.sin_foto(r, f)
+            self.assertEqual(len(self.cap.fotos), n + 1, que)          # (la foto se hizo… y se ha tirado)
+            self.assertIn("mientras se hacía la foto", r["obs"], que)
+            self.win.estados_.add("active")
+            self.win.hijos[0].hijos[:] = hijos
+            self.win.caja_ = CAJA
+            self.cap.encima_ = []
+        self.cap.foto_ = None
+        self.assertEqual(self.mirar(v)[0]["estado"], "hecho")       # (sin cambios, sí)
+
+    # -- la caja de accesibilidad tiene que caber en la ventana de X11: si es más grande, el recorte cogería lo de detrás
+    def test_rx_encima_caja_mas_grande_que_la_ventana(self):
+        pila = "_NET_CLIENT_LIST_STACKING(WINDOW): window id # 0x1000001, 0x2000002\n"
+        lista = ("0x01000001  0 5000 0 0 1000 700 equipo Correo\n"
+                 "0x02000002  0 4242 100 80 600 240 equipo Dibujo\n")
+        self.assertIsNone(W._encima_de(pila, lista, 4242, (100, 80, 600, 400)))     # (el 40 % sería del correo)
+        self.assertIsNone(W._encima_de(pila, lista, 4242, (100, 80, 610, 240)))
+        self.assertEqual(W._encima_de(pila, lista, 4242, (100, 80, 600, 240)), [])
+        self.assertEqual(W._encima_de(pila, lista, 4242, (98, 78, 604, 244)), [])     # (2 px de borde, vale)
+        self.assertEqual(W._encima_de(pila, lista, 4242, (110, 110, 580, 200)), [])   # (dentro: sin la barra)
+
+    # -- el lector local no se queda con la imagen de la ventana en su memoria
+    def test_rx_el_lector_olvida_la_foto(self):
+        import functools
+        import types
+        falso = types.ModuleType("ocr")
+
+        @functools.lru_cache(maxsize=2)
+        def _open(png):
+            return ("imagen", len(png))
+        falso._open = _open
+        falso._cache = {("png", None, 1): ["texto"]}
+        _open(b"la imagen de la ventana")
+        v = self.listo_foto()
+        with mock.patch.dict(sys.modules, {"ocr": falso}):
+            r, foto = self.mirar(v)
+        self.assertEqual(r["estado"], "hecho", r["obs"])
+        self.assertEqual(_open.cache_info().currsize, 0)
+        self.assertEqual(falso._cache, {})
+
+    # -- antes de un clic por coordenadas en una marca, que no haya otra ventana encima (un aviso claro sin foco: la
+    # huella de 16×16 no lo ve)
+    def test_rx_pulsar_marca_con_algo_encima(self):
+        self.dibujo()
+        self.todo_dado(para="manejar")
+        v = self.vref(app="Dibujo")
+        for encima in (["0x9"], None):
+            self.cap.encima_ = []
+            r, foto = self.mirar(v)
+            self.assertEqual(r["estado"], "hecho", r["obs"])
+            capas = next(m["ref"] for m in foto.marcas if m["texto"] == "texto «Capas»")
+            self.cap.encima_ = encima
+            r2 = self.hacer("pulsar", {"ventana": v, "elemento": capas})
+            self.assertEqual(r2["estado"], "no_puedo", (encima, r2["obs"]))
+            self.assertEqual(r2["texto"], "La ventana ha cambiado: no he pulsado nada.")
+            self.assertEqual(self.manos.clics, [])
+        self.cap.encima_ = []
+        r, foto = self.mirar(v)
+        capas = next(m["ref"] for m in foto.marcas if m["texto"] == "texto «Capas»")
+        self.assertEqual(self.hacer("pulsar", {"ventana": v, "elemento": capas})["estado"], "hecho")
+        self.assertEqual(len(self.manos.clics), 1)
+
+    # -- un programa cuyo ejecutable no se puede leer: todos esos comparten id, así que nunca hay foto
+    def test_rx_programa_desconocido_sin_fotos(self):
+        self.dibujo(exe="")
+        aid = self.aid()
+        self.assertTrue(aid.startswith("desconocido-"), aid)
+        self.assertEqual(B.permiso_foto(aid, "gemini", self.ctx), "nunca")
+        self.assertIsNone(B.dar_foto(aid, "gemini", "siempre", self.ctx, "Dibujo"))
+        self.assertIsNone(B.dar_foto(aid, "gemini", "vez", self.ctx))
+        self.permitir(3300, para="ver")
+        r, foto = self.mirar(self.vref(app="Dibujo"))
+        self.sin_foto(r, foto)
+        self.assertEqual(r["texto"], "A esa ventana no le hago fotos.")
+        self.assertEqual(self.cap.fotos, [])
+
+    # -- lo privado que se colaba (catalán, códigos de recuperación, semillas, cuentas) y el hardware, que no lo es
+    def test_rx_nombres_privados_y_hardware(self):
+        for privado in ("Número de targeta", "Targeta de crèdit", "Recovery code: 8F3K-92LD-QW71",
+                        "Código de recuperación: 8F3K-92LD-QW71", "Wallet seed: abandon ability able",
+                        "Semilla: gato luna sol mesa", "Nº de cuenta: 0049 1500 05 1234567892", "0049 1500 05 1234567892",
+                        "Clave privada", "Tarjeta de red y tarjeta de crédito"):
+            self.assertTrue(W._texto_secreto(privado), privado)
+        for normal in ("Tarjeta de red", "Network Interface Card", "Tarjeta gráfica", "Targeta de xarxa", "Adaptador 1",
+                       "Discard", "Capas", "Semillas de girasol"):
+            self.assertFalse(W._texto_secreto(normal), normal)
+        # en una ventana: «Tarjeta de red» deja pedir la foto; una etiqueta «Número de targeta», no
+        self.dibujo(hijos=[boton("Tarjeta de red", caja=(110, 90, 90, 20)), NodoF("canvas", "")])
+        self.permitir(3300, para="ver")
+        v = self.vref(app="Dibujo")
+        r, foto = self.mirar(v)
+        self.assertEqual(r["estado"], "necesita_permiso", r["obs"])
+        self.assertEqual(r["permiso"]["tipo"], "foto")
+        self.win.hijos[0].hijos.append(self.esc.atar(etiqueta("Número de targeta", caja=(110, 120, 90, 14))))
+        r, foto = self.mirar(v)
+        self.sin_foto(r, foto)
+        self.assertEqual(r["texto"], "Esa ventana tiene una contraseña o algo privado: no le hago fotos.")
+        self.win.hijos[0].hijos.pop()
+        B.dar_foto(self.aid(), "gemini", "vez", self.ctx)
+        self.cap.cajas = [{"text": "Recovery code: 8F3K-92LD-QW71", "x": 120, "y": 200, "w": 200, "h": 14}]
+        r, foto = self.mirar(v)                     # (y si lo que se VE en la foto lo es, se tira)
+        self.sin_foto(r, foto)
+        self.assertEqual(r["texto"], "En esa ventana se ve algo privado: no le hago fotos.")
+
+    # -- las etiquetas y los recuadros van POR FUERA: no tapan el icono que la IA tiene que reconocer
+    def test_rx_etiquetas_no_tapan_los_iconos(self):
+        from PIL import Image, ImageDraw
+        for caja_icono, que in (((150, 120, 13, 13), "en medio"), ((150, 80, 13, 13), "pegado arriba"),
+                                ((100, 186, 13, 13), "abajo a la izquierda")):
+            img = Image.new("RGB", (200, 120), (240, 240, 240))
+            x, y = caja_icono[0] - 100, caja_icono[1] - 80
+            ImageDraw.Draw(img).ellipse((x, y, x + 12, y + 12), fill=(200, 30, 30))      # (un icono de 13 px)
+            antes = img.crop((x, y, x + 13, y + 13)).tobytes()
+            W._dibujar(img, [{"caja": caja_icono, "n": 7}], (100, 80, 200, 120), 1.0)
+            self.assertEqual(img.crop((x, y, x + 13, y + 13)).tobytes(), antes, que)        # (el icono, intacto)
+            amarillos = sum(1 for p in img.getdata() if p == (255, 212, 0))
+            self.assertGreater(amarillos, 40, que)                                         # (la marca está)
+        # y reducida (una ventana de 1920 px con iconos de 24 px que quedan en 13): igual
+        img = Image.new("RGB", (1920, 1080), (240, 240, 240))
+        ImageDraw.Draw(img).rectangle((400, 300, 423, 323), fill=(30, 30, 200))
+        chica = img.resize((1024, 576))
+        esc = 1024 / 1920
+        x0, y0 = int(400 * esc), int(300 * esc)
+        antes = chica.crop((x0 + 2, y0 + 2, x0 + 10, y0 + 10)).tobytes()
+        W._dibujar(chica, [{"caja": (400, 300, 24, 24), "n": 12}], (0, 0, 1920, 1080), esc)
+        self.assertEqual(chica.crop((x0 + 2, y0 + 2, x0 + 10, y0 + 10)).tobytes(), antes)
+
+    # -- elegir una opción en una marca de texto o de icono: se dice que no es una lista (antes, «error inesperado»)
+    def test_rx_elegir_en_una_marca_de_la_foto(self):
+        self.dibujo()
+        self.todo_dado(para="manejar")
+        v = self.vref(app="Dibujo")
+        r, foto = self.mirar(v)
+        for texto in ("texto «Capas»", "icono sin nombre"):
+            r, foto = self.mirar(v)
+            e = next(m["ref"] for m in foto.marcas if m["texto"] == texto)
+            r2 = self.hacer("elegir", {"ventana": v, "elemento": e, "opcion": "Grande"})
+            self.assertEqual(r2["estado"], "no_puedo", (texto, r2["obs"]))
+            self.assertIn("no una lista", r2["obs"])
+        self.assertEqual(self.manos.clics, [])
 
 
 if __name__ == "__main__":

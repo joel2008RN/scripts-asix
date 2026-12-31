@@ -1998,5 +1998,84 @@ class PuestoCompartido(Base):
         self.assertIn(("iniciar", server.PUESTO), self.agente.llamadas)
 
 
+
+# ================================================================ (vista) los permisos «Siempre» de ver fotos, en Ajustes
+# CONTRATO-VISTA §5.3 (S-1): con la casa de mentira de testkit_pc y el pc_base de verdad (permisos.json de la prueba).
+
+import testkit_pc  # noqa: E402
+import pc_base  # noqa: E402
+
+
+class VistaPermisosFoto(Base, testkit_pc.CasoPC):
+    APP, OTRA = "org.ejemplo.Dibujo", "org.ejemplo.Fotos"
+
+    def setUp(self):
+        testkit_pc.CasoPC.setUp(self)
+        Base.setUp(self)
+
+    def dar(self, app, motor, vista):
+        self.assertIsNotNone(pc_base.dar_foto(app, motor, "siempre", None, vista))
+
+    def test_s1_lista_y_quitar(self):
+        self.assertEqual(self.call("/api/asistente/pc/permisos", {})[:2], (200, {"ok": True, "fotos": []}))
+        self.dar(self.APP, "gemini", "Dibujo")
+        self.dar(self.APP, "nvidia", "Dibujo")
+        self.dar(self.OTRA, "gemini", "Fotos")
+        code, r, _ = self.call("/api/asistente/pc/permisos", {})
+        self.assertEqual(code, 200)
+        self.assertEqual(sorted((f["clave"], f["motor"], f["vista"], f["nombre_motor"]) for f in r["fotos"]),
+                         [(self.APP, "gemini", "Dibujo", "Gemini"), (self.APP, "nvidia", "Dibujo", "NVIDIA (Nemotron)"),
+                          (self.OTRA, "gemini", "Fotos", "Gemini")])
+        for f in r["fotos"]:
+            self.assertEqual(set(f), {"clave", "vista", "motor", "nombre_motor", "desde"})
+        code, r, _ = self.call("/api/asistente/pc/quitar_permiso", {"tipo": "foto", "clave": self.APP, "motor": "gemini"})
+        self.assertEqual((code, r["ok"], r["quitados"]), (200, True, 1))
+        self.assertEqual(sorted((f["clave"], f["motor"]) for f in r["fotos"]), [(self.APP, "nvidia"), (self.OTRA, "gemini")])
+        self.assertEqual(pc_base.permiso_foto(self.APP, "gemini"), "falta")
+        self.assertEqual(pc_base.permiso_foto(self.APP, "nvidia"), "si")
+        code, r, _ = self.call("/api/asistente/pc/quitar_permiso", {"tipo": "foto", "clave": self.OTRA})      # (todos)
+        self.assertEqual((code, r["quitados"]), (200, 1))
+        self.assertEqual([(f["clave"], f["motor"]) for f in r["fotos"]], [(self.APP, "nvidia")])
+
+    def test_s1_otro_tipo_no_se_quita_aqui(self):
+        pc_base.dar_app(self.APP, "manejar", "siempre", None)
+        for cuerpo in ({"tipo": "app", "clave": self.APP}, {"tipo": "carpeta", "clave": "~/Documentos"}, {"clave": self.APP},
+                       {"tipo": "FOTO", "clave": self.APP}):
+            self.assertEqual(self.call("/api/asistente/pc/quitar_permiso", cuerpo)[:2], (400, {"error": "Eso no se quita aquí."}),
+                             cuerpo)
+        self.assertEqual(pc_base.permiso_app(self.APP, "manejar", None), "si")
+        for malo in ({"tipo": "foto"}, {"tipo": "foto", "clave": ""}, {"tipo": "foto", "clave": 5},
+                     {"tipo": "foto", "clave": "../x"}, {"tipo": "foto", "clave": self.APP, "motor": "local"},
+                     {"tipo": "foto", "clave": self.APP, "motor": "otro"}, {"tipo": "foto", "clave": "x" * 300}):
+            self.assertEqual(self.call("/api/asistente/pc/quitar_permiso", malo)[0], 400, malo)
+
+    def test_s1_origen_testigo_y_host(self):
+        self.dar(self.APP, "gemini", "Dibujo")
+        for ruta, cuerpo in (("/api/asistente/pc/permisos", {}),
+                             ("/api/asistente/pc/quitar_permiso", {"tipo": "foto", "clave": self.APP, "motor": "gemini"})):
+            self.assertEqual(self.call(ruta, cuerpo, token=False)[0], 403, ruta)
+            self.assertEqual(self.call(ruta, cuerpo, headers={"Host": f"evil.com:{self.port}"})[0], 403, ruta)
+            for origen in ("http://evil.com", "null", f"http://127.0.0.1:{self.port + 1}"):
+                self.assertEqual(self.call(ruta, cuerpo, headers={"Origin": origen})[0], 403, (ruta, origen))
+            self.assertEqual(self.call(ruta, cuerpo, headers={"Sec-Fetch-Site": "cross-site"})[0], 403, ruta)
+        self.assertEqual(pc_base.permiso_foto(self.APP, "gemini"), "si")          # (nada quitado por los de fuera)
+
+    def test_s1_con_el_interruptor_apagado(self):
+        conversaciones.guardar_ajustes({"ordenador": False})
+        self.dar(self.APP, "gemini", "Dibujo")
+        self.assertEqual(len(self.call("/api/asistente/pc/permisos", {})[1]["fotos"]), 1)
+        code, r, _ = self.call("/api/asistente/pc/quitar_permiso", {"tipo": "foto", "clave": self.APP, "motor": "gemini"})
+        self.assertEqual((code, r["quitados"], r["fotos"]), (200, 1, []))
+
+    def test_s1_la_fila_de_mirar_va_sin_deshacer(self):
+        cid = self.conv()
+        filas = [{"id": "m1", "op": "ventanas.mirar", "texto": "He mirado la ventana de Dibujo", "cuando": "10:00",
+                  "deshecho": False, "se_puede": True, "vista": True}, dict(FILAS_PC[0])]
+        self.agente.diarios[cid] = {"tarea": "3c4d5e6f7a8b", "lista": filas}
+        r = self.call("/api/asistente/pc/diario", {"conv": cid})[1]
+        self.assertEqual((r["lista"][0]["vista"], r["lista"][0]["se_puede"]), (True, False))
+        self.assertNotIn("vista", r["lista"][1])
+
+
 if __name__ == "__main__":
     unittest.main()

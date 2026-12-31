@@ -20,6 +20,9 @@ Catálogo CERRADO (forma común de las piezas: OPS · validar · describir · ha
   cerrar     (1) solo una ventana que haya abierto el Asistente en esta tarea, de forma educada (nunca matando):
                  «window.close» o el «Cerrar» de la BARRA DE TÍTULO (nunca uno cualquiera del contenido)
   secuencia  (1) hasta 12 pasos seguidos (pulsar, escribir, elegir, tecla) sobre la misma lectura
+  mirar      (0) (vista) una FOTO de esa ventana, con marcas numeradas, para la IA que ve imágenes. NO va por `hacer`
+                 (allí siempre dice que no): solo por `mirar(args, ctx) -> (resultado, FotoVentana | None)`, que hace
+                 todas las comprobaciones (ver «mirar una ventana», más abajo). Las marcas se pulsan con «pulsar».
 
 Reglas que pone EL PROGRAMA (nunca el modelo):
   · Solo se actúa sobre elementos de la ÚLTIMA lectura de esa ventana en esta tarea. Antes de actuar se vuelve a
@@ -32,7 +35,9 @@ Reglas que pone EL PROGRAMA (nunca el modelo):
     de contraseña por su papel, por su nombre o por lo que dicen su título y sus etiquetas (ver «contraseñas y
     secretos», más abajo); un valor que parece un secreto sale TAPADO y no se escribe ni se toca.
   · Lo leído es DATO (va con `pc_base.obs`, tapado y entre marcas) y del ordenador a la IA solo sale TEXTO: ninguna
-    imagen. El lector de respaldo (captura + lector local) recorta, lee y tira la imagen sin guardarla.
+    imagen. El lector de respaldo (captura + lector local) recorta, lee y tira la imagen sin guardarla. La ÚNICA
+    excepción es `mirar` (CONTRATO-VISTA): la foto de UNA ventana de delante, con su permiso de foto, reducida, sin
+    guardar, y solo dentro de una `pc_base.FotoVentana` (que da sus bytes una vez y caduca).
   · Siempre se puede parar (`ctx.parar()` se mira entre elementos, entre letras y antes de cada acción) y todo lo de la
     accesibilidad va por UN solo hilo con tiempo máximo: una aplicación colgada no cuelga al Asistente.
   · Si la ventana de delante cambia a mitad de una acción, se para.
@@ -52,9 +57,11 @@ Para quien conecta esto con el Asistente (oleada 2):
     Al acabar la tarea o al pulsar Parar: pc_ventanas.soltar().
 """
 import hashlib
+import io
 import os
 import queue
 import re
+import sys
 import threading
 import time
 
@@ -238,6 +245,47 @@ TEXTOS = {
     "sin_lector": ("«{app}» no deja leerse por accesibilidad y no tengo cómo mirarla de otra forma.",
                    "«{app}» no es deixa llegir per accessibilitat i no tinc com mirar-la d'una altra manera.",
                    "«{app}» can't be read through accessibility and I have no other way to look at it."),
+    # (vista) mirar una ventana: una foto de ESA ventana para la IA que ve imágenes
+    "foto_sin_vista": ("Tu servicio de IA no ve imágenes: no puedo mirar ventanas.",
+                       "El teu servei d'IA no veu imatges: no puc mirar finestres.",
+                       "Your AI service can't see images: I can't look at windows."),
+    "foto_no": ("A esa ventana no le hago fotos.", "A aquesta finestra no li faig fotos.", "I don't take photos of that window."),
+    "foto_terminal": ("De una terminal no hago fotos: puede haber claves a la vista.",
+                      "D'un terminal no en faig fotos: hi pot haver claus a la vista.",
+                      "I don't take photos of a terminal: there may be keys in view."),
+    "foto_delante": ("Pon delante la ventana de {nombre} y vuelve a pedírmelo.",
+                     "Posa al davant la finestra de {nombre} i torna-m'ho a demanar.",
+                     "Bring the {nombre} window to the front and ask me again."),
+    "foto_donde": ("No sé dónde está esa ventana en tu pantalla: no puedo mirarla.",
+                   "No sé on és aquesta finestra a la teva pantalla: no la puc mirar.",
+                   "I don't know where that window is on your screen: I can't look at it."),
+    "foto_pantalla": ("Ahora tu pantalla se usa para otra cosa: no hago fotos.",
+                      "Ara la teva pantalla es fa servir per a una altra cosa: no faig fotos.",
+                      "Your screen is being used for something else right now: I won't take photos."),
+    "foto_privada": ("Esa ventana tiene una contraseña o algo privado: no le hago fotos.",
+                     "Aquesta finestra té una contrasenya o alguna cosa privada: no li faig fotos.",
+                     "That window has a password or something private: I won't take a photo of it."),
+    "foto_grande": ("Esa ventana tiene demasiadas cosas para comprobarla entera: no le hago fotos.",
+                    "Aquesta finestra té massa coses per comprovar-la sencera: no li faig fotos.",
+                    "That window has too many things to check it all: I won't take a photo of it."),
+    "foto_encima": ("Hay otra ventana encima: no hago la foto.", "Hi ha una altra finestra a sobre: no faig la foto.",
+                    "Another window is on top of it: I won't take the photo."),
+    "foto_fallo": ("No he podido hacer la foto.", "No he pogut fer la foto.", "I couldn't take the photo."),
+    "foto_se_ve": ("En esa ventana se ve algo privado: no le hago fotos.",
+                   "En aquesta finestra es veu alguna cosa privada: no li faig fotos.",
+                   "Something private shows in that window: I won't take a photo of it."),
+    "foto_pesada": ("La foto sale demasiado grande: no la mando.", "La foto surt massa gran: no l'envio.",
+                    "The photo is too big: I won't send it."),
+    "foto_hecha": ("He hecho una foto de la ventana de {nombre}.", "He fet una foto de la finestra de {nombre}.",
+                   "I took a photo of the {nombre} window."),
+    "d_mirar": ("Mirar la ventana de {nombre}", "Mirar la finestra de {nombre}", "Look at the {nombre} window"),
+    "marcas_cambiadas": ("La ventana ha cambiado: no he pulsado nada.", "La finestra ha canviat: no he premut res.",
+                         "The window has changed: I pressed nothing."),
+    "pulsar_icono": ("Pulsar el icono {n} de la ventana de {app}. No tiene nombre: no sé seguro qué hace.",
+                     "Prémer la icona {n} de la finestra de {app}. No té nom: no sé segur què fa.",
+                     "Press icon {n} in the {app} window. It has no name: I'm not sure what it does."),
+    "r_icono": ("no tiene nombre: no sé seguro qué hace.", "no té nom: no sé segur què fa.",
+                "it has no name: I'm not sure what it does."),
     # tarjetas de riesgo
     "tarjeta_riesgo": ("{que} Ojo: {consecuencia}", "{que} Compte: {consecuencia}", "{que} Careful: {consecuencia}"),
     "r_pago": ("pagar o comprar lo haces tú, nunca el Asistente.", "pagar o comprar ho fas tu, mai l'Assistent.",
@@ -1059,6 +1107,164 @@ class _CapturaGnome:
         return [{"text": c["text"], "x": c["x"] + x0 + mon["x"], "y": c["y"] + y0 + mon["y"], "w": c["w"], "h": c["h"]}
                 for c in cajas]
 
+    # -- (vista) las tres puertas de «mirar». La foto entera de la pantalla no sale de aquí: se recorta al momento
+    # (`_recortar`, sin margen) y se tira; fuera solo va el recorte de ESA ventana.
+    def _recorte(self, caja):
+        B.cerrojo("la pantalla")
+        import host
+        ESCRITORIO.apuntar_sesion(host)
+        s = host.session()                      # (enciende ai.NO_IMAGES mientras dure)
+        img = s.frame()
+        try:
+            return _recortar(img, s.monitor, caja)
+        finally:
+            img.close()
+            del img
+
+    def foto(self, caja):
+        """{"png", "caja", "textos": [{text,x,y,w,h}], "iconos": [(x,y,w,h)]} de la ventana que ocupa `caja` (en
+        coordenadas de la pantalla), o None si no cabe entera en el monitor o la escala no es 1. (No probado aquí.)"""
+        B.cerrojo("la pantalla")
+        import ocr
+        rec = self._recorte(caja)
+        if rec is None:
+            return None
+        x, y = int(caja[0]), int(caja[1])
+        try:
+            buf = io.BytesIO()
+            rec.save(buf, "PNG", compress_level=1)
+            png = buf.getvalue()
+            buf.close()
+            leidos = ocr.read(png)
+            textos = [{"text": str(c["text"]), "x": int(c["x"]) + x, "y": int(c["y"]) + y, "w": int(c["w"]),
+                       "h": int(c["h"])} for c in leidos]
+            iconos = [(ix + x, iy + y, iw, ih) for ix, iy, iw, ih in _iconos(rec, leidos)]
+        finally:
+            rec.close()
+        return {"png": png, "caja": tuple(int(c) for c in caja), "textos": textos, "iconos": iconos}
+
+    def encima(self, v):
+        """Los ids de las ventanas que tapan algo de `v`, [] si ninguna, None si no se sabe (Wayland o sin las
+        herramientas de X11). En X11: el orden de apilado de `xprop` y el sitio de cada ventana de `wmctrl -lpG`."""
+        B.cerrojo("el escritorio")
+        caja = v["nodo"].caja()
+        if not caja or B.capacidades("es")["sesion"] != "x11" or not B.programa("xprop") or not B.programa("wmctrl"):
+            return None
+        pila = B.ejecutar(["xprop", "-root", "_NET_CLIENT_LIST_STACKING"], 5, escritorio=True)
+        lista = B.ejecutar(["wmctrl", "-lpG"], 5, escritorio=True)
+        if not pila["ok"] or not lista["ok"]:
+            return None
+        return _encima_de(pila["salida"], lista["salida"], v["pid"], caja)
+
+    def huella_vista(self, caja):
+        """La huella (`_ahash`, 256 bits) de lo que se ve AHORA en `caja`, o None. Nunca devuelve la imagen."""
+        rec = self._recorte(caja)
+        if rec is None:
+            return None
+        try:
+            return _ahash(rec)
+        finally:
+            rec.close()
+
+
+def _recortar(img, monitor, caja):
+    """El trozo EXACTO de `img` (un fotograma del monitor `monitor` = {"x","y","scale"}) que ocupa `caja` (x, y, w, h en
+    coordenadas de la pantalla): sin margen, ni un píxel de alrededor. None si la caja no cabe ENTERA en el monitor,
+    mide menos de 20 px de lado o la escala del monitor no es 1 (entonces no se sabe qué píxel es cuál)."""
+    try:
+        if abs(float(monitor.get("scale") or 1) - 1) > 0.01:
+            return None
+        x, y, w, h = (int(c) for c in caja)
+        x0, y0 = x - int(monitor.get("x") or 0), y - int(monitor.get("y") or 0)
+    except (TypeError, ValueError, AttributeError):
+        return None
+    if w < 20 or h < 20 or x0 < 0 or y0 < 0 or x0 + w > img.size[0] or y0 + h > img.size[1]:
+        return None
+    return img.crop((x0, y0, x0 + w, y0 + h))
+
+
+def _ahash(img):
+    """La huella de una imagen: en grises a 16×16, un bit 1 por cada píxel que pasa de la media (256 bits). Dos fotos
+    de la misma ventana sin cambios difieren en muy pocos bits."""
+    from PIL import Image
+    g = img.convert("L").resize((16, 16), Image.BILINEAR)
+    px = list(g.getdata())
+    g.close()
+    media = sum(px) / len(px)
+    n = 0
+    for p in px:
+        n = (n << 1) | (1 if p > media else 0)
+    return n
+
+
+def _bits_distintos(a, b):
+    return bin(int(a) ^ int(b)).count("1")
+
+
+def _iconos(img, textos=()):
+    """Cajas que parecen iconos (de 10 a 72 px, casi cuadradas) en `img`, en sus coordenadas, sin las que caen sobre
+    un texto leído. Con OpenCV si está; si no, ninguna."""
+    try:
+        import cv2
+        import numpy as np
+    except Exception:  # noqa: BLE001  (sin OpenCV no hay iconos: solo accesibilidad y textos)
+        return []
+    gris = np.asarray(img.convert("L"))
+    bordes = cv2.Canny(gris, 60, 160)
+    bordes = cv2.dilate(bordes, np.ones((3, 3), np.uint8))
+    contornos, _ = cv2.findContours(bordes, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    out = []
+    for c in contornos:
+        x, y, w, h = (int(v) for v in cv2.boundingRect(c))
+        if not (10 <= w <= 72 and 10 <= h <= 72) or max(w, h) > 2 * min(w, h):
+            continue
+        caja = (x, y, w, h)
+        if any(_solape(caja, (t["x"], t["y"], t["w"], t["h"])) >= 0.3 for t in textos):
+            continue
+        out.append(caja)
+    return sorted(out, key=lambda c: (c[1], c[0]))[:60]
+
+
+def _solape(a, b):
+    """Qué parte de la caja `a` (0 a 1) queda dentro de la caja `b`."""
+    ax, ay, aw, ah = a
+    bx, by, bw, bh = b
+    ix = max(0, min(ax + aw, bx + bw) - max(ax, bx))
+    iy = max(0, min(ay + ah, by + bh) - max(ay, by))
+    return (ix * iy) / float(aw * ah) if aw > 0 and ah > 0 else 0.0
+
+
+_MARGEN_X11 = 4                  # px que la caja de accesibilidad puede salirse de la ventana de X11 (bordes)
+
+
+def _encima_de(pila, lista, pid, caja):
+    """(pura) Con la salida de `xprop -root _NET_CLIENT_LIST_STACKING` (de abajo arriba) y la de `wmctrl -lpG`
+    («id escritorio pid x y w h equipo título»): los ids de las ventanas que están más arriba que la de `pid` que
+    ocupa `caja` y se cruzan con ella. None si no se encuentra esa ventana."""
+    orden = [int(t, 16) for t in re.findall(r"0x[0-9a-fA-F]+", pila.split("#", 1)[-1])]
+    sitio = {}
+    for ln in lista.splitlines():
+        p = ln.split(None, 8)
+        if len(p) < 7:
+            continue
+        try:
+            sitio[int(p[0], 16)] = (int(p[2]), (int(p[3]), int(p[4]), int(p[5]), int(p[6])))
+        except ValueError:
+            continue
+    # La ventana de X11 tiene que CONTENER la caja de accesibilidad (que es la que se recorta), con un margen de
+    # _MARGEN_X11 px: si la caja de accesibilidad es más grande que la ventana de verdad, el recorte cogería lo que
+    # hay detrás, así que entonces no se sabe (None).
+    m = _MARGEN_X11
+    x, y, w_, h_ = (int(c) for c in caja)
+    suyas = [(_solape(g, (x, y, w_, h_)), w) for w, (q, g) in sitio.items() if q == int(pid) and w in orden
+             and g[0] - m <= x and g[1] - m <= y and x + w_ <= g[0] + g[2] + m and y + h_ <= g[1] + g[3] + m]
+    if not suyas:
+        return None
+    propia = max(suyas)[1]
+    arriba = orden[orden.index(propia) + 1:]
+    return [hex(w) for w in arriba if w in sitio and w != propia
+            and _solape(sitio[w][1], tuple(caja)) > 0 and sitio[w][1][2] > 0 and sitio[w][1][3] > 0]
+
 
 class _EscritorioReal:
     """Todo lo que este módulo mira o toca del escritorio de verdad. Bajo las pruebas, cada puerta revienta."""
@@ -1154,6 +1360,14 @@ class _EscritorioReal:
 
 
 ESCRITORIO = _EscritorioReal()
+
+
+def pantalla_ajena():
+    """(vista) ¿Otra parte de la app está compartiendo la pantalla de este ordenador (una práctica con `host.py`)?
+    Entonces no hay fotos. Solo mira `sys.modules` (nunca importa `host` ni toca nada)."""
+    h = sys.modules.get("host")
+    return bool(h is not None and getattr(h, "_session", None) is not None
+                and not getattr(ESCRITORIO, "_sesion_nuestra", False))
 
 
 # ================================================================ 6. QUÉ SE PUEDE EN ESTE ESCRITORIO
@@ -1520,7 +1734,7 @@ def recorrer(raiz, ctx=None, *, zona=None, buscar="", raiz_papel=""):
             base = base.hijo(i) if base is not None else None
         camino0 = tuple(zona)
     res = {"items": [], "contrasena": False, "terminal": False, "nodos": 0, "cortado": False, "parado": False,
-           "sin_nombre": 0, "dialogo": "", "huella": "", "incierto": False, "barrido": None}
+           "sin_nombre": 0, "dialogo": "", "huella": "", "incierto": False, "barrido": None, "mudos": []}
     if base is None:
         res["cortado"] = True
         return res
@@ -1558,7 +1772,7 @@ def recorrer(raiz, ctx=None, *, zona=None, buscar="", raiz_papel=""):
             desc = nodo.descripcion()
             sin_nombre = _sin_nombre(nodo, nombre, desc)
             if _clave_por_campo(nodo, papel, nombre, desc, una_linea, sin_nombre, linaje, titulos, raiz_dialogo):
-                res.update(contrasena=True, items=[], dialogo="")
+                res.update(contrasena=True, items=[], dialogo="", mudos=[])
                 return res
         if papel == "terminal":
             res["terminal"] = True
@@ -1601,6 +1815,10 @@ def recorrer(raiz, ctx=None, *, zona=None, buscar="", raiz_papel=""):
                     tipo = "accion"
                 else:
                     res["sin_nombre"] += 1
+                    # (vista: un botón sin nombre no sale en la lista, pero en una foto puede ser una marca)
+                    res["mudos"].append({"camino": camino, "papel": papel, "acciones": acciones, "grupo": 0 if dentro_dialogo else 1,
+                                         "activo": bool(est & {"enabled", "sensitive"}), "enfocable": "focusable" in est,
+                                         "barra": zona_txt == "barra de título", "oculto": not visible})
                 if papel in ("slider", "spin button") and "Value" in interfaces:
                     v = nodo.valor()
                     if v:
@@ -1671,7 +1889,7 @@ def recorrer(raiz, ctx=None, *, zona=None, buscar="", raiz_papel=""):
         # (un campo de contraseña puede estar más allá del tope: otra pasada, solo para eso y con topes más altos)
         b = _barrido_claves(raiz, raiz_papel)
         if b == "si":
-            res.update(contrasena=True, items=[], dialogo="")
+            res.update(contrasena=True, items=[], dialogo="", mudos=[])
             return res
         res["barrido"], res["incierto"] = b, b == "incierto"
     res["items"].sort(key=lambda it: (it["grupo"], it["dfs"]))
@@ -1772,11 +1990,11 @@ def _registrar(ctx, vref, ventrada, v, rec, params, primera_extra="", desde=1, z
     siguiente = (k + len(mostrados) + 1) if k + len(mostrados) < total else None
     _ref_ventana(ctx, v, lectura=L, huella=rec["huella"], params=params, dialogo=rec["dialogo"],
                  titulo=v["titulo"], via=params.get("via", "accesibilidad"),
-                 erefs=[e for e, _ in mostrados])
+                 erefs=[e for e, _ in mostrados], marcas_vista=None)
     return lineas, mostrados, total, siguiente, L, params
 
 
-def _obs_lectura(ctx, vref, v, lineas, mostrados, total, siguiente, L, cabeza, params):
+def _obs_lectura(ctx, vref, v, lineas, mostrados, total, siguiente, L, cabeza, params, pista=""):
     titulo = f" · {B.marcado(_titulo_visible(v['titulo']), 60)}" if v.get("titulo") else ""   # (lo pone la página o el documento)
     primera = f"{cabeza}VENTANA {vref} · {B.marcado(v['app'], 60)}{titulo} · lectura L{L} · {len(mostrados)} de {total} elementos"
     notas = []
@@ -1785,6 +2003,8 @@ def _obs_lectura(ctx, vref, v, lineas, mostrados, total, siguiente, L, cabeza, p
         busc = f" buscar=«{B._plano(params['buscar'], 30)}»" if params.get("buscar") else ""
         notas.append(f"SIGUE: leer ventana={vref}{zona}{busc} desde={siguiente}")
     notas.append("Actúa solo con los números (eN) de ESTA lectura.")
+    if pista:
+        notas.append(pista)
     datos_ = "\n".join(lineas) if lineas else "(nada que se pueda leer)"
     return B.obs(primera, datos_, origen=f"ventana {vref} ({B.marcado(v['app'], 60)})", notas=notas, ctx=ctx)
 
@@ -1853,6 +2073,8 @@ def _lector(ctx, v):
 def _volver_a_recorrer(ctx, ventrada, v):
     """La lectura con los mismos parámetros que la última (para comparar la huella antes de actuar)."""
     params = ventrada.get("params") or {}
+    if params.get("via") == "vista":                      # (las marcas de una foto: la accesibilidad, entera)
+        return recorrer(v["nodo"], ctx, raiz_papel=v["papel"])
     if params.get("via") == "lector":
         if _hay_contrasena(v["nodo"], v["papel"]):        # (el lector no ve los campos: la accesibilidad, sí)
             return {"items": [], "contrasena": True, "terminal": False, "huella": "", "dialogo": "", "cortado": False,
@@ -1907,7 +2129,8 @@ def _leer(ctx, args):
         cabeza += "demasiado grande para mirarla entera: en ella no se usa el teclado · "
     if via_lector:
         cabeza += "con el LECTOR de pantalla (puede tener errores) · "
-    o = _obs_lectura(ctx, vref, v, lineas, mostrados, total, siguiente, L, cabeza, params)
+    o = _obs_lectura(ctx, vref, v, lineas, mostrados, total, siguiente, L, cabeza, params,
+                     pista=_pista_mirar(ctx, vref, v, rec) if not zona_camino and not args.get("buscar") else "")
     if rec["parado"]:
         texto = _t("parada_lectura", idioma, app=v["app"])
     elif via_lector:
@@ -2038,6 +2261,11 @@ def _preparar(ctx, args, para="manejar"):
         raise _Rechazo(_no_leo_contrasena(ctx, vref, v, "No se ha hecho nada."))
     if rec["parado"]:
         raise _Rechazo(B.resultado("fallo", B.t("parado", idioma), "parado: el alumno ha pulsado Parar; no se ha hecho nada."))
+    if (ventrada.get("params") or {}).get("via") == "vista":
+        # (vista) las marcas de una foto: valen si la ventana no ha cambiado NADA desde la foto (§4.3)
+        marcas = _marcas_siguen(ctx, vref, ventrada, v, rec)
+        return {"vref": vref, "ventrada": ventrada, "v": v, "rec": marcas, "rec_a11y": rec, "delante": delante,
+                "lista": lista, "vista": True}
     if rec["huella"] != ventrada.get("huella") or ventrada.get("lectura") is None:
         raise _Rechazo(_releer(ctx, vref, ventrada, v, rec, _t("cambiada", idioma, app=v["app"]),
                                "CAMBIADA: la ventana no es como en la última lectura; no se ha hecho nada. "))
@@ -2055,7 +2283,10 @@ def _elemento(ctx, prep, eref):
     """El item de AHORA que corresponde a `eref` (mismo sitio, mismo papel y nombre). Lanza _Rechazo si no."""
     e = ctx.refs.ver(eref, "e")
     v = prep["v"]
-    it = next((x for x in prep["rec"]["items"] if tuple(x["camino"]) == tuple(e["camino"])), None)
+    if e.get("via") == "vista":           # (una marca de una foto: por su número)
+        it = next((x for x in prep["rec"]["items"] if x.get("n") == e.get("n")), None)
+    else:
+        it = next((x for x in prep["rec"]["items"] if tuple(x["camino"]) == tuple(e["camino"])), None)
     if it is None or it["papel"] != e["papel"] or _plegar(it["nombre"]) != _plegar(e["nombre"]):
         raise _Rechazo(_releer(ctx, prep["vref"], prep["ventrada"], v, prep["rec"],
                                _t("elemento_ido", ctx.idioma, nombre=_limpio(e["nombre"], 40), app=v["app"]),
@@ -2110,9 +2341,13 @@ def _mirar_riesgo(ctx, prep, op, eref, nombre, extra, descripcion, consumir=True
     motivo, prohibido = riesgo(nombre, prep["rec"].get("dialogo", ""), v.get("ajustes", False), en_dialogo)
     if op == "tecla":
         motivo, prohibido = _riesgo_tecla(extra, prep["rec"].get("dialogo", ""), v.get("ajustes", False))
+    idioma = ctx.idioma
+    marca = (ctx.refs.ver(eref, "e") or {}) if prep.get("vista") and op == "pulsar" and eref else {}
+    if not motivo and marca.get("via") == "vista" and not str(nombre or "").strip():
+        # (vista) una marca de foto SIN nombre: no se sabe qué hace. Lo que diga la IA que ve no le da nombre
+        motivo, prohibido = "icono", False
     if not motivo:
         return
-    idioma = ctx.idioma
     consecuencia = _t("r_" + motivo, idioma)
     if prohibido:
         raise _Rechazo(B.resultado("no_puedo", _t("prohibido", idioma, consecuencia=consecuencia),
@@ -2123,9 +2358,14 @@ def _mirar_riesgo(ctx, prep, op, eref, nombre, extra, descripcion, consumir=True
             ctx.concedido.discard(("riesgo", clave))       # (vale una vez)
         return
     contexto = B.limpiar(prep["rec"].get("dialogo", ""), 200, lineas=False)
-    tarjeta = {"tipo": "riesgo", "clave": clave, "nivel": 2, "motivo": motivo, "vista": v["app"],
-               "texto": _t("tarjeta_riesgo", idioma, que=descripcion, consecuencia=consecuencia),
+    texto = (_t("pulsar_icono", idioma, n=marca.get("n"), app=v["app"]) if motivo == "icono"
+             else _t("tarjeta_riesgo", idioma, que=descripcion, consecuencia=consecuencia))
+    tarjeta = {"tipo": "riesgo", "clave": clave, "nivel": 2, "motivo": motivo, "vista": v["app"], "texto": texto,
                "aviso": consecuencia, "contexto": contexto, "opciones": ["si", "no"]}
+    if motivo == "icono":
+        raise _Rechazo(B.resultado("necesita_permiso", tarjeta["texto"],
+                                   f"pide-permiso: la marca {marca.get('n')} ({eref}) no tiene nombre: no se sabe qué hace; "
+                                   "hace falta el sí del alumno en una tarjeta roja. No se ha hecho nada.", permiso=tarjeta))
     raise _Rechazo(B.resultado("necesita_permiso", tarjeta["texto"],
                                f"pide-permiso: «{_limpio(nombre or extra, 40)}» puede perder algo ({motivo}); hace falta "
                                "el sí del alumno en una tarjeta roja. No se ha hecho nada.", permiso=tarjeta))
@@ -2241,6 +2481,8 @@ def _resultado_accion(ctx, prep, texto_ok, primera, rec, cambios, nuevas, compro
                   origen=f"ventana {vref} ({B.marcado(v['app'], 60)})", ctx=ctx)
         return B.resultado("hecho", texto + " " + _t("contrasena", idioma, app=v["app"]), o, refs=refs, comprobado=visto)
     params = dict(prep["ventrada"].get("params") or {"zona": None, "buscar": "", "via": "accesibilidad"})
+    if params.get("via") == "vista":
+        params = {"zona": None, "buscar": "", "zona_ref": None, "via": "accesibilidad"}
     vv = dict(v)
     lineas, mostrados, total, siguiente, L, _ = _registrar(ctx, vref, prep["ventrada"], vv, rec, params,
                                                           primera_extra="\n".join(cuerpo))
@@ -2435,19 +2677,21 @@ def _hacer_pulsar(ctx, prep, eref, e, it):
     if _cancelado():
         raise NoContesta()
     hecho = False
-    padre = _nodo(v, it["camino"][:-1]) if it["tipo"] != "lector" and it["camino"] else None
+    sin_nodo = it["tipo"] in ("lector", "vista")       # (lo leído en una captura o una marca de foto sin accesibilidad)
+    padre = _nodo(v, it["camino"][:-1]) if not sin_nodo and it["camino"] else None
     if not it["acciones"] and it["papel"] in ("list item", "tree item", "table cell", "page tab") and padre is not None \
             and "Selection" in padre.interfaces():
         # (GTK 4 y Qt: un elemento de lista sin acción se elige desde su lista: es solo seleccionarlo)
         hecho = padre.elegir_hijo(it["camino"][-1])
-    elif it["tipo"] != "lector" and not it["acciones"] and it.get("enfocable") and it["papel"] in _PULSABLES_TECLADO:
+    elif not sin_nodo and not it["acciones"] and it.get("enfocable") and it["papel"] in _PULSABLES_TECLADO:
         # (GTK 4: casillas y opciones SIN ninguna acción; solo se pueden con el teclado: Tab hasta ellas y Espacio)
         n = _pulsar_con_teclado(ctx, prep, eref, it, nombre)
         prep["via_pulsar"] = f"con el teclado (Tab ×{n} y Espacio)"
         return _t("pulsado_teclado", idioma, nombre=nombre, app=v["app"])
-    elif it["tipo"] == "lector" or not it["acciones"]:
+    elif sin_nodo or not it["acciones"]:
         manos = ESCRITORIO.manos()
-        caja = it.get("caja") or (_nodo(v, it["camino"]).caja() if it["tipo"] != "lector" else None)
+        nodo_c = _nodo(v, it["camino"]) if not sin_nodo else None
+        caja = it.get("caja") or (nodo_c.caja() if nodo_c is not None else None)
         if manos is None or not getattr(manos, "raton", False) or not caja or not v["activa"] \
                 or not _coordenadas_fiables(ctx, v):
             raise _Rechazo(B.resultado("no_puedo", _t("no_pulsable", idioma, nombre=nombre),
@@ -2659,6 +2903,10 @@ def _hacer_elegir(ctx, prep, eref, e, it, opcion):
     COMPRUEBA que ha cambiado y, si el desplegable se ha quedado abierto, se cierra."""
     idioma, v = ctx.idioma, prep["v"]
     nombre = _limpio(it["nombre"], 40) or PAPEL_LLANO.get(it["papel"], "lista")
+    if it.get("camino") is None:          # (vista: una marca de texto o de icono de una foto no es una lista)
+        raise _Rechazo(B.resultado("no_puedo", _t("opcion_no", idioma, nombre=nombre, opcion=_limpio(opcion, 40)),
+                                   f"rechazado: {eref} es una marca de la foto (texto o icono), no una lista: solo se "
+                                   "puede pulsar."))
     nodo = _nodo(v, it["camino"])
     if nodo is None:
         raise _Rechazo(B.resultado("no_puedo", _t("elemento_ido", idioma, nombre=nombre, app=v["app"]), "rechazado: ya no está."))
@@ -3060,6 +3308,542 @@ def _hacer_esperar(ctx, args):
 
 # ================================================================ 15. EL CATÁLOGO: validar, describir, nivel, hacer
 
+# ================================================================ 15. (vista) MIRAR UNA VENTANA: su foto para la IA que ve
+# CONTRATO-VISTA. La ÚNICA imagen que sale del ordenador: la de UNA ventana, la de delante, de una aplicación con permiso
+# de leer Y con su permiso de FOTO para ese motor; recortada sin margen, reducida, con marcas numeradas encima, en
+# memoria (nunca en disco) y dentro de una `pc_base.FotoVentana`. La IA que ve contesta un NÚMERO de marca; cada marca
+# es un elemento (eN) de una lectura nueva que se pulsa con «pulsar» de siempre (§4.2) mientras la ventana no cambie.
+
+MAX_MARCAS = 40                  # marcas por foto, como mucho
+VIDA_MARCAS = 120                # segundos que valen las marcas de una foto para pulsarlas
+FILA_MARCAS = 12                 # alto de una «fila» al numerar en orden de lectura
+COLOR_MARCA = "#FFD400"          # el amarillo de las marcas (el número va en negro)
+_SITIO_PUENTE = 600              # lo libre de la observación para lo que añade el puente (lo que ve la IA, marca, cómo pulsar)
+# lo que es el propio escritorio, sus paneles y sus iconos: nunca se fotografía
+_ESCRITORIOS = re.compile(r"(?<![a-z0-9])(?:gnome-shell|plasmashell|xfdesktop|xfce4-panel|mate-panel|lxpanel|lxqt-panel|"
+                          r"nemo-desktop|nautilus-desktop|ding|desktop-icons|budgie-panel|budgie-desktop|waybar|polybar|"
+                          r"tint2|plank|cairo-dock|gnome-panel|cinnamon|xfce4-notifyd|notify-osd|dunst)(?![a-z0-9])")
+_ESCRITORIO_PAPEL = frozenset(("desktop frame", "desktop icon"))
+_CAMBIADA_FOTO = "La ventana ha cambiado desde la foto: vuelve a mirarla (ventanas.mirar) o léela."
+
+
+def _motor_vista(ctx):
+    """El motor que ve imágenes de esta tarea ({"servicio", "nombre", …}) o None (sin visión, o con la IA integrada)."""
+    vis = getattr(ctx, "vision", None)
+    if getattr(ctx, "local", False) or not isinstance(vis, dict) or vis.get("servicio") not in B.MOTORES_FOTO:
+        return None
+    return vis
+
+
+def _no(ctx, clave, obs, estado="no_puedo", **datos):
+    return B.resultado(estado, _t(clave, ctx.idioma, **datos), obs), None
+
+
+def _caja_ok(c):
+    """La caja (x, y, w, h) en enteros si sirve para una foto (dentro de la pantalla y de 20 px o más), o None."""
+    try:
+        x, y, w, h = (int(round(float(z))) for z in c)
+    except (TypeError, ValueError):
+        return None
+    if x < 0 or y < 0 or w < 20 or h < 20:
+        return None
+    return (x, y, w, h)
+
+
+def _cerca(a, b, px=2):
+    return a is not None and b is not None and all(abs(p - q) <= px for p, q in zip(a, b))
+
+
+def _huele_a_tapado(s):
+    s = str(s or "")
+    return "[tapado]" in s or "quitada)" in s
+
+
+# (vista) Lo que, además de _NOMBRE_PRIVADO, deja una ventana sin foto: el catalán de «tarjeta», números de cuenta,
+# códigos de recuperación, frases semilla y claves privadas. Y lo que NO es privado aunque diga «tarjeta» o «card»: el
+# hardware (una tarjeta de red de VirtualBox se tiene que poder mirar).
+_NOMBRE_PRIVADO_FOTO = _R("targetas?", r"n(?:umero|um|o|º)?\.? de (?:cuenta|compte)", "account number",
+                          r"codig(?:o|os) de (?:recuperacion|respaldo|seguridad)", r"codis? de (?:recuperacio|seguretat)",
+                          "recovery codes?", "backup codes?", "frase semilla", "semilla", "llavor", "seed", "seed phrase",
+                          "mnemonic", r"frases? de (?:recuperacion|recuperacio)", "recovery phrase",
+                          "clave privada", "clau privada", "private key", "wallet", "cartera")
+_HARDWARE = re.compile(r"(?<![a-z0-9])(?:(?:tarjeta|targeta)s? (?:de (?:red|xarxa|video|so|sonido|memoria|captura)|grafica|"
+                       r"sd|madre|wifi|inalambrica|sense fils)|(?:network|network interface|interface|graphics|video|sound|"
+                       r"sd|memory|wifi|wireless|capture) cards?)(?![a-z0-9])")
+_TEXTO_CCC = re.compile(r"(?<!\d)\d{4}[ -]?\d{4}[ -]?\d{2}[ -]?\d{10}(?!\d)")
+
+
+def _nombre_privado_foto(s):
+    """¿Ese nombre o texto nombra algo privado (para la foto)? _NOMBRE_PRIVADO y _NOMBRE_PRIVADO_FOTO, sin contar el
+    hardware («Tarjeta de red», «Network card»)."""
+    p = _HARDWARE.sub(" ", _plegar(s))
+    return bool(_NOMBRE_PRIVADO.search(p) or _NOMBRE_PRIVADO_FOTO.search(p) or _TEXTO_CCC.search(str(s or "")))
+
+
+def _texto_secreto(s):
+    """¿Ese texto (leído en la foto o en la ventana) es o nombra algo privado? Contraseñas, claves de API, IBAN, DNI,
+    tarjetas, o el nombre de uno de esos campos («Contraseña», «IBAN», «CVV»…)."""
+    import peligro
+    s = str(s or "").strip()
+    if not s:
+        return False
+    if valor_secreto(s) or texto_privado(s) or nombre_de_contrasena(s) or _nombre_privado_foto(s):
+        return True
+    if peligro.clave_api(s) or _huele_a_tapado(_tapar(s)):
+        return True
+    return any(valor_secreto(p) for p in re.split(r"[\s:=]+", s) if p)
+
+
+def _privada(v, rec):
+    """¿La ventana tiene (o puede tener) algo privado a la vista? Entonces no hay foto (paso 8)."""
+    if rec["contrasena"] or rec["terminal"] or rec.get("incierto"):
+        return True
+    if _texto_secreto(v.get("titulo") or ""):
+        return True
+    for it in rec["items"]:
+        if it.get("tapado") or any(str(m).startswith("tapado") for m in it.get("marcas") or ()):
+            return True
+        for s in (it["nombre"], it["valor"] or ""):
+            if _huele_a_tapado(s) or _nombre_privado_foto(s) or nombre_de_contrasena(s) or texto_privado(s):
+                return True
+    return False
+
+
+def _se_ve_privado(textos):
+    """¿Algo de lo que el lector local ve en la foto es privado? Cada texto y cada fila entera (un «Contraseña:» y lo
+    que sigue pueden salir en cajas distintas)."""
+    filas = {}
+    for t in textos:
+        s = str(t.get("text") or "")
+        if _texto_secreto(s):
+            return True
+        filas.setdefault(int(t.get("y") or 0) // FILA_MARCAS, []).append((int(t.get("x") or 0), s))
+    return any(_texto_secreto(" ".join(s for _, s in sorted(f))) for f in filas.values())
+
+
+def _dentro(c, caja):
+    """La parte de la caja `c` que cae dentro de la ventana `caja`, o None si es menos de 4×4 px."""
+    try:
+        x, y, w, h = (int(round(float(z))) for z in c)
+    except (TypeError, ValueError):
+        return None
+    X, Y, W_, H_ = caja
+    x0, y0, x1, y1 = max(x, X), max(y, Y), min(x + w, X + W_), min(y + h, Y + H_)
+    if x1 - x0 < 4 or y1 - y0 < 4:
+        return None
+    return (x0, y0, x1 - x0, y1 - y0)
+
+
+def _item_vista(fuente, caja, nombre):
+    return {"camino": None, "papel": "vista", "tipo": "vista", "nombre": nombre, "valor": None, "marcas": [], "zona": "",
+            "grupo": 1, "acciones": [], "editable": False, "seleccion": False, "largo": 0, "oculto": False, "activo": True,
+            "dfs": 0, "enfocable": False, "marcable": False, "tapado": False, "una_linea": True, "barra": False,
+            "caja": caja, "fuente": fuente}
+
+
+def _juntar_marcas(v, rec, caja, textos, iconos):
+    """Las marcas de la foto (§4.1): los elementos de accesibilidad con caja (con o sin nombre), los textos del lector y
+    las cajas de iconos, todo en coordenadas de la pantalla y dentro de la ventana. Un texto o icono que se solapa un
+    60 % o más con uno de accesibilidad no cuenta (gana el de accesibilidad). Como mucho MAX_MARCAS: primero los de
+    accesibilidad que se manejan, luego los iconos, luego los textos y al final los demás de accesibilidad. Numeradas
+    en orden de lectura (filas de 12 px)."""
+    acc = []
+    mudos = [{"camino": m["camino"], "papel": m["papel"], "tipo": "accion", "nombre": "", "valor": None, "marcas": [],
+              "zona": "", "grupo": m["grupo"], "acciones": list(m["acciones"]), "editable": False, "seleccion": False,
+              "largo": 0, "oculto": m.get("oculto", False), "activo": m["activo"], "dfs": 0,
+              "enfocable": m.get("enfocable", False), "marcable": False, "tapado": False, "una_linea": True,
+              "barra": m.get("barra", False)} for m in rec.get("mudos") or ()]
+    for it in list(rec["items"]) + mudos:
+        if it.get("oculto"):
+            continue
+        n = _nodo(v, it["camino"])
+        c = _dentro(n.caja(), caja) if n is not None and n.caja() else None
+        if c is not None:
+            acc.append(dict(it, caja=c, fuente="accesible"))
+    otros = []
+    for t in textos:
+        nombre = B._plano(_tapar(str(t.get("text") or "")), MAX_NOMBRE)
+        c = _dentro((t.get("x"), t.get("y"), t.get("w"), t.get("h")), caja)
+        if nombre.strip() and c is not None and not any(_solape(c, a["caja"]) >= 0.6 for a in acc):
+            otros.append(_item_vista("texto", c, nombre))
+    for ic in iconos:
+        c = _dentro(ic, caja)
+        if c is not None and not any(_solape(c, a["caja"]) >= 0.6 for a in acc):
+            otros.append(_item_vista("icono", c, ""))
+
+    def orden(it):
+        return (int(it["caja"][1]) // FILA_MARCAS, int(it["caja"][0]))
+
+    def prioridad(it):
+        if it["fuente"] == "accesible":
+            return 0 if it["tipo"] in ("accion", "campo") else 3
+        return 1 if it["fuente"] == "icono" else 2
+    todas = sorted(acc + otros, key=lambda it: (prioridad(it),) + orden(it))[:MAX_MARCAS]
+    todas.sort(key=orden)
+    for k, it in enumerate(todas, 1):
+        it["n"] = k
+    return todas
+
+
+def _papel_marca(it):
+    if it["fuente"] == "icono":
+        return "icono"
+    if it["fuente"] == "texto":
+        return "texto"
+    if it["tipo"] == "campo" and it["papel"] != "entry":
+        return "campo de texto"
+    return PAPEL_LLANO.get(it["papel"], it["papel"] or "elemento")
+
+
+def _texto_marca(it, marcado=False):
+    """«botón «Guardar»», «icono sin nombre», «texto «Zoom»» (para la obs, con las marcas de dato; para la foto, sin)."""
+    nombre = _limpio(it["nombre"], 40) if it["nombre"].strip() else ""
+    papel = _papel_marca(it)
+    if not nombre:
+        return f"{papel} sin nombre"
+    return f"{papel} {B.marcado(nombre, 40)}" if marcado else f"{papel} «{nombre}»"
+
+
+def _dibujar(lienzo, marcas, caja, esc):
+    """Las marcas sobre la foto YA reducida: un recuadro amarillo de 2 px POR FUERA de la caja y una etiqueta amarilla
+    con el número en negro, también por fuera (encima; si no cabe, debajo o a la izquierda). Así no tapan lo que hay
+    dentro: un icono de 13 px, que es justo lo que la IA tiene que reconocer, quedaría oculto bajo la etiqueta."""
+    from PIL import ImageDraw, ImageFont
+    d = ImageDraw.Draw(lienzo)
+    fuente = ImageFont.load_default()
+    W_, H_ = lienzo.size
+    X, Y = caja[0], caja[1]
+    for it in marcas:
+        x, y, w, h = it["caja"]
+        x0, y0 = int((x - X) * esc), int((y - Y) * esc)
+        x1, y1 = max(x0 + 1, int(round((x - X + w) * esc)) - 1), max(y0 + 1, int(round((y - Y + h) * esc)) - 1)
+        bx0, by0, bx1, by1 = max(0, x0 - 2), max(0, y0 - 2), min(W_ - 1, x1 + 2), min(H_ - 1, y1 + 2)
+        # (cada lado del recuadro, solo si cabe por fuera: en el borde de la foto ese lado no se dibuja)
+        if y0 - 2 >= 0:
+            d.rectangle((bx0, y0 - 2, bx1, y0 - 1), fill=COLOR_MARCA)
+        if y1 + 2 <= H_ - 1:
+            d.rectangle((bx0, y1 + 1, bx1, y1 + 2), fill=COLOR_MARCA)
+        if x0 - 2 >= 0:
+            d.rectangle((x0 - 2, by0, x0 - 1, by1), fill=COLOR_MARCA)
+        if x1 + 2 <= W_ - 1:
+            d.rectangle((x1 + 1, by0, x1 + 2, by1), fill=COLOR_MARCA)
+        t = str(it["n"])
+        l_, a_, r_, b_ = d.textbbox((0, 0), t, font=fuente)
+        ew, eh = (r_ - l_) + 4, (b_ - a_) + 4
+        if by0 - eh >= 0:
+            ex, ey = bx0, by0 - eh
+        elif by1 + 1 + eh <= H_:
+            ex, ey = bx0, by1 + 1
+        elif bx0 - ew >= 0:
+            ex, ey = bx0 - ew, by0
+        else:                                   # (no cabe por fuera: dentro, arriba a la izquierda)
+            ex, ey = x0, y0
+        ex, ey = min(max(0, ex), max(0, W_ - ew)), min(max(0, ey), max(0, H_ - eh))
+        d.rectangle((ex, ey, ex + ew - 1, ey + eh - 1), fill=COLOR_MARCA)
+        d.text((ex + 2 - l_, ey + 2 - a_), t, fill="#000000", font=fuente)
+
+
+def _foto_reducida(img, marcas, caja):
+    """Los bytes JPEG de la foto: lado largo como mucho FOTO_LADO (nunca se agranda), marcas dibujadas DESPUÉS de
+    reducir, sobre una imagen RGB nueva (sin EXIF ni nada del original), calidad 80 y si no cabe 60; si aún no cabe en
+    FOTO_MAX, lado 768 y 60; si tampoco, None (no hay foto)."""
+    from PIL import Image
+    W0, H0 = img.size
+    for lado, calidad in ((B.FOTO_LADO, B.FOTO_CALIDAD[0]), (B.FOTO_LADO, B.FOTO_CALIDAD[1]), (768, B.FOTO_CALIDAD[1])):
+        esc = min(1.0, lado / float(max(W0, H0)))
+        tam = (max(1, round(W0 * esc)), max(1, round(H0 * esc)))
+        chica = img.resize(tam, Image.LANCZOS) if esc < 1 else img.copy()
+        lienzo = Image.new("RGB", tam)
+        lienzo.paste(chica)
+        chica.close()
+        _dibujar(lienzo, marcas, caja, esc)
+        buf = io.BytesIO()
+        lienzo.save(buf, "JPEG", quality=calidad, optimize=True)
+        lienzo.close()
+        datos = buf.getvalue()
+        buf.close()
+        if len(datos) <= B.FOTO_MAX:
+            return datos
+        del datos
+    return None
+
+
+def _registrar_vista(ctx, vref, v, rec, marcas, caja, ahash):
+    """Cada marca, un elemento (eN) de una lectura NUEVA de esa ventana (las de antes se olvidan), y en la ventana lo
+    que hace falta para saber después si sigue igual que en la foto (§4.3). Devuelve las e-refs, en orden."""
+    ctx.refs.olvidar("e", padre=vref)
+    L = _nueva_lectura(ctx)
+    erefs = []
+    for k, it in enumerate(marcas):
+        accesible = it["fuente"] == "accesible"
+        eref = ctx.refs.poner("e", (v["clave"], L, "M", it["n"]), _limpio(it["nombre"], 40), "lectura", padre=vref,
+                              camino=tuple(it["camino"]) if accesible else None, papel=it["papel"],
+                              nombre=it["nombre"] if it["fuente"] != "icono" else "",
+                              tipo=it["tipo"] if accesible else "vista", lectura=L, editable=it["editable"],
+                              acciones=list(it["acciones"]), seleccion=it["seleccion"], largo=0, indice=k,
+                              caja=tuple(it["caja"]), grupo=it.get("grupo"), activo=it["activo"], leido=it["valor"],
+                              n=it["n"], fuente=it["fuente"], via="vista")
+        erefs.append(eref)
+    _ref_ventana(ctx, v, lectura=L, huella=rec["huella"], dialogo=rec["dialogo"], titulo=v["titulo"], via="vista",
+                 params={"zona": None, "buscar": "", "zona_ref": None, "via": "vista"}, erefs=list(erefs),
+                 marcas_vista={"huella_a11y": rec["huella"], "caja": tuple(caja), "ahash": ahash, "creada": B._reloj(),
+                               "items": tuple(dict(it) for it in marcas)})
+    return erefs
+
+
+def _marcas_siguen(ctx, vref, ventrada, v, rec):
+    """(§4.3) Antes de pulsar una marca: la accesibilidad de la ventana es la misma que en la foto, la ventana no se ha
+    movido más de 2 px, lo que se ve ahora (`huella_vista`) difiere 8 bits o menos y la foto es de hace 120 s como
+    mucho. Si algo falla, _Rechazo y las marcas se olvidan. Si no, la «lectura» de las marcas para `_elemento`."""
+    mv = ventrada.get("marcas_vista") or {}
+    caja = _caja_ok(v["nodo"].caja())
+    edad = B._reloj() - mv.get("creada", float("-inf"))
+    bien = bool(mv.get("items")) and rec["huella"] == mv.get("huella_a11y") and 0 <= edad <= VIDA_MARCAS \
+        and _cerca(caja, mv.get("caja"), 2)
+    if bien:
+        cap = ESCRITORIO.captura()
+        hv = cap.huella_vista(caja) if cap is not None else None
+        bien = type(hv) is int and _bits_distintos(hv, mv["ahash"]) <= 8
+        if bien:
+            # (la huella de 16×16 no ve un aviso claro sobre una ventana clara: antes de un clic por coordenadas, que no
+            # haya ninguna ventana encima, igual que antes de la foto)
+            encima = cap.encima(v)
+            bien = encima is not None and not list(encima)
+    if not bien:
+        ctx.refs.olvidar("e", padre=vref)
+        raise _Rechazo(B.resultado("no_puedo", _t("marcas_cambiadas", ctx.idioma),
+                                   f"rechazado: {_CAMBIADA_FOTO} No se ha pulsado nada."))
+    return {"items": [dict(it) for it in mv["items"]], "contrasena": False, "terminal": False, "huella": rec["huella"],
+            "dialogo": rec["dialogo"], "cortado": False, "parado": False, "nodos": len(mv["items"]), "sin_nombre": 0}
+
+
+def _tras_la_foto(ctx, v, caja, cap):
+    """(paso 11b) Lo mismo que justo antes, pero DESPUÉS de hacer la foto: la ventana sigue delante, en la misma caja,
+    sin nada encima y sin nada privado a la vista (otro recorrido entero). None si todo sigue igual; si no, (clave del
+    texto para la persona, qué ha cambiado)."""
+    ahora = _buscar_ventana(v["clave"])
+    if ahora is None or not ahora["activa"] or not _cerca(_caja_ok(ahora["nodo"].caja()), caja, 2):
+        return "foto_encima", "la ventana se ha movido o ha dejado de estar delante"
+    encima = cap.encima(ahora)
+    if encima is None or list(encima):
+        return "foto_encima", "ha salido (o puede haber salido) otra ventana encima"
+    rec = recorrer(ahora["nodo"], ctx, raiz_papel=ahora["papel"])
+    if rec["parado"] or rec["cortado"] or _privada(ahora, rec):
+        return "foto_privada", "ha salido un campo de contraseña o algo privado (o no se ha podido comprobar)"
+    return None
+
+
+def _olvidar_lector():
+    """El lector local (`ocr.py`) se guarda en memoria las últimas imágenes que ha leído (y lo que ha leído). Tras
+    una foto para la IA, se vacía: la imagen de la ventana no se queda en ningún sitio."""
+    o = sys.modules.get("ocr")
+    if o is None:
+        return
+    for nombre in ("_open", "_cached"):
+        borrar = getattr(getattr(o, nombre, None), "cache_clear", None)
+        if callable(borrar):
+            try:
+                borrar()
+            except Exception:  # noqa: BLE001
+                pass
+    c = getattr(o, "_cache", None)
+    if hasattr(c, "clear"):
+        try:
+            c.clear()
+        except Exception:  # noqa: BLE001
+            pass
+
+
+def mirar(args, ctx):
+    """(vista) La foto de UNA ventana para la IA que ve: (resultado, FotoVentana | None). Nunca lanza (salvo el cerrojo
+    de pruebas). La primera comprobación que falla corta y no hay foto (CONTRATO-VISTA §2.3, pasos 1 a 15)."""
+    idioma = B.idioma_de(ctx)
+    try:
+        return _HILO.hacer(lambda: _mirar(args, ctx), OPS["mirar"]["segundos"])
+    except B.PruebaTocaOrdenador:
+        raise
+    except NoContesta:
+        return (B.resultado("no_puedo", _t("foto_fallo", idioma),
+                            "no-puedo: la ventana (o la accesibilidad) no contesta a tiempo; no se ha hecho ninguna foto."),
+                None)
+    except SinAccesibilidad as e:
+        return B.resultado("no_puedo", _t(e.clave, idioma), f"no-puedo: {e.clave}."), None
+    except _Rechazo as rz:
+        return rz.r, None
+    except Exception:  # noqa: BLE001  (pase lo que pase: sin foto)
+        return B.resultado("fallo", B.t("fallo", idioma), "fallo: error inesperado al mirar la ventana; no hay foto."), None
+
+
+def _mirar(args, ctx):
+    idioma = ctx.idioma
+    # 1. solo con un motor que ve imágenes (nunca con la IA integrada)
+    vis = _motor_vista(ctx)
+    if vis is None:
+        return _no(ctx, "foto_sin_vista", "rechazado: " + ("la IA integrada" if getattr(ctx, "local", False) else
+                                                           "este servicio de IA") +
+                   " no ve imágenes: no hay fotos de ventanas. Lee la ventana, prueba con teclas o pregunta a la persona.")
+    servicio = vis["servicio"]
+    a, motivo = validar("mirar", args, ctx)
+    if motivo:
+        return B.rechazado(motivo, ctx), None
+    falta = _disponible(ctx)
+    if falta:
+        return falta, None
+    if ctx.parar():
+        return B.resultado("fallo", B.t("parado", idioma), "parado: el alumno ha pulsado Parar; no hay foto."), None
+    # 2. la ventana de la referencia, y que siga abierta
+    vref = a["ventana"]
+    ventrada, motivo = _ventana_de(ctx, vref)
+    if motivo:
+        return B.resultado("no_puedo", _t("ventana_desconocida", idioma, ref=vref), "rechazado: " + motivo), None
+    v = _buscar_ventana(ventrada["valor"], _escanear())
+    if v is None or v["app_id"] != ventrada.get("app_id"):
+        ctx.refs.olvidar("e", padre=vref)
+        return (B.resultado("no_puedo", _t("ventana_cerrada", idioma, app=ventrada["vista"]),
+                            f"rechazado: la ventana {vref} ({B.marcado(ventrada['vista'], 60)}) ya no está abierta."), None)
+    app = B.marcado(v["app"], 60)
+    # 3. nunca: terminales, cuadros del sistema, programas vedados, el escritorio y sus paneles, ajustes, esta app
+    if _es_terminal(v["app_id"]) or B.app_vedada(v["app_id"], "manejar") == "app_terminal":
+        return _no(ctx, "foto_terminal", f"rechazado: «{app}» es una terminal: de una terminal no hay fotos (puede haber "
+                                         "claves a la vista). Léela con «leer».")
+    if v["sistema"] or B.app_vedada(v["app_id"], "ver") or v.get("ajustes") or v["papel"] in _ESCRITORIO_PAPEL \
+            or _ESCRITORIOS.search(_plegar(f"{v['app_id']} {v['app']}")) \
+            or _MARCA_PROPIA.search(f"{v['app']} {v['app_id']} {v['titulo'] or ''}") \
+            or _es_propia(v["pid"], _raices_propias()):
+        return _no(ctx, "foto_no", f"rechazado: a «{app}» no se le hacen fotos (es del sistema, del escritorio, unos "
+                                   "ajustes o esta misma app).")
+    # 4. el permiso de LEER esa aplicación (el de manejar no hace falta; el de foto, aparte, más abajo)
+    falta = _permiso_app(ctx, v, "ver")
+    if falta:
+        return falta, None
+    # 5. solo la ventana de delante
+    if not v["activa"]:
+        return _no(ctx, "foto_delante", f"necesita-alumno: la ventana {vref} («{app}») no está delante; solo se hace "
+                                        "foto de la de delante. Pide a la persona que la ponga delante y vuelve a "
+                                        "pedirlo.", "necesita_alumno", nombre=v["app"])
+    # 6. dónde está, de verdad, en la pantalla
+    caja = _caja_ok(v["nodo"].caja())
+    if caja is None or not _coordenadas_fiables(ctx, v):
+        return _no(ctx, "foto_donde", "no-puedo: no se sabe dónde está esa ventana en la pantalla (en Wayland solo se "
+                                      "sabe de los programas X11): no hay foto. Léela con «leer».")
+    # 7. la pantalla no la está usando otra parte de la app
+    if pantalla_ajena():
+        return _no(ctx, "foto_pantalla", "no-puedo: la pantalla la está compartiendo otra parte de la app (una "
+                                         "práctica): mientras tanto no hay fotos.")
+    # 8. la ventana ENTERA, sin nada privado
+    rec = recorrer(v["nodo"], ctx, raiz_papel=v["papel"])
+    if rec["parado"]:
+        return B.resultado("fallo", B.t("parado", idioma), "parado: el alumno ha pulsado Parar; no hay foto."), None
+    if _privada(v, rec):
+        ctx.refs.olvidar("e", padre=vref)
+        return _no(ctx, "foto_privada", f"rechazado: «{app}» tiene un campo de contraseña o algo privado (o tapado) a "
+                                        "la vista: no hay foto. Si hace falta, que lo haga la persona.")
+    if rec["cortado"]:
+        return _no(ctx, "foto_grande", f"rechazado: «{app}» es demasiado grande para comprobarla entera antes de la "
+                                       "foto: no hay foto. Léela por zonas con «leer».")
+    # 9. el permiso de FOTO de esa aplicación hacia ESE motor
+    p = B.permiso_foto(v["app_id"], servicio, ctx)
+    if p == "nunca":
+        return _no(ctx, "foto_no", f"rechazado: a «{app}» no se le hacen fotos.")
+    if p != "si":
+        tarjeta = B.tarjeta_foto(v["app_id"], v["app"], servicio, B.nombre_de_motor(servicio), idioma)
+        return (B.resultado("necesita_permiso", tarjeta["texto"],
+                            f"pide-permiso: falta el permiso de FOTO de «{app}» hacia {B.nombre_de_motor(servicio)}. No "
+                            "se ha hecho ninguna foto.", permiso=tarjeta), None)
+    # 10. justo antes: sigue delante, en el mismo sitio, y nada encima
+    _comprobar_parar(ctx)
+    if _cancelado():
+        raise NoContesta()
+    ahora = _buscar_ventana(v["clave"])
+    if ahora is None or not ahora["activa"]:
+        return _no(ctx, "foto_delante", f"necesita-alumno: la ventana {vref} ya no está delante; no hay foto.",
+                   "necesita_alumno", nombre=v["app"])
+    if not _cerca(_caja_ok(ahora["nodo"].caja()), caja, 2):
+        return _no(ctx, "foto_encima", "no-puedo: la ventana se ha movido justo antes de la foto; no hay foto.")
+    cap = ESCRITORIO.captura()
+    if cap is None:
+        return _no(ctx, "foto_fallo", "no-puedo: en este escritorio no se puede hacer la foto (falta la vía de GNOME).")
+    encima = cap.encima(ahora)
+    if encima is None or list(encima):
+        return _no(ctx, "foto_encima", "no-puedo: hay (o puede haber) otra ventana encima: no hay foto.")
+    # 11. la foto de ESA caja (y nada más)
+    if _cancelado():
+        raise NoContesta()
+    f = png = img = None
+    try:
+        f = cap.foto(caja)
+        png = f.get("png") if isinstance(f, dict) else None
+        if type(png) is not bytes or not png or tuple(f.get("caja") or ()) != caja:
+            return _no(ctx, "foto_fallo", "fallo: la foto no ha salido; no hay foto.", "fallo")
+        # 11b. DESPUÉS de la foto, todo otra vez: abrir la sesión de pantalla puede tardar segundos, y en ese rato la
+        # persona puede cambiar de ventana o salir otra encima (o un campo de contraseña). Si algo ha cambiado, se tira.
+        cambio = _tras_la_foto(ctx, v, caja, cap)
+        if cambio:
+            return _no(ctx, cambio[0], f"no-puedo: {cambio[1]} mientras se hacía la foto: se ha tirado sin mandarla.")
+        from PIL import Image
+        with Image.open(io.BytesIO(png)) as abierta:
+            img = abierta.convert("RGB")
+        if img.size != (caja[2], caja[3]):
+            return _no(ctx, "foto_fallo", "fallo: la foto no es del tamaño de la ventana; no hay foto.", "fallo")
+        textos = [t for t in (f.get("textos") or []) if isinstance(t, dict)]
+        # 12. lo que se VE: si el lector local ve algo privado, la foto se tira
+        if _se_ve_privado(textos):
+            return _no(ctx, "foto_se_ve", f"rechazado: en la foto de «{app}» se ve algo privado: se ha tirado sin "
+                                          "mandarla. Si hace falta, que lo haga la persona.")
+        ahash = _ahash(img)                  # (de la foto tal cual, ANTES de dibujar nada)
+        # 13. las marcas
+        marcas = _juntar_marcas(v, rec, caja, textos, [i for i in (f.get("iconos") or []) if len(tuple(i)) == 4])
+        # 14. reducir y dibujar
+        datos = _foto_reducida(img, marcas, caja)
+        if datos is None:
+            return _no(ctx, "foto_pesada", "no-puedo: la foto sale demasiado grande incluso reducida: no se manda.")
+        erefs = _registrar_vista(ctx, vref, v, rec, marcas, caja, ahash)
+        # 15. la FotoVentana (lo único que lleva los bytes)
+        foto = B.FotoVentana(datos, app_id=v["app_id"], app=v["app"], motor=servicio, ventana=vref,
+                             marcas=tuple({"n": it["n"], "ref": e, "texto": _texto_marca(it)}
+                                          for it, e in zip(marcas, erefs)))
+        del datos
+    finally:
+        if img is not None:
+            img.close()
+        if isinstance(f, dict):
+            f["png"] = None
+        del png
+        _olvidar_lector()
+    partes =[f"{it['n']} = {e} {_texto_marca(it, marcado=True)}" for it, e in zip(marcas, erefs)]
+    cab = f"Foto de la ventana {app} con {len(marcas)} marcas (número = elemento):"
+    sitio = max(200, _tope_obs(ctx) - _SITIO_PUENTE - len(cab))
+    linea_m = ""
+    for k, s in enumerate(partes):
+        resto = f" · … (y {len(partes) - k} más)"
+        if len(linea_m) + len(s) + 3 + len(resto) > sitio:
+            linea_m += resto
+            break
+        linea_m += (" · " if linea_m else "") + s
+    obs = cab + "\n" + (linea_m or "(ninguna marca: no hay nada que se pueda pulsar por número)")
+    return (B.resultado("hecho", _t("foto_hecha", idioma, nombre=v["app"]), obs,
+                        refs={e: _limpio(it["nombre"], 40) or _papel_marca(it) for it, e in zip(marcas, erefs)}),
+            foto)
+
+
+def _pista_mirar(ctx, vref, v, rec):
+    """(§7) La pista del final de una lectura con menos de 3 elementos con nombre (nunca en una ventana del sistema,
+    de una terminal o con contraseña)."""
+    if v["sistema"] or _es_terminal(v["app_id"]) or rec.get("contrasena") or rec.get("terminal"):
+        return ""
+    if len([it for it in rec["items"] if it["nombre"].strip()]) >= 3:
+        return ""
+    if getattr(ctx, "local", False):
+        return ("Hay poco que leer aquí y la IA integrada no ve imágenes: prueba con teclas (ventanas.tecla) o pregunta "
+                "a la persona.")
+    vis = _motor_vista(ctx)
+    if vis is None:
+        return ("Hay poco que leer aquí y tu servicio de IA no ve imágenes: prueba con teclas (ventanas.tecla) o "
+                "pregunta a la persona.")
+    return ('Hay poco que leer aquí. Puedes mirarla: {"op":"ventanas.mirar","ventana":"' + vref +
+            '","pregunta":"<qué buscas>"} (pide permiso; la foto va a ' + B.nombre_de_motor(vis["servicio"]) + ").")
+
+
 OPS = {
     "abiertas": {"nivel": 0, "args": (), "segundos": 6},
     "leer": {"nivel": 0, "args": ("ventana", "zona", "buscar", "desde"), "segundos": 8},
@@ -3071,7 +3855,11 @@ OPS = {
     "tecla": {"nivel": 1, "args": ("ventana", "teclas"), "segundos": 12},
     "cerrar": {"nivel": 1, "args": ("ventana",), "segundos": ESPERA_CERRAR + 10},
     "secuencia": {"nivel": 1, "args": ("ventana", "pasos"), "segundos": 90},
+    # (vista) la foto de una ventana para la IA que ve: NO va por `hacer`, solo por `mirar(args, ctx)`
+    "mirar": {"nivel": 0, "args": ("ventana", "pregunta"), "segundos": 40},
 }
+# (vista) otros nombres con los que el modelo pide «mirar»
+ALIAS_OPS = {"ver": "mirar", "foto": "mirar", "captura": "mirar", "mira": "mirar"}
 PASOS_OK = ("pulsar", "escribir", "elegir", "tecla")
 _TECLAS_NUNCA = frozenset(("super", "win", "windows", "meta", "menu", "print", "impr", "sysrq", "capslock", "bloqmayus",
                            "hyper", "numlock"))
@@ -3194,6 +3982,12 @@ def validar(op, args, ctx):
         return out, None
     if op == "cerrar":
         return out, None
+    if op == "mirar":
+        pr, motivo = _texto_ok(args.get("pregunta"), 160, "pregunta")
+        if motivo:
+            return None, motivo
+        out["pregunta"] = pr.strip()
+        return out, None
     if op == "secuencia":
         pasos = args.get("pasos")
         if not isinstance(pasos, list) or not 1 <= len(pasos) <= MAX_PASOS:
@@ -3260,6 +4054,8 @@ def describir(op, args, idioma="es"):
         return _t("d_tecla", idioma, teclas=B._plano(a.get("teclas"), 30), app=app)
     if op == "cerrar":
         return _t("d_cerrar", idioma, app=app)
+    if op == "mirar":
+        return _t("d_mirar", idioma, nombre=app)
     if op == "secuencia":
         pasos = [describir(p.get("que"), {**p, "_app": app}, idioma).rstrip(".") for p in a.get("pasos") or []]
         cortos = [re.sub(r"\s+(en|a|in) «[^»]*»$", "", p) for p in pasos]
@@ -3284,6 +4080,8 @@ def nivel(op, args, ctx):
         m, _ = riesgo(a.get("opcion", ""), "", ajustes)
     else:
         e = ctx.refs.ver(a.get("elemento") or "", "e") or {}
+        if e.get("via") == "vista" and not str(e.get("nombre") or "").strip():
+            return 2                  # (vista: una marca de foto sin nombre; no se sabe qué hace)
         m, _ = riesgo(e.get("nombre", ""), dialogo, ajustes, e.get("grupo") == 0)
     return 2 if m else base
 
@@ -3310,7 +4108,7 @@ def _ejecutar_accion(ctx, op, args):
                           describir("elegir", {"_app": v["app"], "_elemento": _limpio(it["nombre"], 40),
                                                "opcion": _limpio(p["opcion"], 40)}, idioma), consumir=False)
     hechos, textos, primeras = 0, [], []
-    antes_items = prep["rec"]["items"]
+    antes_items = (prep.get("rec_a11y") or prep["rec"])["items"]
     huella0 = prep["ventrada"].get("huella")
     for k, p in enumerate(pasos, 1):
         try:
@@ -3390,6 +4188,9 @@ def _disponible(ctx):
 def hacer(op, args, ctx):
     """Hace una operación del catálogo. Nunca lanza hacia fuera (salvo el cerrojo de pruebas)."""
     idioma = ctx.idioma
+    if op == "mirar":
+        # (vista) la foto sale solo por su puerta, `mirar(args, ctx)`, que devuelve la FotoVentana aparte: nunca de aquí
+        return B.resultado("no_puedo", _t("foto_fallo", idioma), "rechazado: mirar solo va por su puerta.")
     args_n, motivo = validar(op, args, ctx)
     if motivo:
         return B.rechazado(motivo, ctx)

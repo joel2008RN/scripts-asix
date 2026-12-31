@@ -691,3 +691,413 @@ class CasoPC(unittest.TestCase):
         """Que en lo que va al alumno o al modelo no salga la ruta de verdad de la carpeta de las pruebas."""
         self.assertNotIn(self.base, str(texto))
         self.assertNotIn(RAIZ, str(texto))
+
+
+# ================================================================ los dobles del escritorio (pc_ventanas y vista)
+# El árbol de accesibilidad, el teclado, el ratón, la captura y el reloj de MENTIRA de las pruebas de pc_ventanas (y de
+# las que lo usan, como las del puente). Se ponen con `mock.patch.object(pc_ventanas, "ESCRITORIO", EscritorioF())`.
+
+LISTO = ("showing", "visible", "enabled", "sensitive")
+_NUMERO = iter(range(1, 10 ** 9))
+
+
+# ================================================================ los dobles
+
+class NodoF:
+    """Un elemento de accesibilidad de mentira, con la misma cara que pc_ventanas._NodoReal."""
+
+    def __init__(self, papel, nombre="", hijos=(), estados=LISTO, acciones=(), texto=None, editable=False,
+                 seleccion=False, valor=None, caja=None, al_accion=None, acepta_texto=True, pid=0, toolkit="gtk",
+                 ifs=None, desc="", etiquetas=(), enfoca=True, al_espacio=None):
+        self.papel_, self.nombre_ = papel, nombre
+        self.hijos = list(hijos)
+        self.estados_ = set(estados)
+        if editable:
+            self.estados_.add("editable")
+            texto = "" if texto is None else texto
+        self.acciones_ = list(acciones)
+        self.texto_ = texto
+        self.editable, self.seleccion, self.valor_, self.caja_ = editable, seleccion, valor, caja
+        self.al_accion, self.acepta_texto, self.pid_, self.toolkit_ = al_accion, acepta_texto, pid, toolkit
+        self.ifs = None if ifs is None else frozenset(ifs)       # (las interfaces EXACTAS del volcado, si se dan)
+        self.desc_, self.etiquetas_, self.enfoca, self.al_espacio = desc, list(etiquetas), enfoca, al_espacio
+        self.sel_fn = None                                       # (lo que devuelve Selection: si no, los hijos «selected»)
+        self.escena = None
+        self.n = next(_NUMERO)
+        self.elegidos = []
+        self.pulsado = []                                        # (las acciones hechas en ESTE nodo)
+        self.enfocado = False
+
+    def papel(self):
+        return self.papel_
+
+    def nombre(self):
+        return self.nombre_
+
+    def estados(self):
+        return frozenset(self.estados_)
+
+    def interfaces(self):
+        if self.ifs is not None:
+            return self.ifs
+        f = {"Component"}
+        if self.acciones_:
+            f.add("Action")
+        if self.texto_ is not None:
+            f.add("Text")
+        if self.editable:
+            f |= {"EditableText", "Text"}
+        if self.seleccion:
+            f.add("Selection")
+        if self.valor_ is not None:
+            f.add("Value")
+        return frozenset(f)
+
+    def n_hijos(self):
+        return len(self.hijos)
+
+    def hijo(self, i):
+        return self.hijos[i] if 0 <= i < len(self.hijos) else None
+
+    def acciones(self):
+        return list(self.acciones_)
+
+    def descripcion(self):
+        return self.desc_
+
+    def etiquetas(self):
+        return list(self.etiquetas_)
+
+    def seleccionados(self):
+        if self.sel_fn is not None:
+            return list(self.sel_fn())
+        return [h for h in self.hijos if "selected" in h.estados_]
+
+    def accion(self, i):
+        self.escena.hechas.append((self.nombre_, self.acciones_[i]))
+        self.pulsado.append(self.acciones_[i])
+        if self.al_accion:
+            self.al_accion(self)
+        return True
+
+    def n_letras(self):
+        return len(self.texto_ or "")
+
+    def texto(self, desde, hasta):
+        return (self.texto_ or "")[desde:hasta]
+
+    def valor(self):
+        return self.valor_
+
+    def poner_texto(self, s):
+        self.escena.hechas.append((self.nombre_, "poner_texto"))
+        if self.acepta_texto:
+            self.texto_ = s
+        return self.acepta_texto
+
+    def insertar(self, pos, s):
+        self.escena.hechas.append((self.nombre_, "insertar"))
+        if self.acepta_texto:
+            self.texto_ = self.texto_[:pos] + s + self.texto_[pos:]
+        return self.acepta_texto
+
+    def elegir_hijo(self, i):
+        self.escena.hechas.append((self.nombre_, f"elegir {i}"))
+        self.elegidos.append(i)
+        for k, h in enumerate(self.hijos):           # (como en GTK: la elegida queda «selected» y las demás no)
+            if "selectable" in h.estados_ or k == i:
+                h.estados_.discard("selected")
+        if 0 <= i < len(self.hijos):
+            self.hijos[i].estados_.add("selected")
+        return True
+
+    def enfocar(self):
+        if not self.enfoca:                          # (GTK 4: Component.grab_focus falla, «atspi_error (1)»)
+            return False
+        self.escena.poner_foco(self)
+        return True
+
+    def caja(self):
+        return self.caja_
+
+    def pid(self):
+        return self.pid_
+
+    def toolkit(self):
+        return self.toolkit_
+
+    def clave(self):
+        return f"/obj/{self.n}"
+
+
+TAB, ESPACIO = 0xff09, 0x20
+
+
+class ManosF:
+    """Teclado y ratón de mentira: apuntan todo. `al_letra(n)` se llama tras cada letra."""
+
+    raton = True
+
+    def __init__(self, escena):
+        self.escena = escena
+        self.letras, self.combos, self.clics = [], [], []
+        self.al_letra = None
+
+    def combinacion(self, mods, tecla):
+        self.combos.append((tuple(mods), tecla))
+        f = self.escena.foco
+        if f is not None and tecla == ord("a") and mods and f.editable:
+            self.escena.seleccion_todo = True
+        if tecla == TAB and not mods and f is not None and f.editable and "multi-line" in f.estados_:
+            f.texto_ += "\t"                         # (Tab a secas en un campo de varias líneas escribe un tabulador)
+        elif tecla == TAB:
+            self.escena.tab()
+        elif tecla == ESPACIO and not mods and f is not None:
+            if f.al_espacio is not None:
+                f.al_espacio(f)
+            elif not f.acciones_ and ("checkable" in f.estados_ or f.papel_ in ("check box", "radio button")):
+                f.estados_ ^= {"checked"}
+            elif f.al_accion is not None:
+                f.al_accion(f)
+
+    def letra(self, ch):
+        self.letras.append(ch)
+        f = self.escena.foco
+        if f is not None and f.editable:
+            if self.escena.seleccion_todo:
+                f.texto_, self.escena.seleccion_todo = "", False
+            f.texto_ += ch
+        if self.al_letra:
+            self.al_letra(len(self.letras))
+
+    def clic(self, x, y):
+        self.clics.append((x, y))
+
+
+class CapturaF:
+    """La captura de mentira: el lector de respaldo (`leer`) y, para «mirar» (vista), `foto`, `encima` y
+    `huella_vista`. La foto es FINGIDA: una imagen generada aquí, del tamaño de la caja pedida (nunca la pantalla).
+    `cajas`: lo que «lee» el lector (también los textos de la foto). `foto`: None (la imagen de siempre), False (no
+    sale foto), una imagen PIL o una función caja -> imagen PIL. `encima`: lo que tapa la ventana ([] nada; None «no
+    se sabe»). `huella`: None (la de la imagen de siempre), un número o una función caja -> número. `iconos`: cajas de
+    iconos que «encuentra». Apunta las cajas pedidas en `fotos` y las ventanas miradas en `encimas`."""
+
+    def __init__(self, cajas, foto=None, encima=(), huella=None, iconos=()):
+        self.cajas, self.veces = cajas, 0
+        self.foto_, self.huella, self.iconos = foto, huella, list(iconos)
+        self.encima_ = encima if (encima is None or callable(encima)) else list(encima)
+        self.fotos, self.encimas, self.huellas = [], [], []
+
+    def leer(self, caja):
+        self.veces += 1
+        return [dict(c) for c in self.cajas]
+
+    def imagen(self, caja):
+        """La imagen fingida de esa caja: fondo claro y un trozo oscuro (siempre la misma para la misma caja)."""
+        from PIL import Image, ImageDraw
+        x, y, w, h = (int(c) for c in caja)
+        if callable(self.foto_):
+            return self.foto_(caja)
+        if self.foto_ is not None and self.foto_ is not False:
+            return self.foto_.copy()
+        img = Image.new("RGB", (w, h), (235, 235, 235))
+        ImageDraw.Draw(img).rectangle((0, 0, max(1, w // 3), max(1, h // 2)), fill=(30, 30, 60))
+        return img
+
+    def foto(self, caja):
+        import io
+        self.fotos.append(tuple(caja))
+        if self.foto_ is False:
+            return None
+        img = self.imagen(caja)
+        buf = io.BytesIO()
+        img.save(buf, "PNG")
+        img.close()
+        return {"png": buf.getvalue(), "caja": tuple(int(c) for c in caja), "textos": [dict(c) for c in self.cajas],
+                "iconos": [tuple(i) for i in self.iconos]}
+
+    def encima(self, v):
+        self.encimas.append(v.get("clave"))
+        if callable(self.encima_):                      # (una función v -> lista | None: cambia con cada llamada)
+            r = self.encima_(v)
+            return None if r is None else list(r)
+        return None if self.encima_ is None else list(self.encima_)
+
+    def huella_foto(self, caja):
+        """La huella (la de pc_ventanas) de la imagen fingida de esa caja."""
+        import pc_ventanas
+        img = self.imagen(caja)
+        try:
+            return pc_ventanas._ahash(img)
+        finally:
+            img.close()
+
+    def huella_vista(self, caja):
+        self.huellas.append(tuple(caja))
+        if self.huella is None:
+            return self.huella_foto(caja)
+        return self.huella(caja) if callable(self.huella) else self.huella
+
+
+class EscritorioF:
+    """El escritorio de mentira: aplicaciones, procesos, reloj, teclado, ratón, lector y programas instalados."""
+
+    def __init__(self, captura_=None):
+        self.apps_ = []
+        self.procesos = {1000: {"exe": "/usr/bin/python3", "linea": ["python3", "server.py"], "padre": 999},
+                         999: {"exe": "/usr/bin/python3", "linea": ["python3", "ventana.py"], "padre": 1}}
+        self.t = 0.0
+        self.tic = 0.0
+        self.hechas = []
+        self.foco = None
+        self.seleccion_todo = False
+        self.manos_ = None
+        self.captura_ = captura_
+        self.mutter_ = False
+        self.al_dormir = []
+        self.programas_ = {}
+        self.sueltos = 0
+
+    # -- montar
+    def app(self, nombre, pid, exe, ventanas, toolkit="gtk", linea=None, padre=1):
+        a = NodoF("application", nombre, ventanas, pid=pid, toolkit=toolkit)
+        self.apps_.append(a)
+        self.procesos[pid] = {"exe": exe, "linea": linea or [exe], "padre": padre}
+        self._atar(a)
+        return a
+
+    def _atar(self, n):
+        n.escena = self
+        for h in n.hijos:
+            self._atar(h)
+
+    def atar(self, n):
+        self._atar(n)
+        return n
+
+    # -- el foco del teclado (estado «focused», como lo da la accesibilidad de verdad)
+    def _todos(self, n):
+        yield n
+        for h in n.hijos:
+            yield from self._todos(h)
+
+    def poner_foco(self, nodo):
+        for a in self.apps_:
+            for x in self._todos(a):
+                x.estados_.discard("focused")
+        if nodo is not None:
+            nodo.estados_.add("focused")
+        self.foco = nodo
+
+    def delante(self):
+        for a in self.apps_:
+            for w in a.hijos:
+                if "active" in w.estados_:
+                    return w
+        return None
+
+    def orden_tab(self, ventana):
+        out = []
+
+        def ir(x):
+            if "showing" not in x.estados_ and x is not ventana:
+                return
+            if "focusable" in x.estados_ and x.estados_ & {"sensitive", "enabled"}:
+                out.append(x)
+                if x.papel_ in ("push button", "toggle button", "check box", "radio button", "text", "entry",
+                                "password text", "list item"):
+                    return
+            for h in x.hijos:
+                ir(h)
+        ir(ventana)
+        return [x for x in out if not self.fuera_de_tab(x)]
+
+    def fuera_de_tab(self, x):
+        return getattr(x, "sin_tab", False)
+
+    def tab(self):
+        w = self.delante()
+        if w is None:
+            return
+        orden = self.orden_tab(w)
+        if not orden:
+            return
+        k = orden.index(self.foco) if self.foco in orden else -1
+        self.poner_foco(orden[(k + 1) % len(orden)])
+
+    # -- la cara de pc_ventanas._EscritorioReal
+    def reloj(self):
+        self.t += self.tic
+        return self.t
+
+    def dormir(self, s):
+        self.t += s
+        for f in list(self.al_dormir):
+            f(self)
+
+    def a11y(self):
+        return self
+
+    def apps(self):
+        return list(self.apps_)
+
+    def exe(self, pid):
+        return self.procesos.get(pid, {}).get("exe", "")
+
+    def linea(self, pid):
+        return list(self.procesos.get(pid, {}).get("linea", []))
+
+    def padre(self, pid):
+        return self.procesos.get(pid, {}).get("padre", 0)
+
+    def yo(self):
+        return 1000
+
+    def buscar_programa(self, nombre, idioma):
+        e = self.programas_.get(nombre.lower())
+        return (dict(e), []) if e else (None, ["Editor X"])
+
+    def mutter(self):
+        return self.mutter_
+
+    def manos(self):
+        return self.manos_
+
+    def captura(self):
+        return self.captura_
+
+    def soltar(self):
+        self.sueltos += 1
+
+
+_FOTOS_FALSAS = iter(range(1, 10 ** 9))
+
+
+def foto_falsa(app_id="org.ejemplo.Dibujo", app="Dibujo", motor="gemini", ventana="v1", marcas=None, lado=64, datos=None):
+    """(vista) Una pc_base.FotoVentana DE VERDAD sobre un JPEG fingido (generado aquí, con un dibujo que cambia en cada
+    llamada), o sobre `datos`. Para probar a quien recibe la foto sin hacer ninguna foto de la pantalla."""
+    if datos is None:
+        import io
+        from PIL import Image, ImageDraw
+        k = next(_FOTOS_FALSAS)
+        img = Image.new("RGB", (lado, lado), ((k * 37) % 256, (k * 91) % 256, (k * 53) % 256))
+        ImageDraw.Draw(img).rectangle((k % (lado // 2), 0, lado // 2 + k % (lado // 2), lado // 3), fill=(250, 212, 0))
+        buf = io.BytesIO()
+        img.save(buf, "JPEG", quality=80)
+        img.close()
+        datos = buf.getvalue()
+    if marcas is None:
+        marcas = ({"n": 1, "ref": "e1", "texto": "botón «Guardar»"}, {"n": 2, "ref": "e2", "texto": "icono sin nombre"})
+    return pc_base.FotoVentana(datos, app_id=app_id, app=app, motor=motor, ventana=ventana, marcas=tuple(marcas))
+
+
+@contextlib.contextmanager
+def host_falso(sesion_abierta=True):
+    """(vista) Un módulo `host` de MENTIRA en sys.modules, con la pantalla compartida (`_session` abierta) por otra
+    parte de la app (o no, con `sesion_abierta=False`). Nada de él toca el escritorio."""
+    import types
+    falso = types.ModuleType("host")
+    falso._session = object() if sesion_abierta else None
+    falso.session = lambda: (_ for _ in ()).throw(pc_base.PruebaTocaOrdenador("host falso: session()"))
+    with mock.patch.dict(sys.modules, {"host": falso}):
+        yield falso

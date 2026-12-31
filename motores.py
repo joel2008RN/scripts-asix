@@ -1360,17 +1360,27 @@ def conversar(mensajes: list, papel: str, sistema: str = "", *, json: bool = Fal
               al_aviso: Callable[[str, str, int], None] | None = None,
               cancelar: threading.Event | None = None,
               max_tokens: int | None = None,
-              solo: str | None = None) -> Respuesta:
+              solo: str | None = None,
+              foto=None,
+              seguir: Callable[[], bool] | None = None) -> Respuesta:
     """Una respuesta del primer motor que pueda darla para ese papel (CONTRATOS §A).
 
     `al_trozo` recibe solo el texto nuevo, según llega. `al_aviso(texto, clase, segundos)`: "cambio" (una vez por motivo
     y día, al pasar a OTRO servicio) y "espera" (antes de esperar a que se libere el cupo del minuto). Lanza SinMotor,
-    Cancelado o ValueError (papel desconocido, mensajes vacíos, imagen demasiado grande)."""
+    Cancelado o ValueError (papel desconocido, mensajes vacíos, imagen demasiado grande).
+
+    `foto` (vista): una `pc_base.FotoVentana`, la foto de UNA ventana del ordenador que la persona ha dejado ver. Va solo
+    al motor que dice la foto, una sola vez y sin plan B (`_conversar_foto`). No se puede juntar con `imagen`. `seguir`
+    (solo con `foto`): se mira otra vez justo antes de mandarla (tras esperar el cupo); si da False, no sale."""
     if papel not in PAPELES:
         raise ValueError(f"papel desconocido: {papel}")
     if solo is not None and solo not in SERVICIOS:
         raise ValueError(f"servicio desconocido: {solo}")
+    if foto is not None and imagen is not None:
+        raise ValueError("foto e imagen no van juntas")
     mensajes = _validar(mensajes)
+    if foto is not None:
+        return _conversar_foto(mensajes, papel, sistema, json, foto, al_trozo, cancelar, max_tokens, seguir)
     if imagen is not None and imagen[0] and _imagenes_vedadas():
         raise SinMotor(TEXTO_IMAGEN_BLOQUEADA, motivo="imagen_bloqueada")
     if imagen is not None:
@@ -1378,6 +1388,144 @@ def conversar(mensajes: list, papel: str, sistema: str = "", *, json: bool = Fal
             raise ValueError(TEXTO_IMAGEN_GRANDE)
         imagen = (bytes(imagen[0]), str(imagen[1] or "image/png"))
     return _conversar(mensajes, papel, sistema, json, imagen, al_trozo, al_aviso, cancelar, max_tokens, solo)
+
+
+def _clase_foto():
+    """La clase FotoVentana de pc_base, si está cargado (se mira en sys.modules: motores no importa las piezas)."""
+    return getattr(sys.modules.get("pc_base"), "FotoVentana", None)
+
+
+def _modelos_foto(s, papel, data):
+    """Los modelos de ese servicio que ven imágenes para ese papel, en orden (los del papel y luego los de reserva)."""
+    serv = s["_s"]
+    lista = modelos(serv, papel, True, data=data) + modelos(serv, papel, True, reserva=True, data=data)
+    return [m for m in _limpia(lista) if _ve(serv, m)]
+
+
+def _conversar_foto(mensajes, papel, sistema, json_mode, foto, al_trozo, cancelar, max_tokens, seguir=None):
+    """(vista) La consulta con la foto de una ventana. Solo el motor de la foto, el primer modelo suyo que ve y no está
+    apartado, UNA petición (sin repetir: la foto se gasta al sacarla) y, pase lo que pase, la foto se tira. Cualquier
+    error (SinMotor, Cancelado, uno de red…) lleva `foto_salida`: True si la foto ya había salido hacia el motor (el
+    error es de después), para que la persona lo vea en el panel."""
+    imagen = datos = None
+    salida = False
+    try:
+        # EXCEPCIÓN DE LA BARRERA DE IMÁGENES (vista): el único camino por el que sale una imagen del ordenador. No mira
+        # `_imagenes_vedadas()` (esa marca la pone la propia captura de la pieza): lo que cubre, y todo lo demás, lo
+        # comprueba `foto.vale(servicio)` justo antes de montar la petición (de verdad, sellada, sin usar, de este
+        # motor, reciente y con la pantalla nuestra). Nada de esto se mira en el camino de `imagen`, que sigue cerrado.
+        clase = _clase_foto()
+        if clase is None or type(foto) is not clase:
+            raise SinMotor(TEXTO_IMAGEN_BLOQUEADA, motivo="imagen_bloqueada")
+        servicio = foto.motor
+        if servicio not in SERVICIOS or servicio == "local":
+            raise SinMotor(TEXTO_IMAGEN_BLOQUEADA, motivo="imagen_bloqueada")
+        data = _conf()
+        if data.get("_roto"):
+            raise SinMotor(TEXTO_ROTO)
+        s = _servicio(servicio, data)
+        if not (s.get("on") and _tiene_motor(s)):
+            raise SinMotor(TEXTO_IMAGEN, motivo="sin_vision")
+        cupos = _leer_cupos()
+        candidatos_ = [m for m in _modelos_foto(s, papel, data) if not _apartado(s, m, cupos)]
+        if not candidatos_:
+            raise SinMotor(TEXTO_IMAGEN, motivo="sin_vision")
+        modelo = candidatos_[0]
+        if _simulado(servicio):
+            raise SinMotor(_corto(servicio, "dia"), motivo="dia")
+        pres = _presupuesto(s, papel)
+        if pres:
+            raise SinMotor(pres[1], motivo=pres[0])
+        espera = _turno(s)
+        _dormir(espera, cancelar)
+        if cancelar is not None and cancelar.is_set():
+            raise Cancelado()
+        if seguir is not None:          # (la espera del cupo puede ser larga: el interruptor se mira otra vez aquí)
+            try:
+                sigue = seguir() is True
+            except Exception:  # noqa: BLE001  (si no se sabe, no)
+                sigue = False
+            if not sigue:
+                raise SinMotor("interruptor apagado: la foto no ha salido", motivo="imagen_bloqueada")
+        if not foto.vale(servicio):
+            raise SinMotor(TEXTO_IMAGEN_BLOQUEADA, motivo="imagen_bloqueada")
+        datos = foto.sacar()
+        salida = True
+        if not isinstance(datos, (bytes, bytearray)) or not datos or len(datos) > IMAGEN_MAX:
+            raise SinMotor(TEXTO_IMAGEN_BLOQUEADA, motivo="imagen_bloqueada")
+        imagen = (bytes(datos), str(foto.mime or "image/jpeg"))
+        inicio = t0 = time.time()
+        ctx = {"consultas": 0, "limite": inicio + PAPEL[papel]["tope"]}
+        mt = int(max_tokens or PAPEL[papel]["max_tokens"])
+        try:
+            lector = _una_peticion(s, modelo, papel, mensajes, sistema, json_mode, imagen, mt, al_trozo, cancelar, ctx)
+        except urllib.error.HTTPError as e:
+            motivo, _hasta, por_que = _tratar_http(s, modelo, e)
+            raise SinMotor(por_que, motivo=motivo) from None
+        except ai.Refused as e:
+            raise SinMotor(f"{NOMBRES[servicio]}: {e}", motivo="https") from None
+        except _Red as e:
+            raise SinMotor(f"{NOMBRES[servicio]}: {e}", motivo="red") from None
+        except _Bloqueo:
+            raise SinMotor(TEXTO_BLOQUEO.format(a=NOMBRES[servicio]), motivo="bloqueo") from None
+        except _Vacia:
+            raise SinMotor(f"{NOMBRES[servicio]}: ha contestado en blanco", motivo="vacia") from None
+        except _Corte as e:
+            if not e.texto:
+                raise SinMotor(f"{NOMBRES[servicio]}: se ha cortado la respuesta", motivo="red") from None
+            lector = e
+            lector.fin = "corte"
+        return _exito(s, modelo, papel, lector, inicio, t0, ctx, {}, None, [s])
+    except BaseException as e:
+        try:
+            e.foto_salida = salida
+        except Exception:  # noqa: BLE001  (una excepción que no deja apuntar nada)
+            pass
+        raise
+    finally:
+        try:
+            foto.tirar()
+        except Exception:  # noqa: BLE001
+            pass
+        del datos, imagen
+
+
+def _una_peticion(s, modelo, papel, mensajes, sistema, json_mode, imagen, max_tokens, al_trozo, cancelar, ctx):
+    """(vista) Una sola petición con la foto: sin quitar campos ni volver a pedir con más tokens (la foto no se manda
+    dos veces). Suma 1 al contador de ai.py, como cualquier consulta con clave."""
+    url, cuerpo, cab, nativa, stream = _cuerpo(s, modelo, papel, mensajes, sistema, json_mode, imagen, max_tokens, set())
+    cab = {"Content-Type": "application/json", "Accept": "text/event-stream" if stream else "application/json", **cab}
+    ai._count(modelo)
+    ctx["consultas"] += 1
+    try:
+        lector = _pedir(url, cuerpo, cab, s["key"], nativa, stream, s.get("_primer_byte") or PAPEL[papel]["primer_byte"],
+                        al_trozo, cancelar, ctx.get("limite"))
+    finally:
+        cuerpo = None
+    fin = str(getattr(lector, "fin", "") or "").lower()
+    if not str(getattr(lector, "texto", "") or "").strip():
+        if fin in FIN_BLOQUEO:
+            raise _Bloqueo(lector.fin)
+        raise _Vacia()
+    return lector
+
+
+def motor_vision():
+    """(vista) El motor que vería la foto de una ventana, sin llamar a nadie: el primero de `candidatos("charla",
+    imagen=True)` que no es la IA integrada, tiene clave y ve imágenes. {"servicio", "nombre", "modelo"} o None."""
+    try:
+        lista = candidatos("charla", imagen=True)
+        data = _conf()
+    except Exception:  # noqa: BLE001  (si no se sabe, no hay visión)
+        return None
+    for c in lista:
+        serv, modelo = c.get("servicio"), str(c.get("modelo") or "")
+        if serv == "local" or serv not in SERVICIOS:
+            continue
+        if not _servicio(serv, data).get("key") or not _ve(serv, modelo):
+            continue
+        return {"servicio": serv, "nombre": NOMBRES[serv], "modelo": modelo}
+    return None
 
 
 def _conversar(mensajes, papel, sistema, json_mode, imagen, al_trozo, al_aviso, cancelar, max_tokens, solo,
@@ -1642,7 +1790,7 @@ def estado() -> dict:
     # «roto»: el archivo de claves está mal escrito (MOT-11, acuerdo A↔D1): la página no enseña la guía de «sin clave»
     return {"roto": bool(data.get("_roto")), "hay_motor": bool(en_uso), "preferido": _preferido(data), "en_uso": en_uso,
             "servicios": servicios, "uso": {"hoy": ai._used(), "tope": ai._limit(primero)}, "ia_local": _estado_ia_local(),
-            "buscador": estado_buscador(data)}
+            "buscador": estado_buscador(data), "vision": motor_vision() is not None}
 
 
 def _estado_local(s, data, cupos):

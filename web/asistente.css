@@ -409,6 +409,12 @@
 #tab-asistente .a-tc-pc-roja .a-tc-rotulo, #tab-asistente .a-tc-pc-roja .a-tc-titulo { color: var(--err); }
 #tab-asistente .a-tc-pc-roja .a-tc-titulo::before { content: "⚠ "; content: "⚠ " / ""; }
 #tab-asistente .a-tc-pc-roja .a-pc-cuerpo { font-weight: 600; }
+/* (vista) la tarjeta de la foto de una ventana: el borde con el acento de la app */
+#tab-asistente .a-confirmar.a-tc-pc-vista { border: 2px solid var(--acc); border-left-width: 6px; }
+#tab-asistente .a-pc-fila.vista .a-pc-texto { color: var(--soft); }
+#ajustes #aj-fotos-lista { list-style: none; margin: 4px 0 0; padding: 0; display: flex; flex-direction: column; gap: 6px; }
+#ajustes .aj-foto { display: flex; align-items: center; justify-content: space-between; gap: 10px; font-size: 14px; }
+#ajustes .aj-foto-texto { overflow-wrap: anywhere; }
 #tab-asistente .a-nota-warn { margin-top: 8px; padding: 7px 10px; border-radius: 9px; background: var(--warn);
                               color: var(--warn-ink); font-size: 13.5px; }
 #tab-asistente .a-errores { margin: 8px 0 0; padding-left: 20px; color: var(--err); font-size: 13.5px; }

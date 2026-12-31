@@ -1289,21 +1289,22 @@
   const TEXTOS_PC = {
     es: { si: "✓ Hecho: sí", siempre: "✓ Hecho: siempre", no: "✕ Has dicho que no: no lo he hecho.",
           sin_respuesta: "⏱ No has contestado a tiempo: no lo he hecho.", parada: "■ Parado antes de contestar: no lo he hecho.",
-          rotulo: { carpeta: "Carpeta", aplicacion: "Programa", tanda: "Cambios", roja: "Atención" },
+          rotulo: { carpeta: "Carpeta", aplicacion: "Programa", tanda: "Cambios", roja: "Atención", vista: "Foto" },
           franja: "El Asistente está usando tu ordenador", parar: "Parar", panel: "En tu ordenador", deshacer: "Deshacer",
           deshecho: "Deshecho", deshaciendo: "Deshaciendo…", fila: "Deshacer: " },
     ca: { si: "✓ Fet: sí", siempre: "✓ Fet: sempre", no: "✕ Has dit que no: no ho he fet.",
           sin_respuesta: "⏱ No has contestat a temps: no ho he fet.", parada: "■ Aturat abans de contestar: no ho he fet.",
-          rotulo: { carpeta: "Carpeta", aplicacion: "Programa", tanda: "Canvis", roja: "Atenció" },
+          rotulo: { carpeta: "Carpeta", aplicacion: "Programa", tanda: "Canvis", roja: "Atenció", vista: "Foto" },
           franja: "L'Assistent està fent servir el teu ordinador", parar: "Atura", panel: "Al teu ordinador", deshacer: "Desfés",
           deshecho: "Desfet", deshaciendo: "Desfent…", fila: "Desfés: " },
     en: { si: "✓ Done: yes", siempre: "✓ Done: always", no: "✕ You said no: I did not do it.",
           sin_respuesta: "⏱ You did not answer in time: I did not do it.", parada: "■ Stopped before you answered: I did not do it.",
-          rotulo: { carpeta: "Folder", aplicacion: "App", tanda: "Changes", roja: "Careful" },
+          rotulo: { carpeta: "Folder", aplicacion: "App", tanda: "Changes", roja: "Careful", vista: "Photo" },
           franja: "The Assistant is using your computer", parar: "Stop", panel: "On your computer", deshacer: "Undo",
           deshecho: "Undone", deshaciendo: "Undoing…", fila: "Undo: " },
   };
-  const CLASE_PC = { carpeta: "carpeta", "aplicación": "aplicacion", aplicacion: "aplicacion", tanda: "tanda", roja: "roja" };
+  const CLASE_PC = { carpeta: "carpeta", "aplicación": "aplicacion", aplicacion: "aplicacion", tanda: "tanda", roja: "roja",
+    vista: "vista" };
   const RESPUESTAS_PC = ["vez", "siempre", "no"];
   const CERRADAS_PC = ["si", "siempre", "no", "sin_respuesta", "parada"];
   // las etiquetas de los botones que pone el servidor dicen en qué idioma va la tarjeta (si el evento no lo dice)
@@ -1439,7 +1440,8 @@
     for (const f of S.pcLista) {
       const li = nodo("li", "a-pc-fila" + (f.deshecho ? " deshecho" : ""));
       li.append(nodo("span", "a-pc-texto", String(f.texto || "")), nodo("span", "a-pc-cuando", recorta(String(f.cuando || ""), 16)));
-      if (f.deshecho) li.append(nodo("span", "a-pc-deshecho", tx.deshecho));
+      if (f.vista === true) li.classList.add("vista");          // («He mirado la ventana de X»: mirar no se deshace)
+      else if (f.deshecho) li.append(nodo("span", "a-pc-deshecho", tx.deshecho));
       else {
         const b = boton(tx.deshacer, "a-mini");
         b.disabled = f.se_puede !== true;
@@ -2621,8 +2623,39 @@
     const d = $("ajustes");
     if (!d.open) d.showModal();
     leerEstado();
+    pedirFotosPC();
   }
   $("aj-cerrar").addEventListener("click", () => $("ajustes").close());
+
+  // (vista) las ventanas que la IA puede ver siempre en foto (con qué motor), cada una con «Quitar». Quitar se puede
+  // siempre, también con el interruptor del ordenador apagado. Todo con textContent.
+  function pintarFotosPC(fotos) {
+    const lista = (Array.isArray(fotos) ? fotos : []).filter(esObjeto);
+    const ul = $("aj-fotos-lista");
+    ul.replaceChildren();
+    for (const f of lista) {
+      const li = nodo("li", "aj-foto");
+      li.append(nodo("span", "aj-foto-texto", `${String(f.vista || f.clave || "")} · hacia ${String(f.nombre_motor || f.motor || "")}`
+        + (f.desde ? ` · desde ${String(f.desde)}` : "")));
+      const b = boton("Quitar", "aj-quitar");
+      b.addEventListener("click", async () => {
+        b.disabled = true;
+        try {
+          const r = await pedir("/api/asistente/pc/quitar_permiso", { tipo: "foto", clave: String(f.clave || ""), motor: String(f.motor || "") });
+          pintarFotosPC(r && Array.isArray(r.fotos) ? r.fotos : []);
+        } catch (e) { b.disabled = false; }
+      });
+      li.append(b);
+      ul.append(li);
+    }
+    $("aj-fotos").hidden = !lista.length;
+  }
+  async function pedirFotosPC() {
+    try {
+      const r = await pedir("/api/asistente/pc/permisos", {});
+      pintarFotosPC(r && Array.isArray(r.fotos) ? r.fotos : []);
+    } catch (e) { pintarFotosPC([]); }
+  }
   $("ajustes").addEventListener("click", (e) => { if (e.target === $("ajustes")) $("ajustes").close(); });     // clic fuera
 
   function rellenarAjustes(todo) {

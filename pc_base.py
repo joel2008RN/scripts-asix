@@ -75,7 +75,7 @@ Cómo se prueba una pieza (sin tocar NADA del ordenador de verdad):
 
 Cerrojo:   en_pruebas() · raiz_pruebas() · cerrojo(que) · saltos_cerrojo(vaciar=False) · PruebaTocaOrdenador
 Textos:    t(clave, idioma="es", tabla=None, **datos) · idioma_de(ctx) · TEXTOS · IDIOMAS
-Contexto:  Ctx(idioma="es", parar=None, local=False, refs=None, concedido=None, tarea="") · ctx.parar() -> bool
+Contexto:  Ctx(idioma="es", parar=None, local=False, refs=None, concedido=None, tarea="", vision=None) · ctx.parar() -> bool
            Refs: .poner(prefijo, valor, vista="", origen="programa", padre=None, **extra) -> "a3"
                  .ver(ref, prefijos=None) -> dict | None · .olvidar(prefijo=None, padre=None) -> n · es_ref(texto)
            (prefijos: c carpeta · a archivo · v ventana · e elemento · p proceso · w web)
@@ -87,6 +87,9 @@ Permisos:  permiso_carpeta(real, para, ctx) · dar_carpeta(real, para, como, ctx
            permiso_app(app_id, para, ctx) · dar_app(app_id, para, como, ctx) · quitar_app(app_id)
            app_vedada(app_id, para) · tarjeta_carpeta(real, para, idioma) · tarjeta_app(app_id, nombre, para, idioma)
            permisos(idioma)
+Foto:      (vista, la única imagen que sale del ordenador) permiso_foto(app_id, motor, ctx) · dar_foto(app_id, motor,
+           como, ctx, vista="") · quitar_foto(app_id, motor=None) · tarjeta_foto(app_id, nombre, motor, nombre_motor,
+           idioma) · FotoVentana (.vale(servicio) · .sacar() · .tirar()) · FOTO_LADO · FOTO_MAX · FOTO_CALIDAD · FOTO_VIDA
 Archivos:  entradas(carpeta: Ruta, tope=500) -> (lista, total) · contiene_app(real) · leer_bytes(ruta: Ruta, tope, desde=0)
            escribir_archivo(ruta, datos, ctx=None, pisar=False, sin_copia=False) -> pasos
            crear_carpeta(ruta, ctx=None) -> pasos · copiar_archivo(origen, destino, ctx=None) -> pasos
@@ -115,6 +118,8 @@ import ctypes
 import errno
 import fnmatch
 import functools
+import hashlib
+import hmac
 import importlib.util
 import json
 import os
@@ -293,6 +298,15 @@ TEXTOS = {
     "app_terminal": ("En un terminal no escribo: las órdenes van por otro camino, con su tarjeta.",
                      "En un terminal no hi escric: les ordres van per un altre camí, amb la seva targeta.",
                      "I don't type into terminals: commands go another way, with their own card."),
+    # (vista) el permiso de FOTO de una ventana, aparte del de leerla o manejarla
+    "pedir_foto": ("¿Dejo que la IA vea una foto de la ventana de «{nombre}»?",
+                   "Deixo que la IA vegi una foto de la finestra de «{nombre}»?",
+                   "Can the AI see a photo of the «{nombre}» window?"),
+    "foto_sale": ("La foto sale de tu ordenador hacia {motor}.", "La foto surt del teu ordinador cap a {motor}.",
+                  "The photo leaves your computer and goes to {motor}."),
+    "aviso_foto": ("Solo esa ventana, con números encima. La foto no se guarda.",
+                   "Només aquesta finestra, amb números a sobre. La foto no es desa.",
+                   "Only that window, with numbers on it. The photo is not kept."),
     # archivos
     "ya_existe": ("Ya hay algo que se llama «{vista}»: no lo piso.", "Ja hi ha alguna cosa que es diu «{vista}»: no la trepitjo.",
                   "There is already something called «{vista}»: I won't overwrite it."),
@@ -561,13 +575,15 @@ class Ctx:
     idioma: "es"|"ca"|"en" · parar(): ¿ha pulsado Parar? · local: ¿IA integrada? (topes cortos) · refs: Refs de la tarea ·
     concedido: permisos «Solo esta vez» de esta tarea (un set; lo rellena `dar_carpeta`/`dar_app`) · tarea: id de la tarea."""
 
-    def __init__(self, idioma="es", parar=None, local=False, refs=None, concedido=None, tarea=""):
+    def __init__(self, idioma="es", parar=None, local=False, refs=None, concedido=None, tarea="", vision=None):
         self.idioma = idioma if idioma in IDIOMAS else "es"
         self._parar = parar
         self.local = bool(local)
         self.refs = refs if refs is not None else Refs()
         self.concedido = concedido if concedido is not None else set()
         self.tarea = str(tarea or "")
+        # (vista) el motor que ve imágenes de esta tarea ({"servicio", "nombre", "modelo"}) o None: sin él no hay fotos
+        self.vision = vision
 
     def parar(self):
         p = self._parar
@@ -1202,14 +1218,223 @@ def tarjeta_app(app_id, nombre, para="ver", idioma="es"):
 
 def permisos(idioma="es"):
     """Los permisos «Siempre» guardados, para la lista de Ajustes: {"carpetas": [{"clave","vista","para","desde"}],
-    "apps": [{"clave","para","desde"}]}."""
+    "apps": [{"clave","para","desde"}], "fotos": [{"clave","vista","motor","nombre_motor","desde"}]}."""
     with _CERROJO_DATOS:
         g = _leer_json("permisos.json", {})
     carpetas = [{"clave": e["real"], "vista": vista(e["real"]), "para": e["modo"], "desde": e.get("desde", "")}
                 for e in g.get("carpetas", []) if isinstance(e, dict) and "real" in e and "modo" in e]
     apps = [{"clave": e["id"], "para": e["modo"], "desde": e.get("desde", "")}
             for e in g.get("apps", []) if isinstance(e, dict) and "id" in e and "modo" in e]
-    return {"carpetas": carpetas, "apps": apps}
+    fotos = [{"clave": e["id"], "vista": _plano(e.get("vista") or e["id"], 60), "motor": e["motor"],
+              "nombre_motor": nombre_de_motor(e["motor"]), "desde": e.get("desde", "")}
+             for e in _fotos_guardadas(g)]
+    return {"carpetas": carpetas, "apps": apps, "fotos": fotos}
+
+
+# ---------------------------------------------------------------- (vista) el permiso de FOTO y la foto misma
+# Mirar una ventana = una foto de ESA ventana, que sale del ordenador hacia el motor que ve imágenes del alumno. Es el
+# ÚNICO caso en que sale una imagen (CONTRATO-VISTA §6). El permiso es aparte de MODOS_APP: «manejar» no da «foto» y
+# «foto» no da «ver». «Siempre» recuerda la pareja aplicación + motor (un «Siempre» para un motor no vale para otro).
+
+MOTORES_FOTO = ("gemini", "nvidia")              # los motores que pueden recibir una foto (nunca «local»)
+_NOMBRES_MOTOR = {"gemini": "Gemini", "nvidia": "NVIDIA (Nemotron)"}   # (los de motores.NOMBRES, sin importarlo)
+FOTO_LADO = 1024                                 # lado largo de la foto, como mucho (nunca se agranda)
+FOTO_MAX = 600 * 1024                            # bytes de la foto, como mucho
+FOTO_CALIDAD = (80, 60)                          # calidades JPEG que se prueban (luego lado 768 y 60; si no, no hay foto)
+FOTO_VIDA = 60                                   # segundos que vale una foto desde que se hace
+_LLAVE_FOTOS = secrets.token_bytes(32)           # una por proceso; nunca se escribe ni se enseña
+_reloj = time.monotonic                          # las pruebas lo cambian para hacer vieja una foto
+_CERROJO_FOTOS = threading.Lock()
+
+
+def nombre_de_motor(motor):
+    """El nombre que se le dice al alumno de un motor («Gemini», «NVIDIA (Nemotron)»)."""
+    m = sys.modules.get("motores")
+    nombres = getattr(m, "NOMBRES", None) if m is not None else None
+    if isinstance(nombres, dict) and isinstance(nombres.get(motor), str):
+        return nombres[motor]
+    return _NOMBRES_MOTOR.get(motor, _plano(motor, 30))
+
+
+def _fotos_guardadas(g):
+    return [e for e in (g.get("fotos") if isinstance(g.get("fotos"), list) else [])
+            if isinstance(e, dict) and isinstance(e.get("id"), str) and isinstance(e.get("motor"), str)]
+
+
+def _app_desconocida(app_id):
+    """¿Es el id de un programa cuyo ejecutable no se ha podido leer («desconocido-…», ver pc_ventanas.app_id)?"""
+    return not isinstance(app_id, str) or not app_id.strip() or app_id.startswith("desconocido-")
+
+
+def permiso_foto(app_id, motor, ctx=None):
+    """"si" | "falta" | "nunca": ¿puede la IA ver una foto de una ventana de esa aplicación, mandada a ese motor?
+    «nunca» con terminales, aplicaciones vedadas, la IA integrada («local») o un motor que no es de los de foto. También
+    si no se sabe qué programa es (no se puede leer su ejecutable): todos esos comparten el mismo id, y un «Siempre»
+    dado a uno valdría para cualquier otro."""
+    if motor not in MOTORES_FOTO or app_vedada(app_id, "ver") or _es_terminal(app_id) or _app_desconocida(app_id):
+        return "nunca"
+    if ("foto", app_id, motor) in (getattr(ctx, "concedido", None) or ()):
+        return "si"
+    with _CERROJO_DATOS:
+        g = _leer_json("permisos.json", {})
+    if any(e["id"] == app_id and e["motor"] == motor for e in _fotos_guardadas(g)):
+        return "si"
+    return "falta"
+
+
+def dar_foto(app_id, motor, como, ctx, vista=""):
+    """Lo que ha dicho el alumno en la tarjeta de foto: «vez» (en `ctx.concedido`, solo esta tarea) o «siempre» (en
+    permisos.json, la pareja aplicación + motor). Devuelve {"id", "motor", "como"} o None si no se puede dar."""
+    if como not in ("vez", "siempre") or permiso_foto(app_id, motor, None) == "nunca":
+        return None
+    if como == "vez":
+        if ctx is None or getattr(ctx, "concedido", None) is None:
+            return None
+        ctx.concedido.add(("foto", app_id, motor))
+        return {"id": app_id, "motor": motor, "como": "vez"}
+    with _CERROJO_DATOS:
+        g = _leer_json("permisos.json", {})
+        fotos = [e for e in _fotos_guardadas(g) if not (e["id"] == app_id and e["motor"] == motor)]
+        fotos.append({"id": app_id, "motor": motor, "vista": _plano(vista or app_id, 60),
+                      "desde": datetime.now().strftime("%Y-%m-%d")})
+        g["fotos"] = fotos
+        _escribir_json("permisos.json", g)
+    return {"id": app_id, "motor": motor, "como": "siempre"}
+
+
+def quitar_foto(app_id, motor=None):
+    """Quita los permisos «Siempre» de foto de esa aplicación (de un motor, o de todos). Devuelve cuántos ha quitado."""
+    with _CERROJO_DATOS:
+        g = _leer_json("permisos.json", {})
+        antes = _fotos_guardadas(g)
+        quedan = [e for e in antes if not (e["id"] == app_id and (motor is None or e["motor"] == motor))]
+        n = len(antes) - len(quedan)
+        if n:
+            g["fotos"] = quedan
+            _escribir_json("permisos.json", g)
+    return n
+
+
+def tarjeta_foto(app_id, nombre, motor, nombre_motor="", idioma="es"):
+    """La tarjeta del permiso de foto (la escribe el programa). Va en `resultado["permiso"]`; con la respuesta,
+    `responder_tarjeta` llama a `dar_foto`. `clave` es el id de la aplicación: para el programa, nunca para el modelo."""
+    nombre = _plano(nombre or app_id, 60)
+    return {"tipo": "foto", "clave": app_id, "vista": nombre, "motor": motor, "para": "foto",
+            "texto": t("pedir_foto", idioma, nombre=nombre),
+            "sale": t("foto_sale", idioma, motor=_plano(nombre_motor or nombre_de_motor(motor), 40)),
+            "aviso": t("aviso_foto", idioma), "toda_casa": False, "opciones": ["vez", "siempre", "no"]}
+
+
+def _pantalla_ajena():
+    """¿La pantalla la está compartiendo otra parte de la app (una práctica con host.py)? Lo dice pc_ventanas; si no
+    está cargado, no se sabe: cuenta como que sí (entonces ninguna foto vale)."""
+    w = sys.modules.get("pc_ventanas")
+    f = getattr(w, "pantalla_ajena", None) if w is not None else None
+    if not callable(f):
+        return True
+    try:
+        return bool(f())
+    except Exception:  # noqa: BLE001  (si no se puede saber, cuenta como ajena)
+        return True
+
+
+class FotoVentana:
+    """El ÚNICO objeto que lleva una foto de una ventana (CONTRATO-VISTA §3.1). Solo la crea `pc_ventanas.mirar`. No
+    se puede guardar, copiar, pasar a JSON ni cambiar; da sus bytes UNA vez (`sacar`) y vale poco tiempo (`vale`)."""
+
+    __slots__ = ("id", "app_id", "app", "motor", "ventana", "mime", "huella", "marcas", "creada",
+                 "_datos", "_sello", "_usada")
+
+    def __init__(self, datos: bytes, *, app_id: str, app: str, motor: str, ventana: str, marcas: tuple,
+                 mime: str = "image/jpeg"):
+        if type(datos) is not bytes or not 1 <= len(datos) <= FOTO_MAX:
+            raise ValueError("la foto tiene que ser bytes, de 1 byte a FOTO_MAX")
+        if motor not in MOTORES_FOTO:
+            raise ValueError("motor de foto desconocido")
+        if mime not in ("image/jpeg", "image/png"):
+            raise ValueError("tipo de imagen que no vale")
+        if not isinstance(app_id, str) or not isinstance(ventana, str):
+            raise ValueError("app_id y ventana son textos")
+        lista = []
+        for m in tuple(marcas or ()):
+            if not isinstance(m, dict) or type(m.get("n")) is not int:
+                raise ValueError("cada marca es {n, ref, texto}")
+            lista.append({"n": m["n"], "ref": str(m.get("ref") or ""), "texto": str(m.get("texto") or "")})
+        poner = object.__setattr__
+        poner(self, "id", "f" + secrets.token_hex(6))
+        poner(self, "app_id", app_id)
+        poner(self, "app", _plano(app, 60))
+        poner(self, "motor", motor)
+        poner(self, "ventana", ventana)
+        poner(self, "mime", mime)
+        poner(self, "huella", hashlib.sha256(datos).hexdigest())
+        poner(self, "marcas", tuple(lista))
+        poner(self, "creada", _reloj())
+        poner(self, "_datos", datos)
+        poner(self, "_usada", False)
+        poner(self, "_sello", self._firmar(self.huella))
+
+    def _firmar(self, huella):
+        base = f"{self.id}|{self.app_id}|{self.motor}|{huella}|{self.creada!r}".encode("utf-8", "replace")
+        return hmac.new(_LLAVE_FOTOS, base, hashlib.sha256).hexdigest()
+
+    def vale(self, servicio: str) -> bool:
+        """¿Se puede mandar AHORA a `servicio`? Solo si es una FotoVentana de verdad (no una subclase), sin usar, con
+        sus bytes y su sello intactos, para ese mismo motor (nunca «local»), de hace 60 s como mucho y sin que otra
+        parte de la app esté compartiendo la pantalla."""
+        try:
+            if type(self) is not FotoVentana or self._usada or type(self._datos) is not bytes or not self._datos:
+                return False
+            if not hmac.compare_digest(self._sello, self._firmar(hashlib.sha256(self._datos).hexdigest())):
+                return False
+            if servicio != self.motor or servicio == "local" or servicio not in MOTORES_FOTO:
+                return False
+            edad = _reloj() - self.creada
+            if not 0 <= edad <= FOTO_VIDA:
+                return False
+        except Exception:  # noqa: BLE001  (algo raro: no vale)
+            return False
+        return not _pantalla_ajena()
+
+    def sacar(self) -> bytes:
+        """Los bytes, UNA vez (y la foto queda usada); la segunda vez, b""."""
+        with _CERROJO_FOTOS:
+            d = self._datos
+            object.__setattr__(self, "_datos", None)
+            object.__setattr__(self, "_usada", True)
+        return d if type(d) is bytes else b""
+
+    def tirar(self) -> None:
+        """La foto se tira (se puede llamar las veces que haga falta)."""
+        with _CERROJO_FOTOS:
+            object.__setattr__(self, "_datos", None)
+            object.__setattr__(self, "_usada", True)
+
+    def __setattr__(self, nombre, valor):
+        raise AttributeError("una FotoVentana no se cambia")
+
+    def __delattr__(self, nombre):
+        raise AttributeError("una FotoVentana no se cambia")
+
+    def __reduce__(self):
+        raise TypeError("una FotoVentana no se guarda ni se copia")
+
+    def __reduce_ex__(self, protocolo):
+        raise TypeError("una FotoVentana no se guarda ni se copia")
+
+    def __getstate__(self):
+        raise TypeError("una FotoVentana no se guarda ni se copia")
+
+    def __copy__(self):
+        raise TypeError("una FotoVentana no se guarda ni se copia")
+
+    def __deepcopy__(self, memo):
+        raise TypeError("una FotoVentana no se guarda ni se copia")
+
+    def __repr__(self):
+        return f"FotoVentana({self.id}, {self.app}, {len(self.marcas)} marcas)"
+
+    __str__ = __repr__
 
 
 # ================================================================ 9. ARCHIVOS: leer y escribir sin sorpresas
@@ -1236,6 +1461,8 @@ def responder_tarjeta(permiso, respuesta, ctx):
         return dar_carpeta(permiso.get("clave"), permiso.get("para"), como, ctx) is not None
     if tipo == "app":
         return dar_app(permiso.get("clave"), permiso.get("para"), como, ctx) is not None
+    if tipo == "foto":        # (vista: la foto de una ventana, aparte de leerla o manejarla)
+        return dar_foto(permiso.get("clave"), permiso.get("motor"), como, ctx, permiso.get("vista") or "") is not None
     pieza = _TARJETAS.get(tipo)
     if pieza is None:
         return False

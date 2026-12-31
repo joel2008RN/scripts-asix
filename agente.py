@@ -3992,6 +3992,7 @@ class _Hacer(_Turno):
         perfil = self.t.get("perfil") if self._pc_activo() else None
         s = self._sesion_pc() if perfil in ("pc", "mixta") else None
         rumbo = str(self.t.get("pc_rumbo") or self.t["peticion"])
+        self.vision_pc(s)      # (vista: con un motor que ve imágenes, «ventanas.mirar» sale en el catálogo)
         if perfil == "pc" and s is not None:      # (PC-2: solo el ordenador de la persona: su guía, con su catálogo)
             return pc_vigilante.guia(self.local(), s.catalogo(rumbo), motor=_nombre_motor(),
                                      idioma=idioma_para_modelo(self.t["peticion"]))
@@ -4862,6 +4863,28 @@ class _Hacer(_Turno):
         self.t["pc_usado"] = True
         return sesion
 
+    def vision_pc(self, s):
+        """(vista) El motor que ve imágenes para esta tarea y `ojos`, la función que le manda la foto de una ventana (por
+        Contexto.consultar_foto, la única puerta). Se pone ANTES de cada pedir()/responder() y de pedir el catálogo. Con
+        la IA integrada, o si no hay motor que vea, sin visión: «ventanas.mirar» no existe. Solo con el interruptor
+        encendido (apagado no hay Sesion: esto no se llama)."""
+        if s is None or not callable(getattr(s, "poner_vision", None)):
+            return
+        vision = None
+        if not self.local() and motores is not None and _encendido(self.ctx) and _pc_sigue_encendido():
+            try:
+                vision = motores.motor_vision()
+            except Exception:  # noqa: BLE001  (si no se sabe, sin visión)
+                traceback.print_exc()
+        ctx = self.ctx
+
+        def ojos(foto, pregunta):
+            return ctx.consultar_foto(foto, pregunta, s, encendido=_pc_sigue_encendido)
+        try:
+            s.poner_vision(vision, ojos)
+        except Exception:  # noqa: BLE001
+            traceback.print_exc()
+
     def seguir_pc(self, texto, opciones=()):
         """La persona contesta a una tarea que espera: la Sesion sigue (la misma), con el «Parar» de este turno, lo que ha
         escrito (sus rutas y sitios valen) y el vigilante sin el freno. El catálogo se vuelve a pedir con lo nuevo. Si lo
@@ -4991,6 +5014,7 @@ class _Hacer(_Turno):
         h = self.ev("herramienta", previa, texto=_tp("en_marcha", lengua), estado="en_marcha") if previa else \
             self.ev("herramienta", texto=_tp("en_marcha", lengua), estado="en_marcha")
         self._pc_burbuja_rechazo = None
+        self.vision_pc(s)
         r = s.pedir(a)
         tarjetas, negada = 0, None
         while isinstance(r, dict) and r.get("estado") == "necesita_permiso" and isinstance(r.get("tarjeta"), dict):
@@ -5026,6 +5050,7 @@ class _Hacer(_Turno):
                 return True
             if resp == "no":
                 negada = tarjeta
+            self.vision_pc(s)
             r = s.responder(tarjeta.get("id"), resp)
         r = r if isinstance(r, dict) else {"estado": "fallo", "obs": "RESULTADO ordenador (fallo)", "texto": ""}
         estado = r.get("estado")
@@ -7938,6 +7963,8 @@ def _lista_pc(sesion):
                         "texto": peligro.quitar_claves(herramientas.limpio(None, str(x.get("texto") or "")))[:300],
                         "cuando": str(x.get("cuando") or "")[:40], "deshecho": bool(x.get("deshecho")),
                         "se_puede": bool(x.get("se_puede"))})
+            if x.get("vista") is True:          # (vista) «He mirado la ventana de X»: sin Deshacer
+                out[-1].update(vista=True, se_puede=False)
     return out
 
 
