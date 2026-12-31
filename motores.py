@@ -37,6 +37,7 @@ import queue
 import re
 import socket
 import ssl
+import sys
 import threading
 import time
 import urllib.error
@@ -120,6 +121,8 @@ TEXTO_LOCAL_LARGO = "Es demasiado largo para la IA integrada."
 TEXTO_LOCAL_SIN_CLAVE = "La IA integrada no lleva clave."
 TEXTO_IMAGEN = "Ninguno de tus motores puede ver imágenes ahora mismo. Describe lo que sale o pega el texto."
 TEXTO_IMAGEN_GRANDE = "La imagen es demasiado grande (máx. 4 MB)."
+# (PC-2) mientras `ai.NO_IMAGES` está puesto (se comparte la pantalla de este ordenador), ninguna imagen sale a la IA
+TEXTO_IMAGEN_BLOQUEADA = "No mando imágenes de tu ordenador."
 TEXTO_ESPERA = "Espero {n} s: el motor gratuito pide una pausa."
 CAMBIO = {"dia": "{a} se ha quedado sin cupo por hoy. Sigo con {b}.",
           "minuto": "{a} no tiene cupo ahora mismo. Sigo con {b}.",
@@ -1342,6 +1345,15 @@ def _dormir(segundos, cancelar):
         time.sleep(segundos)
 
 
+def _imagenes_vedadas():
+    """¿Está puesto `ai.NO_IMAGES`? Se mira en sys.modules (el módulo que haya cargado la app), sin cargar nada."""
+    marca = getattr(sys.modules.get("ai"), "NO_IMAGES", None)
+    try:
+        return bool(marca is not None and marca.is_set())
+    except Exception:  # noqa: BLE001  (si no se puede saber, ninguna imagen sale: es lo seguro)
+        return True
+
+
 def conversar(mensajes: list, papel: str, sistema: str = "", *, json: bool = False,
               imagen: tuple | None = None,
               al_trozo: Callable[[str], None] | None = None,
@@ -1359,6 +1371,8 @@ def conversar(mensajes: list, papel: str, sistema: str = "", *, json: bool = Fal
     if solo is not None and solo not in SERVICIOS:
         raise ValueError(f"servicio desconocido: {solo}")
     mensajes = _validar(mensajes)
+    if imagen is not None and imagen[0] and _imagenes_vedadas():
+        raise SinMotor(TEXTO_IMAGEN_BLOQUEADA, motivo="imagen_bloqueada")
     if imagen is not None:
         if len(imagen[0]) > IMAGEN_MAX:
             raise ValueError(TEXTO_IMAGEN_GRANDE)

@@ -94,6 +94,49 @@ TUBERIA_OK = ("grep", "head", "tail", "wc", "sort", "less")      # lo único que
 RE_CLAVES = (("gemini", re.compile(r"AIza[0-9A-Za-z_\-]{30,}")),
              ("nvidia", re.compile(r"nvapi-[A-Za-z0-9_\-]{20,}")),
              ("otra", re.compile(r"sk-[A-Za-z0-9_\-]{20,}")))
+# Fichas y claves de OTROS servicios (GitHub, GitLab, Slack, AWS, JWT, «Bearer …», «token=…», «psk=…»,
+# «esquema://usuario:clave@sitio»). No son claves de los motores (por eso no van en RE_CLAVES, que la página repite
+# tal cual y que `clave_api` reparte por servicio), pero tampoco se guardan ni salen hacia el modelo: `quitar_claves`
+# las tapa en toda la app. (Venían del puente del ordenador; pc_puente.quitar_tokens usa estas mismas.)
+RE_FICHAS = (
+    re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|glpat-[A-Za-z0-9_\-]{16,}|"
+               r"xox[abprs]-[A-Za-z0-9\-]{10,}|(?:AKIA|ASIA)[0-9A-Z]{16}|"
+               r"[sr]k_(?:live|test)_[A-Za-z0-9]{10,}|npm_[A-Za-z0-9]{30,}|hf_[A-Za-z0-9]{30,}|"
+               r"eyJ[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,})"),
+    # («bearer» también es una palabra: «HTTP bearer authentication scheme», «Bearer of bad news»: solo un valor con
+    # alguna cifra, o muy largo)
+    re.compile(r"(?i)(?<=\bbearer\s)(?:(?=[A-Za-z._~+/=\-]*\d)[A-Za-z0-9._~+/=\-]{12,}|[A-Za-z0-9._~+/=\-]{24,})"),
+    # («Basic» suelto es una palabra inglesa: «basic understanding»; solo detrás de «Authorization:» o si lleva algo
+    # que no es una letra, como las de base64)
+    re.compile(r"(?i)(?<=\bauthorization:\sbasic\s)[A-Za-z0-9+/=]{8,}|(?<=\bbasic\s)(?=[A-Za-z]*[0-9+/=])[A-Za-z0-9+/=]{12,}"),
+)
+# «nombre = valor» en TODA la app (mensajes y adjuntos de la persona): solo con un nombre de clave y un valor que lo
+# parece de verdad: letras Y cifras, 8 o más, y que acabe ahí. Así «token = generate_access_token()»,
+# «api_key = config['api_key']», «access_token: ${ACCESS_TOKEN}» o «psk: wifi_password» (código y explicaciones que
+# pega un alumno) llegan tal cual, como antes de PC-2. Lo que se LEE del ordenador se tapa con más ganas (`amplio`).
+_FICHA_CAMPO = re.compile(r"(?i)\b((?:api[_\-]?key|apikey|access[_\-]?token|auth[_\-]?token|client[_\-]?secret|psk|"
+                          r"wpa[_\-]?psk|passphrase|private[_\-]?key|token|secret)[\"']?\s*[:=]\s*[\"']?)"
+                          r"((?=[A-Za-z_\-+/=.~]*\d)(?=[0-9_\-+/=.~]*[A-Za-z])[A-Za-z0-9_\-+/=.~]{8,})(?![^\s\"',;])")
+# Lo leído en el ordenador de la persona (pc_puente.quitar_tokens): cualquier nombre que lleve una palabra de clave
+# («SECRET_KEY», «AWS_SECRET_ACCESS_KEY», «clave_wifi», «DB_PASSWORD», «token»…) tapa cualquier valor de 4 o más. Se
+# come alguna línea de código normal: mejor eso que mandar un secreto del alumno a su servicio de IA.
+_FICHA_AMPLIA = re.compile(r"(?i)(?<![\w.\-])([\w.\-]*?(?:secret|token|passw|pwd|passphrase|api[_\-]?key|apikey|"
+                           r"private[_\-]?key|access[_\-]?key|psk|clave|clau|contrase|credential)[\w.\-]*"
+                           r"[\"']?\s*[:=]\s*[\"']?)(?!\((?:clave|contraseña) quitada\))([^\s\"',;]{4,})")      # (pasar dos veces no estropea lo tapado)
+_FICHAS_AMPLIAS = (re.compile(r"(?i)(?<=\bbearer\s)[A-Za-z0-9._~+/=\-]{12,}"),
+                   re.compile(r"(?i)(?<=\bbasic\s)[A-Za-z0-9+/=]{12,}"))
+# (amplio) un número de tarjeta (13 a 19 cifras, con espacios o guiones, que cumple la prueba de Luhn) y una línea suelta
+# de una clave privada (base64 que empieza por «MII», sin su «BEGIN»)
+_TARJETA = re.compile(r"(?<![\d.,])\d(?:[ \-]?\d){12,18}(?![\d.,]?\d)")
+_PEM_SUELTA = re.compile(r"\bMII[A-Za-z0-9+/]{20,}={0,2}")
+
+
+def _luhn(cifras: str) -> bool:
+    n = [int(c) for c in cifras if c.isdigit()][::-1]
+    return sum(d if i % 2 == 0 else (d * 2 - 9 if d > 4 else d * 2) for i, d in enumerate(n)) % 10 == 0
+
+
+_URL_CON_CLAVE = re.compile(r"(?i)\b([a-z][a-z0-9+.\-]{1,15}://[^/\s:@]{1,64}:)([^/\s@]{1,128})(@)")
 # Contraseñas (SEG-4, PAG-1): se leen palabra a palabra (`_valores_contrasena`), no con una expresión: la palabra clave y
 # su valor pueden ir en muchos órdenes («la contraseña es X», «X es la contraseña», «he puesto X como contraseña»,
 # «contraseña -> X», «usuario alumne, contraseña alumne»…). Palabras clave:
@@ -3699,9 +3742,25 @@ def clave_api(texto: str) -> list[tuple[str, str]]:
     return out
 
 
+def quitar_fichas(texto: str, amplio: bool = False) -> str:
+    """El texto sin fichas ni claves de otros servicios (RE_FICHAS, «token=a1b2c3d4…», «usuario:clave@sitio»), cada una
+    cambiada por «(clave quitada)». Con `amplio` (lo leído en el ordenador de la persona, que va a su servicio de IA):
+    además, cualquier «nombre_con_clave = valor» («SECRET_KEY = 'x'», «token: letmein», «clave_wifi: …»)."""
+    s = str(texto or "")
+    for rx in RE_FICHAS + (_FICHAS_AMPLIAS if amplio else ()):
+        s = rx.sub(CLAVE_QUITADA, s)
+    if amplio:
+        s = _FICHA_AMPLIA.sub(lambda m: m.group(1) + CLAVE_QUITADA, s)
+        s = _PEM_SUELTA.sub(CLAVE_QUITADA, s)
+        s = _TARJETA.sub(lambda m: CLAVE_QUITADA if _luhn(m.group(0)) else m.group(0), s)
+    s = _FICHA_CAMPO.sub(lambda m: m.group(1) + CLAVE_QUITADA, s)
+    return _URL_CON_CLAVE.sub(lambda m: m.group(1) + CLAVE_QUITADA + m.group(3), s)
+
+
 def quitar_claves(texto: str) -> str:
-    """El texto con cada clave de API cambiada por «(clave quitada)»."""
+    """El texto con cada clave de API (de los motores, RE_CLAVES, y de otros servicios, `quitar_fichas`) cambiada por
+    «(clave quitada)»."""
     texto = str(texto or "")
     for _, rx in RE_CLAVES:
         texto = rx.sub(CLAVE_QUITADA, texto)
-    return texto
+    return quitar_fichas(texto)

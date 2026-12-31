@@ -317,29 +317,17 @@ def _recortar(texto, tope):
         return _cortar(sin_sigue, tope)
 
 
-# Claves y fichas de servicios que no deben llegar al modelo (además de las de peligro.quitar_claves y las
-# contraseñas de peligro.quitar_contrasenas). Ver «enchufe»: lo suyo es que vivan en peligro.py.
-_TOKENS = (
-    re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|glpat-[A-Za-z0-9_\-]{16,}|"
-               r"xox[abprs]-[A-Za-z0-9\-]{10,}|(?:AKIA|ASIA)[0-9A-Z]{16}|"
-               r"eyJ[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,})"),
-    re.compile(r"(?i)(?<=\bbearer\s)[A-Za-z0-9._~+/=\-]{12,}"),
-    re.compile(r"(?i)(?<=\bbasic\s)[A-Za-z0-9+/=]{12,}"),
-)
-_TOKEN_CAMPO = re.compile(r"(?i)\b((?:api[_\-]?key|apikey|access[_\-]?token|auth[_\-]?token|token|secret|client[_\-]?secret|"
-                          r"psk|wpa[_\-]?psk|passphrase|private[_\-]?key)[\"']?\s*[:=]\s*[\"']?)([^\s\"',;]{6,})")
-_URL_CON_CLAVE = re.compile(r"(?i)\b([a-z][a-z0-9+.\-]{1,15}://[^/\s:@]{1,64}:)([^/\s@]{1,128})(@)")
+# Claves y fichas de servicios que no deben llegar al modelo (además de las contraseñas de peligro.quitar_contrasenas):
+# viven en peligro (RE_FICHAS, quitar_fichas) para que las tape toda la app, no solo este puente.
 CLAVE_QUITADA = "(clave quitada)"
 
 
 def quitar_tokens(texto):
     """El texto sin fichas ni claves de servicios (GitHub, GitLab, Slack, AWS, JWT, Bearer, «token=…», «psk=…»,
-    «usuario:clave@sitio»)."""
-    s = str(texto or "")
-    for rx in _TOKENS:
-        s = rx.sub(CLAVE_QUITADA, s)
-    s = _TOKEN_CAMPO.sub(lambda m: m.group(1) + CLAVE_QUITADA, s)
-    return _URL_CON_CLAVE.sub(lambda m: m.group(1) + CLAVE_QUITADA + m.group(3), s)
+    «usuario:clave@sitio») y, como es lo leído en el ordenador, cualquier «nombre_de_clave = valor» («SECRET_KEY = …»,
+    «token: …», «clave_wifi: …»): peligro.quitar_fichas(amplio=True)."""
+    import peligro
+    return peligro.quitar_fichas(texto, amplio=True)
 
 
 # Nombres que una pieza deja FUERA de las marcas de dato (en un motivo de rechazo, en un error): se meten dentro.
@@ -464,6 +452,12 @@ class Sesion:
         self._cerrada = False
         if peticion:
             self.alumno(peticion)
+
+    def atar(self, parar):
+        """El «Parar» del turno nuevo de la MISMA tarea (cada turno trae el suyo): desde ahora las piezas miran ese. La
+        tarjeta que esperaba y lo hecho siguen igual."""
+        with self._cerrojo:
+            self.ctx._parar = parar
 
     # ------------------------------------------------------------ lo que escribe el alumno
 
@@ -1632,6 +1626,13 @@ def dominios_de(texto):
         if d in elegidos and otro not in elegidos:
             elegidos.insert(elegidos.index(d) + 1, otro)
     return elegidos or list(_POR_DEFECTO)
+
+
+def viene_a_cuento(texto):
+    """¿El texto habla de algo del ordenador (algún dominio puntúa en PALABRAS)? Lo mismo que `dominios_de`, sin el «si
+    ninguno, archivos y sistema»."""
+    t = " " + _plegar(texto) + " "
+    return any(_PALABRAS_RE[d].search(t) for d in DOMINIOS)
 
 
 def _lineas_catalogo(dominio, compacto=False):

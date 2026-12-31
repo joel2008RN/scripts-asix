@@ -68,6 +68,14 @@ OCUPADO_TXT = "Ya estoy con otra tarea. Espera a que acabe o pulsa «Parar»."
 OCUPADO_OTRA_TXT = "Ya estoy con otra tarea en otra conversación. Espera a que acabe o ábrela y pulsa «Parar»."      # (PAG-5)
 HUELLA = ventana.huella()      # la del código de ESTE servidor, al arrancar: la ventana la compara con la de los archivos (APP-7)
 NO_VALE = "petición no válida"
+# el Asistente en el ordenador de la persona (CONTRATO-PC2 §3.4, §4): la tarjeta PC se contesta con su id y una de estas
+# respuestas (nunca con «si»: así un clic perdido no aprueba otra tarjeta); cada fila del panel se deshace por su id
+RESPUESTAS_PC = ("vez", "siempre", "no")
+RE_TARJETA_PC = re.compile(r"c-[0-9a-f]{12}")
+RE_DIARIO_PC = re.compile(r"[dg][0-9]{1,9}")
+CAMPOS_DIARIO_PC = ("id", "op", "texto", "cuando", "deshecho", "se_puede")
+NO_VALE_TARJETA = "Esa tarjeta ya no vale."
+NO_HAY_DIARIO = "No hay nada que deshacer en esta conversación."
 
 # ---------------------------------------------------------------- lo que sabe la ventana del lenguaje
 
@@ -470,6 +478,62 @@ def _parar_por_ausencia():
     return f(ausente=True) if _admite(f, "ausente") else f()
 
 
+def _confirmar(cid, d):
+    """POST /api/asistente/confirmar. Dos formas (CONTRATO-PC2 §3.4), nunca mezcladas: la de siempre {conv, si: bool}, y
+    la de las tarjetas del ordenador {conv, id: "c-<12 hex>", respuesta: "vez"|"siempre"|"no"}."""
+    nueva = "respuesta" in d or "id" in d
+    if nueva:
+        if "si" in d:
+            raise ValueError(NO_VALE)
+        eid, resp = d.get("id"), d.get("respuesta")
+        if not isinstance(eid, str) or not RE_TARJETA_PC.fullmatch(eid) or not isinstance(resp, str) or resp not in RESPUESTAS_PC:
+            raise ValueError(NO_VALE)
+        if not _admite(agente.confirmar, "respuesta"):      # (un agente de antes no sabe de tarjetas del ordenador)
+            raise ValueError(NO_VALE_TARJETA)
+        agente.confirmar(cid, None, respuesta=resp, id=eid)
+        return
+    if not isinstance(d.get("si"), bool):
+        raise ValueError(NO_VALE)
+    agente.confirmar(cid, d["si"])
+
+
+def _filas_pc(lista):
+    """Las filas del panel «En tu ordenador», solo con sus campos (nada más del agente llega a la página) y con el texto
+    pasado otra vez por el filtro de claves (segunda red: el agente ya lo limpia)."""
+    out = []
+    for x in lista if isinstance(lista, list) else []:
+        if not isinstance(x, dict):
+            continue
+        f = {k: x[k] for k in CAMPOS_DIARIO_PC if k in x}
+        for k in ("id", "op", "texto", "cuando"):
+            f[k] = str(f.get(k) or "")
+        f["texto"] = peligro.quitar_claves(f["texto"])
+        f["deshecho"], f["se_puede"] = f.get("deshecho") is True, f.get("se_puede") is True
+        out.append(f)
+    return out
+
+
+def _diario_pc(cid):
+    f = getattr(agente, "diario_pc", None)
+    if f is None:                                  # (un agente de antes: no hay panel)
+        return {"ok": True, "tarea": None, "lista": []}
+    r = f(cid) or {}
+    tarea = r.get("tarea")
+    return {"ok": True, "tarea": tarea if conversaciones.id_valido(tarea) else None, "lista": _filas_pc(r.get("lista"))}
+
+
+def _deshacer_pc(cid, d):
+    ident = d.get("id")
+    if not isinstance(ident, str) or not RE_DIARIO_PC.fullmatch(ident):
+        raise ValueError(NO_VALE)
+    f = getattr(agente, "deshacer_pc", None)
+    if f is None:
+        raise ValueError(NO_HAY_DIARIO)
+    r = f(cid, ident) or {}
+    return {"ok": True, "estado": str(r.get("estado") or ""), "texto": peligro.quitar_claves(str(r.get("texto") or "")),
+            "lista": _filas_pc(r.get("lista"))}
+
+
 def _servicio(d):
     s = d.get("servicio")
     if s not in motores.SERVICIOS:
@@ -837,11 +901,12 @@ class Handler(BaseHTTPRequestHandler):
             agente.cuenta(cid, d["accion"])
             return 200, ok
         if path == "/api/asistente/confirmar":
-            cid = _id(d, "conv")
-            if not isinstance(d.get("si"), bool):
-                raise ValueError(NO_VALE)
-            agente.confirmar(cid, d["si"])
+            _confirmar(_id(d, "conv"), d)
             return 200, ok
+        if path == "/api/asistente/pc/diario":
+            return 200, _diario_pc(_id(d, "conv"))
+        if path == "/api/asistente/pc/deshacer":
+            return 200, _deshacer_pc(_id(d, "conv"), d)
         if path == "/api/asistente/parar":
             agente.parar()
             return 200, ok
@@ -887,7 +952,9 @@ class Handler(BaseHTTPRequestHandler):
             preferido = d.get("preferido")
             if "preferido" in d and preferido not in motores.SERVICIOS:
                 raise ValueError(NO_VALE)
-            cambios = {k: d[k] for k in ("arranque", "segundos", "buscar") if k in d}
+            if "ordenador" in d and not isinstance(d["ordenador"], bool):      # (antes de guardar nada: nada a medias)
+                raise ValueError(NO_VALE)
+            cambios = {k: d[k] for k in ("arranque", "segundos", "buscar", "ordenador") if k in d}
             aj = conversaciones.guardar_ajustes(cambios) if cambios else conversaciones.ajustes()
             if "preferido" in d:
                 motores.poner_preferido(preferido)

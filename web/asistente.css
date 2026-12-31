@@ -45,6 +45,19 @@
 #top #btn-ajustes { min-height: 36px; border-radius: 10px; padding: 0 14px; background: transparent; }
 #top #btn-ajustes:hover { background: var(--card); }
 #top :focus-visible { outline: 2px solid var(--acc); outline-offset: 2px; }
+/* la franja «El Asistente está usando tu ordenador · Parar»: fija bajo la barra de arriba, en las dos pestañas, mientras
+   una tarea trabaja en el ordenador de la persona (CONTRATO-PC2 §6) */
+#top-pc:not([hidden]) { flex: none; display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; padding: 6px 12px 6px 16px;
+                        background: color-mix(in srgb, var(--acc) 14%, var(--card)); color: var(--ink); font-size: 14px; font-weight: 650;
+                        border-bottom: 1px solid color-mix(in srgb, var(--acc) 45%, var(--line)); animation: a-sube var(--t2) var(--c-sale); }
+#top-pc .top-pc-luz { flex: none; width: 9px; height: 9px; border-radius: 50%; background: var(--acc); box-shadow: 0 0 8px var(--brillo);
+                      animation: a-piloto 1.1s var(--c-suave) infinite; }
+#top-pc #top-pc-texto { min-width: 0; overflow-wrap: anywhere; }
+#top-pc .top-pc-sep { color: var(--soft); }
+#top-pc #top-pc-parar { min-height: 32px; padding: 0 16px; border-radius: 10px; background: var(--ink); color: var(--bg);
+                        border-color: var(--ink); font-weight: 650; }
+#top-pc #top-pc-parar:hover { background: color-mix(in srgb, var(--ink) 85%, var(--bg)); }
+#top-pc :focus-visible { outline: 2px solid var(--acc); outline-offset: 2px; }
 
 /* ------------------------------------------------------------------ pestaña Asistente: rejilla */
 
@@ -378,6 +391,24 @@
 #tab-asistente .a-vbox-rojo .a-tc-titulo { color: var(--err); }
 #tab-asistente .a-vbox-rojo .a-tc-titulo::before { content: "⚠ "; content: "⚠ " / ""; }
 #tab-asistente .a-motivo { color: var(--err); }
+/* las tarjetas del ordenador de la persona: carpeta, programa y tanda, tranquilas (color de la app); la roja (lo que no se
+   deshace o sale a internet), bien distinta: borde grueso y fondo de aviso. Las líneas llevan nombres de archivo y
+   direcciones: se parten donde haga falta y nunca se cortan con puntos suspensivos */
+#tab-asistente .a-tc-pc { border-color: color-mix(in srgb, var(--acc) 45%, var(--line)); }
+#tab-asistente .a-tc-pc:not(.cerrada) { background: color-mix(in srgb, var(--acc) 5%, var(--card)); }
+#tab-asistente .a-tc-pc.a-entra::after { border-color: var(--acc); box-shadow: 0 0 18px -4px var(--brillo); }
+#tab-asistente .a-tc-pc .a-tc-cab { flex-wrap: wrap; }
+#tab-asistente .a-pc-cuerpo { list-style: none; margin: 8px 0 0; padding: 0; display: flex; flex-direction: column; gap: 4px;
+                              font-size: 14px; }
+#tab-asistente .a-pc-cuerpo li { white-space: pre-wrap; overflow-wrap: anywhere; word-break: break-word; }
+#tab-asistente .a-pc-aviso { margin-top: 8px; padding: 7px 10px; border-radius: 9px; background: var(--warn); color: var(--warn-ink);
+                             font-size: 13.5px; white-space: pre-wrap; overflow-wrap: anywhere; }
+#tab-asistente .a-confirmar.a-tc-pc-roja { border: 2px solid var(--err); border-left-width: 6px; }
+#tab-asistente .a-confirmar.a-tc-pc-roja:not(.cerrada) { background: color-mix(in srgb, var(--err) 9%, var(--card)); }
+#tab-asistente .a-tc-pc-roja.a-entra::after { border-color: var(--err); box-shadow: none; }
+#tab-asistente .a-tc-pc-roja .a-tc-rotulo, #tab-asistente .a-tc-pc-roja .a-tc-titulo { color: var(--err); }
+#tab-asistente .a-tc-pc-roja .a-tc-titulo::before { content: "⚠ "; content: "⚠ " / ""; }
+#tab-asistente .a-tc-pc-roja .a-pc-cuerpo { font-weight: 600; }
 #tab-asistente .a-nota-warn { margin-top: 8px; padding: 7px 10px; border-radius: 9px; background: var(--warn);
                               color: var(--warn-ink); font-size: 13.5px; }
 #tab-asistente .a-errores { margin: 8px 0 0; padding-left: 20px; color: var(--err); font-size: 13.5px; }
@@ -734,6 +765,19 @@
 #tab-asistente .a-trabajo-cuerpo .a-rotulo { margin-bottom: 8px; }
 #tab-asistente #a-plan:empty, #tab-asistente #a-ahora:empty { display: none; }
 #tab-asistente .a-plan-obj { font-weight: 650; margin-bottom: 10px; line-height: 1.4; }
+/* el panel «En tu ordenador»: lo hecho en esta tarea, lo nuevo arriba, con su Deshacer */
+#tab-asistente #a-pc-lista { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 4px; }
+#tab-asistente .a-pc-fila { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; padding: 6px 8px 6px 10px;
+                            border-radius: 10px; border: 1px solid var(--line); background: var(--card); font-size: 13.5px; }
+#tab-asistente .a-pc-texto { flex: 1 1 160px; min-width: 0; overflow-wrap: anywhere; }
+#tab-asistente .a-pc-cuando { flex: none; font: 13px var(--mono); color: var(--soft); font-variant-numeric: tabular-nums; }
+#tab-asistente .a-pc-fila.deshecho .a-pc-texto { color: var(--soft); text-decoration: line-through; }
+#tab-asistente .a-pc-deshecho { flex: none; font-size: 13px; color: var(--soft); }
+#tab-asistente .a-pc-fila button { min-height: 32px; }
+#tab-asistente .a-pc-res { margin-top: 6px; font-size: 13.5px; overflow-wrap: anywhere; }
+#tab-asistente .a-pc-res:empty { display: none; }
+#tab-asistente .a-pc-res.bien { color: var(--ok); }
+#tab-asistente .a-pc-res.mal { color: var(--err); }
 #tab-asistente #a-ahora { position: relative; padding: 11px 13px 11px 15px; border-radius: 12px; background: var(--acc-suave);
                           border: 1px solid color-mix(in srgb, var(--acc) 28%, transparent); overflow: hidden; }
 #tab-asistente #a-ahora::before { content: ""; position: absolute; left: 0; top: 0; bottom: 0; width: 3px; background: var(--acc); }
@@ -813,6 +857,7 @@
   #tab-asistente, #tab-asistente *, #tab-asistente *::before, #tab-asistente *::after,
   #top, #top *, #top *::before, #top *::after, #top .pestanas::before,
   #ajustes, #ajustes *, #ajustes::backdrop { animation: none !important; transition: none !important; }
+  #top-pc, #top-pc * { animation: none !important; transition: none !important; }
   #tab-asistente .a-espera-barra, #tab-asistente .a-cuenta-barra { display: none; }
 }
 
@@ -850,6 +895,8 @@
 #ajustes button { min-height: 36px; border-radius: 10px; }
 #ajustes .aj-check { display: inline-flex; align-items: center; gap: 8px; margin-right: auto; font-size: 14px; cursor: pointer; }
 #ajustes .aj-check input { width: 17px; height: 17px; accent-color: var(--acc); }
+#ajustes .aj-check.aj-ordenador { align-items: flex-start; margin-top: 4px; line-height: 1.45; }
+#ajustes .aj-check.aj-ordenador input { flex: none; margin-top: 2px; }
 #ajustes .aj-quitar { background: transparent; }
 #ajustes .aj-quitar.armado { border-color: var(--err); color: var(--err); animation: aj-armado 320ms var(--c-muelle); }
 @keyframes aj-armado { 0% { transform: scale(.96); } 60% { transform: scale(1.03); } 100% { transform: none; } }

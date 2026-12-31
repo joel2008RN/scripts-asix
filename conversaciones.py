@@ -26,7 +26,7 @@ from pathlib import Path
 import peligro
 
 ID = re.compile(r"[a-f0-9]{12}")
-NO_PERSISTENTES = ("pensando", "trozo", "espera", "fin_turno", "recargar")
+NO_PERSISTENTES = ("pensando", "trozo", "espera", "fin_turno", "recargar", "pc")
 EN_MEMORIA = 2000            # eventos por conversación que se pueden volver a pedir sin recargar
 MAX_LISTA = 300
 VACIA_VIEJA = 24 * 3600     # una conversación sin mensajes se borra al arrancar si lleva esto sin tocarse (PAG-9)
@@ -46,7 +46,9 @@ E_VACIO = "El archivo está vacío o no se puede leer."
 E_GRANDE = "Demasiado grande."
 A_CORTE = "cortado: solo uso las primeras 30.000 letras"
 A_CLAVE = "He quitado del adjunto algo que parecía una clave."
-AJUSTES = {"arranque": "cuenta", "segundos": 5, "buscar": True}
+# «ordenador»: dejar que el Asistente trabaje en el ordenador de la persona (PC-2). APAGADO por defecto: cada uno lo
+# enciende para SU ordenador (lo que lea se manda a SU servicio de IA), y aún no se ha probado con un modelo de verdad.
+AJUSTES = {"arranque": "cuenta", "segundos": 5, "buscar": True, "ordenador": False}
 
 _CERROJO = threading.RLock()
 
@@ -574,6 +576,8 @@ def ajustes():
             out["segundos"] = d["segundos"]
         if isinstance(d.get("buscar"), bool):
             out["buscar"] = d["buscar"]
+        if isinstance(d.get("ordenador"), bool):
+            out["ordenador"] = d["ordenador"]
     return out
 
 
@@ -594,6 +598,10 @@ def guardar_ajustes(d):
             if not isinstance(d["buscar"], bool):
                 raise ValueError("«Buscar» tiene que ser sí o no.")
             nuevo["buscar"] = d["buscar"]
+        if "ordenador" in d:
+            if not isinstance(d["ordenador"], bool):
+                raise ValueError("«Trabajar en mi ordenador» tiene que ser sí o no.")
+            nuevo["ordenador"] = d["ordenador"]
         _json(carpeta() / "ajustes.json", nuevo)
         return nuevo
 

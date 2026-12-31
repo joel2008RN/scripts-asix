@@ -888,7 +888,7 @@ class HacerOrden(Base):
                 agente.reintentar(self.cid, 1)
             agente.parar()
             self.esperar(desde, 3)
-        self.assertEqual(agente.ocupado(), {"conv": None, "tarea": None, "practica": False})
+        self.assertEqual(agente.ocupado(), {"conv": None, "tarea": None, "practica": False, "pc": False})
 
     def test_peticiones_no_validas(self):
         with self.assertRaises(ValueError):

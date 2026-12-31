@@ -435,6 +435,7 @@ def conversar_por_guion(respuestas):
     """Mientras dura, `motores.conversar` contesta por guion, una entrada por llamada:
 
         "texto"                          esa respuesta (un solo trozo)
+        función mensajes -> entrada      la entrada la decide un «modelo» que lee los mensajes que le llegan
         Exception (o su clase)           se lanza (p. ej. motores.SinMotor("…"))
         {"texto", "servicio", "modelo", "rapido", "cortada", "consultas", "trozos": [..], "espera": s,
          "avisos": [(texto, clase, segundos)], "tokens": {...}}
@@ -458,6 +459,8 @@ def conversar_por_guion(respuestas):
         if not guion:
             raise AssertionError(f"Se ha acabado el guion de conversar y ha llegado otra llamada (papel «{papel}»).")
         paso = guion.pop(0)
+        if callable(paso) and not (isinstance(paso, type) and issubclass(paso, BaseException)):
+            paso = paso(copy.deepcopy(list(mensajes)))      # (un modelo de mentira que lee lo que le llega)
         cortado = lambda: cancelar is not None and cancelar.is_set()  # noqa: E731
         if cortado():
             raise motores.Cancelado()
@@ -747,3 +750,127 @@ class PuestoFalso:
     def errores_doc(self, doc):
         import dsl
         return dsl.build_doc(doc)[0]
+
+
+# ---------------------------------------------------------------- PC-2: el puente del ordenador, de mentira
+
+CLAVES_PC = ("estado", "obs", "texto", "tarjeta", "hechos", "pendiente", "parado", "aviso", "corte")
+
+
+def resp_pc(estado="hecho", obs="", texto="", *, tarjeta=None, hechos=(), corte=None, aviso="", parado=False,
+            pendiente=()):
+    """Una respuesta de pc_puente.Sesion.pedir/responder con su forma fija (las nueve claves, en orden)."""
+    obs = obs or f"RESULTADO ordenador ({'ok' if estado == 'hecho' else estado}) · {texto or 'hecho'}"
+    return {"estado": estado, "obs": obs, "texto": texto, "tarjeta": tarjeta, "hechos": [dict(h) for h in hechos],
+            "pendiente": list(pendiente), "parado": bool(parado), "aviso": aviso, "corte": corte}
+
+
+def tarjeta_pc(clase="carpeta", titulo="¿Dejo que el Asistente use «Descargas»?", botones=None):
+    """Una tarjeta como la del puente (id «t» + 16 hex; tanda y roja sin «Siempre»)."""
+    if botones is None:
+        botones = ["vez", "no"] if clase in ("tanda", "roja") else ["vez", "siempre", "no"]
+    etiquetas = {"vez": "Solo esta vez", "siempre": "Siempre", "no": "No"}
+    return {"id": "t" + secrets.token_hex(8), "clase": clase, "titulo": titulo, "cuerpo": ["– Descargas"],
+            "botones": list(botones), "etiquetas": {b: etiquetas[b] for b in botones}, "aviso": ""}
+
+
+class VigilanteFalso:
+    """Lo que el agente usa del vigilante: consulta() (None o un corte, por guion) y persona_contesta()."""
+
+    def __init__(self, cortes=()):
+        self.cortes = list(cortes)
+        self.consultas = 0
+        self.contestas = 0
+
+    def consulta(self):
+        self.consultas += 1
+        return self.cortes.pop(0) if self.cortes else None
+
+    def persona_contesta(self):
+        self.contestas += 1
+
+
+class SesionFalsa:
+    """Doble de pc_puente.Sesion (CONTRATO-PC2): `guion` es la lista de respuestas que van dando pedir() y responder(),
+    en orden (dicts de `resp_pc` o funciones sesion -> dict). Apunta todo lo que se le pide. Sin guion, «hecho»."""
+
+    def __init__(self, idioma="es", parar=None, local=False, tarea="", peticion="", *, reloj=None, vigilante="auto",
+                 guion=None, cortes=()):
+        self.idioma, self.parar, self.local, self.tarea, self.peticion = idioma, parar, local, tarea, peticion
+        self.guion = list(guion or [])
+        self.vigilante = VigilanteFalso(cortes)
+        self.pedidas, self.respuestas, self.alumnos, self.atadas, self.catalogos = [], [], [], [], []
+        self.cerradas = 0
+        self.lista = []           # lo que da diario()
+        self.deshechos = []
+        self.deshacer_da = None   # lo que da deshacer()
+        self._pendiente = None
+        if peticion:
+            self.alumno(peticion)
+
+    def _siguiente(self):
+        paso = self.guion.pop(0) if self.guion else resp_pc("hecho", texto="Hecho.")
+        if callable(paso):
+            paso = paso(self)
+        r = {k: copy.deepcopy(paso.get(k)) for k in CLAVES_PC}
+        r["hechos"] = r["hechos"] or []
+        r["pendiente"] = r["pendiente"] or []
+        r["parado"] = bool(r["parado"])
+        r["aviso"] = r["aviso"] or ""
+        self._pendiente = (r["tarjeta"] or {}).get("id")
+        return r
+
+    def pedir(self, accion):
+        self.pedidas.append(copy.deepcopy(accion))
+        return self._siguiente()
+
+    def responder(self, id_tarjeta, respuesta):
+        self.respuestas.append((id_tarjeta, respuesta))
+        return self._siguiente()
+
+    def catalogo(self, texto=""):
+        self.catalogos.append(str(texto))
+        return "archivos.listar(ref) — lista una carpeta\narchivos.mover(ref, a) — mueve"
+
+    def diario(self):
+        return [dict(x) for x in self.lista]
+
+    def deshacer(self, id_):
+        self.deshechos.append(id_)
+        return dict(self.deshacer_da or resp_pc("hecho", obs="RESULTADO ordenador.deshacer (ok) · deshecho", texto="Deshecho."))
+
+    def cerrar(self):
+        self.cerradas += 1
+        self._pendiente = None
+        return []
+
+    def alumno(self, texto):
+        self.alumnos.append(str(texto))
+
+    def atar(self, parar):
+        self.atadas.append(parar)
+        self.parar = parar
+
+    @property
+    def esperando(self):
+        return self._pendiente
+
+
+@contextlib.contextmanager
+def sesiones_falsas(*guiones, cortes=()):
+    """Mientras dura, pc_puente.Sesion es SesionFalsa: la primera que se crea lleva el primer guion, la segunda el
+    segundo… (las de más, sin guion). Devuelve la lista de las sesiones creadas."""
+    import pc_puente
+    creadas, pendientes, original = [], list(guiones), pc_puente.Sesion
+
+    def fabrica(*a, **k):
+        k.pop("guion", None)
+        s = SesionFalsa(*a, guion=pendientes.pop(0) if pendientes else None, cortes=cortes, **k)
+        creadas.append(s)
+        return s
+
+    pc_puente.Sesion = fabrica
+    try:
+        yield creadas
+    finally:
+        pc_puente.Sesion = original

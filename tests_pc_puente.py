@@ -7,6 +7,7 @@ import importlib
 import json
 import os
 import re
+import threading
 import unittest
 from unittest import mock
 
@@ -1133,3 +1134,46 @@ class UnionConElVigilante(Caso):
             r = self.pedir(self.sesion(), {"op": "orden.instalar", "nombre": "nmap"})
         self.assertEqual(r["estado"], "hecho", r["obs"])
         self.assertEqual(llamadas, ["instalar"])
+
+
+# ================================================================ PC-2: lo que el agente usa del puente
+
+class EnchufeAgente(Caso):
+    def test_atar_cambia_el_parar_de_la_sesion(self):
+        s = self.sesion(peticion="ordena mis descargas")
+        primero, segundo = threading.Event(), threading.Event()
+        s.atar(primero)
+        self.assertFalse(s.ctx.parar())
+        segundo.set()
+        s.atar(segundo)
+        self.assertTrue(s.ctx.parar())
+        r = self.pedir(s, {"op": "archivos.listar", "ref": "descargas"})
+        self.assertEqual((r["estado"], r["parado"]), ("cortado", True))
+        s.atar(threading.Event())
+        self.assertEqual(self.pedir(s, {"op": "archivos.listar", "ref": "descargas"})["estado"], "hecho")
+
+    def test_viene_a_cuento(self):
+        for texto in ("ordena mis descargas", "lista lo que hay en la carpeta Descargas", "convierte el documento a pdf",
+                      "fes una còpia de les meves baixades", "¿cuánta memoria tengo?"):
+            self.assertTrue(P.viene_a_cuento(texto), texto)
+        for texto in ("explícame qué es DHCP", "hola", ""):
+            self.assertFalse(P.viene_a_cuento(texto), texto)
+        self.assertEqual(list(P.dominios_de("hola")), list(P._POR_DEFECTO))      # (dominios_de sí pone los de siempre)
+
+    def test_quitar_tokens_es_el_de_peligro(self):
+        import peligro
+        ficha = "ghp_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"
+        texto = f"token={ficha} y Bearer abcdefghijklmnop1234 y https://yo:Clave-de-prueba" + "@" + "sitio.example/x"
+        self.assertEqual(P.quitar_tokens(texto), peligro.quitar_fichas(texto, amplio=True))
+        for secreto in (ficha, "abcdefghijklmnop1234", "Clave-de-prueba"):
+            self.assertNotIn(secreto, P.quitar_tokens(texto))
+
+    def test_quitar_tokens_tapa_lo_que_tapaba_antes(self):
+        # (REMATE PC-2: al llevar las fichas a peligro, el puente tapaba MENOS que antes: «token: letmein» o
+        # «SECRET_KEY = '…'» de un archivo leído llegaban enteros al modelo)
+        for texto, secreto in (("token: letmein", "letmein"), ("secret = mypassword", "mypassword"),
+                               ("token=abcdefgh", "abcdefgh"), ("secret: elefante", "elefante"),
+                               ("Basic dXNlcjpwYXNz", "dXNlcjpwYXNz"), ("SECRET_KEY = 'djangoinsecure123456'", "djangoinsecure"),
+                               ("AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY", "wJalr"),
+                               ("clave_wifi: Zorro-Azul-77", "Zorro")):
+            self.assertNotIn(secreto, P.quitar_tokens(texto), texto)

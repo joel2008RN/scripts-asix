@@ -5242,3 +5242,115 @@ class XLoQueNoSale(Base):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+# ---------------------------------------------------------------- PC-2: tarjetas del ordenador, buzón con clave, imágenes
+
+class TarjetasPC(Base):
+    """CONTRATO-PC2 §3: Buzon con clave y valores, pedir_tarjeta_pc, «pc» sin id y la barrera de imágenes."""
+
+    def contestar(self, valor, clave=None, veces=1):
+        """Contesta desde otro hilo en cuanto se abre la espera (como la página). Devuelve lo que dijo cada responder."""
+        dichos = []
+
+        def hilo():
+            limite = time.time() + 5
+            while time.time() < limite and not self.ctx.buzon.abierto("confirmar"):
+                time.sleep(0.005)
+            ev = next((e for e in reversed(self.eventos) if e["tipo"] == "confirmar"), {})
+            for _ in range(veces):
+                dichos.append(self.ctx.buzon.responder("confirmar", valor, clave=clave or ev.get("id")))
+        threading.Thread(target=hilo, daemon=True).start()
+        return dichos
+
+    def test_buzon_con_clave_y_valores(self):
+        b, parar = H.Buzon(), threading.Event()
+        b.abrir("confirmar", clave="c-000000000001", vale=("vez", "siempre", "no"))
+        self.assertFalse(b.responder("confirmar", "vez", clave="c-000000000002"))      # (otra tarjeta)
+        self.assertFalse(b.responder("confirmar", True, clave="c-000000000001"))       # (True no es «vez»)
+        self.assertFalse(b.responder("confirmar", "si", clave="c-000000000001"))
+        self.assertTrue(b.responder("confirmar", "vez", clave="c-000000000001"))
+        self.assertTrue(b.responder("confirmar", "no", clave="c-000000000001"))        # (doble clic: vale el primero)
+        self.assertEqual(b.esperar("confirmar", 5, parar, testkit.Clock()), ("respuesta", "vez"))
+        self.assertFalse(b.responder("confirmar", "vez", clave="c-000000000001"))      # (ya cerrada)
+        b.abrir("confirmar", vale=(True, False))
+        self.assertFalse(b.responder("confirmar", 1))                                 # (1 no es True)
+        self.assertFalse(b.responder("confirmar", "vez"))
+        self.assertTrue(b.responder("confirmar", True))
+        b.abrir("cuenta")                                                             # (sin clave ni valores: como siempre)
+        self.assertTrue(b.responder("cuenta", "empezar"))
+
+    def test_el_permiso_de_siempre_solo_vale_si_o_no(self):
+        dichos = self.contestar("vez")
+        with mock.patch.object(H, "ESPERA_PERMISO", 0.4):
+            r = H.pedir_permiso(self.ctx, [{"paso": None, "orden": "sudo reboot", "motivo": peligro.APAGA}])
+        self.assertEqual((r, dichos), ("sin_respuesta", [False]))
+        dichos = self.contestar(True)
+        with mock.patch.object(H, "ESPERA_PERMISO", 3):
+            r = H.pedir_permiso(self.ctx, [{"paso": None, "orden": "sudo reboot", "motivo": peligro.APAGA}])
+        self.assertEqual((r, dichos), ("si", [True]))
+
+    def tarjeta(self, clase="carpeta", **k):
+        t = {"id": "t" + "0123456789abcdef", "clase": clase, "titulo": "¿Dejo usar «Descargas»?", "cuerpo": ["– Descargas"],
+             "botones": ["vez", "no"] if clase in ("tanda", "roja") else ["vez", "siempre", "no"],
+             "etiquetas": {"vez": "Solo esta vez", "siempre": "Siempre", "no": "No"}, "aviso": ""}
+        t.update(k)
+        return t
+
+    def test_tarjeta_pc_cada_respuesta(self):
+        for resp, estado in (("vez", "si"), ("siempre", "siempre"), ("no", "no")):
+            self.eventos.clear()
+            self.contestar(resp)
+            self.assertEqual(H.pedir_tarjeta_pc(self.ctx, self.tarjeta()), resp)
+            evs = [e for e in self.eventos if e["tipo"] == "confirmar"]
+            self.assertEqual([e["estado"] for e in evs], ["esperando", estado])
+            self.assertEqual(evs[0]["id"], evs[1]["id"])
+            self.assertRegex(evs[0]["id"], r"^c-[0-9a-f]{12}$")
+            self.assertEqual(evs[0]["ordenes"], [])
+            self.assertEqual(set(evs[0]["pc"]), {"clase", "titulo", "cuerpo", "botones", "etiquetas", "aviso"})
+            self.assertNotIn("0123456789abcdef", json.dumps(evs))      # (el id de la tarjeta del puente no sale)
+
+    def test_tarjeta_pc_sin_respuesta_y_parar(self):
+        with mock.patch.object(H, "ESPERA_PERMISO", 0.2):
+            self.assertEqual(H.pedir_tarjeta_pc(self.ctx, self.tarjeta()), "sin_respuesta")
+        self.assertEqual(self.de_tipo("confirmar")[-1]["estado"], "sin_respuesta")
+        self.ctx.parar.set()
+        self.assertEqual(H.pedir_tarjeta_pc(self.ctx, self.tarjeta()), "parado")
+        self.assertEqual(self.de_tipo("confirmar")[-1]["estado"], "parada")
+
+    def test_tarjeta_roja_no_acepta_siempre_ni_un_si(self):
+        dichos = self.contestar("siempre")
+        with mock.patch.object(H, "ESPERA_PERMISO", 0.4):
+            self.assertEqual(H.pedir_tarjeta_pc(self.ctx, self.tarjeta("roja")), "sin_respuesta")
+        self.assertEqual(dichos, [False])
+        dichos = self.contestar(True)
+        with mock.patch.object(H, "ESPERA_PERMISO", 0.4):
+            self.assertEqual(H.pedir_tarjeta_pc(self.ctx, self.tarjeta()), "sin_respuesta")
+        self.assertEqual(dichos, [False])
+
+    def test_tarjeta_pc_limpia_los_textos(self):
+        clave = "AI" + "za" + "SyA1234567890abcdefghijklmnopqrstu"
+        self.contestar("no")
+        H.pedir_tarjeta_pc(self.ctx, self.tarjeta(titulo=f"¿Uso {clave}?", cuerpo=[f"– {clave}"], aviso=clave))
+        self.assertNotIn(clave, json.dumps(self.eventos))
+
+    def test_pc_va_sin_id(self):
+        self.assertIn("pc", H.SIN_ID)
+        e = self.ctx.ev("pc", estado="usando")
+        self.assertNotIn("id", e)
+        self.assertEqual((e["estado"], e["tarea"]), ("usando", "3c4d5e6f7a8b"))
+
+    def test_ninguna_imagen_sale_en_una_tarea_del_ordenador(self):
+        espia = mock.Mock(side_effect=AssertionError("no debía llegar a motores"))
+        for cambio in ({"perfil": "pc"}, {"perfil": "mixta"}, {"perfil": "vm", "pc_usado": True}):
+            self.tarea.update(cambio)
+            with mock.patch.object(H.motores, "conversar", espia):
+                with self.assertRaises(ValueError) as e:
+                    self.ctx.consultar("agente", [{"role": "user", "content": "hola"}], "", imagen=(tka.png_falso(), "image/png"))
+            self.assertEqual(str(e.exception), "imagen_bloqueada")
+            self.tarea.pop("perfil", None)
+            self.tarea.pop("pc_usado", None)
+        espia.assert_not_called()
+        with tka.conversar_por_guion(["veo"]) as ll:      # (sin ordenador, la imagen sale como siempre)
+            self.ctx.consultar("agente", [{"role": "user", "content": "hola"}], "", imagen=(tka.png_falso(), "image/png"))
+        self.assertTrue(ll[0]["imagen"])

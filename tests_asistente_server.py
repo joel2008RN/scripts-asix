@@ -57,6 +57,9 @@ except (AttributeError, NotImplementedError):
     PELIGRO = _doble("peligro")
 
 CLAVE = "nvapi-" + "PRUEBAclavedeprueba0123456789"      # inventada, con forma de clave de NVIDIA
+# CONTRATO-PC2 §5.1: el interruptor «ordenador» (apagado por defecto) lo pone conversaciones.py, que es del otro equipo.
+# Mientras su AJUSTES no lo tenga, lo esperado va sin él; en cuanto lo tenga, tiene que salir False
+AJ_PC = {"ordenador": False} if "ordenador" in conversaciones.AJUSTES else {}
 OCUPADO = "Ya estoy con otra tarea. Espera a que acabe o pulsa «Parar»."
 
 
@@ -66,12 +69,16 @@ class AgenteFalso:
     def __init__(self):
         self.llamadas, self.conv, self.pausa, self.soltar = [], None, 0.0, None
         self.guion = [{"tipo": "pensando", "texto": "Pensando…"}, {"tipo": "fin_turno", "estado_tarea": None}]
+        # el ordenador de la persona (CONTRATO-PC2 §1): la tarjeta que espera, el diario de cada conversación y si la
+        # tarea en marcha lo está usando
+        self.tarjeta, self.diarios, self.usando_pc, self.falla_confirmar = None, {}, False, None
 
     def iniciar(self, puesto):
         self.llamadas.append(("iniciar", puesto))
 
     def ocupado(self):
-        return {"conv": self.conv, "tarea": "3c4d5e6f7a8b" if self.conv else None, "practica": False}
+        return {"conv": self.conv, "tarea": "3c4d5e6f7a8b" if self.conv else None, "practica": False,
+                "pc": bool(self.conv) and self.usando_pc}
 
     def enviar(self, cid, texto, modo, adjuntos):
         self.llamadas.append(("enviar", cid, texto, modo, adjuntos))
@@ -95,8 +102,30 @@ class AgenteFalso:
         self.llamadas.append(("cuenta", cid, accion))
         raise ValueError("No hay ninguna cuenta atrás.")
 
-    def confirmar(self, cid, si):
-        self.llamadas.append(("confirmar", cid, si))
+    def confirmar(self, cid, si=None, *, respuesta=None, id=None):
+        if respuesta is None:                                # la forma de siempre (posicional, como hoy)
+            self.llamadas.append(("confirmar", cid, si))
+            return
+        self.llamadas.append(("confirmar_pc", cid, respuesta, id))
+        if self.falla_confirmar:
+            raise ValueError(self.falla_confirmar)
+        if id != self.tarjeta:                               # (como el buzón: otra clave o ninguna espera)
+            raise ValueError("Esa tarjeta ya no vale.")
+
+    def diario_pc(self, cid):
+        self.llamadas.append(("diario_pc", cid))
+        return self.diarios.get(cid) or {"tarea": None, "lista": []}
+
+    def deshacer_pc(self, cid, ident):
+        self.llamadas.append(("deshacer_pc", cid, ident))
+        d = self.diarios.get(cid)
+        if not d:
+            raise ValueError("No hay nada que deshacer en esta conversación.")
+        fila = next((x for x in d["lista"] if x["id"] == ident), None)
+        if fila is None:
+            return {"estado": "no_puedo", "texto": "Eso no es de esta tarea.", "lista": d["lista"]}
+        fila.update(deshecho=True, se_puede=False)
+        return {"estado": "hecho", "texto": "Deshecho: " + fila["texto"], "lista": d["lista"]}
 
     def reintentar(self, cid, desde):
         self.llamadas.append(("reintentar", cid, desde))
@@ -542,16 +571,17 @@ class Conversaciones(Base):
 
     def test_estado_y_ajustes(self):
         r = self.call("/api/asistente/estado")[1]
-        self.assertEqual((r["ajustes"], r["ocupado"], r["pdf"]), ({"arranque": "cuenta", "segundos": 5, "buscar": True},
-                                                                  {"conv": None, "tarea": None, "practica": False},
+        self.assertEqual((r["ajustes"], r["ocupado"], r["pdf"]), ({"arranque": "cuenta", "segundos": 5, "buscar": True, **AJ_PC},
+                                                                  {"conv": None, "tarea": None, "practica": False, "pc": False},
                                                                   bool(shutil.which("pdftotext"))))
         self.assertEqual(r["preferido"], "nvidia")
         code, r, _ = self.call("/api/asistente/ajustes", {"preferido": "gemini", "arranque": "clic", "segundos": 7})
-        self.assertEqual(r, {"ok": True, "ajustes": {"arranque": "clic", "segundos": 7, "buscar": True}, "preferido": "gemini"})
+        self.assertEqual(r, {"ok": True, "ajustes": {"arranque": "clic", "segundos": 7, "buscar": True, **AJ_PC}, "preferido": "gemini"})
         code, r, _ = self.call("/api/asistente/ajustes", {"preferido": "nvidia", "segundos": 99})
         self.assertEqual((code, self.motores.preferido), (400, "gemini"))      # lo malo no deja nada a medias
         self.assertEqual(self.call("/api/asistente/ajustes", {"preferido": "openai"})[0], 400)
-        self.assertEqual(self.call("/api/asistente/ajustes", {})[1]["ajustes"], {"arranque": "clic", "segundos": 7, "buscar": True})
+        self.assertEqual(self.call("/api/asistente/ajustes", {})[1]["ajustes"],
+                         {"arranque": "clic", "segundos": 7, "buscar": True, **AJ_PC})
         conversaciones.guardar_ajustes({"arranque": "cuenta", "segundos": 5})
 
 
@@ -1477,6 +1507,167 @@ class Cierre(Base):
 
 RUTAS_IA = ("/api/asistente/ia_local/instalar", "/api/asistente/ia_local/cancelar", "/api/asistente/ia_local/quitar")
 QUITAR_OCUPADO = "Ahora mismo el Asistente está trabajando. Espera a que termine para quitarla."
+
+
+TARJETA_PC = "c-0a1b2c3d4e5f"
+FILAS_PC = [{"id": "d12", "op": "archivos.mover", "texto": "Mover 3 archivos a ~/Descargas/PDF", "cuando": "10:31",
+             "deshecho": False, "se_puede": True, "clave": "/home/alguien/Descargas"},
+            {"id": "g3", "op": "archivos.crear", "texto": "Crear la carpeta PDF", "cuando": "10:30", "deshecho": True,
+             "se_puede": False}]
+
+
+class OrdenadorPC(Base):
+    """CONTRATO-PC2 §3.4, §4 y §5.3: la tarjeta del ordenador con «Solo esta vez / Siempre / No», el panel «En tu
+    ordenador» con Deshacer y el interruptor de Ajustes. El servidor solo comprueba y traduce; el agente es de mentira."""
+
+    def pc(self):
+        return [x for x in self.agente.llamadas if x[0] in ("confirmar", "confirmar_pc", "diario_pc", "deshacer_pc")]
+
+    def test_confirmar_forma_de_siempre_igual(self):
+        cid = self.conv()
+        for si in (True, False):
+            self.assertEqual(self.call("/api/asistente/confirmar", {"conv": cid, "si": si})[:2], (200, {"ok": True}))
+        for malo in ("no", 1, 0, None, "vez"):
+            self.assertEqual(self.call("/api/asistente/confirmar", {"conv": cid, "si": malo})[:2], (400, {"error": server.NO_VALE}), malo)
+        self.assertEqual(self.call("/api/asistente/confirmar", {"conv": cid})[0], 400)
+        # posicional y sin nada más, como hoy (un agente de antes también la entiende)
+        self.assertEqual(self.pc(), [("confirmar", cid, True), ("confirmar", cid, False)])
+
+    def test_confirmar_tarjeta_pc(self):
+        cid = self.conv()
+        self.agente.tarjeta = TARJETA_PC
+        for resp in ("vez", "siempre", "no"):
+            r = self.call("/api/asistente/confirmar", {"conv": cid, "id": TARJETA_PC, "respuesta": resp})
+            self.assertEqual(r[:2], (200, {"ok": True}), resp)
+        self.assertEqual(self.pc(), [("confirmar_pc", cid, r, TARJETA_PC) for r in ("vez", "siempre", "no")])
+
+    def test_confirmar_tarjeta_pc_mal_formada_no_llega_al_agente(self):
+        cid = self.conv()
+        self.agente.tarjeta = TARJETA_PC
+        malos = [{"id": i, "respuesta": "vez"} for i in ("c-0A1B2C3D4E5F", "c-0a1b2c3d4e5", "c-0a1b2c3d4e5f0", "x-0a1b2c3d4e5f",
+                                                          "t0a1b2c3d4e5f6789", "c-0a1b2c3d4e5f\n", "../c-0a1b2c3d4e5f", "", 5,
+                                                          None, ["c-0a1b2c3d4e5f"])]
+        malos += [{"id": TARJETA_PC, "respuesta": r} for r in ("si", "sí", "Siempre", "VEZ", "", " vez", True, False, 1, None,
+                                                               ["vez"], {"vez": 1})]
+        malos += [{"id": TARJETA_PC}, {"respuesta": "vez"},
+                  {"id": TARJETA_PC, "respuesta": "vez", "si": True},          # las dos formas a la vez
+                  {"id": TARJETA_PC, "respuesta": "no", "si": False}, {"respuesta": "vez", "si": True}]
+        for m in malos:
+            r = self.call("/api/asistente/confirmar", {"conv": cid, **m})
+            self.assertEqual(r[:2], (400, {"error": server.NO_VALE}), m)
+        self.assertEqual(self.call("/api/asistente/confirmar", {"conv": "../x", "id": TARJETA_PC, "respuesta": "vez"})[0], 400)
+        self.assertEqual(self.pc(), [])
+
+    def test_confirmar_tarjeta_pc_que_ya_no_vale(self):
+        cid = self.conv()
+        self.agente.tarjeta = "c-ffffffffffff"                # la que espera es otra (de otra tarea o de antes de reiniciar)
+        r = self.call("/api/asistente/confirmar", {"conv": cid, "id": TARJETA_PC, "respuesta": "vez"})
+        self.assertEqual(r[:2], (400, {"error": "Esa tarjeta ya no vale."}))
+        self.agente.tarjeta, self.agente.falla_confirmar = TARJETA_PC, "No hay nada que confirmar."
+        r = self.call("/api/asistente/confirmar", {"conv": cid, "id": TARJETA_PC, "respuesta": "no"})
+        self.assertEqual(r[:2], (400, {"error": "No hay nada que confirmar."}))      # el texto del agente, tal cual
+
+    def test_confirmar_tarjeta_pc_con_un_agente_de_antes(self):
+        cid = self.conv()
+        viejo = []
+        with mock.patch.object(self.agente, "confirmar", lambda cid_, si: viejo.append((cid_, si))):
+            r = self.call("/api/asistente/confirmar", {"conv": cid, "id": TARJETA_PC, "respuesta": "vez"})
+            self.assertEqual(r[:2], (400, {"error": "Esa tarjeta ya no vale."}))      # ni un 500 ni un «sí» por error
+            self.assertEqual(self.call("/api/asistente/confirmar", {"conv": cid, "si": True})[0], 200)
+        self.assertEqual(viejo, [(cid, True)])
+
+    def test_diario_sin_sesion_y_con_filas(self):
+        cid = self.conv()
+        code, r, _ = self.call("/api/asistente/pc/diario", {"conv": cid})
+        self.assertEqual((code, r), (200, {"ok": True, "tarea": None, "lista": []}))
+        filas = [dict(FILAS_PC[0], texto=FILAS_PC[0]["texto"] + " " + CLAVE), dict(FILAS_PC[1])]
+        self.agente.diarios[cid] = {"tarea": "3c4d5e6f7a8b", "lista": filas}
+        code, r, _ = self.call("/api/asistente/pc/diario", {"conv": cid})
+        self.assertEqual((code, r["ok"], r["tarea"]), (200, True, "3c4d5e6f7a8b"))
+        self.assertEqual([x["id"] for x in r["lista"]], ["d12", "g3"])                # el orden del agente (lo nuevo, primero)
+        for x in r["lista"]:
+            self.assertEqual(set(x), {"id", "op", "texto", "cuando", "deshecho", "se_puede"})      # nada más del agente
+        self.assertNotIn(CLAVE, json.dumps(r))
+        self.assertNotIn("/home/", json.dumps(r))
+        self.assertEqual(r["lista"][0]["texto"], "Mover 3 archivos a ~/Descargas/PDF (clave quitada)")
+        self.assertEqual([(x["deshecho"], x["se_puede"]) for x in r["lista"]], [(False, True), (True, False)])
+        for malo in ("../x", "ABCDEF123456", None, 5):
+            self.assertEqual(self.call("/api/asistente/pc/diario", {"conv": malo})[0], 400, malo)
+        self.assertEqual(self.call("/api/asistente/pc/diario", {})[0], 400)
+        # una tarea que no tiene la forma de un id no sale; un agente de antes, panel vacío
+        self.agente.diarios[cid]["tarea"] = "../otra"
+        self.assertIsNone(self.call("/api/asistente/pc/diario", {"conv": cid})[1]["tarea"])
+        with mock.patch.object(server, "agente", types.SimpleNamespace(ocupado=self.agente.ocupado)):
+            self.assertEqual(self.call("/api/asistente/pc/diario", {"conv": cid})[1], {"ok": True, "tarea": None, "lista": []})
+
+    def test_deshacer(self):
+        cid = self.conv()
+        code, r, _ = self.call("/api/asistente/pc/deshacer", {"conv": cid, "id": "d12"})
+        self.assertEqual((code, r), (400, {"error": "No hay nada que deshacer en esta conversación."}))      # sin Sesion
+        self.agente.diarios[cid] = {"tarea": "3c4d5e6f7a8b", "lista": [dict(x) for x in FILAS_PC]}
+        code, r, _ = self.call("/api/asistente/pc/deshacer", {"conv": cid, "id": "d12"})
+        self.assertEqual(code, 200)
+        self.assertEqual((r["ok"], r["estado"], r["texto"]), (True, "hecho", "Deshecho: Mover 3 archivos a ~/Descargas/PDF"))
+        self.assertEqual([(x["id"], x["deshecho"], x["se_puede"]) for x in r["lista"]], [("d12", True, False), ("g3", True, False)])
+        self.assertNotIn("clave", r["lista"][0])
+        self.assertEqual(self.call("/api/asistente/pc/deshacer", {"conv": cid, "id": "g999"})[1]["estado"], "no_puedo")
+        antes = len(self.pc())
+        for malo in ("../", "../d1", "x1", "d", "g", "d1234567890", "D1", "d-1", "d1\n", " d1", "d1 ", "", 5, None, ["d1"]):
+            r = self.call("/api/asistente/pc/deshacer", {"conv": cid, "id": malo})
+            self.assertEqual(r[:2], (400, {"error": server.NO_VALE}), malo)
+        self.assertEqual(self.call("/api/asistente/pc/deshacer", {"conv": "../x", "id": "d1"})[0], 400)
+        self.assertEqual(len(self.pc()), antes)                # ninguno de los malos llegó al agente
+        self.assertIn(("deshacer_pc", cid, "d12"), self.agente.llamadas)
+
+    def test_las_rutas_nuevas_miran_testigo_origen_y_host(self):
+        cid = self.conv()
+        self.agente.tarjeta = TARJETA_PC
+        self.agente.diarios[cid] = {"tarea": "3c4d5e6f7a8b", "lista": [dict(x) for x in FILAS_PC]}
+        pedidas = [("/api/asistente/pc/diario", {"conv": cid}), ("/api/asistente/pc/deshacer", {"conv": cid, "id": "d12"}),
+                   ("/api/asistente/confirmar", {"conv": cid, "id": TARJETA_PC, "respuesta": "siempre"}),
+                   ("/api/asistente/ajustes", {"ordenador": True})]
+        guardados = []
+        with mock.patch.object(conversaciones, "guardar_ajustes", lambda c: guardados.append(c) or {}):
+            for ruta, cuerpo in pedidas:
+                self.assertEqual(self.call(ruta, cuerpo, token=False)[0], 403, ruta)
+                self.assertEqual(self.call(ruta, cuerpo, headers={"Host": f"evil.com:{self.port}"})[0], 403, ruta)
+                for origen in ("http://evil.com", "null", f"http://127.0.0.1:{self.port + 1}", f"https://127.0.0.1:{self.port}"):
+                    self.assertEqual(self.call(ruta, cuerpo, headers={"Origin": origen})[0], 403, (ruta, origen))
+                for sitio in ("cross-site", "same-site"):
+                    self.assertEqual(self.call(ruta, cuerpo, headers={"Sec-Fetch-Site": sitio})[0], 403, (ruta, sitio))
+            self.assertEqual(self.pc(), [])
+            self.assertEqual(guardados, [])
+            self.assertTrue(all(x["se_puede"] for x in self.agente.diarios[cid]["lista"][:1]))      # nada deshecho
+            for ruta, cuerpo in pedidas:                       # con todo en regla, pasan
+                self.assertEqual(self.call(ruta, cuerpo, headers={"Origin": f"http://127.0.0.1:{self.port}"})[0], 200, ruta)
+        self.assertEqual([x[0] for x in self.pc()], ["diario_pc", "deshacer_pc", "confirmar_pc"])
+
+    def test_interruptor_del_ordenador_en_ajustes(self):
+        guardados, real = [], conversaciones.guardar_ajustes
+
+        def guardar(c):
+            guardados.append(dict(c))
+            return real(c)
+        with mock.patch.object(conversaciones, "guardar_ajustes", guardar):
+            for v in (True, False):
+                code, r, _ = self.call("/api/asistente/ajustes", {"ordenador": v})
+                self.assertEqual(code, 200, v)
+                if AJ_PC:
+                    self.assertIs(r["ajustes"]["ordenador"], v)
+            self.assertEqual(guardados, [{"ordenador": True}, {"ordenador": False}])
+            for malo in ("si", "true", 1, 0, None, [], {}):
+                code, r, _ = self.call("/api/asistente/ajustes", {"ordenador": malo, "segundos": 9, "preferido": "gemini"})
+                self.assertEqual((code, r), (400, {"error": server.NO_VALE}), malo)
+            self.assertEqual(len(guardados), 2)                 # lo malo no guarda nada, ni lo bueno que venía al lado
+            self.assertEqual(self.motores.preferido, "nvidia")
+        self.assertEqual(conversaciones.ajustes()["segundos"], 5)
+
+    def test_estado_dice_si_la_tarea_usa_el_ordenador(self):
+        self.agente.conv, self.agente.usando_pc = "a1b2c3d4e5f6", True
+        self.assertIs(self.call("/api/asistente/estado")[1]["ocupado"]["pc"], True)
+        self.agente.usando_pc = False
+        self.assertIs(self.call("/api/asistente/estado")[1]["ocupado"]["pc"], False)
+        self.agente.conv = None
 
 
 class IaLocal(Base):

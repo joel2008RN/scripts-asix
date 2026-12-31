@@ -1387,3 +1387,92 @@ class NuncaVanSolas(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+# ---------------------------------------------------------------- PC-2: fichas de otros servicios, en toda la app
+
+class FichasDeOtros(unittest.TestCase):
+    """Las fichas y claves que antes solo tapaba el puente del ordenador (pc_puente.quitar_tokens) las tapa ahora
+    `quitar_claves`, para toda la app. RE_CLAVES no cambia (la página la repite tal cual)."""
+
+    FICHAS = ("ghp_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8", "github_pat_" + "11ABCDEFG0123456789_abcdefghij",
+              "glpat-" + "abcdefghij0123456789", "xoxb-" + "123456789012-abcdefghij", "AKIA" + "ABCDEFGHIJKLMNOP",
+              "eyJ" + "hbGciOiJIUzI1NiJ9" + "." + "eyJzdWIiOiIxMjM0In0" + "." + "abcdefghijklmnop")
+
+    def test_fichas_sueltas(self):
+        for ficha in self.FICHAS:
+            texto = f"mira esto: {ficha} y sigue"
+            self.assertEqual(peligro.quitar_claves(texto), "mira esto: (clave quitada) y sigue", ficha)
+            self.assertEqual(peligro.clave_api(texto), [])      # (no son claves de los motores)
+
+    def test_campos_y_cabeceras(self):
+        casos = {"token=abc123def456": "token=(clave quitada)", "api_key: 'Zx9-abcdef'": "api_key: '(clave quitada)'",
+                 "wifi psk=Contra-de-prueba7": "wifi psk=(clave quitada)", "client_secret=abcdefgh12": "client_secret=(clave quitada)",
+                 "Authorization: Bearer abcdefghijklmnop1234": "Authorization: Bearer (clave quitada)",
+                 "pago sk_live_" + "51Habcdefghijklmn y": "pago (clave quitada) y",
+                 "npm_" + "abcdefghijklmnopqrstuvwxyz0123456789": "(clave quitada)",
+                 "hf_" + "abcdefghijklmnopqrstuvwxyzABCDEFGH": "(clave quitada)",
+                 "Authorization: Basic dXNlcjpwYXNz": "Authorization: Basic (clave quitada)",
+                 "git clone https://yo:Clave-de-prueba" "@sitio.example/repo": "git clone https://yo:(clave quitada)" "@sitio.example/repo"}
+        for texto, limpio in casos.items():
+            self.assertEqual(peligro.quitar_claves(texto), limpio, texto)
+
+    def test_frases_normales_no_se_tocan(self):
+        for texto in ("the secret: practice every day", "Basic understanding of networking is needed",
+                      "el token: sirve para entrar", "secret=hola", "Bearer of bad news", "https://sitio.example/a:b@c",
+                      "Lee el apartado «token» del tema 3.", "ssh usuario@192.168.56.10"):
+            self.assertEqual(peligro.quitar_claves(texto), texto, texto)
+
+    def test_codigo_y_explicaciones_del_alumno_no_se_tocan(self):
+        # (REMATE PC-2: con el interruptor apagado, un mensaje o un adjunto con código llegaba al modelo estropeado:
+        # «token = (clave quitada) y luego AUTH_TOKEN = (clave quitada)'TOKEN_NAME')», sin avisar)
+        for texto in ("¿Por qué falla esto? token = generate_access_token() y luego AUTH_TOKEN = os.getenv('TOKEN_NAME')",
+                      "HTTP bearer authentication scheme", "psk: wifi_password", "secret: configuration_option_long_name",
+                      "client_secret = leer_secreto()", "api_key = config['api_key']", "access_token: ${ACCESS_TOKEN}",
+                      "token: el que te da la web"):
+            self.assertEqual(peligro.quitar_claves(texto), texto, texto)
+
+    def test_tarjeta_y_clave_privada_suelta_en_lo_leido(self):
+        for t in ("secreto de la tarjeta 4111 1111 1111 1111", "pago: 5500-0000-0000-0004",
+                  "MIIEowIBAAKCAQEAxxxxxxxxxxxxxxxxxxxxxxxxxxxx"):
+            una = peligro.quitar_fichas(t, amplio=True)
+            self.assertIn(peligro.CLAVE_QUITADA, una, t)
+            self.assertFalse(any(x in una for x in ("1111 1111", "0000-0004", "AKCAQ")), una)
+        # (lo que no es una tarjeta, se queda: no cumple Luhn, o es una fecha, una IP o un número de serie corto)
+        for t in ("pedido 1234 5678 9012 3456", "2026-12-31 10:31:02", "192.168.100.200", "dni 12345678Z", "1.234.567.890.123"):
+            self.assertEqual(peligro.quitar_fichas(t, amplio=True), t)
+        self.assertEqual(peligro.quitar_claves("4111 1111 1111 1111"), "4111 1111 1111 1111")      # (en la app, como antes)
+
+    def test_tapar_dos_veces_da_lo_mismo(self):
+        # (remate PC-2: lo leído pasa por el puente y luego por el agente; la segunda vez salía «(clave quitada) quitada)»)
+        for t in ("SECRET_KEY = 'djangoinsecure123456'", "AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI/K7MDENG", "token: letmein",
+                  "clave_wifi: Zorro-Azul-77", "Authorization: Bearer abcdefghijkl1234"):
+            una = peligro.quitar_fichas(t, amplio=True)
+            self.assertIn(peligro.CLAVE_QUITADA, una, t)
+            self.assertEqual(peligro.quitar_fichas(una, amplio=True), una, t)
+            self.assertEqual(peligro.quitar_claves(una), una, t)
+            self.assertEqual(peligro.quitar_contrasenas(una), una, t)
+        una = peligro.quitar_fichas("password = hunter2hunter2", amplio=True)
+        self.assertEqual(peligro.quitar_contrasenas(una), una)
+        una = peligro.quitar_contrasenas("la contraseña es Secreta99")
+        self.assertEqual(peligro.quitar_contrasenas(una), una)
+        una = peligro.quitar_contrasenas("password = hunter2hunter2")      # (primero la contraseña, luego lo leído)
+        self.assertEqual(peligro.quitar_fichas(una, amplio=True), una)
+
+    def test_lo_leido_del_ordenador_se_tapa_con_mas_ganas(self):
+        # (REMATE PC-2: lo que se lee en el ordenador de la persona va a su servicio de IA: cualquier nombre de clave
+        # tapa su valor, como hacía el puente antes de llevar las fichas a peligro)
+        casos = {"token: letmein": "token: (clave quitada)", "secret = mypassword": "secret = (clave quitada)",
+                 "token=abcdefgh": "token=(clave quitada)", "secret: elefante": "secret: (clave quitada)",
+                 "SECRET_KEY = 'djangoinsecure123456'": "SECRET_KEY = '(clave quitada)'",
+                 "AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY": "AWS_SECRET_ACCESS_KEY=(clave quitada)",
+                 "secret_key=abcdef1234567890": "secret_key=(clave quitada)", "clave_wifi: Zorro-Azul-77": "clave_wifi: (clave quitada)",
+                 "DB_PASSWORD=hunter2": "DB_PASSWORD=(clave quitada)", "Basic dXNlcjpwYXNz": "Basic (clave quitada)",
+                 "psk: wifi_password": "psk: (clave quitada)"}
+        for texto, limpio in casos.items():
+            self.assertEqual(peligro.quitar_fichas(texto, amplio=True), limpio, texto)
+        for texto in ("author = Pepe", "NOTA = cumple", "linea normal", "ssh usuario@192.168.56.10"):
+            self.assertEqual(peligro.quitar_fichas(texto, amplio=True), texto, texto)
+
+    def test_re_claves_sigue_igual(self):
+        self.assertEqual([n for n, _ in peligro.RE_CLAVES], ["gemini", "nvidia", "otra"])

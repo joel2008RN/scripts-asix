@@ -208,6 +208,10 @@
     esperando: null,       // {objetivo} si la tarea espera una respuesta o un cambio del alumno (tira «Sigues con:», A5)
     objetivos: new Map(),  // tarea → su objetivo, apuntado la primera vez que se sabe (para la tira «Sigues con:»)
     finEn: 0,              // cuándo acabó el último turno visto (performance.now()): un estado pedido antes ya no vale
+    pcUsando: false,       // la franja «El Asistente está usando tu ordenador · Parar» está encendida (desde pcDesde)
+    pcDesde: 0,
+    pcIdioma: "es",        // el de la última tarjeta del ordenador (lo dicen sus botones): franja y panel van en ese
+    pcLista: [],           // el panel «En tu ordenador»: lo hecho en la última tarea de esta conversación (/pc/diario)
   };
   // la IA integrada: lo que pasa en la página mientras llega el servidor (botones que no se pulsan dos veces, «Quitar» en
   // dos clics, la frase de un fallo al pedir) y la tarjeta del primer uso, si está pintada
@@ -271,6 +275,10 @@
     // Una respuesta pedida antes del último fin de turno ya no vale (contaría como «trabajando» lo que ya acabó)
     const e = S.estado;
     if (e && e.ocupado && e.ocupado.conv && e.ocupado.conv === S.conv && pedido > S.finEn) engancharse();
+    // la franja del ordenador, al recargar a mitad de tarea (ocupado.pc) o si se ha quedado encendida sin turno: vale
+    // cualquier conversación (es el ordenador el que se está usando, y «Parar» para el turno que sea)
+    if (e && e.ocupado && e.ocupado.pc === true && pedido > S.finEn) ponerFranjaPC(true);
+    else if (S.pcUsando && e && e.ocupado && !e.ocupado.conv && pedido > S.pcDesde) ponerFranjaPC(false);
     return S.estado;
   }
 
@@ -611,6 +619,11 @@
     S.ultimaTarea = S.esperando = null;
     S.objetivos.clear();
     vistos.clear();
+    S.pcLista = [];
+    S.pcIdioma = "es";             // (el idioma de la franja y del panel no se arrastra de otra conversación)
+    diarioPC.n++;                  // (un diario de la conversación de antes que llegue tarde ya no se pinta)
+    $("a-pc-lista").replaceChildren();
+    $("a-pc-res").textContent = "";
     pintarSigues();
     hilo().replaceChildren();
     quitarPensando();
@@ -665,6 +678,7 @@
     irAlFinal(true);
     if (S.ocupada) escuchar();
     vigilar();
+    pedirDiarioPC();
   }
 
   // ------------------------------------------------------------------ eventos (NDJSON por fetch, con reanudación)
@@ -768,6 +782,7 @@
   function appPerdida() {
     if (!S.ocupada) return;
     S.ocupada = false;
+    ponerFranjaPC(false);
     botones();
     avisoEnvio("No consigo hablar con la app: puede que se haya cerrado. Si sigue abierta, recarga la página.", "error");
   }
@@ -885,6 +900,7 @@
       case "trozo": quitarPensando(); trozo(ev); if (vivo && compBase === "piensa") companero("reposo"); return;
       case "fin_turno": quitarPensando(); finTurno(ev); companeroFin(); return;
       case "recargar": if (S.conv) abrirConv(S.conv); return;
+      case "pc": if (vivo) eventoPC(ev); return;          // (la franja; sin id y no se guarda)
       default: break;
     }
     const pintor = PINTORES[ev.tipo];
@@ -1215,6 +1231,9 @@
           parada: "■ Stopped before you answered: I changed nothing.", orden: "VirtualBox command" },
   };
   function pintaConfirmar(ev) {
+    // (la tarjeta del ordenador de la persona trae `pc`, un objeto; la de Packet Tracer de la cuenta atrás es otra cosa)
+    const pcTarjeta = tarjetaPCde(ev);
+    if (pcTarjeta) return pintaTarjetaPC(ev, pcTarjeta);
     const vb = ev.vbox ? (TEXTOS_VBOX[ev.idioma] || TEXTOS_VBOX.es) : null;
     const m = nodo("div", "a-tarjeta-chat a-confirmar" + (vb ? " a-vbox" + (ev.rojo ? " a-vbox-rojo" : "") : ""));
     m.setAttribute("role", "alertdialog");
@@ -1262,9 +1281,205 @@
     return m;
   }
 
+  // -- el Asistente en el ordenador de la persona (CONTRATO-PC2 §3.5, §4 y §6)
+  // Las tarjetas (carpeta, aplicación, tanda, roja), la franja «está usando tu ordenador · Parar» y el panel «En tu
+  // ordenador» con Deshacer. Los textos de la tarjeta (título, líneas, aviso, etiquetas de los botones) vienen del
+  // servidor ya en el idioma de la persona y llevan nombres de archivo y direcciones: siempre con textContent y sin
+  // cortar. Aquí solo van los textos de la página (estados cerrados, franja, panel), en los tres idiomas.
+  const TEXTOS_PC = {
+    es: { si: "✓ Hecho: sí", siempre: "✓ Hecho: siempre", no: "✕ Has dicho que no: no lo he hecho.",
+          sin_respuesta: "⏱ No has contestado a tiempo: no lo he hecho.", parada: "■ Parado antes de contestar: no lo he hecho.",
+          rotulo: { carpeta: "Carpeta", aplicacion: "Programa", tanda: "Cambios", roja: "Atención" },
+          franja: "El Asistente está usando tu ordenador", parar: "Parar", panel: "En tu ordenador", deshacer: "Deshacer",
+          deshecho: "Deshecho", deshaciendo: "Deshaciendo…", fila: "Deshacer: " },
+    ca: { si: "✓ Fet: sí", siempre: "✓ Fet: sempre", no: "✕ Has dit que no: no ho he fet.",
+          sin_respuesta: "⏱ No has contestat a temps: no ho he fet.", parada: "■ Aturat abans de contestar: no ho he fet.",
+          rotulo: { carpeta: "Carpeta", aplicacion: "Programa", tanda: "Canvis", roja: "Atenció" },
+          franja: "L'Assistent està fent servir el teu ordinador", parar: "Atura", panel: "Al teu ordinador", deshacer: "Desfés",
+          deshecho: "Desfet", deshaciendo: "Desfent…", fila: "Desfés: " },
+    en: { si: "✓ Done: yes", siempre: "✓ Done: always", no: "✕ You said no: I did not do it.",
+          sin_respuesta: "⏱ You did not answer in time: I did not do it.", parada: "■ Stopped before you answered: I did not do it.",
+          rotulo: { carpeta: "Folder", aplicacion: "App", tanda: "Changes", roja: "Careful" },
+          franja: "The Assistant is using your computer", parar: "Stop", panel: "On your computer", deshacer: "Undo",
+          deshecho: "Undone", deshaciendo: "Undoing…", fila: "Undo: " },
+  };
+  const CLASE_PC = { carpeta: "carpeta", "aplicación": "aplicacion", aplicacion: "aplicacion", tanda: "tanda", roja: "roja" };
+  const RESPUESTAS_PC = ["vez", "siempre", "no"];
+  const CERRADAS_PC = ["si", "siempre", "no", "sin_respuesta", "parada"];
+  // las etiquetas de los botones que pone el servidor dicen en qué idioma va la tarjeta (si el evento no lo dice)
+  const ETIQUETAS_IDIOMA = { "Només aquesta vegada": "ca", "Sí, fes-ho": "ca", "Sempre": "ca", "Just this time": "en",
+    "Yes, do it": "en", "Always": "en" };
+  const esObjeto = (x) => !!x && typeof x === "object" && !Array.isArray(x);
+  function idiomaPC(ev, pc) {
+    const dicho = (ev && ev.idioma) || (pc && pc.idioma);
+    if (TEXTOS_PC[dicho]) return dicho;
+    for (const t of Object.values(esObjeto(pc && pc.etiquetas) ? pc.etiquetas : {})) if (ETIQUETAS_IDIOMA[t]) return ETIQUETAS_IDIOMA[t];
+    return "es";
+  }
+  // la tarjeta de un evento «confirmar» del ordenador: la suya, o (si el evento que la cierra no la repite) la del mismo id
+  function tarjetaPCde(ev) {
+    if (esObjeto(ev.pc)) return ev.pc;
+    const antes = ev.id ? S.nodos.get(ev.id) : null;
+    return antes && antes.ev && antes.ev !== ev && esObjeto(antes.ev.pc) && (ev.estado || "esperando") !== "esperando" ? antes.ev.pc : null;
+  }
+  function pintaTarjetaPC(ev, pc) {
+    const idioma = idiomaPC(ev, pc);
+    const tx = TEXTOS_PC[idioma];
+    S.pcIdioma = idioma;
+    const clase = CLASE_PC[pc.clase] || "";
+    const m = nodo("div", "a-tarjeta-chat a-confirmar a-tc-pc" + (clase ? " a-tc-pc-" + clase : ""));
+    m.setAttribute("role", "alertdialog");
+    const cab = nodo("div", "a-tc-cab");
+    if (clase) cab.append(nodo("span", "a-tc-rotulo", tx.rotulo[clase]));
+    const titulo = nodo("div", "a-tc-titulo", String(pc.titulo || ev.texto || ""));
+    cab.append(titulo);
+    m.append(cab);
+    if (ev.id) {          // lo que lee un lector de pantalla al llegar: el título y, de descripción, las líneas
+      titulo.id = "pc-t-" + ev.id;
+      m.setAttribute("aria-labelledby", titulo.id);
+    }
+    const lineas = (Array.isArray(pc.cuerpo) ? pc.cuerpo : []).filter((l) => typeof l === "string" && l);
+    if (lineas.length) {
+      const ul = nodo("ul", "a-pc-cuerpo");
+      for (const l of lineas) ul.append(nodo("li", "", l));
+      if (ev.id) { ul.id = "pc-c-" + ev.id; m.setAttribute("aria-describedby", ul.id); }
+      m.append(ul);
+    }
+    if (typeof pc.aviso === "string" && pc.aviso) m.append(nodo("div", "a-pc-aviso", pc.aviso));
+    const estado = ev.estado || "esperando";
+    if (estado !== "esperando") {
+      m.classList.add("cerrada");
+      m.removeAttribute("role");
+      m.append(nodo("div", "a-tc-sub", tx[CERRADAS_PC.includes(estado) ? estado : "no"]));
+      return m;
+    }
+    m.append(botTarjeta(m, "espera"));
+    const fila = nodo("div", "a-tc-botones");
+    const etiquetas = esObjeto(pc.etiquetas) ? pc.etiquetas : {};
+    // exactamente los botones que vienen, en su orden y con su texto; uno sin texto no se pinta (no se inventa nada). La
+    // roja no se recuerda nunca: aunque llegara «siempre», no se ofrece
+    const botonesPC = [...new Set(Array.isArray(pc.botones) ? pc.botones : [])]
+      .filter((b) => RESPUESTAS_PC.includes(b) && typeof etiquetas[b] === "string" && etiquetas[b])
+      .filter((b) => !(clase === "roja" && b === "siempre"));
+    const sigueAbierta = () => m.isConnected && ev.id && S.nodos.get(ev.id) && S.nodos.get(ev.id).el === m;
+    const responder = (b, el) => async () => {
+      if (!ev.id || fila.dataset.enviada) return;
+      fila.dataset.enviada = "1";
+      fila.querySelectorAll("button").forEach((x) => { x.disabled = true; });
+      el.classList.add("elegida");
+      try { await pedir("/api/asistente/confirmar", { conv: S.conv, id: ev.id, respuesta: b }); }
+      catch (e) {
+        // si la tarjeta sigue esperando, se puede volver a contestar; si ya se cerró (tarde, Parar), se queda cerrada
+        if (sigueAbierta()) {
+          delete fila.dataset.enviada;
+          el.classList.remove("elegida");
+          fila.querySelectorAll("button").forEach((x) => { x.disabled = false; });
+        }
+        avisoLocal(e.message, "error");
+      }
+    };
+    for (const b of botonesPC) {
+      const cls = b === "vez" ? (clase === "roja" ? "peligro" : "primary") : "";
+      const el = boton(etiquetas[b], cls);
+      el.dataset.respuesta = b;
+      el.addEventListener("click", responder(b, el));
+      fila.append(el);
+    }
+    m.append(fila);
+    return m;
+  }
+
+  // la franja: se enciende con el evento «pc» «usando» (o con ocupado.pc al recargar) y se apaga con «libre», con el fin
+  // del turno y con el final de la tarea
+  function ponerFranjaPC(usando) {
+    const f = $("top-pc");
+    const tx = TEXTOS_PC[S.pcIdioma] || TEXTOS_PC.es;
+    $("top-pc-texto").textContent = tx.franja;
+    $("top-pc-parar").textContent = tx.parar;
+    if (usando && !S.pcUsando) S.pcDesde = performance.now();
+    S.pcUsando = !!usando;
+    f.hidden = !usando;
+  }
+  $("top-pc-parar").addEventListener("click", async () => {
+    const b = $("top-pc-parar");
+    b.disabled = true;
+    await parar();
+    setTimeout(() => { b.disabled = false; }, 800);
+  });
+  function eventoPC(ev) {
+    if (TEXTOS_PC[ev.idioma]) S.pcIdioma = ev.idioma;
+    if (ev.estado === "usando") ponerFranjaPC(true);
+    else if (ev.estado === "libre") { ponerFranjaPC(false); pedirDiarioPC(); }
+  }
+
+  // el panel «En tu ordenador»: lo hecho en la última tarea de esta conversación, con su botón Deshacer
+  let diarioPC = { n: 0, enCurso: false, otra: false };
+  async function pedirDiarioPC() {
+    if (!S.conv) { pintarPanelPC([]); return; }
+    if (diarioPC.enCurso) { diarioPC.otra = true; return; }          // (una a la vez: al acabar, otra si hacía falta)
+    diarioPC.enCurso = true;
+    const yo = ++diarioPC.n, vista = S.vista, conv = S.conv;
+    try {
+      const r = await pedir("/api/asistente/pc/diario", { conv });
+      if (yo === diarioPC.n && vista === S.vista && conv === S.conv) pintarPanelPC(r && Array.isArray(r.lista) ? r.lista : []);
+    } catch (e) {
+      if (yo === diarioPC.n && vista === S.vista) pintarPanelPC([]);      // (sin la ruta o sin app: sin panel)
+    } finally {
+      diarioPC.enCurso = false;
+      if (diarioPC.otra) { diarioPC.otra = false; pedirDiarioPC(); }
+    }
+  }
+  function pintarPanelPC(lista) {
+    S.pcLista = (Array.isArray(lista) ? lista : []).filter(esObjeto);
+    const caja = $("a-pc");
+    const tx = TEXTOS_PC[S.pcIdioma] || TEXTOS_PC.es;
+    $("a-pc-rotulo").textContent = tx.panel;
+    const ul = $("a-pc-lista");
+    ul.replaceChildren();
+    for (const f of S.pcLista) {
+      const li = nodo("li", "a-pc-fila" + (f.deshecho ? " deshecho" : ""));
+      li.append(nodo("span", "a-pc-texto", String(f.texto || "")), nodo("span", "a-pc-cuando", recorta(String(f.cuando || ""), 16)));
+      if (f.deshecho) li.append(nodo("span", "a-pc-deshecho", tx.deshecho));
+      else {
+        const b = boton(tx.deshacer, "a-mini");
+        b.disabled = f.se_puede !== true;
+        b.setAttribute("aria-label", tx.fila + String(f.texto || ""));
+        b.addEventListener("click", () => deshacerPC(f, b));
+        li.append(b);
+      }
+      ul.append(li);
+    }
+    caja.hidden = !S.pcLista.length;
+    if (!S.pcLista.length) $("a-pc-res").textContent = "";
+    pintarTrabajo();
+  }
+  async function deshacerPC(f, b) {
+    if (!S.conv || !f || !f.id) return;
+    const tx = TEXTOS_PC[S.pcIdioma] || TEXTOS_PC.es;
+    const res = $("a-pc-res");
+    b.disabled = true;
+    b.textContent = tx.deshaciendo;
+    const vista = S.vista;
+    try {
+      const r = await pedir("/api/asistente/pc/deshacer", { conv: S.conv, id: f.id });
+      if (vista !== S.vista) return;
+      diarioPC.n++;                     // (lo que trae Deshacer manda: un diario pedido antes ya no lo pisa)
+      res.className = "a-pc-res" + (r.estado === "hecho" ? " bien" : r.estado ? " mal" : "");
+      res.textContent = String(r.texto || "");
+      pintarPanelPC(Array.isArray(r.lista) ? r.lista : S.pcLista);
+    } catch (e) {
+      if (vista !== S.vista) return;
+      b.disabled = false;
+      b.textContent = tx.deshacer;
+      res.className = "a-pc-res mal";
+      res.textContent = e.message;
+    }
+  }
+
   // -- herramientas, salidas y pantallas
-  function pintaHerramienta(ev) {
+  function pintaHerramienta(ev, vivo) {
     const estado = ev.estado || "en_marcha";
+    if (vivo && S.pcUsando && (estado === "ok" || estado === "fallo")) pedirDiarioPC();      // (lo hecho en el ordenador, al día)
     const m = nodo("div", "a-herr e-" + estado);
     m.append(nodo("span", "a-sym", SIMBOLO[estado] || "◐"), nodo("span", "a-herr-t", String(ev.texto || "").replace(/^▸\s*/, "")));
     if (estado === "en_marcha") {
@@ -1400,6 +1615,7 @@
   }
   function pintaFinal(ev, vivo) {
     S.final = ev;
+    if (vivo) { ponerFranjaPC(false); pedirDiarioPC(); }
     const estado = ev.estado || "hecho";
     const m = nodo("div", "a-final f-" + estado + " con-bot");
     m.setAttribute("role", "status");
@@ -1571,6 +1787,8 @@
   function finTurno(ev) {
     S.ocupada = false;
     S.finEn = performance.now();
+    ponerFranjaPC(false);          // (aunque no llegue «libre»: el turno ya no usa el ordenador)
+    pedirDiarioPC();
     S.esperando = ESPERA.has(ev.estado_tarea) ? { objetivo: objetivoDe(S.ultimaTarea, S.ultimoAlumno && S.ultimoAlumno.texto),
       tarea: S.ultimaTarea, estado: ev.estado_tarea } : null;
     botones();          // (la tira «Sigues con:» y lo que dice el cuadro vacío, según la tarea y el modo)
@@ -2022,7 +2240,8 @@
 
   function pintarTrabajo() {
     const panel = $("a-trabajo");
-    const hay = !!(S.plan || S.practica);
+    const hay = !!(S.plan || S.practica || S.pcLista.length);
+    $("a-pc").hidden = !S.pcLista.length;
     const tab = $("tab-asistente");
     panel.hidden = !hay;
     tab.classList.toggle("con-trabajo", hay && !S.trabajoPlegado);
@@ -2433,6 +2652,7 @@
       $("aj-arranque").value = aj.arranque === "clic" ? "clic" : "cuenta";
       $("aj-segundos").value = aj.segundos || 5;
       $("aj-buscar").checked = aj.buscar !== false;
+      $("aj-ordenador").checked = aj.ordenador === true;          // (apagado si no lo dice: CONTRATO-PC2 §5.1)
       $("aj-tema").value = guardado("sa-tema", "auto");
     }
     $("aj-segundos").disabled = $("aj-arranque").value === "clic";
@@ -2542,6 +2762,16 @@
   $("aj-segundos").addEventListener("change", guardarArranque);
   $("aj-buscar").addEventListener("change", async () => {
     try { await pedir("/api/asistente/ajustes", { buscar: $("aj-buscar").checked }); } catch (e) { $("aj-buscar").checked = !$("aj-buscar").checked; }
+  });
+  // el interruptor del ordenador: lo que se ve es lo que ha guardado el servidor (si no lo guarda, vuelve atrás)
+  $("aj-ordenador").addEventListener("change", async () => {
+    const c = $("aj-ordenador");
+    const quiero = c.checked;
+    try {
+      const r = await pedir("/api/asistente/ajustes", { ordenador: quiero });
+      c.checked = r && r.ajustes && typeof r.ajustes.ordenador === "boolean" ? r.ajustes.ordenador : !quiero;
+      if (S.estado && r && r.ajustes) S.estado.ajustes = r.ajustes;
+    } catch (e) { c.checked = !quiero; }
   });
   $("aj-tema").addEventListener("change", () => { guardar("sa-tema", $("aj-tema").value); aplicarTema($("aj-tema").value); });
 

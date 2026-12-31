@@ -23,6 +23,7 @@
     <button id="btn-ajustes" type="button">Ajustes</button>
   </div>
 </header>
+<div id="top-pc" hidden><span class="top-pc-luz" aria-hidden="true"></span><span id="top-pc-texto" role="status">El Asistente está usando tu ordenador</span><span class="top-pc-sep" aria-hidden="true">·</span><button type="button" id="top-pc-parar">Parar</button></div>
 
 <div id="tab-asistente" role="tabpanel" aria-labelledby="t-asistente">
   <aside id="a-convs" aria-label="Conversaciones">
@@ -74,6 +75,7 @@
     <div class="a-avance" aria-hidden="true"><span></span></div>
     <div class="a-trabajo-cuerpo">
       <div id="a-plan"></div>
+      <section id="a-pc" hidden aria-labelledby="a-pc-rotulo"><div class="a-rotulo" id="a-pc-rotulo">En tu ordenador</div><ul id="a-pc-lista"></ul><div id="a-pc-res" class="a-pc-res" role="status" aria-live="polite"></div></section>
       <div id="a-ahora" aria-live="polite"></div>
       <div id="a-tarjeta" aria-live="polite" hidden></div>
       <div id="a-pantalla" hidden><img alt="Pantalla de la máquina virtual"></div>
@@ -224,6 +226,10 @@
       </div>
       <div class="aj-res" role="status"></div>
     </section>
+
+    <h3>Tu ordenador</h3>
+    <label class="aj-check aj-ordenador"><input type="checkbox" id="aj-ordenador"> <span>Dejar que el Asistente trabaje en mi ordenador (mis carpetas, documentos y programas). Lo que lea se manda a mi servicio de IA. Siempre pide permiso antes de cambiar nada.</span></label>
+    <p class="aj-nota">Apagado, en tu ordenador solo abre programas, carpetas y páginas, como hasta ahora. Las contraseñas las escribes siempre tú. Lo que cambie lo verás en «En tu ordenador», con un botón para deshacer lo que se pueda.</p>
 
     <h3>Aspecto</h3>
     <label class="aj-campo">Tema

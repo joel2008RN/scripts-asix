@@ -1850,3 +1850,39 @@ class IAIntegrada(Base):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class BarreraImagenesPC(Base):
+    """(PC-2) Mientras `ai.NO_IMAGES` está puesto, ninguna imagen sale hacia la IA: ni se llama al servicio."""
+
+    def test_no_images_para_la_imagen_antes_de_la_red(self):
+        fake = self.motor(gemini=["veo"])
+        ai.NO_IMAGES.set()
+        self.addCleanup(ai.NO_IMAGES.clear)
+        with self.assertRaises(motores.SinMotor) as cm:
+            motores.conversar(HOLA, "charla", "Sistema", imagen=(tka.png_falso(), "image/png"))
+        self.assertEqual((cm.exception.motivo, cm.exception.texto), ("imagen_bloqueada", "No mando imágenes de tu ordenador."))
+        self.assertEqual(fake.seen, [])
+        r = motores.conversar(HOLA, "charla", "Sistema")      # (sin imagen, todo sigue igual)
+        self.assertEqual(r.texto, "veo")
+
+    def test_sin_no_images_la_imagen_sale(self):
+        fake = self.motor(gemini=["veo un escritorio"])
+        ai.NO_IMAGES.clear()
+        r = motores.conversar(HOLA, "charla", "Sistema", imagen=(tka.png_falso(), "image/png"))
+        self.assertEqual(r.texto, "veo un escritorio")
+        self.assertEqual(len(fake.seen), 1)
+
+    def test_se_mira_el_modulo_cargado_sin_cargar_nada(self):
+        import sys
+        marca = threading.Event()
+        marca.set()
+        falso = type("AiFalso", (), {"NO_IMAGES": marca})()
+        with mock.patch.dict(sys.modules, {"ai": falso}):
+            self.assertTrue(motores._imagenes_vedadas())
+        rota = type("AiRoto", (), {"NO_IMAGES": object()})()      # (si no se puede saber, ninguna imagen sale)
+        with mock.patch.dict(sys.modules, {"ai": rota}):
+            self.assertTrue(motores._imagenes_vedadas())
+        sin = type("SinMarca", (), {})()
+        with mock.patch.dict(sys.modules, {"ai": sin}):
+            self.assertFalse(motores._imagenes_vedadas())

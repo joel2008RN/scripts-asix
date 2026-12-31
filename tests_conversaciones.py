@@ -207,20 +207,38 @@ class Disco(Base):
             cv.guardar_resultado(c["id"], "../tarea", {})
 
     def test_ajustes(self):
-        B = {"arranque": "cuenta", "segundos": 5, "buscar": True}
+        B = {"arranque": "cuenta", "segundos": 5, "buscar": True, "ordenador": False}      # (PC-2: apagado por defecto)
         self.assertEqual(cv.ajustes(), B)
         self.assertEqual(cv.guardar_ajustes({"arranque": "clic"}), {**B, "arranque": "clic"})
         self.assertEqual(cv.guardar_ajustes({"segundos": 15}), {**B, "arranque": "clic", "segundos": 15})
         for malo in ({"segundos": 2}, {"segundos": 16}, {"segundos": "5"}, {"segundos": True}, {"segundos": 4.5}, {"arranque": "ya"},
-                     {"buscar": "no"}, {"buscar": 0}, {"buscar": None}):
+                     {"buscar": "no"}, {"buscar": 0}, {"buscar": None},
+                     {"ordenador": "si"}, {"ordenador": 1}, {"ordenador": None}, {"ordenador": "true"}):
             with self.assertRaises(ValueError, msg=malo):
                 cv.guardar_ajustes(malo)
         self.assertEqual(cv.ajustes(), {**B, "arranque": "clic", "segundos": 15})
         self.assertEqual(cv.guardar_ajustes({"buscar": False})["buscar"], False)
         self.assertEqual(cv.ajustes()["buscar"], False)
         self.assertEqual(self.modo(cv.carpeta() / "ajustes.json"), 0o600)
-        (cv.carpeta() / "ajustes.json").write_text('{"arranque": "raro", "segundos": 99, "buscar": "x"}')
+        self.assertEqual(cv.guardar_ajustes({"ordenador": True})["ordenador"], True)
+        self.assertEqual(cv.ajustes()["ordenador"], True)
+        self.assertEqual(cv.guardar_ajustes({"buscar": True}), {**B, "arranque": "clic", "segundos": 15, "ordenador": True})
+        (cv.carpeta() / "ajustes.json").write_text('{"arranque": "raro", "segundos": 99, "buscar": "x", "ordenador": "x"}')
         self.assertEqual(cv.ajustes(), B)
+        (cv.carpeta() / "ajustes.json").write_text('{"ordenador": 1}')
+        self.assertIs(cv.ajustes()["ordenador"], False)
+        (cv.carpeta() / "ajustes.json").write_text('basura {')
+        self.assertEqual(cv.ajustes(), B)
+
+    def test_la_franja_del_ordenador_no_se_guarda(self):
+        """(PC-2) El evento «pc» («usando» / «libre») va a la página en vivo pero no se guarda en la conversación."""
+        c = cv.nueva()["id"]
+        cv.CANAL.emitir(c, {"tipo": "pc", "estado": "usando", "tarea": "a" * 12})
+        cv.CANAL.emitir(c, {"tipo": "aviso", "id": "w-" + "b" * 12, "texto": "hola"})
+        self.assertIn("pc", cv.NO_PERSISTENTES)
+        tipos = [m.get("tipo") for m in cv.cargar(c).get("mensajes") or []]
+        self.assertNotIn("pc", tipos)
+        self.assertIn("aviso", tipos)
 
     def test_hay_pdf(self):
         with mock.patch.object(cv.shutil, "which", return_value=None):

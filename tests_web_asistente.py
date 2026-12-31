@@ -32,7 +32,9 @@ IDS_NUEVOS = ("top t-asistente t-codigo motorchip usochip btn-ajustes tab-asiste
               "aj-gemini-estado aj-gemini-clave aj-gemini-guardar aj-gemini-probar aj-gemini-usar aj-gemini-quitar "
               "aj-nvidia-estado aj-nvidia-clave aj-nvidia-guardar aj-nvidia-probar aj-nvidia-usar aj-nvidia-quitar "
               "aj-buscador-estado aj-buscador-clave aj-buscador-guardar aj-buscador-quitar "
-              "aj-preferido aj-arranque aj-segundos aj-tema aj-uso aj-privacidad aj-medidos aj-cerrar").split()
+              "aj-preferido aj-arranque aj-segundos aj-tema aj-uso aj-privacidad aj-medidos aj-cerrar "
+              # (CONTRATO-PC2: la franja del ordenador, el panel «En tu ordenador» y el interruptor de Ajustes)
+              "top-pc top-pc-texto top-pc-parar a-pc a-pc-rotulo a-pc-lista a-pc-res aj-ordenador").split()
 IDS_DE_HOY = ("side new import importfile list settings s_ALUMNE s_COGNOM s_INICIALS s_USUARI s_layout s_onfail s_verify s_uac "
               "s_latido s_plantilla s_pick s_tplnote s_ia s_save envbox editor meta practica titol modul ra professor curs vars "
               "varlist steps palette panel fname fmeta edit showcode folder runfrom stop run problems runview prompt now fleet "
@@ -450,11 +452,12 @@ class Js(unittest.TestCase):
         validas = {"/api/asistente/" + r for r in ("estado", "conversaciones", "conversacion", "nueva", "renombrar", "borrar", "enviar",
                                                      "eventos", "cuenta", "confirmar", "parar", "reintentar", "adjunto", "claves", "probar",
                                                      "ajustes", "abrir", "abrir_resultado", "captura", "mira_texto", "ia_local", "ia_local/instalar",
-                                                     "ia_local/cancelar", "ia_local/quitar")} | {"/api/run", "/api/screen",
+                                                     "ia_local/cancelar", "ia_local/quitar", "pc/diario", "pc/deshacer")} | {"/api/run", "/api/screen",
                                                                                                             "/api/run/answer", "/api/adios"}
         self.assertTrue(rutas)
         self.assertLessEqual(rutas, validas)
-        for r in ("/api/asistente/eventos", "/api/asistente/enviar", "/api/run/answer", "/api/adios", "/api/asistente/claves"):
+        for r in ("/api/asistente/eventos", "/api/asistente/enviar", "/api/run/answer", "/api/adios", "/api/asistente/claves",
+                  "/api/asistente/pc/diario", "/api/asistente/pc/deshacer"):
             self.assertIn(r, rutas)
         self.assertIn('fetch("/api/adios", { method: "POST", keepalive: true, headers: { "X-Token": TOKEN }', js)
 
@@ -1087,6 +1090,12 @@ class ServidorGuion(BaseHTTPRequestHandler):
 
     manda = PaginaFalsa.manda
 
+    def handle(self):
+        try:
+            super().handle()
+        except ConnectionResetError:          # Chrome cambia de página con una petición a medias: da igual
+            self.close_connection = True
+
     def caida(self):
         self.close_connection = True          # sin respuesta y conexión cerrada: fetch falla como con la app cerrada
 
@@ -1157,6 +1166,10 @@ class ServidorGuion(BaseHTTPRequestHandler):
              "uso": {"hoy": 3, "tope": 1500}, "ajustes": {"arranque": "cuenta", "segundos": 5},
              "ocupado": {"conv": CONV if g.get("conv") and g.get("ocupada") else None, "tarea": None,
                          "practica": False}, "pdf": True}
+        if "ordenador" in g:                   # (CONTRATO-PC2 §5: el interruptor del ordenador, si el guion lo nombra)
+            e["ajustes"]["ordenador"] = g["ordenador"]
+        if "pc_usando" in g:                   # (§6.1: la tarea en marcha usa el ordenador; al recargar, la franja)
+            e["ocupado"]["pc"] = bool(g["pc_usando"])
         if roto and roto != "sin_marca":
             e["roto"] = True
         if g.get("buscador") is not None:      # la clave opcional del buscador (si el guion no la nombra, el estado no la trae)
@@ -1199,6 +1212,23 @@ class ServidorGuion(BaseHTTPRequestHandler):
             return self.manda(200, {"contrasena": si, "limpio": re.sub(r"Secreta99", "(contraseña quitada)", texto) if si else texto})
         if ruta == "/api/asistente/nueva":
             return self.manda(200, {"id": CONV})
+        # el Asistente en el ordenador (CONTRATO-PC2 §3.4, §4, §5.3), como server.py con el agente de mentira
+        if ruta == "/api/asistente/confirmar" and g.get("confirmar_400") and "respuesta" in (cuerpo or {}):
+            return self.manda(400, {"error": g["confirmar_400"]})
+        if ruta == "/api/asistente/pc/diario":
+            return self.manda(200, {"ok": True, "tarea": T1 if g.get("diario") else None, "lista": g.get("diario") or []})
+        if ruta == "/api/asistente/pc/deshacer":
+            if g.get("deshacer_400"):
+                return self.manda(400, {"error": g["deshacer_400"]})
+            lista = [dict(x, deshecho=True, se_puede=False) if x["id"] == (cuerpo or {}).get("id") else x for x in g.get("diario") or []]
+            g["diario"] = lista
+            return self.manda(200, {"ok": True, "estado": "hecho", "texto": "Hecho: lo he dejado como estaba.", "lista": lista})
+        if ruta == "/api/asistente/ajustes" and "ordenador" in (cuerpo or {}):
+            if g.get("ajustes_sin_ordenador"):         # (un servidor que no lo guarda: la casilla vuelve atrás)
+                return self.manda(200, {"ok": True, "ajustes": {"arranque": "cuenta", "segundos": 5}, "preferido": "gemini"})
+            g["ordenador"] = cuerpo["ordenador"]
+            return self.manda(200, {"ok": True, "ajustes": {"arranque": "cuenta", "segundos": 5, "ordenador": g["ordenador"]},
+                                    "preferido": "gemini"})
         if ruta in ("/api/asistente/enviar", "/api/asistente/reintentar"):
             if g.get("ocupada"):                      # como el servidor de verdad: un turno a la vez
                 return self.manda(409, {"error": OTRA_TAREA})
@@ -2320,6 +2350,293 @@ class PaginaConGuion(unittest.TestCase):
         self.assertLessEqual(self.llamadas("/api/asistente/eventos"), 3)     # (antes: una cada 1,5 s)
         self.assertLessEqual(self.llamadas("/api/run"), 5)                   # (antes: una cada 0,6 s)
         self.assertFalse(self.ch.js("document.getElementById('a-parar').hidden"))    # aún dentro del rato de espera (60 s)
+
+
+# ---------------------------------------------------------------- el Asistente en el ordenador de la persona (CONTRATO-PC2)
+
+ETIQUETA_PC = {"vez": "Solo esta vez", "siempre": "Siempre", "no": "No"}
+ETIQUETA_PC_SI = {"vez": "Sí, hazlo", "no": "No"}
+
+
+def tarjeta_pc(n, clase, botones, estado="esperando", seq=None, **pc):
+    """Un evento «confirmar» del ordenador como lo emite herramientas.pedir_tarjeta_pc (CONTRATO-PC2 §3.2)."""
+    etiquetas = ETIQUETA_PC_SI if clase in ("tanda", "roja") else ETIQUETA_PC
+    t = {"clase": clase, "titulo": f"Tarjeta {n}", "cuerpo": [f"Línea {n}"], "botones": list(botones),
+         "etiquetas": {b: etiquetas[b] for b in botones if b in etiquetas}, "aviso": ""}
+    t.update(pc)
+    return {"tipo": "confirmar", "id": f"c-{n:012x}", "seq": seq if seq is not None else n, "texto": t["titulo"], "ordenes": [],
+            "estado": estado, "pc": t}
+
+
+LEE_PC = """[...document.querySelectorAll('#a-mensajes .a-tc-pc')].map((m) => ({clases: m.className, rol: m.getAttribute('role'),
+  rotulo: (m.querySelector('.a-tc-rotulo') || {}).textContent || '', titulo: m.querySelector('.a-tc-titulo').textContent,
+  cuerpo: [...m.querySelectorAll('.a-pc-cuerpo li')].map((x) => x.textContent), aviso: (m.querySelector('.a-pc-aviso') || {}).textContent || '',
+  sub: (m.querySelector('.a-tc-sub') || {}).textContent || '', imgs: m.querySelectorAll('img, script, iframe').length,
+  botones: [...m.querySelectorAll('.a-tc-botones button')].map((b) => [b.textContent, b.dataset.respuesta, b.className, b.disabled]),
+  borde: parseFloat(getComputedStyle(m).borderLeftWidth)}))"""
+FRANJA = "(() => { const f = document.getElementById('top-pc'); return !f.hidden && getComputedStyle(f).display !== 'none'; })()"
+LEE_PANEL = """(() => { const p = document.getElementById('a-pc'); return {ver: !p.closest('[hidden]') && !document.getElementById('a-trabajo').hidden,
+  rotulo: document.getElementById('a-pc-rotulo').textContent, res: document.getElementById('a-pc-res').textContent,
+  filas: [...p.querySelectorAll('#a-pc-lista > li')].map((li) => ({texto: li.querySelector('.a-pc-texto').textContent,
+    cuando: li.querySelector('.a-pc-cuando').textContent, deshecho: (li.querySelector('.a-pc-deshecho') || {}).textContent || '',
+    boton: li.querySelector('button') ? [li.querySelector('button').textContent, li.querySelector('button').disabled] : null})),
+  imgs: p.querySelectorAll('img, script').length}; })()"""
+DIARIO = [{"id": "d12", "op": "archivos.mover", "texto": "Mover 3 archivos a ~/Descargas/PDF", "cuando": "10:31", "deshecho": False,
+           "se_puede": True},
+          {"id": "g3", "op": "archivos.crear", "texto": "Crear la carpeta ~/Descargas/PDF", "cuando": "10:30", "deshecho": True,
+           "se_puede": False}]
+
+
+@unittest.skipUnless(CHROME, "sin Chrome no se puede mirar la página entera")
+class PaginaOrdenador(unittest.TestCase):
+    """La página de verdad con los eventos del ordenador fingidos tal como los fija el contrato (el otro equipo no hace
+    falta): tarjetas, franja con Parar, panel «En tu ordenador» con Deshacer y la casilla de Ajustes."""
+    setUpClass = PaginaConGuion.__dict__["setUpClass"]
+    tearDownClass = PaginaConGuion.__dict__["tearDownClass"]
+    abrir, posts, esperar_post = PaginaConGuion.abrir, PaginaConGuion.posts, PaginaConGuion.esperar_post
+
+    def tarjetas(self, n):
+        return self.ch.esperar("(() => { const t = " + LEE_PC + "; return t.length === %d && t; })()" % n)
+
+    def pulsa(self, i, texto):
+        return self.ch.js("(() => { const b = [...document.querySelectorAll('#a-mensajes .a-tc-pc')[%d].querySelectorAll("
+                          "'.a-tc-botones button')].find((x) => x.textContent === %s); if (b) b.click(); return !!b; })()"
+                          % (i, json.dumps(texto)))
+
+    def test_cada_clase_con_sus_botones_exactos(self):
+        largo = "https://ejemplo.org/" + "a" * 260 + "?q=" + "b" * 80          # la dirección entera, sin cortar
+        evs = [tarjeta_pc(1, "carpeta", ["vez", "siempre", "no"], titulo="¿Dejo que use la carpeta ~/Descargas?"),
+               tarjeta_pc(2, "aplicación", ["vez", "no"], titulo="¿Dejo que maneje la Calculadora?"),
+               tarjeta_pc(3, "tanda", ["vez", "no"], cuerpo=["Mover 3 archivos a ~/Descargas/PDF", "– a.pdf", "– b.pdf"],
+                          aviso="Se puede deshacer desde «En tu ordenador»."),
+               tarjeta_pc(4, "roja", ["vez", "no"], titulo="Esto sale a internet. ¿Lo hago?", cuerpo=["Abrir la página", "Adónde: " + largo],
+                          aviso="Si no la reconoces, di que no."),
+               # (defensa) una roja nunca se recuerda: aunque llegara «siempre», no se pinta; ni un botón sin texto o raro
+               tarjeta_pc(5, "roja", ["vez", "siempre", "no", "otro"], etiquetas={"vez": "Sí, hazlo", "siempre": "Siempre", "otro": "Otro"}),
+               tarjeta_pc(6, "carpeta", ["no", "vez"])]
+        self.abrir({"conv": {"mensajes": evs, "tarea": {"id": T1, "estado": "abierta"}}, "ocupada": True})
+        t = self.tarjetas(6)
+        self.assertEqual([[c for c in x["clases"].split() if c != "con-bot"] for x in t][:4], [
+            ["a-tarjeta-chat", "a-confirmar", "a-tc-pc", "a-tc-pc-carpeta"], ["a-tarjeta-chat", "a-confirmar", "a-tc-pc", "a-tc-pc-aplicacion"],
+            ["a-tarjeta-chat", "a-confirmar", "a-tc-pc", "a-tc-pc-tanda"], ["a-tarjeta-chat", "a-confirmar", "a-tc-pc", "a-tc-pc-roja"]])
+        self.assertEqual([x["rol"] for x in t], ["alertdialog"] * 6)
+        self.assertEqual([x["rotulo"] for x in t[:4]], ["Carpeta", "Programa", "Cambios", "Atención"])
+        self.assertEqual(t[0]["botones"], [["Solo esta vez", "vez", "primary", False], ["Siempre", "siempre", "", False],
+                                           ["No", "no", "", False]])
+        self.assertEqual(t[1]["botones"], [["Solo esta vez", "vez", "primary", False], ["No", "no", "", False]])
+        self.assertEqual(t[2]["botones"], [["Sí, hazlo", "vez", "primary", False], ["No", "no", "", False]])      # sin «Siempre»
+        self.assertEqual(t[3]["botones"], [["Sí, hazlo", "vez", "peligro", False], ["No", "no", "", False]])
+        self.assertEqual(t[4]["botones"], [["Sí, hazlo", "vez", "peligro", False]])        # ni «Siempre», ni sin texto, ni raros
+        self.assertEqual([b[1] for b in t[5]["botones"]], ["no", "vez"])                  # en el orden en que vienen
+        self.assertEqual(t[2]["cuerpo"], ["Mover 3 archivos a ~/Descargas/PDF", "– a.pdf", "– b.pdf"])
+        self.assertEqual(t[2]["aviso"], "Se puede deshacer desde «En tu ordenador».")
+        self.assertEqual(t[3]["cuerpo"][1], "Adónde: " + largo)
+        self.assertGreater(t[3]["borde"], t[2]["borde"])                                   # la roja, bien distinta
+        # la dirección se parte en líneas: ni se sale de la tarjeta ni se corta con «…»
+        caja = self.ch.js("(() => { const li = document.querySelectorAll('#a-mensajes .a-tc-pc-roja .a-pc-cuerpo li')[1];"
+                          " const s = getComputedStyle(li); return [li.scrollWidth <= li.clientWidth + 1, s.textOverflow, s.whiteSpace,"
+                          " li.getBoundingClientRect().height > 40]; })()")
+        self.assertEqual(caja, [True, "clip", "pre-wrap", True])
+
+    def test_pulsar_manda_id_y_respuesta_una_sola_vez(self):
+        import time
+        # (sin turno en marcha: la tecla de verdad da «activación» a la página, y con un turno en marcha el aviso de salir
+        # de la página pararía a Chrome en la prueba siguiente)
+        self.abrir({"conv": {"mensajes": [tarjeta_pc(1, "carpeta", ["vez", "siempre", "no"]), tarjeta_pc(2, "roja", ["vez", "no"])],
+                             "tarea": {"id": T1, "estado": "abierta"}}})
+        self.tarjetas(2)
+        self.assertTrue(self.pulsa(0, "Siempre"))
+        self.assertEqual(self.esperar_post("/api/asistente/confirmar"), [{"conv": CONV, "id": "c-000000000001", "respuesta": "siempre"}])
+        t = self.tarjetas(2)
+        self.assertEqual([b[3] for b in t[0]["botones"]], [True, True, True])           # todos desactivados al primer clic
+        self.assertIn("elegida", t[0]["botones"][1][2])
+        self.assertEqual([b[3] for b in t[1]["botones"]], [False, False])               # la otra tarjeta, no
+        self.pulsa(0, "No")
+        self.pulsa(0, "Siempre")
+        # y aunque algo volviera a activar un botón antes de la respuesta, la tarjeta ya está contestada
+        self.ch.js("(() => { const b = document.querySelectorAll('#a-mensajes .a-tc-pc')[0].querySelector('.a-tc-botones button');"
+                   " b.disabled = false; b.click(); return 1; })()")
+        time.sleep(0.5)
+        self.assertEqual(len(self.posts("/api/asistente/confirmar")), 1)                # el segundo clic no sale
+        # con el teclado: el foco en el botón y la tecla Intro
+        self.ch.js("[...document.querySelectorAll('#a-mensajes .a-tc-pc')[1].querySelectorAll('button')].pop().focus(); 1")
+        for tipo in ("keyDown", "char", "keyUp"):
+            self.ch.llamar("Input.dispatchKeyEvent", type=tipo, key="Enter", code="Enter", windowsVirtualKeyCode=13,
+                           **({"text": "\r"} if tipo != "keyUp" else {}))
+        fin = time.monotonic() + 8
+        while time.monotonic() < fin and len(self.posts("/api/asistente/confirmar")) < 2:
+            time.sleep(0.1)
+        self.assertEqual(self.posts("/api/asistente/confirmar")[1:], [{"conv": CONV, "id": "c-000000000002", "respuesta": "no"}])
+
+    def test_si_falla_vuelve_a_dejar_contestar_mientras_espere(self):
+        self.abrir({"conv": {"mensajes": [tarjeta_pc(1, "tanda", ["vez", "no"])], "tarea": {"id": T1, "estado": "abierta"}},
+                    "ocupada": True, "confirmar_400": "Esa tarjeta ya no vale."})
+        self.tarjetas(1)
+        self.pulsa(0, "Sí, hazlo")
+        self.assertEqual(self.esperar_post("/api/asistente/confirmar"), [{"conv": CONV, "id": "c-000000000001", "respuesta": "vez"}])
+        t = self.ch.esperar("(() => { const t = " + LEE_PC + "; return t.length === 1 && !t[0].botones[0][3] && t[0]; })()")
+        self.assertEqual([b[3] for b in t["botones"]], [False, False])
+        self.assertIn("Esa tarjeta ya no vale.", self.ch.js("document.getElementById('a-mensajes').textContent"))
+
+    def test_lo_que_trae_la_tarjeta_es_texto(self):
+        malo = "<img src=x onerror=\"window.__pc=1\"><b>negrita</b>"
+        self.abrir({"conv": {"mensajes": [tarjeta_pc(1, "roja", ["vez", "no"], titulo=malo, cuerpo=[malo, "ok"], aviso=malo,
+                                                     etiquetas={"vez": malo, "no": "No"})],
+                             "tarea": {"id": T1, "estado": "abierta"}}, "ocupada": True})
+        t = self.tarjetas(1)[0]
+        self.assertEqual((t["titulo"], t["cuerpo"], t["aviso"], t["imgs"]), (malo, [malo, "ok"], malo, 0))
+        self.assertEqual(t["botones"][0][0], malo)
+        self.assertIsNone(self.ch.js("window.__pc === undefined ? null : window.__pc"))
+        self.assertEqual(self.ch.js("document.querySelectorAll('#a-mensajes b').length"), 0)
+
+    def test_estados_cerrados_en_su_idioma(self):
+        ca = {"etiquetas": {"vez": "Només aquesta vegada", "siempre": "Sempre", "no": "No"}}
+        en = {"etiquetas": {"vez": "Yes, do it", "no": "No"}}
+        evs = [tarjeta_pc(1, "carpeta", ["vez", "siempre", "no"], "si"), tarjeta_pc(2, "carpeta", ["vez", "siempre", "no"], "siempre"),
+               tarjeta_pc(3, "tanda", ["vez", "no"], "no"), tarjeta_pc(4, "roja", ["vez", "no"], "sin_respuesta"),
+               tarjeta_pc(5, "aplicación", ["vez", "siempre", "no"], "parada"),
+               tarjeta_pc(6, "carpeta", ["vez", "siempre", "no"], "siempre", **ca), tarjeta_pc(7, "roja", ["vez", "no"], "parada", **en)]
+        self.abrir({"conv": {"mensajes": evs, "tarea": {"id": T1, "estado": "hecha"}}})
+        t = self.tarjetas(7)
+        self.assertEqual([x["sub"] for x in t], [
+            "✓ Hecho: sí", "✓ Hecho: siempre", "✕ Has dicho que no: no lo he hecho.", "⏱ No has contestado a tiempo: no lo he hecho.",
+            "■ Parado antes de contestar: no lo he hecho.", "✓ Fet: sempre", "■ Stopped before you answered: I did not do it."])
+        self.assertTrue(all("cerrada" in x["clases"] and not x["botones"] and x["rol"] is None for x in t))
+        self.assertEqual(t[0]["titulo"], "Tarjeta 1")                       # cerrada, se sigue viendo qué se pidió
+
+    def test_en_vivo_se_cierra_en_su_sitio_aunque_el_cierre_no_repita_la_tarjeta(self):
+        g = {"conv": {"mensajes": [tarjeta_pc(1, "carpeta", ["vez", "siempre", "no"])], "tarea": {"id": T1, "estado": "abierta"}},
+             "ocupada": True, "vivos": []}
+        self.abrir(g)
+        self.tarjetas(1)
+        g["vivos"].append({"tipo": "confirmar", "id": "c-000000000001", "seq": 2, "texto": "Tarjeta 1", "ordenes": [], "estado": "siempre"})
+        t = self.ch.esperar("(() => { const t = " + LEE_PC + "; return t.length === 1 && t[0].sub && t; })()")
+        self.assertEqual((t[0]["sub"], t[0]["botones"]), ("✓ Hecho: siempre", []))
+        self.assertEqual(self.ch.js("document.querySelectorAll('#a-mensajes .a-confirmar').length"), 1)      # no se duplica
+
+    def test_la_tarjeta_de_siempre_sigue_igual(self):
+        conf = {"tipo": "confirmar", "id": "c-0000000000aa", "seq": 1, "texto": "Esto puede reiniciar la máquina. ¿Lo hago?",
+                "estado": "esperando", "ordenes": [{"paso": 3, "orden": "sudo reboot", "motivo": "apaga o reinicia la máquina"}]}
+        cuenta = {"tipo": "cuenta", "id": "k-0000000000bb", "seq": 2, "estado": "parada", "pc": True}     # (Packet Tracer: otra cosa)
+        self.abrir({"conv": {"mensajes": [conf, cuenta], "tarea": {"id": T1, "estado": "abierta"}}, "ocupada": True})
+        b = self.ch.esperar("(() => { const m = document.querySelector('#a-mensajes .a-confirmar'); return m && "
+                            "[m.className, [...m.querySelectorAll('.a-tc-botones button')].map((b) => [b.textContent, b.className])]; })()")
+        self.assertEqual(b, ["a-tarjeta-chat a-confirmar con-bot", [["Sí, hazlo", "peligro"], ["No", ""]]])
+        self.assertEqual(self.ch.js("document.querySelectorAll('#a-mensajes .a-tc-pc').length"), 0)
+        self.ch.js("document.querySelector('#a-mensajes .a-confirmar .a-tc-botones button').click(); 1")
+        self.assertEqual(self.esperar_post("/api/asistente/confirmar"), [{"conv": CONV, "si": True}])
+
+    def test_franja_se_enciende_y_se_apaga_y_su_parar_para(self):
+        import time
+        g = {"conv": {"mensajes": [], "tarea": {"id": T1, "estado": "abierta"}}, "ocupada": True, "vivos": []}
+        self.abrir(g)
+        self.ch.esperar("!document.getElementById('a-parar').hidden")
+        self.assertFalse(self.ch.js(FRANJA))
+        g["vivos"].append({"tipo": "pc", "estado": "usando", "tarea": T1, "seq": 2})
+        self.ch.esperar(FRANJA)
+        self.assertEqual(self.ch.js("document.getElementById('top-pc').textContent"), "El Asistente está usando tu ordenador·Parar")
+        self.ch.js("document.getElementById('t-codigo').click(); 1")             # se ve también desde la pestaña Código
+        self.assertTrue(self.ch.js(FRANJA))
+        self.ch.js("document.getElementById('t-asistente').click(); 1")
+        self.ch.js("document.getElementById('top-pc-parar').click(); 1")
+        self.assertEqual(self.esperar_post("/api/asistente/parar"), [{}])
+        n = len(self.posts("/api/asistente/pc/diario"))
+        g["vivos"].append({"tipo": "herramienta", "id": "h-000000000001", "seq": 3, "texto": "Trabajando en tu ordenador…", "estado": "ok"})
+        self.ch.esperar("document.querySelectorAll('#a-mensajes .a-herr').length === 1")
+        time.sleep(0.6)
+        self.assertGreater(len(self.posts("/api/asistente/pc/diario")), n)        # lo hecho, al día en el panel
+        g["vivos"].append({"tipo": "pc", "estado": "libre", "tarea": T1, "seq": 4})
+        self.ch.esperar("!" + FRANJA)
+        g["vivos"].append({"tipo": "pc", "estado": "usando", "tarea": T1, "seq": 5})
+        self.ch.esperar(FRANJA)
+        n = len(self.posts("/api/asistente/pc/diario"))
+        g["vivos"].append({"tipo": "fin_turno", "estado_tarea": "hecha", "seq": 6})      # sin «libre»: el fin del turno la apaga
+        self.ch.esperar("!" + FRANJA)
+        time.sleep(0.6)
+        self.assertGreater(len(self.posts("/api/asistente/pc/diario")), n)        # y el panel se vuelve a pedir
+
+    def test_franja_al_recargar_con_ocupado_pc(self):
+        self.abrir({"conv": {"mensajes": [], "tarea": {"id": T1, "estado": "abierta"}}, "ocupada": True, "pc_usando": True})
+        self.ch.esperar(FRANJA)
+        self.abrir({"conv": {"mensajes": [], "tarea": {"id": T1, "estado": "abierta"}}, "ocupada": True, "pc_usando": False})
+        self.ch.esperar("!document.getElementById('a-parar').hidden")
+        self.assertFalse(self.ch.js(FRANJA))
+
+    def test_panel_con_lo_hecho_y_deshacer(self):
+        g = {"conv": {"mensajes": [], "tarea": {"id": T1, "estado": "hecha"}}, "diario": [dict(x) for x in DIARIO]}
+        self.abrir(g)
+        p = self.ch.esperar("(() => { const p = " + LEE_PANEL + "; return p.ver && p; })()")
+        self.assertEqual(p["rotulo"], "En tu ordenador")
+        self.assertEqual(p["filas"], [{"texto": "Mover 3 archivos a ~/Descargas/PDF", "cuando": "10:31", "deshecho": "",
+                                       "boton": ["Deshacer", False]},
+                                      {"texto": "Crear la carpeta ~/Descargas/PDF", "cuando": "10:30", "deshecho": "Deshecho",
+                                       "boton": None}])
+        self.assertEqual(self.posts("/api/asistente/pc/diario"), [{"conv": CONV}])
+        self.assertEqual(self.ch.js("document.querySelector('#a-pc-lista button').getAttribute('aria-label')"),
+                         "Deshacer: Mover 3 archivos a ~/Descargas/PDF")
+        self.ch.js("document.querySelector('#a-pc-lista button').click(); 1")
+        self.assertEqual(self.esperar_post("/api/asistente/pc/deshacer"), [{"conv": CONV, "id": "d12"}])
+        p = self.ch.esperar("(() => { const p = " + LEE_PANEL + "; return p.filas[0].deshecho && p; })()")
+        self.assertEqual((p["filas"][0]["deshecho"], p["filas"][0]["boton"], p["res"]), ("Deshecho", None, "Hecho: lo he dejado como estaba."))
+        self.assertEqual(len(self.posts("/api/asistente/pc/diario")), 1)          # usa la lista que vuelve: no pide otra
+
+    def test_el_idioma_del_panel_no_pasa_a_otra_conversacion(self):
+        # (remate PC-2: tras una tarjeta en catalán, al abrir otra conversación el panel seguía en catalán)
+        ca = dict(tarjeta_pc(1, "carpeta", ["vez", "no"], estado="si"), idioma="ca")
+        g = {"conv": {"mensajes": [ca], "tarea": {"id": T1, "estado": "hecha"}}, "diario": [dict(x) for x in DIARIO]}
+        self.abrir(g)
+        p = self.ch.esperar("(() => { const p = " + LEE_PANEL + "; return p.ver && p.rotulo === 'Al teu ordinador' && p; })()")
+        self.assertTrue(p)
+        g["conv"] = {"mensajes": [], "tarea": {"id": T1, "estado": "hecha"}}      # (otra, sin tarjetas del ordenador)
+        n = len(self.posts("/api/asistente/pc/diario"))
+        self.ch.js("document.querySelector('.a-conv-abrir').click(); 1")
+        self.ch.esperar("(() => { const p = " + LEE_PANEL + "; return p.ver && p.rotulo === 'En tu ordenador'; })()")
+        self.assertGreater(len(self.posts("/api/asistente/pc/diario")), n)
+
+    def test_panel_vacio_oculto_y_lo_que_trae_es_texto(self):
+        self.abrir({"conv": {"mensajes": [], "tarea": None}})
+        self.assertEqual(self.esperar_post("/api/asistente/pc/diario"), [{"conv": CONV}])
+        self.assertEqual(self.ch.js(LEE_PANEL)["ver"], False)
+        self.assertTrue(self.ch.js("document.getElementById('a-trabajo').hidden"))
+        self.assertTrue(self.ch.js("document.getElementById('a-pc').hidden"))          # (también él, no solo el panel Trabajo)
+        malo = "<img src=x onerror=\"window.__pd=1\">"
+        self.abrir({"conv": {"mensajes": [], "tarea": None}, "diario": [dict(DIARIO[0], texto=malo, se_puede=False)]})
+        p = self.ch.esperar("(() => { const p = " + LEE_PANEL + "; return p.ver && p; })()")
+        self.assertEqual((p["filas"][0]["texto"], p["filas"][0]["boton"], p["imgs"]), (malo, ["Deshacer", True], 0))
+        self.assertIsNone(self.ch.js("window.__pd === undefined ? null : window.__pd"))
+
+    def test_si_deshacer_falla_lo_dice_y_deja_otra_vez(self):
+        self.abrir({"conv": {"mensajes": [], "tarea": None}, "diario": [dict(DIARIO[0])], "deshacer_400": "Ya no se puede deshacer."})
+        self.ch.esperar("(() => { const p = " + LEE_PANEL + "; return p.ver; })()")
+        self.ch.js("document.querySelector('#a-pc-lista button').click(); 1")
+        p = self.ch.esperar("(() => { const p = " + LEE_PANEL + "; return p.res && p; })()")
+        self.assertEqual((p["res"], p["filas"][0]["boton"]), ("Ya no se puede deshacer.", ["Deshacer", False]))
+
+    def test_casilla_del_ordenador_en_ajustes(self):
+        abre = "document.getElementById('btn-ajustes').click(); 1"
+        self.abrir({"conv": {"mensajes": [], "tarea": None}})
+        self.ch.js(abre)
+        self.assertEqual(self.ch.esperar("document.getElementById('ajustes').open && [document.getElementById('aj-ordenador').checked]"),
+                         [False])                               # (sin «ordenador» en el estado: apagado)
+        g = {"conv": {"mensajes": [], "tarea": None}, "ordenador": True}
+        self.abrir(g)
+        self.ch.js(abre)
+        self.ch.esperar("document.getElementById('ajustes').open && document.getElementById('aj-ordenador').checked")
+        self.ch.js("document.getElementById('aj-ordenador').click(); 1")
+        self.assertEqual(self.esperar_post("/api/asistente/ajustes"), [{"ordenador": False}])
+        self.assertFalse(self.ch.js("document.getElementById('aj-ordenador').checked"))
+        g["ajustes_sin_ordenador"] = True                      # si el servidor no lo guarda, la casilla vuelve atrás
+        self.ch.js("document.getElementById('aj-ordenador').click(); 1")
+        import time
+        fin = time.monotonic() + 8
+        while time.monotonic() < fin and len(self.posts("/api/asistente/ajustes")) < 2:
+            time.sleep(0.1)
+        time.sleep(0.4)
+        self.assertEqual(self.posts("/api/asistente/ajustes"), [{"ordenador": False}, {"ordenador": True}])
+        self.assertFalse(self.ch.js("document.getElementById('aj-ordenador').checked"))
+        html = leer("index.html")
+        self.assertIn("Dejar que el Asistente trabaje en mi ordenador (mis carpetas, documentos y programas). Lo que lea se manda "
+                      "a mi servicio de IA. Siempre pide permiso antes de cambiar nada.", html)
 
 
 # ---------------------------------------------------------------- la IA integrada en la página de verdad (Chrome sin ventana)

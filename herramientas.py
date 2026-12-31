@@ -69,6 +69,7 @@ MAX_SKILL = 60_000            # letras de skill en la primera vuelta
 MAX_VUELTA = 25_000           # letras de contexto en las vueltas de corrección
 ESPERA_PERMISO = 900          # segundos que espera la tarjeta de permiso; sin respuesta NO es un «No» (estado "sin_respuesta",
                               # P4). Los mismos 15 minutos que server.ESPERA_ALUMNO y que promete el README.
+IMAGEN_BLOQUEADA = "imagen_bloqueada"      # (PC-2) motivo de Contexto.consultar: una imagen en una tarea del ordenador
 CACHE_INVENTARIO = 30         # segundos que vale el inventario de VirtualBox
 SONDEO = 0.5                  # cada cuánto se mira una práctica en marcha (las pruebas lo bajan)
 SONDEO_BUZON = 0.1            # cada cuánto se mira si el alumno ha contestado o ha pulsado Parar
@@ -107,7 +108,7 @@ ESTADOS_VM = {"running": "encendida", "poweroff": "apagada", "saved": "guardada"
 
 LETRAS = {"alumno": "m", "respuesta": "r", "trozo": "r", "aviso": "a", "motor": "x", "espera": "e", "error": "x",
           "pregunta": "q", "confirmar": "c", "herramienta": "h", "salida": "s", "pantalla": "p"}
-SIN_ID = ("pensando", "fin_turno", "recargar")
+SIN_ID = ("pensando", "fin_turno", "recargar", "pc")      # («pc»: la franja «El Asistente está usando tu ordenador»)
 
 # Para la tarjeta de permiso: cada motivo de peligro.py dicho como «Esto puede …».
 CONFIRMAR_INF = {
@@ -279,17 +280,27 @@ class Buzon:
     def __init__(self):
         self._cerrojo = threading.Lock()
         self._abiertos = {}          # tipo -> lista con la respuesta (vacía mientras no llega)
+        self._claves = {}            # tipo -> (clave de la espera o None, valores que valen o None)
 
-    def abrir(self, tipo: str) -> None:
-        """Deja abierta la espera de ese tipo (ANTES de emitir el evento: así un clic rápido no se pierde)."""
+    def abrir(self, tipo: str, clave=None, vale=None) -> None:
+        """Deja abierta la espera de ese tipo (ANTES de emitir el evento: así un clic rápido no se pierde). `clave`: el id
+        de la tarjeta (una respuesta con otra clave no vale); `vale`: los valores que valen (comparando tipo y valor)."""
         with self._cerrojo:
             self._abiertos[tipo] = []
+            self._claves[tipo] = (clave, tuple(vale) if vale is not None else None)
 
-    def responder(self, tipo: str, valor) -> bool:
-        """Entrega la respuesta. False si no hay ninguna espera abierta de ese tipo (el agente lanza su ValueError)."""
+    def responder(self, tipo: str, valor, clave=None) -> bool:
+        """Entrega la respuesta. False (y no guarda nada) si no hay ninguna espera abierta de ese tipo, si se da `clave` y
+        no es la de la espera, o si la espera tiene `vale` y `valor` no está en él (True no es "vez", ni 1 es True). Así un
+        clic de una tarjeta no puede contestar otra. El agente lanza su ValueError."""
         with self._cerrojo:
             caja = self._abiertos.get(tipo)
             if caja is None:
+                return False
+            suya, vale = self._claves.get(tipo, (None, None))
+            if clave is not None and clave != suya:
+                return False
+            if vale is not None and not any(type(valor) is type(v) and valor == v for v in vale):
                 return False
             if not caja:      # vale la primera: un doble clic no cambia lo decidido
                 caja.append(valor)
@@ -327,6 +338,7 @@ class Buzon:
             if cerrar:
                 with self._cerrojo:
                     self._abiertos.pop(tipo, None)
+                    self._claves.pop(tipo, None)
 
 
 # ---------------------------------------------------------------- el contexto de una tarea (o de un turno de charla)
@@ -406,6 +418,10 @@ class Contexto:
             raise Parado()
         if self.tarea is not None and self.usadas() >= self.tope:
             raise Tope(TEXTO_TOPE)
+        if imagen and imagen[0] and self.tarea is not None and (
+                self.tarea.get("perfil") in ("pc", "mixta") or self.tarea.get("pc_usado")):
+            # (PC-2: en una tarea que trabaja en el ordenador de la persona no sale ninguna imagen hacia la IA)
+            raise ValueError(IMAGEN_BLOQUEADA)
         marca = ai._mark()      # una marca nueva en cada consulta: un texto ajeno no puede saberla
         mensajes = [dict(m, content=str(m.get("content", "")).replace(MARCA, marca)) for m in mensajes]
         sistema = str(sistema or "").replace(MARCA, marca)
@@ -1756,7 +1772,7 @@ def pedir_permiso(ctx, peligros: list[dict], *, texto: str | None = None, **camp
                 o[k] = ctx.limpiar(o[k])
         ordenes.append(o)
     eid = ctx.nuevo_id("c")
-    ctx.buzon.abrir("confirmar")
+    ctx.buzon.abrir("confirmar", clave=eid, vale=(True, False))      # (un clic de una tarjeta del ordenador no la contesta)
     ctx.ev("confirmar", id=eid, texto=texto, ordenes=ordenes, estado="esperando", **campos)
     que, valor = ctx.buzon.esperar("confirmar", ESPERA_PERMISO, ctx.parar, ctx.reloj)
     if que == "respuesta":
@@ -1764,6 +1780,43 @@ def pedir_permiso(ctx, peligros: list[dict], *, texto: str | None = None, **camp
     else:
         res = "sin_respuesta" if que == "tiempo" else "parado"
     ctx.ev("confirmar", id=eid, texto=texto, ordenes=ordenes, estado="parada" if res == "parado" else res, **campos)
+    return res
+
+
+# (PC-2) los botones de las tarjetas del ordenador y el estado con el que se cierra la tarjeta en la página
+BOTONES_PC = ("vez", "siempre", "no")
+ESTADO_TARJETA_PC = {"vez": "si", "siempre": "siempre", "no": "no", "sin_respuesta": "sin_respuesta", "parado": "parada"}
+CLASES_PC = ("carpeta", "aplicación", "tanda", "roja")
+
+
+def pedir_tarjeta_pc(ctx, tarjeta: dict, idioma: str | None = None) -> str:
+    """La tarjeta de una operación en el ordenador de la persona (la da pc_puente: «Solo esta vez / Siempre / No», la de
+    la tanda o la roja) y espera hasta ESPERA_PERMISO. Devuelve "vez" | "siempre" | "no" (lo pulsado) | "sin_respuesta"
+    (nadie contestó: no es un «No») | "parado" (Parar). El evento «confirmar» lleva `pc` = {clase, titulo, cuerpo, botones,
+    etiquetas, aviso}, cada texto ya limpio y SIN el id de la tarjeta del puente (ese no sale del agente). Solo valen los
+    botones de la tarjeta, como texto y con la clave de ESTA tarjeta (Buzon con clave y valores)."""
+    tarjeta = tarjeta if isinstance(tarjeta, dict) else {}
+    botones = [b for b in (tarjeta.get("botones") or []) if isinstance(b, str) and b in BOTONES_PC]
+    etiquetas = tarjeta.get("etiquetas") if isinstance(tarjeta.get("etiquetas"), dict) else {}
+    cuerpo = tarjeta.get("cuerpo") if isinstance(tarjeta.get("cuerpo"), list) else []
+    clase = tarjeta.get("clase") if tarjeta.get("clase") in CLASES_PC else "roja"      # (lo raro, como lo más serio)
+
+    def limpiar(x):      # (lo del ordenador puede traer claves de otros: también se tapan)
+        return peligro.quitar_claves(ctx.limpiar(str(x or "")))
+    pc = {"clase": clase, "titulo": limpiar(tarjeta.get("titulo")), "cuerpo": [limpiar(x) for x in cuerpo[:16]],
+          "botones": list(botones), "etiquetas": {b: limpiar(etiquetas[b]) for b in botones if etiquetas.get(b)},
+          "aviso": limpiar(tarjeta.get("aviso"))}
+    # (`idioma`: es | ca | en, el de la persona: la página pone en él los estados cerrados, la franja y el panel)
+    lengua = {"idioma": idioma} if idioma in ("es", "ca", "en") else {}
+    eid = ctx.nuevo_id("c")
+    ctx.buzon.abrir("confirmar", clave=eid, vale=tuple(botones))
+    ctx.ev("confirmar", id=eid, texto=pc["titulo"], ordenes=[], estado="esperando", pc=pc, **lengua)
+    que, valor = ctx.buzon.esperar("confirmar", ESPERA_PERMISO, ctx.parar, ctx.reloj)
+    if que == "respuesta":
+        res = valor if isinstance(valor, str) and valor in botones else "no"
+    else:
+        res = "sin_respuesta" if que == "tiempo" else "parado"
+    ctx.ev("confirmar", id=eid, texto=pc["titulo"], ordenes=[], estado=ESTADO_TARJETA_PC[res], pc=pc, **lengua)
     return res
 
 
