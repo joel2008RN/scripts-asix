@@ -298,9 +298,9 @@ PROPIOS = {
     "pierde_siempre": ("Se pierde para siempre: no se puede deshacer.", "Es perd per sempre: no es pot desfer.",
                        "Lost forever: it can't be undone."),
     # motivos (para el alumno; al modelo va lo mismo en castellano)
-    "args_malos": ("No he hecho nada: lo que me ha pedido el Asistente no cuadraba ({motivo}).",
-                   "No he fet res: el que m'ha demanat l'Assistent no quadrava ({motivo}).",
-                   "I did nothing: what the Assistant asked didn't fit ({motivo})."),
+    "args_malos": ("Así no se podía ({motivo}): no he tocado nada.",
+                   "Així no es podia ({motivo}): no he tocat res.",
+                   "That couldn't be done that way ({motivo}): nothing was touched."),
     "de_siempre": ("«{vista}» es una carpeta de siempre de tu ordenador: no la muevo, ni la renombro, ni la tiro.",
                    "«{vista}» és una carpeta de sempre del teu ordinador: no la moc, ni la reanomeno, ni la llenço.",
                    "«{vista}» is one of your computer's standard folders: I won't move, rename or bin it."),

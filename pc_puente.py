@@ -160,6 +160,7 @@ PISTAS = {("archivos", "listar"): "orden: nombre|fecha|tamaño", ("archivos", "o
           ("docs", "crear"): "formato: docx|odt|pdf|md|txt|csv|xlsx|diapositivas; contenido en Markdown",
           ("navegador", "leer"): "que: todo|texto|elementos", ("archivos", "buscar"): "en: carpeta; nombre o contiene",
           ("ventanas", "secuencia"): 'pasos: [{"que":"tecla","teclas":"Tab"}, {"que":"pulsar","elemento":"e5"}…]'}
+PISTAS[("sistema", "equipo")] = "nombre: true solo si la persona pregunta cómo se llama su equipo"     # (H4)
 _SECRETOS_EN = {"ventanas": ("texto", "opcion"), "navegador": ("texto", "opcion"), "orden": ("orden",)}
 _TEXTOS_LARGOS = ("texto", "contenido", "poner", "buscar", "orden")
 
@@ -229,9 +230,9 @@ TEXTOS = {
     "b_si": ("Sí, hazlo", "Sí, fes-ho", "Yes, do it"),
     "b_siempre": ("Siempre", "Sempre", "Always"),
     "b_no": ("No", "No", "No"),
-    "rechazo": ("No he hecho nada: lo que ha pedido el Asistente no cuadraba.",
-                "No he fet res: el que ha demanat l'Assistent no quadrava.",
-                "I did nothing: what the Assistant asked for did not make sense."),
+    # (H7, REAL-PC-1: un tropiezo interno que suele arreglarse en el intento siguiente; sin asustar ni prometer)
+    "rechazo": ("Así no se podía: no he tocado nada.", "Així no es podia: no he tocat res.",
+                "That couldn't be done that way: nothing was touched."),
     "no_dicho": ("Vale, no lo hago: {que}.", "D'acord, no ho faig: {que}.", "OK, I won't do it: {que}."),
     "ya_no": ("Ya me dijiste que no a eso: no lo vuelvo a pedir.", "Ja em vas dir que no a això: no ho torno a demanar.",
               "You already said no to that: I won't ask again."),
@@ -393,11 +394,98 @@ def _trozos_de(texto):
     return {x for x in out if x}
 
 
-def _sin_esquema(url):
+# (H1, REAL-PC-1) Las rutas de la persona aunque el modelo las escriba un poco distintas. Un texto de la persona se
+# parte en PIEZAS: palabras (letras, números y «_», con los «-» y «.» de DENTRO: «zz-prueba-asix-1», «notas.txt») y
+# cada signo suelto aparte («.», «,», «(», «'», «/», «»»…); sin mirar mayúsculas ni tildes. Un trozo de ruta del modelo
+# vale si sus piezas salen SEGUIDAS, iguales, en un mismo texto de la persona: «Tema 1. Redes», «Redes (2024)» o
+# «Apuntes de redes» valen si ella lo ha escrito así; «Doc» no vale por «Documentos»; «l'ASIX» o «ASIX,» dan «ASIX»; y
+# «los apuntes. De redes» no da «Apuntes De redes» (el punto de en medio también es una pieza). No valen por este camino
+# los trozos hechos solo de palabras de relleno («de», «mis», «the»…), ni los textos largos pegados (más de
+# `_TOPE_TEXTO` letras: un correo o un registro no da nombres de carpeta).
+_PIEZA = re.compile(r"\w+(?:[.\-]+\w+)*|[^\w\s]")
+_TROZO_RARO = re.compile(r"[*?\[\]{}$\\~\x00-\x1f\x7f]")
+_TOPE_TEXTO = 1500
+_RELLENO = frozenset((
+    "a al als amb and at de del dels e el els en i in l la las les lo los m meu meus meva meves mi mis my n o of on or "
+    "para per pel pels por s sin su sus t the to tu tus teu teus teva teves u un una unas unes uno unos y your").split())
+
+
+def _doblar(s):
+    """Sin mayúsculas ni tildes (descompone solo las tildes: «ﬁ» o «Ａ» no pasan a ser «fi» o «a»)."""
+    s = unicodedata.normalize("NFD", str(s or ""))
+    return "".join(c for c in s if not unicodedata.combining(c)).lower().replace("’", "'").replace("‘", "'")
+
+
+def _piezas(texto):
+    return _PIEZA.findall(_doblar(texto))
+
+
+def _seguidas(trozo, listas):
+    """¿Las piezas de `trozo` van seguidas, iguales, en alguna de las listas de piezas de la persona? Un trozo hecho
+    solo de signos o de palabras de relleno no vale."""
+    ws = _piezas(trozo)
+    n = len(ws)
+    if not any(re.match(r"\w", w) and w not in _RELLENO for w in ws):
+        return False
+    return any(lista[i:i + n] == ws for lista in listas for i in range(len(lista) - n + 1))
+
+
+def _partir_ruta(s):
+    """«~/Documentos/X/» o «documentos/X» -> ["Documentos", "X"]; None si no es una ruta relativa limpia (absoluta, con
+    trozos vacíos, «.», «..», comodines, «$», «~» por dentro, «\\» o caracteres de control)."""
+    s = unicodedata.normalize("NFC", str(s or "").strip())
+    if s.startswith("~/"):
+        s = s[2:]
+    s = s.rstrip("/")
+    if not s or s.startswith("/") or "\\" in s:
+        return None
+    trozos = s.split("/")
+    if any(not t or t != t.strip() or t in (".", "..") or _TROZO_RARO.search(t) for t in trozos):
+        return None
+    return trozos
+
+
+def _de_siempre(trozo):
+    """La clave de la carpeta de siempre que nombra `trozo` (su alias, como «documentos», o su nombre de verdad en este
+    ordenador, como «Documentos» o «Imágenes»), o None. La carpeta personal entera no cuenta."""
+    clave = B._alias(trozo)
+    if clave:
+        return clave if clave != "personal" else None
+    p = _plegar(trozo)
+    for clave in B._CONOCIDAS:
+        if clave == "personal":
+            continue
+        real = B.carpeta_conocida(clave)
+        if real and _plegar(os.path.basename(real)) == p:
+            return clave
+    return None
+
+
+def _partes_web(url):
+    """(esquema o None, máquina, usuario, clave, puerto, ruta, consulta, fragmento) de una dirección http/https, o None."""
     s = str(url or "").strip()
-    s = re.sub(r"(?i)^https?://", "", s)
-    s = re.sub(r"(?i)^www\.", "", s)
-    return s.rstrip("/").lower()
+    m = re.match(r"(?i)^(https?)://", s)
+    if not s or (not m and "://" in s):
+        return None
+    try:
+        x = urllib.parse.urlsplit(s if m else "https://" + s)
+        puerto = x.port
+    except ValueError:
+        return None
+    host = (x.hostname or "").rstrip(".")
+    if not host:
+        return None
+    return (m.group(1).lower() if m else None, host, x.username, x.password, puerto, x.path or "/", x.query, x.fragment)
+
+
+def _misma_web(escrita, pedida):
+    """(H3) ¿La dirección `pedida` (del modelo) es la que escribió la persona (`escrita`)? Igual entera: solo da igual
+    el nombre del sitio en mayúsculas o minúsculas, la «/» sola del final y el «https://» que ella no escribió. Otro
+    esquema («http» por «https»), un «www.» que ella no puso o la ruta con otras mayúsculas ya no es la suya."""
+    a, b = _partes_web(escrita), _partes_web(pedida)
+    if not a or not b or a[1:] != b[1:]:
+        return False
+    return b[0] == a[0] or b[0] is None or (a[0] is None and b[0] == "https")
 
 
 def _host_de(texto):
@@ -494,9 +582,71 @@ class Sesion:
         mios = {unicodedata.normalize("NFC", x).rstrip("/") for x in self._trozos}
         return s.rstrip("/") in mios
 
+    def _de_la_persona(self, s):
+        """(H1) Una ruta relativa que vale porque es de la persona, aunque el modelo la escriba un poco distinta:
+          a) la que ella ha escrito ENTERA, sin mirar mayúsculas, tildes ni «~/», y con la carpeta de siempre por su
+             alias o por su nombre de verdad («documentos/X» = «Documentos/X» = «~/Documentos/X»);
+          b) compuesta: una carpeta de siempre y, detrás, trozos que salen cada uno seguido y entero en un mismo texto
+             de lo que ella ha escrito en ESTA tarea (`alumno`: nunca lo que escribe el modelo ni lo leído; ver `_piezas`).
+        None si no es de la persona (entonces se rechaza como siempre); si lo es, (valor, motivo) como `_lugar`."""
+        trozos = _partir_ruta(s)
+        if not trozos:
+            return None
+        clave = _de_siempre(trozos[0])
+        resto = trozos[1:] if clave else trozos
+        escrita = "/".join(_doblar(t) for t in ((["@" + clave] if clave else []) + resto))
+        mias = set()
+        for x in self._trozos:
+            t = _partir_ruta(x) if ("/" in x or x.startswith("~")) else None
+            if t:
+                c = _de_siempre(t[0])
+                mias.add("/".join(_doblar(y) for y in ((["@" + c] if c else []) + (t[1:] if c else t))))
+        if escrita not in mias:
+            listas = [_piezas(x) for x in self._textos if len(x) <= _TOPE_TEXTO]
+            if not clave or not all(_seguidas(t, listas) for t in resto):
+                return None
+        if clave and not resto:
+            return clave, None                       # (la carpeta de siempre sola: como su alias)
+        base = B.carpeta_conocida(clave) if clave else B.casa()
+        if not base or not os.path.isdir(base):
+            return None, f"«{_plano(s, 60)}» no existe."
+        real, motivo = self._buscar_en_disco(os.path.realpath(base), resto, s)
+        if motivo:
+            return None, motivo
+        return self._poner_ref(real)
+
+    def _buscar_en_disco(self, base, trozos, s):
+        """(H1) La ruta de `trozos` dentro de `base`: cada trozo, primero tal cual; si no está, la ÚNICA entrada de su
+        carpeta que se escribe igual sin mirar mayúsculas ni tildes (lo mira el programa por dentro: al modelo no se le
+        enseña qué más hay; y nunca se mira dentro de un enlace que sale de `base`). Tiene que existir entera (lo nuevo
+        va en «nombre», nunca en un sitio). Los enlaces, las zonas vedadas y los permisos los decide pc_base al usarla,
+        como con cualquier ruta. (ruta, None) o (None, motivo para el modelo, sin listar nada)."""
+        actual = base
+        for t in trozos:
+            cand = os.path.join(actual, t)
+            if os.path.lexists(cand) or os.path.lexists(unicodedata.normalize("NFD", cand)):
+                actual = cand if os.path.lexists(cand) else unicodedata.normalize("NFD", cand)
+                continue
+            nombres = []
+            if os.path.isdir(actual) and B._dentro(os.path.realpath(actual), base):
+                B._guardia(actual)
+                try:
+                    nombres = os.listdir(actual)
+                except OSError:
+                    nombres = []
+            iguales = [n for n in nombres if _doblar(unicodedata.normalize("NFC", n)) == _doblar(t)]
+            if len(iguales) > 1:
+                return None, (f"«{_plano(s, 60)}»: hay más de una que se escribe así con otras mayúsculas o tildes; "
+                              "pregunta a la persona cuál es.")
+            if iguales:
+                actual = os.path.join(actual, iguales[0])
+            else:
+                return None, (f"«{_plano(s, 60)}» no existe (no he mirado qué más hay). Pregunta a la persona dónde "
+                              "está o usa una referencia del RESULTADO.")
+        return actual, None
+
     def _url_del_alumno(self, url):
-        u = _sin_esquema(url)
-        return bool(u) and any(_sin_esquema(x) == u for x in self._trozos if "." in x)
+        return any(_misma_web(x, url) for x in self._trozos if "." in x)      # (H3: la suya, entera)
 
     # ------------------------------------------------------------ piezas
 
@@ -736,6 +886,11 @@ class Sesion:
             a, m = None, "argumentos que no se entienden"
         if m or not isinstance(a, dict):
             return None, f"{d}.{op}: {_plano(m or 'argumentos que no se entienden', 300)}"
+        if (d, op) == ("sistema", "equipo") and a.get("nombre") and \
+                not any(getattr(mod, "pide_nombre", lambda x: False)(x) for x in self._textos):
+            # (H4: el nombre del equipo suele llevar el de la persona: solo si ella lo ha preguntado)
+            return None, (f"{d}.{op}: «nombre» solo si la persona ha preguntado cómo se llama su equipo; "
+                          "pídelo sin «nombre».")
         nivel, m = self._nivel(d, op, mod, a)
         if m:
             return None, f"{d}.{op}: {_plano(m, 300)}"
@@ -788,10 +943,15 @@ class Sesion:
         if s == "~" or getattr(B, "_alias", lambda x: None)(s):
             return s, None
         if _parece_ruta(s):
+            de_ella = self._de_la_persona(s)                # (H1: la ruta de la persona, aunque venga un poco distinta)
+            if de_ella is not None:
+                return de_ella
             if self._del_alumno(s):
                 return self._ref_alumno(s)
-            return None, (f"«{_plano(s, 60)}» es una ruta: no escribas rutas; usa una referencia del RESULTADO (c1, a3) "
-                          "o una carpeta de siempre (descargas, documentos, escritorio, imagenes, practicas).")
+            return None, (f"«{_plano(s, 60)}» es una ruta que no ha escrito la persona: no escribas rutas. Usa una "
+                          "referencia del RESULTADO (c1, a3), una carpeta de siempre (descargas, documentos, escritorio, "
+                          "imagenes, practicas) o una carpeta de siempre seguida de nombres que la persona haya escrito "
+                          "tal cual en esta tarea (documentos/Nombre).")
         return s, None
 
     def _ref_alumno(self, s):
@@ -802,6 +962,9 @@ class Sesion:
             return None, _plano(error[1]["obs"], 200)
         if not os.path.lexists(cand) and not os.path.isdir(os.path.dirname(cand)):
             return None, f"«{_plano(s, 60)}» no existe: mira antes con archivos.listar."
+        return self._poner_ref(cand)
+
+    def _poner_ref(self, cand):
         prefijo = "c" if os.path.isdir(cand) else "a"
         try:
             return self.ctx.refs.poner(prefijo, cand, B.vista(cand)), None
@@ -911,23 +1074,9 @@ class Sesion:
         red al empezar (nombre, tamaño de la descarga…), y eso ya puede llevarse un dato fuera."""
         a = p.args
         if (p.dominio, p.op) == ("navegador", "abrir") and isinstance(a.get("url"), str):
-            url = a["url"]
-            if self._url_del_alumno(url):
-                return ""
-            host = (urllib.parse.urlsplit(url).hostname or "").lower().rstrip(".")
-            if self._leido:
-                return url                       # (ya se ha leído algo del ordenador: la dirección entera, del alumno)
-            if not host or B.ip_de_host(host) or host in self._hosts or host in _sitios_conocidos():
-                return ""
-            try:
-                N = importlib.import_module("pc_navegador")
-                if host in N._concedidos(self.ctx):
-                    return ""
-            except B.PruebaTocaOrdenador:
-                raise
-            except Exception:  # noqa: BLE001
-                pass
-            return url
+            # (H3, REAL-PC-1: UNA regla, la misma para la forma vieja «que: web»: la dirección que ha escrito la persona
+            # se abre sin tarjeta; cualquier otra, con la roja, aunque sea de un sitio conocido o de su mismo sitio)
+            return "" if self._url_del_alumno(a["url"]) else a["url"]
         if (p.dominio, p.op) == ("orden", "descargar") and isinstance(a.get("url"), str):
             return "" if self._url_del_alumno(a["url"]) else a["url"]
         destinos = []
@@ -946,6 +1095,18 @@ class Sesion:
                 continue
             return x
         return ""
+
+    def _web_de_la_persona(self, p):
+        """(H3) La página que ha escrito la persona se abre sin tarjeta: tampoco la de sitio de pc_navegador (sin
+        «https://» delante, `alumno` no la había dado)."""
+        url = p.args.get("url") if (p.dominio, p.op) == ("navegador", "abrir") else None
+        if isinstance(url, str) and self._url_del_alumno(url):
+            try:
+                self._mod("navegador").dar_web(url, self.ctx)      # (con `_misma_web`, su sitio es el que escribió ella)
+            except B.PruebaTocaOrdenador:
+                raise
+            except Exception:  # noqa: BLE001
+                pass
 
     # ------------------------------------------------------------ 4b. seguir con el lote
 
@@ -984,6 +1145,7 @@ class Sesion:
                 destino = self._salida(p)
                 if destino:
                     return self._preguntar_red(p, destino)
+                self._web_de_la_persona(p)
             # 1. lo que se deshace: UNA tarjeta para la tanda
             if p.nivel == 1 and not p.permitido and not p.sin_tarjeta and p.previo is None:
                 if p.clave in self._aprobadas and not p.lectura:
@@ -1260,7 +1422,7 @@ class Sesion:
     def _apuntar(self, p, r):
         d = r.get("deshacer")
         if d and r.get("estado") == "hecho" and not any(x["id"] == d for x in self._diario):
-            self._diario.append({"id": str(d), "op": p.nombre, "texto": p.texto, "cuando": time.strftime("%H:%M")})
+            self._diario.append({"id": str(d), "op": p.nombre, "texto": _lo_hecho(p, r), "cuando": time.strftime("%H:%M")})
 
     def _resto(self):
         if not self._lote:
@@ -1340,7 +1502,7 @@ class Sesion:
         if estado != "necesita_permiso":
             self._lote = None
         out = self._dict(estado, obs, texto, tarjeta=tarjeta, parado=parado, aviso=aviso, pendiente=resto, corte=corte)
-        out["hechos"] = [{"op": q.nombre, "texto": q.texto, "estado": "hecho" if q.resultado["estado"] in ("hecho", "ya_estaba") else q.resultado["estado"],
+        out["hechos"] = [{"op": q.nombre, "texto": _lo_hecho(q, q.resultado), "estado": "hecho" if q.resultado["estado"] in ("hecho", "ya_estaba") else q.resultado["estado"],
                           "comprobado": bool(q.resultado.get("comprobado")), "deshacer": q.resultado.get("deshacer")}
                          for q in hechos]
         return out
@@ -1547,6 +1709,39 @@ def _resumen(trozo):
 def _se_deshace(q):
     """¿Lo que hace esta operación queda en el diario con su «Deshacer»?"""
     return (q.dominio == "archivos" and q.op != "deshacer") or q.dominio == "docs" or (q.dominio, q.op) == ("orden", "ajuste")
+
+
+# (H6, REAL-PC-1) Lo que dice la TARJETA antes de hacer algo y no es lo hecho: en el panel «En tu ordenador» y en la
+# línea del final no se repite (el botón «Deshacer» ya lo dice). Las más largas primero.
+_SOLO_TARJETA = (
+    "No se pisa nada; se puede deshacer.", "No es trepitja res; es pot desfer.", "Nothing is overwritten; it can be undone.",
+    "Antes te enseño la lista de lo que se moverá.", "Abans t'ensenyo la llista del que es mourà.",
+    "First I show you the list of what will move.",
+    "Se puede deshacer.", "Es pot desfer.", "It can be undone.",
+    "Se puede sacar de ahí.", "Es pot treure d'allà.", "It can be taken back out.",
+    "Ojo: esto sale de algo que he leído, no de lo que has pedido tú.",
+    "Compte: això surt d'una cosa que he llegit, no del que has demanat tu.",
+    "Careful: this comes from something I read, not from what you asked.")
+_CUANTOS = re.compile(r":\s+(\d[^.:\n]*[^.:\s])")
+
+
+def _lo_hecho(p, r):
+    """La frase de lo hecho para el panel y el final: la de la tarjeta sin lo que solo es de la tarjeta, sin el punto
+    del final y, al ordenar, con cuántos archivos ha movido («Ordenar ~/Descargas por tipo de archivo: 4 archivos en
+    3 carpetas»)."""
+    t = str(p.texto or "").strip()
+    quitado = True
+    while quitado:
+        quitado = False
+        for f in _SOLO_TARJETA:
+            if t.endswith(f):
+                t, quitado = t[:-len(f)].rstrip(" ;,"), True
+    t = t.rstrip(". ")
+    if p.nombre == "archivos.ordenar" and isinstance(r, dict) and r.get("estado") == "hecho":
+        m = _CUANTOS.search(str(r.get("texto") or "").split("\n")[0])
+        if m:
+            t += ": " + m.group(1)
+    return t
 
 
 def _sitios_conocidos():

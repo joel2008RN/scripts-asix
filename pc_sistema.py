@@ -1,7 +1,8 @@
 """pc_sistema: lo que el Asistente puede MIRAR del ordenador del alumno (capacidad F). Solo consultas, sin tarjeta.
 
 Catálogo cerrado (todas de nivel 0: miran y no cambian nada):
-    equipo     sistema, núcleo, procesador, memoria, escritorio y tiempo encendido
+    equipo     sistema, núcleo, procesador, memoria, escritorio y tiempo encendido (el nombre del equipo, solo con
+               «nombre»: true, que vale solo si la persona lo ha preguntado: `pide_nombre`)
     memoria    memoria total, libre y de intercambio
     discos     cuánto ocupa y cuánto queda en cada disco (y en cuál está la carpeta personal)
     red        IP de cada tarjeta, puerta de enlace y DNS
@@ -32,7 +33,7 @@ import pc_base as B
 # ================================================================ catálogo
 
 OPS = {
-    "equipo": {"nivel": 0, "args": (), "segundos": 10},
+    "equipo": {"nivel": 0, "args": ("nombre",), "segundos": 10},
     "memoria": {"nivel": 0, "args": (), "segundos": 5},
     "discos": {"nivel": 0, "args": (), "segundos": 10},
     "red": {"nivel": 0, "args": (), "segundos": 15},
@@ -58,21 +59,26 @@ TEXTOS = {
     "no_salio": ("No he podido mirarlo ({motivo}).", "No ho he pogut mirar ({motivo}).", "I couldn't check it ({motivo})."),
     "parado": ("Has pulsado Parar: he parado.", "Has premut Atura: he parat.", "You pressed Stop: I stopped."),
     # equipo
-    "equipo": ("Tu ordenador «{nombre}»: {so}, núcleo {nucleo} ({arq}). Procesador: {cpu} ({nucleos} núcleos). "
+    # (H4, REAL-PC-1: el nombre del equipo suele llevar el de la persona; solo sale si lo ha preguntado ella)
+    "equipo": ("Tu ordenador: {so}, núcleo {nucleo} ({arq}). Procesador: {cpu} ({nucleos} núcleos). "
                "Memoria: {mem}. Escritorio: {escritorio} ({sesion}). Encendido desde hace {encendido}.",
-               "El teu ordinador «{nombre}»: {so}, nucli {nucleo} ({arq}). Processador: {cpu} ({nucleos} nuclis). "
+               "El teu ordinador: {so}, nucli {nucleo} ({arq}). Processador: {cpu} ({nucleos} nuclis). "
                "Memòria: {mem}. Escriptori: {escritorio} ({sesion}). Encès des de fa {encendido}.",
-               "Your computer «{nombre}»: {so}, kernel {nucleo} ({arq}). Processor: {cpu} ({nucleos} cores). "
+               "Your computer: {so}, kernel {nucleo} ({arq}). Processor: {cpu} ({nucleos} cores). "
                "Memory: {mem}. Desktop: {escritorio} ({sesion}). On for {encendido}."),
+    "equipo_nombre": ("Tu ordenador se llama «{nombre}».", "El teu ordinador es diu «{nombre}».",
+                      "Your computer is called «{nombre}»."),
     "desconocido": ("no lo sé", "no ho sé", "unknown"),
     # memoria
-    "memoria": ("Tienes {total} de memoria: libres {libre} ({pct} % en uso). Intercambio: {swap_usado} usados de {swap}.",
-                "Tens {total} de memòria: lliures {libre} ({pct} % en ús). Intercanvi: {swap_usado} usats de {swap}.",
-                "You have {total} of memory: {libre} free ({pct} % in use). Swap: {swap_usado} used of {swap}."),
+    # (del lado de lo libre, como el disco: dicho de una sola manera)
+    "memoria": ("Tienes {total} de memoria: quedan libres {libre} ({pct} % libre). Intercambio: {swap_usado} usados de {swap}.",
+                "Tens {total} de memòria: en queden lliures {libre} ({pct} % lliure). Intercanvi: {swap_usado} usats de {swap}.",
+                "You have {total} of memory: {libre} free ({pct} % free). Swap: {swap_usado} used of {swap}."),
     # discos
     "discos": ("Discos: {lista}.", "Discos: {lista}.", "Disks: {lista}."),
-    "disco": ("{donde}: quedan {libre} de {total} ({pct} % ocupado)", "{donde}: queden {libre} de {total} ({pct} % ocupat)",
-              "{donde}: {libre} free of {total} ({pct} % used)"),
+    # (H5: del lado de lo libre, que es lo que se pregunta; dicho de una sola manera)
+    "disco": ("{donde}: quedan {libre} de {total} ({pct} % libre)", "{donde}: queden {libre} de {total} ({pct} % lliure)",
+              "{donde}: {libre} free of {total} ({pct} % free)"),
     "disco_casa": ("Tu carpeta personal está en «{donde}»: te quedan {libre}.",
                    "La teva carpeta personal és a «{donde}»: et queden {libre}.",
                    "Your home folder is on «{donde}»: {libre} left."),
@@ -158,6 +164,9 @@ TEXTOS = {
     # describir
     "d_equipo": ("Mirar qué ordenador es (sistema, procesador, memoria).", "Mirar quin ordinador és (sistema, processador, memòria).",
                  "Check what computer this is (system, processor, memory)."),
+    "d_equipo_nombre": ("Mirar cómo se llama este ordenador y qué ordenador es.",
+                        "Mirar com es diu aquest ordinador i quin ordinador és.",
+                        "Check what this computer is called and what computer it is."),
     "d_memoria": ("Mirar cuánta memoria hay y cuánta queda libre.", "Mirar quanta memòria hi ha i quanta en queda de lliure.",
                   "Check how much memory there is and how much is free."),
     "d_discos": ("Mirar cuánto espacio queda en los discos.", "Mirar quant espai queda als discos.", "Check how much disk space is left."),
@@ -333,9 +342,10 @@ def _memoria(args, ctx):
     d = _datos_memoria()
     if d is None:
         return B.resultado("no_puedo", _t("no_salio", ctx, motivo="/proc/meminfo"), "no_puedo: no se puede leer la memoria.")
-    texto = _t("memoria", ctx, total=_tam(d["total"], ctx), libre=_tam(d["libre"], ctx), pct=d["pct"],
+    pct = round(100 * d["libre"] / d["total"]) if d["total"] else 0
+    texto = _t("memoria", ctx, total=_tam(d["total"], ctx), libre=_tam(d["libre"], ctx), pct=pct,
                swap=_tam(d["swap"], ctx), swap_usado=_tam(d["swap_usado"], ctx))
-    primera = (f"memoria (ok): total {_tam(d['total'], None)}, libre {_tam(d['libre'], None)} ({d['pct']} % en uso), "
+    primera = (f"memoria (ok): total {_tam(d['total'], None)}, libre {_tam(d['libre'], None)} ({pct} % libre), "
                f"intercambio {_tam(d['swap_usado'], None)} de {_tam(d['swap'], None)}")
     return _ok(texto, primera, ctx)
 
@@ -384,6 +394,8 @@ def _equipo(args, ctx):
                   mem=_tam(mem["total"], ctx) if mem else desconocido, escritorio=caps["escritorio"],
                   sesion=caps["sesion"], encendido=encendido)
     texto = _t("equipo", ctx, **datos_)
+    if args.get("nombre"):
+        texto = _t("equipo_nombre", ctx, nombre=nombre) + " " + texto
     detalle = (f"sistema: {so}\nnúcleo: {nucleo} ({arq})\nprocesador: {datos_['cpu']} ({nucleos} núcleos)\n"
                f"memoria: {_tam(mem['total'], None) if mem else '?'}\nescritorio: {caps['escritorio']} ({caps['sesion']})\n"
                f"encendido: {_duracion(float(up[0]), None) if up and re.match(r'^[0-9.]+$', up[0]) else '?'}")
@@ -443,10 +455,10 @@ def _discos(args, ctx):
         if not e or not e[0]:
             continue
         total, libre = e
-        pct = round(100 * (total - libre) / total)
+        pct = round(100 * libre / total)
         donde = _donde(punto)
         filas.append(_t("disco", ctx, donde=donde, libre=_tam(libre, ctx), total=_tam(total, ctx), pct=pct))
-        lineas_obs.append(f"{donde}: libre {_tam(libre, None)} de {_tam(total, None)} ({pct} %)")
+        lineas_obs.append(f"{donde}: quedan {_tam(libre, None)} de {_tam(total, None)} ({pct} % libre)")
         if casa and (casa == punto or casa.startswith(punto.rstrip("/") + "/")) and len(punto) > largo:
             punto_casa, largo = (donde, libre), len(punto)
     if not filas:
@@ -978,6 +990,11 @@ def validar(op, args, ctx=None):
         if nombre and not _NOMBRE_PROGRAMA.match(nombre):
             return None, "«nombre» tiene que ser el nombre de un programa o paquete (letras, números, «-», «.», «+»)"
         return {"nombre": nombre}, None
+    if op == "equipo":
+        v = a.get("nombre")
+        si = v is True or (isinstance(v, (int, float)) and not isinstance(v, bool) and v == 1) or \
+            (isinstance(v, str) and B._plegar(v) in ("true", "si", "yes", "1", "nombre"))
+        return ({"nombre": True} if si else {}), None
     return {}, None
 
 
@@ -995,6 +1012,8 @@ def describir(op, args=None, idioma="es"):
     if op == "servicios":
         que = (" «" + _plano(a["nombre"], 60) + "»") if a.get("nombre") else ""
         return B.t("d_servicios", i, tabla=TEXTOS, que=que)
+    if op == "equipo" and a.get("nombre"):
+        return B.t("d_equipo_nombre", i, tabla=TEXTOS)
     if op == "programas":
         if a.get("nombre"):
             return B.t("d_programas", i, tabla=TEXTOS, nombre=_plano(a["nombre"], 60))
@@ -1038,12 +1057,44 @@ _PREGUNTAS = (
 )
 
 
+# (H4) ¿La persona pregunta cómo se llama su equipo? Solo entonces vale «nombre»: true en «equipo».
+_EQUIPO_ES = r"(?:equipo|ordenador|pc|portatil|maquina(?! virtual))"
+_EQUIPO_CA = r"(?:equip|ordinador|pc|portatil|maquina(?! virtual))"
+_PIDE_NOMBRE = re.compile(
+    r"\bhost ?name\b"
+    r"|\bcomo se llama (?:mi |el |la |este |esta )?" + _EQUIPO_ES + r"\b"
+    r"|\bque nombre tiene (?:mi |el |la |este |esta )?" + _EQUIPO_ES + r"\b"
+    r"|\bnombre (?:de |del )?(?:mi |este |esta |el |la )?" + _EQUIPO_ES + r"\b"
+    r"|\bcom es diu (?:el meu |la meva |l'|aquest |aquesta )?" + _EQUIPO_CA + r"\b"
+    r"|\bquin nom te (?:el meu |la meva |l'|aquest |aquesta )?" + _EQUIPO_CA + r"\b"
+    r"|\bnom (?:de |del )?(?:l'|el meu |la meva |aquest |aquesta |la )?" + _EQUIPO_CA + r"\b"
+    r"|\b(?:computer|pc|laptop|machine)(?:'s)? name\b|\bname of (?:my |the |this )?(?:computer|pc|laptop|machine)\b"
+    r"|\bwhat is my (?:computer|pc|laptop|machine) called\b")
+# (lo que NO es preguntarlo: cambiarlo o pedir que no se diga)
+_NO_PIDE_NOMBRE = re.compile(
+    r"\b(?:cambia|cambiar|cambiale|renombra|renombrar|pon|ponle|poner|modifica|modificar"
+    r"|canvia|canviar|canvia-li|reanomena|reanomenar|posa|posa-li|posar"
+    r"|change|rename|set)\b"
+    r"|\b(?:no|ni|nunca|never|don't|dont|do not)\b[^.?!]{0,25}\b(?:dig|digas|diguis|digui|muestr|ensenyi|ensenyis|"
+    r"tell|show|say|donis|ensenes|pongas|posis)")
+
+
+def pide_nombre(texto):
+    """¿Ese texto (de la PERSONA) pregunta el nombre de su equipo? («¿cómo se llama mi equipo?», «¿qué nombre tiene mi
+    máquina?», «quin nom té el meu ordinador», «what's my computer's name?», «hostname»). Cambiarlo («cambia el nombre
+    del equipo…») o pedir que no se diga («no me digas el nombre…») no es preguntarlo."""
+    s = B._plegar(str(texto or "").replace("’", "'"))
+    return bool(_PIDE_NOMBRE.search(s)) and not _NO_PIDE_NOMBRE.search(s)
+
+
 def entender(texto):
     """Una pregunta de siempre → (op, args) para `hacer`, o None si no es una de ellas (entonces decide el modelo).
     Reconoce castellano, catalán e inglés: «¿cuál es mi IP?», «haz ping a 8.8.8.8», «¿cuánta memoria tengo?»…"""
     s = str(texto or "").strip().lower()
     if not s or len(s) > 200:
         return None
+    if pide_nombre(s):
+        return "equipo", {"nombre": True}
     for op, patron in _PREGUNTAS:
         m = re.search(patron, s)
         if not m:

@@ -946,7 +946,7 @@ class Remate(Caso):
 
     def test_la_ruta_del_alumno_entera_y_que_exista(self):
         s = self.sesion(peticion="lee ~/Documentos/ASIX/apuntes.txt y ~/Documentos/ASIX/Nada/otro.txt")
-        r = self.pedir(s, {"op": "archivos.listar", "ref": "~/Documentos"})
+        r = self.pedir(s, {"op": "archivos.listar", "ref": "~/Documentos/AS"})
         self.assertEqual(r["estado"], "no_puedo")
         self.assertIn("es una ruta", r["obs"])
         self.assertEqual(self.pedir(s, {"op": "archivos.leer", "ref": "~/Documentos/ASIX/apuntes.txt"})["estado"], "hecho")
