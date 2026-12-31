@@ -576,9 +576,230 @@ def nat_networks():
     return out
 
 
+def dhcp_servers():
+    """Los servidores DHCP de VirtualBox («list dhcpservers»): {red: {"ip", "mask", "lower", "upper", "enabled"}}, o
+    None si VirtualBox no contesta. Cada uno empieza en su renglón «NetworkName:»; las opciones de detrás no se miran."""
+    ok, said = _vbox("list", "dhcpservers")
+    if not ok:
+        return None
+    keys = {"Dhcpd IP": "ip", "NetworkMask": "mask", "LowerIPAddress": "lower", "UpperIPAddress": "upper",
+            "Enabled": "enabled"}
+    out, cur = {}, None
+    for line in said.splitlines():
+        k, sep, v = line.partition(":")
+        k, v = k.strip(), v.strip()
+        if not sep:
+            continue
+        if k == "NetworkName":
+            cur = out.setdefault(v, {"ip": "", "mask": "", "lower": "", "upper": "", "enabled": False})
+        elif cur is not None and k in keys:
+            cur[keys[k]] = v.lower() in ("yes", "true") if k == "Enabled" else v
+    return out
+
+
+def _dhcp_range(net):
+    """(servidor, primera, última) del reparto de una red NAT: el servidor en la .2 (la de VirtualBox) y de la .100 a la
+    .200 en una /24 o mayor; en una más pequeña, de la .4 a la penúltima. None si tiene menos de 16 direcciones."""
+    import ipaddress
+    base, size = int(net.network_address), net.num_addresses
+    if size < 16:
+        return None
+    low, high = (base + 100, base + 200) if size >= 256 else (base + 4, base + size - 2)
+    return tuple(str(ipaddress.ip_address(x)) for x in (base + 2, low, high))
+
+
+def _dhcp_mine(srv, net):
+    """¿Ese servidor DHCP es de la red `net` (su dirección cae dentro)? Uno que quedó de otra red con el mismo nombre no
+    lo es. La máscara no cuenta aquí: un reparto puesto a mano con otra máscara sigue siendo de esta red (no se toca)."""
+    import ipaddress
+    try:
+        return ipaddress.ip_address(srv["ip"]) in net
+    except (TypeError, ValueError, KeyError):
+        return False
+
+
+def _dhcp_ok(srv, net, rng):
+    """¿Ese servidor DHCP es de la red `net`, está en la .2 (la de VirtualBox), con su máscara, y reparte justo `rng`,
+    encendido?"""
+    return bool(srv) and _dhcp_mine(srv, net) and srv["ip"] == rng[0] and srv["mask"] == str(net.netmask) \
+        and (srv["lower"], srv["upper"]) == rng[1:] and srv["enabled"]
+
+
+def _why(said):
+    """El renglón que cuenta de lo que ha dicho VBoxManage (el de «error:», sin la cabecera)."""
+    lines = [ln.strip() for ln in (said or "").splitlines() if ln.strip()]
+    line = next((ln for ln in lines if "error:" in ln.lower() and "details:" not in ln.lower()), lines[0] if lines else "")
+    return re.sub(r"(?i)^(VBoxManage(\.exe)?:\s*)?error:\s*", "", line)[:200] or "sin motivo"
+
+
+_NO_READ = "no puedo leer los servidores DHCP de VirtualBox"
+
+
+def _dhcp_factory(net):
+    """(primera, última) del reparto que pone VirtualBox solo al arrancar una red NAT con DHCP y sin servidor: su
+    servidor en la .2, de red+3 a la penúltima (lo midió la tercera prueba real en una /24: de la .3 a la .254)."""
+    import ipaddress
+    return (str(ipaddress.ip_address(int(net.network_address) + 3)),
+            str(ipaddress.ip_address(int(net.broadcast_address) - 1)))
+
+
+def _dhcp_plan(name, net, rng, srv):
+    """Las órdenes que dejan el servidor DHCP de la red NAT `name` como toca, y qué es: (órdenes, clase). "new": no lo
+    hay → «dhcpserver add» (la única vez que se crea). "ok": ya reparte `rng` en la .2, encendido. "change": se pone el
+    nuestro con UNA orden «dhcpserver modify»: si es de esta red, en la .2, con su máscara, con el nuestro apagado o el
+    de fábrica, solo el rango; si quedó de otra red con el mismo nombre, o está fuera de la .2 o con otra máscara con el
+    nuestro o el de fábrica, también «--server-ip», «--netmask» y «--enable» (medido: cambian aunque venga de otra
+    subred). Nunca se quita y se crea: con la red en marcha, la red ya no lleva de la mano el servidor nuevo y su
+    proceso puede quedarse suelto e impedir que vuelva a arrancar (medido). "by_hand": es de esta red con otro reparto:
+    lo ha puesto alguien a mano y no se toca (si está apagado, solo se enciende: «dhcpserver modify … --enable», medido)."""
+    server, low, high = rng
+    add = ("dhcpserver", "add", f"--network={name}", f"--server-ip={server}", f"--netmask={net.netmask}",
+           f"--lower-ip={low}", f"--upper-ip={high}", "--enable")
+    redo = [("dhcpserver", "modify", f"--network={name}", f"--server-ip={server}", f"--netmask={net.netmask}",
+             f"--lower-ip={low}", f"--upper-ip={high}", "--enable")]
+    if not srv:
+        return [add], "new"
+    if not _dhcp_mine(srv, net):
+        return redo, "change"
+    given = (srv["lower"], srv["upper"])
+    if given not in (rng[1:], _dhcp_factory(net)):
+        return ([] if srv["enabled"] else [("dhcpserver", "modify", f"--network={name}", "--enable")]), "by_hand"
+    if srv["ip"] != server or srv["mask"] != str(net.netmask):
+        return redo, "change"
+    if given == rng[1:] and srv["enabled"]:
+        return [], "ok"
+    return [("dhcpserver", "modify", f"--network={name}", f"--lower-ip={low}", f"--upper-ip={high}")
+            + (() if srv["enabled"] else ("--enable",))], "change"
+
+
+PROC = "/proc"      # de aquí se leen los procesos (solo para saber si una red NAT está en marcha)
+
+
+def _processes(comm):
+    """[argumentos] de cada proceso que se llama exactamente `comm`, o None si no se puede saber (sin /proc). Primero
+    el nombre del proceso (/proc/<pid>/comm) y solo de esos su línea de órdenes (/proc/<pid>/cmdline): un patrón sobre
+    la línea entera casaría con cualquier programa que nombre la red. Solo lee. Bajo las pruebas, nunca el de verdad.
+    También None si en ese /proc no sale este mismo programa, o si uno con ese nombre no deja leer su línea."""
+    if os.environ.get("SCRIPTS_ASIX_PRUEBAS") and os.path.realpath(PROC) == "/proc":
+        raise AssertionError("una prueba ha intentado mirar los procesos de verdad")
+    try:
+        pids = [d for d in os.listdir(PROC) if d.isdigit()]
+    except OSError:
+        return None
+    if str(os.getpid()) not in pids:      # (vacío, o el de otro espacio de procesos: no se ve nada; no se sabe)
+        return None
+    out = []
+    for pid in pids:
+        try:
+            with open(os.path.join(PROC, pid, "comm"), encoding="utf-8", errors="replace") as f:
+                if f.read().rstrip("\n") != comm:
+                    continue
+        except OSError:      # (se ha ido mientras se miraba)
+            continue
+        try:
+            with open(os.path.join(PROC, pid, "cmdline"), "rb") as f:
+                out.append([x.decode("utf-8", "replace") for x in f.read().split(b"\0") if x])
+        except OSError:
+            if os.path.isdir(os.path.join(PROC, pid)):      # (sigue ahí y no deja leer su línea: no se sabe)
+                return None
+    return out
+
+
+def _nat_running(name):
+    """¿Está en marcha la red NAT `name`? True si hay un proceso VBoxNetNAT con «--network» y ese nombre exacto (así lo
+    lanza VirtualBox, medido), False si no, None si no se puede saber. Solo para escoger la frase."""
+    lines = _processes("VBoxNetNAT")
+    if lines is None:
+        return None
+    return any(a[i:i + 2] == ["--network", name] or a[i] == f"--network={name}" for a in lines for i in range(len(a)))
+
+
+def _not_running_yet(name):
+    """La frase cuando el reparto está puesto pero su servidor DHCP no está funcionando (el «restart» dice «Failed to
+    restart the server», o se acaba de crear el servidor en una red que ya existía: «dhcpserver add» no arranca nada,
+    medido). Nunca «dhcpserver start»: arranca un servidor suelto con el que la red ya no vuelve a arrancar (medido)."""
+    running = _nat_running(name)
+    if running is False:
+        return " La red no está en marcha: lo cogerá cuando arranque."
+    if running:
+        return (" Ojo: la red está en marcha y su servidor DHCP no: el reparto empezará cuando la red vuelva a arrancar "
+                "(al apagar y encender las máquinas que la usan).")
+    return " Si la red está en marcha, el reparto empezará cuando vuelva a arrancar."
+
+
+def _restart_dhcp(name):
+    """«dhcpserver restart» de la red NAT `name`: su servidor coge lo nuevo sin parar la red (medido: «dhcpserver
+    modify» solo cambia lo guardado). Nunca «natnetwork stop/start»: cortaría la red a las máquinas que la usan. Si
+    falla con «Failed to restart the server», su servidor no está funcionando ahora (medido: esté o no la red en
+    marcha), y se dice según la red esté en marcha. Devuelve el aviso para la frase ("" si no hay nada que decir)."""
+    ok, said = _vbox("dhcpserver", "restart", f"--network={name}")
+    if ok:
+        return ""
+    if "failed to restart the server" in said.lower():
+        return _not_running_yet(name)
+    return f" No he podido reiniciar su servidor DHCP ({_why(said)}): el cambio se notará cuando la red vuelva a arrancar."
+
+
+def _set_dhcp_range(name, net, rng, existed, switched_on=False):
+    """Deja el servidor DHCP de la red NAT `name` repartiendo `rng`, mirando primero si lo hay («natnetwork add» no lo
+    crea: lo vio la prueba real con VirtualBox 7.2) y qué reparte (ver `_dhcp_plan`: un reparto puesto a mano no se
+    toca). Si el servidor ya estaba y la red también (podía estar en marcha con el reparto de antes), «dhcpserver
+    restart»; también si se le acaba de activar el DHCP (`switched_on`) a una red con servidor: «natnetwork modify --dhcp
+    on» no arranca nada (medido sin servidor; con él, sin medir) y el «restart» dice si está funcionando. Mira el resultado de cada orden y comprueba en «list dhcpservers». Devuelve ("ya", "") si ya estaba bien,
+    ("hecho", aviso) si se ha puesto y se ve, ("a_mano", (primera, última, encendido ahora, aviso)) si tiene un reparto
+    puesto a mano (y se ve), o ("no", el motivo) / ("no_on", el motivo) si no se ha podido poner o encender."""
+    have = dhcp_servers()
+    if have is None:
+        return "no", _NO_READ
+    srv = have.get(name)
+    steps, kind = _dhcp_plan(name, net, rng, srv)
+    if kind == "ok" and not switched_on:
+        return "ya", ""
+    failed = "no_on" if kind == "by_hand" else "no"
+    for step in steps:
+        ok, said = _vbox(*step)
+        if not ok:
+            return failed, _why(said)
+    restart = srv and existed and (steps or switched_on)
+    note = _restart_dhcp(name) if restart else _not_running_yet(name) if existed and kind == "new" else ""
+    have = dhcp_servers()
+    if have is None:
+        return "no", _NO_READ
+    now = have.get(name)
+    if kind == "by_hand":
+        same = bool(now) and _dhcp_mine(now, net) and now["enabled"] and \
+            (now["ip"], now["mask"], now["lower"], now["upper"]) == (srv["ip"], srv["mask"], srv["lower"], srv["upper"])
+        if not same:
+            return failed, "VirtualBox dice que sí, pero al volver a mirar no lo veo"
+        return "a_mano", (srv["lower"], srv["upper"], bool(steps), note)
+    if not _dhcp_ok(now, net, rng):
+        return "no", "VirtualBox dice que sí, pero al volver a mirar no lo veo"
+    return "hecho", note
+
+
+def _dhcp_now(name, net, why=""):
+    """Lo que reparte ahora la red NAT `name`, solo lo que se ve en «list dhcpservers» (si no se puede leer, no se sabe:
+    tampoco si lo que ha fallado antes era leerlos, `why`)."""
+    have = None if why == _NO_READ else dhcp_servers()
+    srv = (have or {}).get(name)
+    if have is None:
+        return "No sé qué rango reparte la red"
+    if not srv:      # (sin servidor, VirtualBox crea el suyo al arrancar la red, con su rango: lo midió la prueba real)
+        return "La red funciona y las direcciones las reparte VirtualBox con su rango por defecto"
+    if not _dhcp_mine(srv, net):
+        return f"Le ha quedado el servidor DHCP de otra red con el mismo nombre ({srv['ip'] or '?'}): no sé qué reparte"
+    if not srv["enabled"]:
+        return "Su servidor DHCP está apagado: puede que no reparta direcciones"
+    if srv["lower"] and srv["upper"]:
+        return f"La red funciona y sigue repartiendo de la {srv['lower']} a la {srv['upper']}"
+    return "No sé qué rango reparte la red"
+
+
 def nat_network(name, cidr):
-    """Deja creada en VirtualBox la red NAT `name` con esa dirección y el reparto de direcciones (DHCP) activado.
-    Devuelve una frase que cuenta lo que ha hecho. No cambia una red que ya existe con otra dirección."""
+    """Deja creada en VirtualBox la red NAT `name` con esa dirección y el reparto de direcciones (DHCP) activado, de la
+    .100 a la .200 (en una red pequeña, de la .4 a la penúltima). Devuelve una frase que cuenta lo que ha hecho: el
+    rango solo si se ha comprobado en «list dhcpservers»; si no se ha podido poner, la red sirve igual (tiene DHCP) y la
+    frase lo dice. No cambia una red que ya existe con otra dirección."""
     import ipaddress
     try:
         net = ipaddress.ip_network(cidr.strip(), strict=True)
@@ -586,8 +807,12 @@ def nat_network(name, cidr):
             raise ValueError
     except ValueError:
         raise VMError(f"«{cidr}» no es una dirección de red válida (por ejemplo 22.22.22.0/24).") from None
-    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9 _.-]{0,40}", name):
+    # (sin espacio al final: VirtualBox lo guarda, pero al leer sus listas se pierde y se mezclaría con otra red)
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9 _.-]{0,40}", name) or name.endswith(" "):
         raise VMError(f"«{name}» no vale como nombre de red: solo letras, números, espacios, guiones y puntos.")
+    if name.casefold().startswith("hostinterfacenetworking-"):      # (el servidor DHCP de una red solo anfitrión)
+        raise VMError(f"«{name}» no vale como nombre de red NAT: así llama VirtualBox al reparto de una red solo "
+                      "anfitrión.")
     have = nat_networks().get(name)
     if have:
         if have["network"] != str(net):
@@ -597,22 +822,34 @@ def nat_network(name, cidr):
             ok, said = _vbox("natnetwork", "modify", "--netname", name, "--dhcp", "on")
             if not ok:
                 raise VMError(f"La red «{name}» existe pero no he podido activarle el DHCP: {said[:200]}")
-            return f"La red NAT «{name}» ({net}) ya existía; le he activado el DHCP."
-        return f"La red NAT «{name}» ({net}, con DHCP) ya existía."
-    ok, said = _vbox("natnetwork", "add", "--netname", name, "--network", str(net), "--enable", "--dhcp", "on")
-    if not ok:
-        raise VMError(f"VirtualBox no ha dejado crear la red NAT «{name}»: {said[:200]}")
+            did = f"La red NAT «{name}» ({net}) ya existía; le he activado el DHCP"
+        else:
+            did = f"La red NAT «{name}» ({net}, con DHCP) ya existía"
+    else:
+        ok, said = _vbox("natnetwork", "add", "--netname", name, "--network", str(net), "--enable", "--dhcp", "on")
+        if not ok:
+            raise VMError(f"VirtualBox no ha dejado crear la red NAT «{name}»: {said[:200]}")
+        did = f"He creado en VirtualBox la red NAT «{name}» ({net}) con DHCP"
     # VirtualBox reparte desde la .3, que es una dirección suya (su servidor de nombres): Windows la rechaza por
     # «dirección en uso». Se reparte de la .100 a la .200 y quedan libres las bajas para las IP fijas de la práctica.
-    base, size = int(net.network_address), net.num_addresses
-    low, high = (base + 100, base + 200) if size >= 256 else (base + 4, base + size - 2)
-    if size >= 16:
-        _vbox("dhcpserver", "modify", f"--network={name}", f"--lower-ip={ipaddress.ip_address(low)}",
-              f"--upper-ip={ipaddress.ip_address(high)}")
-        _vbox("natnetwork", "stop", "--netname", name)
-        _vbox("natnetwork", "start", "--netname", name)
-    return (f"He creado en VirtualBox la red NAT «{name}» ({net}) con DHCP, que reparte de la "
-            f"{ipaddress.ip_address(low)} a la {ipaddress.ip_address(high)}.")
+    rng = _dhcp_range(net)
+    if not rng:
+        return did + "."
+    state, said = _set_dhcp_range(name, net, rng, existed=bool(have), switched_on=bool(have) and not have["dhcp"])
+    low, high = rng[1:]
+    if state == "no":      # la red está y tiene DHCP: la práctica sigue, pero sin prometer un rango que no se ve
+        return (f"{did}, pero no he podido ponerle el reparto de la {low} a la {high} ({said}). {_dhcp_now(name, net, said)}. "
+                "Si una máquina Windows dice «dirección en uso», ponle la IP a mano.")
+    if state == "no_on":
+        return f"{did}, pero no he podido encender su servidor DHCP ({said}). {_dhcp_now(name, net, said)}."
+    if state == "a_mano":      # (el reparto, tal como se ha leído en «list dhcpservers»)
+        lo, hi, on, note = said
+        lead = "; le he encendido su servidor DHCP, que reparte" if on else "; reparte" if have and have["dhcp"] \
+            else ", que reparte"
+        return f"{did}{lead} de la {lo} a la {hi} (es un reparto puesto a mano: no lo cambio).{note}"
+    if have and have["dhcp"]:
+        return did + "." if state == "ya" else f"{did}; le he puesto el reparto de la {low} a la {high}.{said}"
+    return f"{did}, que reparte de la {low} a la {high}.{said}"
 
 
 def attach_nat(vm_name, net, adapter=1):

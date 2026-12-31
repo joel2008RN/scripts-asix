@@ -9,9 +9,42 @@ o una opción que no entienda hace FALLAR la prueba (AssertionError), igual que 
 Rechaza, con los mismos mensajes, lo que rechazó el VirtualBox 7.2.22 de verdad en la primera prueba real: `storagectl`
 con menos de 4 argumentos tras la orden («Too few parameters»: «--name=SATA --portcount=2» no llega, «--name SATA
 --portcount 2» sí), `natnetwork` con uno solo tras la acción («Not enough parameters»: «remove --netname=N»),
-`dhcpserver modify` sobre una red NAT («DHCP server does not exist») y `--medium=additions` en un puerto sin lector
-(«Could not find file for the medium '<carpeta actual>/additions'»). Los errores de forma salen con la cabecera
-«Oracle VirtualBox Command Line Management Interface…» delante, como en el de verdad.
+`dhcpserver modify` sobre una red sin servidor DHCP («DHCP server does not exist») y `--medium=additions` en un puerto
+sin lector («Could not find file for the medium '<carpeta actual>/additions'»). Los errores de forma salen con la
+cabecera «Oracle VirtualBox Command Line Management Interface…» delante, como en el de verdad.
+
+El DHCP de las redes NAT, como lo midió la segunda prueba real (7.2.22): «natnetwork add --dhcp on» NO crea servidor
+DHCP (`list dhcpservers` no lo enseña: VirtualBox lo crea más tarde, al arrancar la red); «dhcpserver add --network=N»
+lo crea (y falla si ya hay uno); «dhcpserver modify» y «dhcpserver remove» sin servidor fallan («DHCP server does not
+exist» · «Failed to find DHCP server for network 'N'»); y «natnetwork remove» deja el servidor huérfano. `dhcpserver`
+entiende «--opción=valor» y «--opción valor», como el de verdad. `list dhcpservers` sale con las claves del de verdad
+(«NetworkName:», «Dhcpd IP:», «LowerIPAddress:», «UpperIPAddress:», «NetworkMask:», «Enabled:») y los renglones de
+opciones que lleva detrás.
+
+Las redes NAT EN MARCHA, como las midieron a mano la tercera y la cuarta prueba real (7.2.22). Una red arrancada tiene
+su proceso VBoxNetNAT y, si tiene DHCP, su VBoxNetDHCP con lo que tenía el servidor al arrancar (`vivos`: la dirección,
+la máscara y el reparto que está usando, que no cambian con «dhcpserver modify» hasta reiniciarlo; `archivos`: lo que
+lleva el archivo «<red>-Dhcpd.config», que se escribe al arrancarlo o reiniciarlo). Lo medido:
+  · «natnetwork start» de una red con DHCP y sin servidor crea el de fábrica (en la .2, de red+3 a la penúltima). Si
+    ya hay un VBoxNetDHCP de esa red funcionando (la red en marcha, o uno SUELTO con la red parada) falla con rc=2
+    («Cannot start DHCP server because it is already running (pid …)») y NO arranca el VBoxNetNAT.
+  · «natnetwork stop» va bien esté o no en marcha; para su VBoxNetNAT y el VBoxNetDHCP que la red lleva de la mano, y
+    los procesos que quedaron de una red quitada con ese nombre. Un VBoxNetDHCP que la red NO lleva de la mano se queda
+    vivo: el que arrancó «dhcpserver start» con la red parada, el que quedó tras un «natnetwork start» repetido, y el
+    que arrancó «dhcpserver start» tras quitar y crear el servidor («remove» + «add») con la red en marcha (la red lleva
+    de la mano el servidor con el que arrancó; `lleva`). Con ese suelto vivo, la red ya no arranca.
+  · «dhcpserver restart» solo va si su VBoxNetDHCP ESTÁ funcionando (rc=1 «Failed to restart the server» si no, también
+    con la red en marcha tras un «dhcpserver stop»); si va, entra lo nuevo (dirección, máscara y reparto).
+  · «dhcpserver start» arranca un VBoxNetDHCP también con la red parada (suelto); con uno ya funcionando, rc=1 «Failed
+    to start the server». La app no lo manda nunca: las pruebas lo exigen.
+  · «dhcpserver add» con la red en marcha no arranca ningún VBoxNetDHCP; «dhcpserver modify» cambia también la
+    dirección y la máscara del servidor; «dhcpserver stop» siempre va bien y para solo el VBoxNetDHCP;
+    «natnetwork modify --dhcp off» no quita el servidor ni para su proceso.
+  · «natnetwork remove» de una red en marcha deja sus procesos vivos y huérfanos (`huerfanos`).
+Las pruebas exigen que `procesos()` quede vacío al quitar y que `sueltos()` (los VBoxNetDHCP que «natnetwork stop» no
+pararía) quede vacío siempre. `lineas_de_procesos(nombre)` contesta como `vbox._procesos` (y `escribir_proc` monta un
+/proc fingido de verdad, en una carpeta); con `sin_proc = True`, «no se sabe». Lo que no se midió va marcado
+«(supuesto)».
 
 Se le pueden meter fallos: `fallo(("createmedium",), "VBoxManage: error: …")`, `mentira(("modifyvm", "--memory=4096"))`
 (dice que sí y no cambia nada), `sin_contestar(("clonevm",))` (tiempo agotado), `no_se_apaga = True`, y
@@ -21,6 +54,7 @@ Se le pueden meter fallos: `fallo(("createmedium",), "VBoxManage: error: …")`,
     falsa.maquina("UbuntuSrv", memoria=2048)
 """
 import copy
+import ipaddress
 import os
 import random
 import re
@@ -33,6 +67,7 @@ DESC = {"Ubuntu_64": "Ubuntu (64-bit)", "Ubuntu24_LTS_64": "Ubuntu 24.04 LTS (No
         "Windows2022_64": "Windows Server 2022 (64-bit)", "Other_64": "Other/Unknown (64-bit)"}
 ARM = {"Windows11_arm64": "Windows 11 on ARM (64-bit)", "Ubuntu_arm64": "Ubuntu (ARM 64-bit)"}
 _NICS = ("none", "null", "nat", "bridged", "intnet", "hostonly", "natnetwork")
+_CLAVES_DHCP = {"server-ip": "ip", "netmask": "mascara", "lower-ip": "de", "upper-ip": "a"}
 
 
 class _Modulo:
@@ -55,7 +90,15 @@ class VirtualBoxFalsa:
         self.carpeta = os.path.realpath(carpeta)          # la carpeta de máquinas («Default machine folder»)
         os.makedirs(self.carpeta, exist_ok=True)
         self.maquinas = {}                                # uuid → máquina (en el orden en que se registran)
-        self.natnets = {}                                 # nombre → {"red", "dhcp", "de", "a", "activa"}
+        self.natnets = {}                                 # nombre → {"red", "dhcp", "activa", "lleva"} (activa: en marcha;
+        #                                                   lleva: el número del servidor con el que arrancó, o None)
+        self.dhcps = {}                                   # red → {"ip", "mascara", "de", "a", "activo"} (list dhcpservers)
+        self._num_srv, self._siguiente = {}, 1            # red → número de su servidor (cambia al quitarlo y crearlo)
+        self.vivos = {}                                   # red → {"ip", "mascara", "de", "a", "ligado"} del VBoxNetDHCP
+        #                                                   funcionando (ligado: la red lo lleva de la mano)
+        self.archivos = {}                                # red → {"ip", "mascara", "de", "a"} de su «<red>-Dhcpd.config»
+        self.huerfanos = []                               # (proceso, red) que siguen vivos sin su red
+        self.sin_proc = False                             # no se pueden mirar los procesos (sin /proc)
         self.hostonly = {}                                # vboxnetN → {"ip", "mascara", "dhcp"}
         self.medios = {}                                  # uuid → {"ruta", "mb"} (los discos que VirtualBox conoce)
         self.puentes = [{"nombre": "eth0", "activa": True, "wifi": False}, {"nombre": "wlan0", "activa": False, "wifi": True}]
@@ -86,10 +129,13 @@ class VirtualBoxFalsa:
         parches = [mock.patch.object(vbox, "_vbox", self), mock.patch.object(vbox, "MEMINFO", meminfo),
                    mock.patch.object(vbox, "shutil", _Modulo(vbox.shutil, disk_usage=libre)),
                    mock.patch.object(vbox, "time", _Modulo(vbox.time, sleep=lambda _s: None)),
-                   mock.patch.object(vbox, "os", _Modulo(vbox.os, cpu_count=lambda: 8))]
+                   mock.patch.object(vbox, "os", _Modulo(vbox.os, cpu_count=lambda: 8)),
+                   mock.patch.object(vbox, "_procesos", self.lineas_de_procesos)]      # (nunca el /proc de verdad)
         try:
             import vm
             parches.append(mock.patch.object(vm, "default_interface", lambda: "eth0"))
+            if hasattr(vm, "_processes"):
+                parches.append(mock.patch.object(vm, "_processes", self.lineas_de_procesos))
         except ImportError:
             pass
         for p in parches:
@@ -139,8 +185,102 @@ class VirtualBoxFalsa:
         self.medios[u] = {"ruta": ruta, "mb": mb}
         return u
 
-    def natnet(self, nombre, red, dhcp=True):
-        self.natnets[nombre] = {"red": red, "dhcp": dhcp, "de": "", "a": "", "activa": True}
+    def natnet(self, nombre, red, dhcp=True, activa=False):
+        """Una red NAT, sin servidor DHCP (como la deja «natnetwork add»: el servidor se pone con `servidor_dhcp`).
+        `activa`: ya en marcha (como si se hubiera arrancado ya con su servidor, que hay que poner antes)."""
+        self.natnets[nombre] = {"red": red, "dhcp": dhcp, "activa": False, "lleva": None}
+        if activa:
+            self.arrancar(nombre)
+
+    def arrancar(self, nombre):
+        """Lo que hace «natnetwork start» con una red parada (también para montar el escenario): su VBoxNetNAT y, si
+        tiene DHCP, su VBoxNetDHCP, que lleva de la mano; si no tiene servidor, VirtualBox crea el de fábrica (medido)."""
+        n = self.natnets[nombre]
+        n["activa"], n["lleva"] = True, None
+        if not n["dhcp"]:      # (sin DHCP en la red no arranca su servidor aunque lo tenga: supuesto)
+            return
+        if nombre not in self.dhcps:
+            red = ipaddress.ip_network(n["red"])
+            base, ultima = int(red.network_address), int(red.broadcast_address)
+            ip, de, a = (str(ipaddress.ip_address(x)) for x in (base + 2, base + 3, ultima - 1))
+            self.servidor_dhcp(nombre, ip, de, a, str(red.netmask))
+        if self.dhcps[nombre]["activo"]:      # (con el servidor apagado no arranca su proceso: supuesto)
+            n["lleva"] = self._num(nombre)
+            self._lanzar_dhcp(nombre, ligado=True)
+
+    def _num(self, red):
+        """El número del servidor de `red` (uno puesto a mano en `dhcps` también tiene el suyo)."""
+        if red not in self._num_srv:
+            self._num_srv[red], self._siguiente = self._siguiente, self._siguiente + 1
+        return self._num_srv[red]
+
+    def _lanzar_dhcp(self, red, ligado):
+        """Un VBoxNetDHCP de la red `red` funcionando con lo que tiene ahora su servidor (y su archivo, escrito)."""
+        foto = {k: self.dhcps[red][k] for k in ("ip", "mascara", "de", "a")}
+        self.vivos[red] = dict(foto, ligado=ligado)
+        self.archivos[red] = foto
+
+    def procesos(self):
+        """Los procesos de red de VirtualBox que quedan vivos: [(«VBoxNetNAT» o «VBoxNetDHCP», red)]."""
+        return ([("VBoxNetNAT", n) for n, v in self.natnets.items() if v["activa"]]
+                + [("VBoxNetDHCP", r) for r in self.vivos] + list(self.huerfanos))
+
+    def sueltos(self):
+        """Los VBoxNetDHCP que «natnetwork stop» ya no pararía (y con los que su red no vuelve a arrancar): los que la red
+        no lleva de la mano, los de una red parada y los huérfanos. Tiene que quedar vacío."""
+        return ([("VBoxNetDHCP", r) for r, v in self.vivos.items()
+                 if not v["ligado"] or not self.natnets.get(r, {}).get("activa")] + list(self.huerfanos))
+
+    def reparto(self, red):
+        """(de, a) que está repartiendo ahora el VBoxNetDHCP de `red`, o None si no está funcionando."""
+        v = self.vivos.get(red)
+        return (v["de"], v["a"]) if v else None
+
+    def lineas_de_procesos(self, nombre):
+        """Como `vbox._procesos`: [argumentos] de cada proceso llamado exactamente `nombre`, con la forma medida
+        («…/VBoxNetNAT --network <red>» · «…/VBoxNetDHCP --comment <red> --config …/<red>-Dhcpd.config --log …»).
+        None con `sin_proc` (no se sabe)."""
+        if self.sin_proc:
+            return None
+        cfg = "/home/USUARIO/.config/VirtualBox"
+        lineas = {"VBoxNetNAT": lambda r: ["/usr/lib/virtualbox/VBoxNetNAT", "--network", r],
+                  "VBoxNetDHCP": lambda r: ["/usr/lib/virtualbox/VBoxNetDHCP", "--comment", r, "--config",
+                                            f"{cfg}/{r}-Dhcpd.config", "--log", f"{cfg}/{r}-Dhcpd.log"]}
+        return [lineas[p](r) for p, r in self.procesos() if p == nombre]
+
+    def escribir_proc(self, carpeta):
+        """Un /proc fingido en `carpeta` con estos procesos (un directorio por pid con «comm» y «cmdline», separado
+        por ceros como el de verdad) y otros que lo parecen sin serlo: un programa cualquiera que lleva en su línea
+        «VBoxNetNAT --network <red>» con cada red, y entradas que no son procesos. Sale también este mismo programa
+        (como en el de verdad: si no sale, la app no se fía de lo que ve). Devuelve la carpeta."""
+        os.makedirs(carpeta, exist_ok=True)
+        pid = 4000
+        todos = [(p, a) for p in ("VBoxNetNAT", "VBoxNetDHCP") for a in self.lineas_de_procesos(p) or []]
+        todos += [("python3", ["python3", "mirar.py", "VBoxNetNAT", "--network", n]) for n in self.natnets]
+        yo = os.getpid()
+        os.makedirs(os.path.join(carpeta, str(yo)), exist_ok=True)
+        with open(os.path.join(carpeta, str(yo), "comm"), "w", encoding="utf-8") as f:
+            f.write("python3\n")
+        with open(os.path.join(carpeta, str(yo), "cmdline"), "wb") as f:
+            f.write(b"python3\0-m\0unittest\0")
+        for comm, args in todos:
+            pid += 1 + (pid + 1 == yo)
+            os.makedirs(os.path.join(carpeta, str(pid)))
+            with open(os.path.join(carpeta, str(pid), "comm"), "w", encoding="utf-8") as f:
+                f.write(comm + "\n")
+            with open(os.path.join(carpeta, str(pid), "cmdline"), "wb") as f:
+                f.write(b"\0".join(x.encode() for x in args) + b"\0")
+        os.makedirs(os.path.join(carpeta, "self"), exist_ok=True)
+        os.makedirs(os.path.join(carpeta, str(pid + 1 + (pid + 1 == yo))), exist_ok=True)      # (uno que se ha ido)
+        with open(os.path.join(carpeta, "meminfo"), "w", encoding="utf-8") as f:
+            f.write("MemTotal: 1 kB\n")
+        return carpeta
+
+    def servidor_dhcp(self, red, ip, de, a, mascara="255.255.255.0", activo=True):
+        """Un servidor DHCP de VirtualBox para la red `red` (exista o no esa red: así quedan los huérfanos). Es un
+        servidor nuevo (con su número): una red en marcha no lleva de la mano el que se cree después."""
+        self.dhcps[red] = {"ip": ip, "mascara": mascara, "de": de, "a": a, "activo": activo}
+        self._num_srv[red], self._siguiente = self._siguiente, self._siguiente + 1
 
     def red_solo_anfitrion(self, nombre="vboxnet0", ip="192.168.56.1"):
         self.hostonly[nombre] = {"ip": ip, "mascara": "255.255.255.0", "dhcp": False}
@@ -291,6 +431,13 @@ class VirtualBoxFalsa:
         if que in ("natnets", "natnetworks"):
             return "".join(f"Name:         {n}\nNetwork:      {v['red']}\nGateway:      x\nDHCP Server:  "
                            f"{'Yes' if v['dhcp'] else 'No'}\nIPv6:         No\n\n" for n, v in self.natnets.items())
+        if que == "dhcpservers":
+            return "".join(f"NetworkName:    {n}\nDhcpd IP:       {v['ip']}\nLowerIPAddress: {v['de']}\n"
+                           f"UpperIPAddress: {v['a']}\nNetworkMask:    {v['mascara']}\n"
+                           f"Enabled:        {'Yes' if v['activo'] else 'No'}\nGlobal Configuration:\n"
+                           "    minLeaseTime:     default\n    defaultLeaseTime: default\n    maxLeaseTime:     default\n"
+                           f"    Forced options:   None\n    Suppressed opts.: None\n        1/legacy: {v['mascara']}\n"
+                           "Groups:               None\nIndividual Configs:   None\n\n" for n, v in self.dhcps.items())
         if que == "hostonlyifs":
             return "".join(f"Name:            {n}\nDHCP:            {'Enabled' if v['dhcp'] else 'Disabled'}\n"
                            f"IPAddress:       {v['ip']}\nNetworkMask:     {v['mascara']}\nStatus:          Down\n\n"
@@ -780,23 +927,105 @@ class VirtualBoxFalsa:
                 return False, "", "VBoxManage: error: NATNetwork server already exists"
             self.natnet(nombre, o["network"], dhcp=o["dhcp"] == "on")
         elif accion == "modify" and set(o) == {"netname", "dhcp"} and o["dhcp"] in ("on", "off") and nombre in self.natnets:
+            # (con «off» el servidor y su proceso siguen: medido; con «on» en una red en marcha no arranca ningún
+            # VBoxNetDHCP: medido sin servidor, y supuesto con él)
             self.natnets[nombre]["dhcp"] = o["dhcp"] == "on"
         elif accion == "remove" and set(o) == {"netname"}:
             if nombre not in self.natnets:
                 return False, "", f"VBoxManage: error: Failed to find the NAT network '{nombre}'"
-            del self.natnets[nombre]
+            if self.natnets[nombre]["activa"]:      # en marcha: sus procesos se quedan vivos y huérfanos (medido)
+                self.huerfanos.append(("VBoxNetNAT", nombre))
+                if self.vivos.pop(nombre, None):      # (el que no lleva de la mano, igual: supuesto)
+                    self.huerfanos.append(("VBoxNetDHCP", nombre))
+            del self.natnets[nombre]          # (su servidor DHCP se queda: lo vio la prueba real)
+        elif accion == "start" and set(o) == {"netname"}:
+            if nombre not in self.natnets:
+                return False, "", f"VBoxManage: error: Failed to find the NAT network '{nombre}'"
+            # con un VBoxNetDHCP de esa red ya funcionando (la red en marcha, o uno suelto con ella parada): rc=2 y no
+            # arranca el VBoxNetNAT (medido); el que ya estaba deja de ir de la mano de la red (medido: un «stop»
+            # después no lo para). En marcha sin VBoxNetDHCP: lo mismo (supuesto)
+            if nombre in self.vivos or self.natnets[nombre]["activa"]:
+                if nombre in self.vivos:
+                    self.vivos[nombre]["ligado"] = False
+                return False, "", "VBoxManage: error: Cannot start DHCP server because it is already running (pid 4242)"
+            self.arrancar(nombre)
+        elif accion == "stop" and set(o) == {"netname"}:
+            if nombre not in self.natnets:      # (lo que dijo tras quitar la red: medido)
+                return False, "", "VBoxManage: error: NATNetwork server does not exist"
+            self.natnets[nombre].update(activa=False, lleva=None)      # (rc=0 también si estaba parada: medido)
+            # (y para los que quedaron de una red quitada con el mismo nombre: medido)
+            self.huerfanos = [h for h in self.huerfanos if h[1] != nombre]
+            if self.vivos.get(nombre, {}).get("ligado"):      # el que no lleva de la mano sigue vivo (medido)
+                del self.vivos[nombre]
         else:
             raise _NoEntiendo
         return None
 
     def _o_dhcpserver(self, a):
+        # (las dos formas valen en el de verdad: «--network=N» y «--network N»)
         accion = a[1] if len(a) > 1 else ""
-        o = self._opciones(a[2:])
-        if accion == "modify" and o.get("network") in self.natnets:      # (la red NAT lleva su DHCP: no hay otro)
-            return False, "", "VBoxManage: error: DHCP server does not exist"
-        if accion == "add" and set(o) == {"interface", "server-ip", "netmask", "lower-ip", "upper-ip", "enable"} \
-                and o["interface"] in self.hostonly:
-            self.hostonly[o["interface"]]["dhcp"] = True
+        o = self._opciones_dos_formas(a[2:], sueltas=("enable", "disable"))
+        if o is None:
+            return self._sintaxis("dhcpserver", "Missing value")
+        if "netname" in o and "network" not in o:      # («--netname» es otro nombre de «--network»)
+            o["network"] = o.pop("netname")
+        if ("network" in o) == ("interface" in o):
+            raise _NoEntiendo
+        # el servidor de una red solo anfitrión se llama «HostInterfaceNetworking-vboxnetN»
+        red = o.get("network") or f"HostInterfaceNetworking-{o['interface']}"
+        hay = self.dhcps.get(red)
+        valores = {k: o[k] for k in ("server-ip", "netmask", "lower-ip", "upper-ip") if k in o}
+        if not set(o) <= {"network", "interface", "server-ip", "netmask", "lower-ip", "upper-ip", "enable", "disable"} \
+                or ("enable" in o and "disable" in o):
+            raise _NoEntiendo
+        if accion == "add":
+            if len(valores) != 4:
+                raise _NoEntiendo
+            if "interface" in o and o["interface"] not in self.hostonly:
+                raise _NoEntiendo
+            if hay:      # (el texto del de verdad, medido; rc=2)
+                return False, "", "VBoxManage: error: DHCP server already exists"
+            self.servidor_dhcp(red, valores["server-ip"], valores["lower-ip"], valores["upper-ip"], valores["netmask"],
+                               activo="enable" in o)
+            if "interface" in o:
+                self.hostonly[o["interface"]]["dhcp"] = "enable" in o
+        elif accion == "modify":
+            if not hay:
+                return False, "", "VBoxManage: error: DHCP server does not exist"
+            hay.update({_CLAVES_DHCP[k]: v for k, v in valores.items()})      # (el proceso en marcha sigue con el viejo)
+            if "enable" in o or "disable" in o:
+                hay["activo"] = "enable" in o
+        elif accion == "restart" and set(o) == {"network"}:
+            if not hay:      # (supuesto: como «modify»)
+                return False, "", "VBoxManage: error: DHCP server does not exist"
+            # solo va si su VBoxNetDHCP está funcionando: si no (la red parada, o en marcha tras un «dhcpserver stop» o
+            # tras crear el servidor), rc=1 (medido)
+            if red not in self.vivos:
+                return False, "", "VBoxManage: error: Failed to restart the server"
+            if hay["activo"]:      # entra lo nuevo: dirección, máscara y reparto (medido)
+                self._lanzar_dhcp(red, ligado=self.vivos[red]["ligado"])
+            else:      # (apagado: no vuelve a arrancar; supuesto)
+                del self.vivos[red]
+        elif accion == "start" and set(o) == {"network"}:
+            if not hay:      # (supuesto: como «modify»)
+                return False, "", "VBoxManage: error: DHCP server does not exist"
+            if red in self.vivos:      # (ya funcionando: rc=1, medido)
+                return False, "", "VBoxManage: error: Failed to start the server"
+            # arranca también con la red parada (suelto: medido); la red solo lo lleva de la mano si está en marcha y es
+            # el servidor con el que arrancó (tras «remove» + «add», no: medido)
+            n = self.natnets.get(red, {})
+            self._lanzar_dhcp(red, ligado=bool(n.get("activa")) and n.get("lleva") == self._num(red))
+        elif accion == "stop" and set(o) == {"network"}:
+            if not hay:      # (supuesto: como «remove»)
+                return False, "", f"VBoxManage: error: Failed to find DHCP server for network '{red}'"
+            self.vivos.pop(red, None)      # (rc=0 esté o no en marcha; para solo el VBoxNetDHCP: medido)
+        elif accion == "remove" and set(o) in ({"network"}, {"interface"}):
+            if not hay:
+                return False, "", f"VBoxManage: error: Failed to find DHCP server for network '{red}'"
+            if self.vivos.pop(red, None):      # (funcionando, su proceso se quedaría suelto: supuesto; la app lo para antes)
+                self.huerfanos.append(("VBoxNetDHCP", red))
+            del self.dhcps[red]
+            self._num_srv.pop(red, None)
         else:
             raise _NoEntiendo
         return None
@@ -821,6 +1050,8 @@ class VirtualBoxFalsa:
             if a[2] not in self.hostonly:
                 return False, "", "VBoxManage: error: Could not find interface"
             del self.hostonly[a[2]]
+            self.dhcps.pop(f"HostInterfaceNetworking-{a[2]}", None)      # (supuesto: no se ha medido en el de verdad)
+            self._num_srv.pop(f"HostInterfaceNetworking-{a[2]}", None)
             return None
         raise _NoEntiendo
 

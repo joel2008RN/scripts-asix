@@ -352,15 +352,22 @@ class Ordenes(Base):
     def test_red_nat_nueva_y_quitarla(self):
         r = vbox.hacer("red_nat", {"nombre": "RedClase", "valor": "10.0.10.0/24"})
         self.assertHecho(r)
-        self.assertEqual(self.vb.cambios(), [      # (sin «dhcpserver modify»: a una red NAT no se le pone rango)
-            ("natnetwork", "add", "--netname=RedClase", "--network=10.0.10.0/24", "--enable", "--dhcp=on")])
-        self.assertNotRegex(r["texto"], r"\.100|\.200")      # no promete un rango que no pone
+        self.assertEqual(r["texto"], "Red NAT nueva «RedClase» (10.0.10.0/24) con DHCP de la 10.0.10.100 a la "
+                                     "10.0.10.200. Hecho y comprobado.")
+        self.assertEqual(self.vb.cambios(), [      # («natnetwork add» no crea el servidor DHCP: se crea aparte)
+            ("natnetwork", "add", "--netname=RedClase", "--network=10.0.10.0/24", "--enable", "--dhcp=on"),
+            ("dhcpserver", "add", "--network=RedClase", "--server-ip=10.0.10.2", "--netmask=255.255.255.0",
+             "--lower-ip=10.0.10.100", "--upper-ip=10.0.10.200", "--enable")])
+        self.assertEqual(self.vb.dhcps["RedClase"], {"ip": "10.0.10.2", "mascara": "255.255.255.0", "de": "10.0.10.100",
+                                                     "a": "10.0.10.200", "activo": True})
         self.assertEqual(vbox.hacer("red_nat", {"nombre": "RedClase", "red": "10.0.10.0/24"})["estado"], "ya_estaba")
         r = vbox.hacer("quitar_red_nat", {"nombre": "RedClase"})
         self.assertHecho(r)
         self.assertEqual(r["nivel"], 1)                       # nadie la usa
-        self.assertEqual(self.vb.cambios()[-1], ("natnetwork", "remove", "--netname", "RedClase"))
-        self.assertEqual(self.vb.natnets, {})
+        self.assertEqual(self.vb.cambios()[-4:], [      # (parada antes, para que no le queden procesos en marcha)
+            ("natnetwork", "stop", "--netname", "RedClase"), ("dhcpserver", "stop", "--network=RedClase"),
+            ("natnetwork", "remove", "--netname", "RedClase"), ("dhcpserver", "remove", "--network=RedClase")])
+        self.assertEqual((self.vb.natnets, self.vb.dhcps), ({}, {}))
 
     def test_red_solo_anfitrion_nueva_y_quitarla(self):
         self.vb.red_solo_anfitrion("vboxnet0", "192.168.56.1")
@@ -446,7 +453,8 @@ class Ordenes(Base):
         for c in self.vb.cambios():
             if c[0] in ("modifyvm", "storageattach", "snapshot", "clonevm", "export", "startvm", "controlvm", "storagectl"):
                 self.assertRegex(c[1], UUID, c)
-            if c[0] == "storagectl" or c[:2] == ("natnetwork", "remove"):      # cuentan argumentos: «--opción valor»
+            if c[0] == "storagectl" or c[:2] in (("natnetwork", "remove"), ("natnetwork", "start"), ("natnetwork", "stop")):
+                # (cuentan argumentos: «--opción valor»)
                 resto = list(c[2:])
                 while resto:
                     self.assertTrue(resto[0].startswith("--") and "=" not in resto[0], c)
@@ -1284,22 +1292,31 @@ class PruebaReal(Base):
         self.assertIn("ha quedado: el disco «~/VirtualBox VMs/UbuntuSrv/UbuntuSrv-disco2.vdi», sin conectar", r["texto"])
         self.assertIn("la controladora «SATA» de «UbuntuSrv» con 3 puertos (antes 2", r["texto"])
 
-    def test_red_nat_solo_enciende_o_apaga_su_dhcp(self):
+    def test_red_nat_enciende_o_apaga_su_dhcp(self):
         r = vbox.previsto("red_nat", {"nombre": "RedClase", "valor": "10.0.10.0/24"})
-        self.assertEqual(r["texto"], "Red NAT nueva «RedClase» (10.0.10.0/24) con DHCP: las direcciones las reparte VirtualBox")
-        self.assertNotIn("dhcpserver", r["orden"])
+        self.assertEqual(r["texto"], "Red NAT nueva «RedClase» (10.0.10.0/24) con DHCP de la 10.0.10.100 a la 10.0.10.200")
+        self.assertEqual(r["orden"].splitlines(), [      # «previsto» enseña las órdenes de verdad
+            "VBoxManage natnetwork add --netname=RedClase --network=10.0.10.0/24 --enable --dhcp=on",
+            "VBoxManage dhcpserver add --network=RedClase --server-ip=10.0.10.2 --netmask=255.255.255.0 "
+            "--lower-ip=10.0.10.100 --upper-ip=10.0.10.200 --enable"])
         self.assertHecho(vbox.hacer("red_nat", {"nombre": "RedClase", "valor": "10.0.10.0/24", "modo": "sin DHCP"}))
-        self.assertEqual(self.vb.natnets["RedClase"]["dhcp"], False)
+        self.assertEqual((self.vb.natnets["RedClase"]["dhcp"], self.vb.dhcps), (False, {}))
         r = vbox.hacer("red_nat", {"nombre": "RedClase", "valor": "10.0.10.0/24"})      # sin decir nada: con DHCP
         self.assertHecho(r)
-        self.assertIn("le activo el DHCP", r["texto"])
+        self.assertIn("le activo el DHCP, de la 10.0.10.100 a la 10.0.10.200", r["texto"])
         self.assertEqual(vbox.hacer("red_nat", {"nombre": "RedClase", "valor": "10.0.10.0/24", "dhcp": True})["estado"],
                          "ya_estaba")
-        self.assertHecho(vbox.hacer("red_nat", {"nombre": "RedClase", "valor": "10.0.10.0/24", "dhcp": "off"}))
+        r = vbox.hacer("red_nat", {"nombre": "RedClase", "valor": "10.0.10.0/24", "dhcp": "off"})
+        self.assertHecho(r)
+        self.assertIn("le apago el DHCP, y le quito el servidor DHCP que quedaba de antes", r["texto"])
+        add = ("dhcpserver", "add", "--network=RedClase", "--server-ip=10.0.10.2", "--netmask=255.255.255.0",
+               "--lower-ip=10.0.10.100", "--upper-ip=10.0.10.200", "--enable")
         self.assertEqual(self.vb.cambios(), [
             ("natnetwork", "add", "--netname=RedClase", "--network=10.0.10.0/24", "--enable", "--dhcp=off"),
-            ("natnetwork", "modify", "--netname=RedClase", "--dhcp=on"),
-            ("natnetwork", "modify", "--netname=RedClase", "--dhcp=off")])
+            ("natnetwork", "modify", "--netname=RedClase", "--dhcp=on"), add,
+            ("natnetwork", "modify", "--netname=RedClase", "--dhcp=off"), ("dhcpserver", "stop", "--network=RedClase"),
+            ("dhcpserver", "remove", "--network=RedClase")])
+        self.assertEqual(self.vb.dhcps, {})
         self.assertEqual(vbox.hacer("red_nat", {"nombre": "Otra", "valor": "10.0.11.0/24", "modo": "rango"})["estado"],
                          "no_permitido")
 
@@ -1372,6 +1389,1017 @@ class PruebaReal(Base):
 
 
 # ---------------------------------------------------------------- la puerta, el cerrojo y el entorno
+
+
+# ---------------------------------------------------------------- el DHCP de las redes NAT (segunda prueba real)
+
+
+ADD_10 = ("dhcpserver", "add", "--network=RedClase", "--server-ip=10.0.10.2", "--netmask=255.255.255.0",
+          "--lower-ip=10.0.10.100", "--upper-ip=10.0.10.200", "--enable")
+MODIFY_10 = ("dhcpserver", "modify", "--network=RedClase", "--lower-ip=10.0.10.100", "--upper-ip=10.0.10.200")
+MODIFY_TODO_10 = ("dhcpserver", "modify", "--network=RedClase", "--server-ip=10.0.10.2", "--netmask=255.255.255.0",
+                  "--lower-ip=10.0.10.100", "--upper-ip=10.0.10.200", "--enable")      # (nunca quitarlo y crearlo)
+RESTART_10 = ("dhcpserver", "restart", "--network=RedClase")      # (nunca «natnetwork stop/start» para el reparto)
+PROCESOS_REAL, EN_MARCHA_REAL = vbox._procesos, vbox._red_en_marcha      # (las de verdad, con un /proc fingido)
+AVISO_EN_MARCHA = (" Ojo: la red está en marcha y su servidor DHCP no: el reparto empezará cuando la red vuelva a "
+                   "arrancar (al apagar y encender las máquinas que la usan).")
+AVISO_NO_SE = " Si la red está en marcha, el reparto empezará cuando vuelva a arrancar."
+STOP_SRV_10 = ("dhcpserver", "stop", "--network=RedClase")
+STOP_10 = ("natnetwork", "stop", "--netname", "RedClase")
+REMOVE_10 = ("natnetwork", "remove", "--netname", "RedClase")
+
+
+class DhcpRedNat(Base):
+    """El reparto de direcciones de una red NAT, como lo midió la segunda prueba real con VirtualBox 7.2.22: la red se
+    crea sin servidor DHCP, se le crea («dhcpserver add») o se le cambia («dhcpserver modify»), se comprueba en «list
+    dhcpservers», y al quitar la red se quita también su servidor."""
+
+    def red_nat(self, **datos):
+        datos = dict({"nombre": "RedClase", "valor": "10.0.10.0/24"}, **datos)
+        return vbox.hacer("red_nat", datos)
+
+    def test_la_falsa_como_el_de_verdad(self):
+        vb = self.vb
+        self.assertTrue(vb(["natnetwork", "add", "--netname=N1", "--network=10.200.79.0/24", "--enable", "--dhcp=on"])[0])
+        self.assertIn("DHCP Server:  Yes", vb(["list", "natnets"])[1])
+        self.assertEqual(vb(["list", "dhcpservers"]), (True, "", ""))      # «add --dhcp on» NO crea el servidor
+        ok, _out, err = vb(["dhcpserver", "modify", "--netname=N1", "--lower-ip=10.200.79.100", "--upper-ip=10.200.79.200"])
+        self.assertEqual((ok, err), (False, "VBoxManage: error: DHCP server does not exist"))
+        add = ["dhcpserver", "add", "--network=N1", "--server-ip=10.200.79.2", "--netmask=255.255.255.0",
+               "--lower-ip=10.200.79.100", "--upper-ip=10.200.79.200", "--enable"]
+        self.assertTrue(vb(add)[0])
+        self.assertFalse(vb(add)[0])                                       # ya existe
+        salida = vb(["list", "dhcpservers"])[1]
+        for renglon in ("NetworkName:    N1", "Dhcpd IP:       10.200.79.2", "LowerIPAddress: 10.200.79.100",
+                        "UpperIPAddress: 10.200.79.200", "NetworkMask:    255.255.255.0", "Enabled:        Yes"):
+            self.assertIn(renglon, salida.splitlines())
+        # con espacios también vale; y con servidor, «modify» cambia el rango
+        self.assertTrue(vb(["dhcpserver", "add", "--network", "N2", "--server-ip", "10.201.79.2", "--netmask",
+                            "255.255.255.0", "--lower-ip", "10.201.79.100", "--upper-ip", "10.201.79.200", "--enable"])[0])
+        self.assertTrue(vb(["dhcpserver", "modify", "--network=N1", "--lower-ip=10.200.79.110", "--upper-ip=10.200.79.120"])[0])
+        self.assertEqual((vb.dhcps["N1"]["de"], vb.dhcps["N1"]["a"]), ("10.200.79.110", "10.200.79.120"))
+        self.assertTrue(vb(["natnetwork", "remove", "--netname", "N1"])[0])
+        self.assertIn("N1", vb.dhcps)                                      # huérfano
+        self.assertTrue(vb(["dhcpserver", "remove", "--network=N1"])[0])
+        ok, _out, err = vb(["dhcpserver", "remove", "--network=N1"])
+        self.assertEqual((ok, err), (False, "VBoxManage: error: Failed to find DHCP server for network 'N1'"))
+        self.assertTrue(vb(["dhcpserver", "remove", "--network", "N2"])[0])
+        self.assertEqual(vb.dhcps, {})
+
+    def test_la_falsa_con_redes_en_marcha_como_el_de_verdad(self):
+        vb = self.vb
+        vb.natnet("N1", "10.200.79.0/24")
+        start, stop = ["natnetwork", "start", "--netname", "N1"], ["natnetwork", "stop", "--netname", "N1"]
+        srv_stop, srv_start = ["dhcpserver", "stop", "--network=N1"], ["dhcpserver", "start", "--network=N1"]
+        restart = ["dhcpserver", "restart", "--network=N1"]
+        ya_va = (False, "", "VBoxManage: error: Cannot start DHCP server because it is already running (pid 4242)")
+        no_reinicia = (False, "", "VBoxManage: error: Failed to restart the server")
+        self.assertTrue(vb(start)[0])      # sin servidor: VirtualBox pone el de fábrica
+        self.assertEqual(vb.dhcps["N1"], {"ip": "10.200.79.2", "mascara": "255.255.255.0", "de": "10.200.79.3",
+                                          "a": "10.200.79.254", "activo": True})
+        self.assertEqual(sorted(vb.procesos()), [("VBoxNetDHCP", "N1"), ("VBoxNetNAT", "N1")])
+        self.assertEqual(vb.lineas_de_procesos("VBoxNetNAT"), [["/usr/lib/virtualbox/VBoxNetNAT", "--network", "N1"]])
+        self.assertEqual(vb.lineas_de_procesos("VBoxNetDHCP")[0][1:3], ["--comment", "N1"])
+        self.assertEqual(vb.sueltos(), [])
+        self.assertEqual(vb(start), ya_va)                            # ya en marcha: rc=2
+        self.assertTrue(vb(stop)[0])
+        self.assertEqual(vb.procesos(), [("VBoxNetDHCP", "N1")])      # (tras el «start» repetido, el DHCP queda suelto)
+        # con ese suelto la red ya no arranca (rc=2 y sin VBoxNetNAT); «dhcpserver stop» lo arregla (medido)
+        self.assertEqual(vb(start), ya_va)
+        self.assertEqual((vb.natnets["N1"]["activa"], vb.sueltos()), (False, [("VBoxNetDHCP", "N1")]))
+        self.assertTrue(vb(srv_stop)[0])
+        self.assertEqual(vb.procesos(), [])
+        self.assertTrue(vb(stop)[0])                                  # parada: también va bien
+        self.assertTrue(vb(start)[0])
+        modify = ["dhcpserver", "modify", "--network=N1", "--lower-ip=10.200.79.100", "--upper-ip=10.200.79.200"]
+        self.assertTrue(vb(modify)[0])
+        self.assertEqual((vb.dhcps["N1"]["de"], vb.reparto("N1")), ("10.200.79.100", ("10.200.79.3", "10.200.79.254")))
+        self.assertTrue(vb(restart)[0])      # funcionando: entra el rango nuevo (y su archivo lo lleva)
+        self.assertEqual((vb.reparto("N1"), vb.archivos["N1"]["de"]), (("10.200.79.100", "10.200.79.200"), "10.200.79.100"))
+        self.assertEqual(vb(["dhcpserver", "add", "--network=N1", "--server-ip=10.200.79.2", "--netmask=255.255.255.0",
+                             "--lower-ip=10.200.79.100", "--upper-ip=10.200.79.200", "--enable"]),
+                         (False, "", "VBoxManage: error: DHCP server already exists"))
+        self.assertTrue(vb(["natnetwork", "modify", "--netname=N1", "--dhcp=off"])[0])
+        self.assertEqual(("N1" in vb.dhcps, vb.reparto("N1") is not None), (True, True))      # ni lo quita ni lo para
+        vb.natnets["N1"]["dhcp"] = True
+        self.assertTrue(vb(srv_stop)[0])
+        self.assertTrue(vb(srv_stop)[0])                              # parado: también va bien
+        self.assertEqual(vb.procesos(), [("VBoxNetNAT", "N1")])
+        # la red en marcha y su servidor parado: «restart» falla (solo vale si está funcionando; medido)
+        self.assertEqual(vb(restart), no_reinicia)
+        # «dhcpserver start» lo arranca; repetido, rc=1; el de siempre va de la mano de la red: «stop» para los dos
+        self.assertTrue(vb(srv_start)[0])
+        self.assertEqual(vb(srv_start), (False, "", "VBoxManage: error: Failed to start the server"))
+        self.assertEqual(vb.sueltos(), [])
+        self.assertTrue(vb(stop)[0])
+        self.assertEqual(vb.procesos(), [])
+        self.assertEqual(vb(restart), no_reinicia)                    # la red parada
+        # «dhcpserver start» con la red parada: un servidor suelto, y con él la red no arranca (medido)
+        self.assertTrue(vb(srv_start)[0])
+        self.assertEqual((vb.procesos(), vb.sueltos()), ([("VBoxNetDHCP", "N1")], [("VBoxNetDHCP", "N1")]))
+        self.assertEqual(vb(start), ya_va)
+        self.assertTrue(vb(stop)[0])
+        self.assertEqual(vb.procesos(), [("VBoxNetDHCP", "N1")])      # «natnetwork stop» no lo para
+        self.assertTrue(vb(srv_stop)[0])
+        # quitar y crear el servidor con la red en marcha: «add» no arranca nada, «restart» falla, y el que arranca
+        # «dhcpserver start» ya no va de la mano de la red: «natnetwork stop» lo deja vivo (medido)
+        self.assertTrue(vb(start)[0])
+        self.assertTrue(vb(srv_stop)[0])
+        self.assertTrue(vb(["dhcpserver", "remove", "--network=N1"])[0])
+        self.assertTrue(vb(["dhcpserver", "add", "--network=N1", "--server-ip=10.200.79.2", "--netmask=255.255.255.0",
+                            "--lower-ip=10.200.79.110", "--upper-ip=10.200.79.120", "--enable"])[0])
+        self.assertEqual(vb.procesos(), [("VBoxNetNAT", "N1")])
+        self.assertEqual(vb(restart), no_reinicia)
+        self.assertEqual(vb.archivos["N1"]["de"], "10.200.79.100")    # (su archivo, aún el de antes)
+        self.assertTrue(vb(srv_start)[0])
+        self.assertEqual((vb.archivos["N1"]["de"], vb.sueltos()), ("10.200.79.110", [("VBoxNetDHCP", "N1")]))
+        self.assertTrue(vb(stop)[0])
+        self.assertEqual(vb.procesos(), [("VBoxNetDHCP", "N1")])
+        self.assertTrue(vb(srv_stop)[0])
+        # «modify» cambia también la dirección y la máscara, aunque venga de otra subred; con «restart» entra (medido)
+        self.assertTrue(vb(["dhcpserver", "remove", "--network=N1"])[0])
+        self.assertTrue(vb(["dhcpserver", "add", "--network=N1", "--server-ip=192.168.77.2", "--netmask=255.255.255.0",
+                            "--lower-ip=192.168.77.10", "--upper-ip=192.168.77.20", "--enable"])[0])
+        self.assertTrue(vb(["dhcpserver", "modify", "--network=N1", "--server-ip=10.200.79.2", "--netmask=255.255.255.0",
+                            "--lower-ip=10.200.79.100", "--upper-ip=10.200.79.200", "--enable"])[0])
+        self.assertEqual(vb.dhcps["N1"], {"ip": "10.200.79.2", "mascara": "255.255.255.0", "de": "10.200.79.100",
+                                          "a": "10.200.79.200", "activo": True})
+        self.assertTrue(vb(start)[0])
+        self.assertTrue(vb(["dhcpserver", "modify", "--network=N1", "--server-ip=10.200.79.5", "--netmask=255.255.0.0",
+                            "--lower-ip=10.200.79.130", "--upper-ip=10.200.79.140"])[0])
+        self.assertEqual(vb.vivos["N1"]["ip"], "10.200.79.2")         # funcionando, aún con lo de antes
+        self.assertTrue(vb(restart)[0])
+        self.assertEqual(vb.archivos["N1"], {"ip": "10.200.79.5", "mascara": "255.255.0.0", "de": "10.200.79.130",
+                                             "a": "10.200.79.140"})
+        self.assertEqual(vb.sueltos(), [])                            # (el «restart» no lo suelta de la red)
+        # quitarla en marcha deja sus procesos huérfanos; crear otra con el nombre y pararla, los para
+        self.assertTrue(vb(["natnetwork", "remove", "--netname", "N1"])[0])
+        self.assertEqual(sorted(vb.procesos()), [("VBoxNetDHCP", "N1"), ("VBoxNetNAT", "N1")])
+        self.assertEqual(vb(stop), (False, "", "VBoxManage: error: NATNetwork server does not exist"))
+        self.assertTrue(vb(["natnetwork", "add", "--netname=N1", "--network=10.200.79.0/24", "--enable", "--dhcp=on"])[0])
+        self.assertTrue(vb(stop)[0])
+        self.assertEqual(vb.procesos(), [])
+        # quitar el servidor funcionando sin pararlo deja su proceso suelto (supuesto); parado antes, no
+        self.assertTrue(vb(start)[0])
+        self.assertTrue(vb(["dhcpserver", "remove", "--network=N1"])[0])
+        self.assertEqual(sorted(vb.procesos()), [("VBoxNetDHCP", "N1"), ("VBoxNetNAT", "N1")])
+        self.assertEqual(vb.sueltos(), [("VBoxNetDHCP", "N1")])
+        vb.sin_proc = True
+        self.assertIsNone(vb.lineas_de_procesos("VBoxNetNAT"))      # sin /proc: no se sabe
+
+    def test_mirar_si_la_red_esta_en_marcha(self):
+        # con un /proc fingido de verdad (nunca el del ordenador): primero el nombre del proceso, luego sus argumentos
+        vb = self.vb
+        vb.natnet("RedClase", "10.0.10.0/24", activa=True)
+        vb.natnet("RedClase-2", "10.0.11.0/24")      # parada, con un nombre que empieza igual
+        proc = vb.escribir_proc(str(self.raiz / "proc"))
+        with mock.patch.object(vbox, "PROC", proc), mock.patch.object(vbox, "_procesos", PROCESOS_REAL):
+            self.assertEqual(vbox._procesos("VBoxNetNAT"), [["/usr/lib/virtualbox/VBoxNetNAT", "--network", "RedClase"]])
+            self.assertEqual([a[1:3] for a in vbox._procesos("VBoxNetDHCP")], [["--comment", "RedClase"]])
+            self.assertIn(["python3", "mirar.py", "VBoxNetNAT", "--network", "RedClase-2"], vbox._procesos("python3"))
+            self.assertIs(EN_MARCHA_REAL("RedClase"), True)
+            self.assertIs(EN_MARCHA_REAL("RedClase-2"), False)      # (un programa la nombra, pero no es VBoxNetNAT)
+            self.assertIs(EN_MARCHA_REAL("Red"), False)
+        with mock.patch.object(vbox, "PROC", str(self.raiz / "no-hay")), mock.patch.object(vbox, "_procesos", PROCESOS_REAL):
+            self.assertIsNone(EN_MARCHA_REAL("RedClase"))           # sin /proc: no se sabe
+        with mock.patch.object(vbox, "PROC", "/proc"), self.assertRaises(AssertionError):
+            PROCESOS_REAL("VBoxNetNAT")                             # bajo las pruebas, el de verdad nunca
+        with mock.patch.object(vbox, "PROC", proc), mock.patch.dict(os.environ, {"SCRIPTS_ASIX_PRUEBAS": ""}), \
+                mock.patch.object(vbox, "_procesos", PROCESOS_REAL):
+            self.assertIs(EN_MARCHA_REAL("RedClase"), True)         # (fuera de las pruebas, el mismo camino)
+        # un /proc en el que no sale este mismo programa (vacío, o el de otro espacio de procesos): no se sabe
+        vacio = self.raiz / "proc-vacio"
+        (vacio / "self").mkdir(parents=True)
+        with mock.patch.object(vbox, "PROC", str(vacio)), mock.patch.object(vbox, "_procesos", PROCESOS_REAL):
+            self.assertIsNone(EN_MARCHA_REAL("RedClase"))
+            self.assertIsNone(EN_MARCHA_REAL("Otra"))
+        # un VBoxNetNAT que sigue ahí y no deja leer su línea: tampoco se sabe (ni de esa red ni de otra)
+        pid = next(d for d in os.listdir(proc) if d.isdigit() and (Path(proc) / d / "comm").is_file()
+                   and (Path(proc) / d / "comm").read_text().strip() == "VBoxNetNAT")
+        (Path(proc) / pid / "cmdline").unlink()
+        (Path(proc) / pid / "cmdline").mkdir()      # (abrirlo falla, como si no dejara)
+        with mock.patch.object(vbox, "PROC", proc), mock.patch.object(vbox, "_procesos", PROCESOS_REAL):
+            self.assertIsNone(EN_MARCHA_REAL("RedClase"))
+            self.assertIsNone(EN_MARCHA_REAL("RedClase-2"))
+        self.sin_cambios()
+
+    def test_leer_los_servidores(self):
+        self.vb.red_solo_anfitrion("vboxnet0")
+        self.assertTrue(self.vb(["dhcpserver", "add", "--interface=vboxnet0", "--server-ip=192.168.56.100",
+                                 "--netmask=255.255.255.0", "--lower-ip=192.168.56.101", "--upper-ip=192.168.56.254",
+                                 "--enable"])[0])
+        self.vb.servidor_dhcp("RedClase", "10.0.10.2", "10.0.10.100", "10.0.10.200", activo=False)
+        self.assertEqual(vbox._dhcps(), {
+            "HostInterfaceNetworking-vboxnet0": {"ip": "192.168.56.100", "mascara": "255.255.255.0", "de": "192.168.56.101",
+                                                 "a": "192.168.56.254", "activo": True},
+            "RedClase": {"ip": "10.0.10.2", "mascara": "255.255.255.0", "de": "10.0.10.100", "a": "10.0.10.200",
+                         "activo": False}})
+        self.vb.fallo(("list", "dhcpservers"))
+        self.assertIsNone(vbox._dhcps())                                   # no contesta: no se sabe (no es «ninguno»)
+
+    def test_el_rango_es_el_de_vm(self):
+        import ipaddress
+        for cidr, quiero in (("10.0.10.0/24", ("10.0.10.2", "10.0.10.100", "10.0.10.200")),
+                             ("10.1.0.0/16", ("10.1.0.2", "10.1.0.100", "10.1.0.200")),
+                             ("10.0.10.64/26", ("10.0.10.66", "10.0.10.68", "10.0.10.126")),
+                             ("10.0.10.16/28", ("10.0.10.18", "10.0.10.20", "10.0.10.30")),
+                             ("10.0.10.8/29", None), ("10.0.10.4/30", None)):
+            red = ipaddress.ip_network(cidr)
+            self.assertEqual(vbox._rango_nat(red), quiero, cidr)
+            self.assertEqual(vm._dhcp_range(red), quiero, cidr)
+
+    def test_ya_estaba_mira_tambien_el_rango(self):
+        self.vb.natnet("RedClase", "10.0.10.0/24")
+        self.vb.servidor_dhcp("RedClase", "10.0.10.2", "10.0.10.100", "10.0.10.200")
+        r = self.red_nat()
+        self.assertEqual(r["estado"], "ya_estaba")
+        self.assertIn("10.0.10.0/24, con DHCP de la 10.0.10.100 a la 10.0.10.200", r["texto"])
+        self.vb.dhcps["RedClase"].update(de="10.0.10.3", a="10.0.10.254")      # el de fábrica de VirtualBox
+        self.assertEqual(vbox.previsto("red_nat", {"nombre": "RedClase", "valor": "10.0.10.0/24"})["estado"], "previsto")
+        self.vb.dhcps["RedClase"].update(de="10.0.10.100", a="10.0.10.200", activo=False)      # apagado: tampoco está bien
+        self.assertEqual(vbox.previsto("red_nat", {"nombre": "RedClase", "valor": "10.0.10.0/24"})["estado"], "previsto")
+        self.sin_cambios()
+
+    def test_red_que_existe_sin_servidor_se_le_crea(self):
+        self.vb.natnet("RedClase", "10.0.10.0/24")      # (como la deja «natnetwork add», o una versión vieja de la app)
+        r = self.red_nat()
+        self.assertHecho(r)
+        self.assertEqual(r["texto"], "La red NAT «RedClase» (10.0.10.0/24) ya existe con DHCP: le pongo el reparto de la "
+                                     "10.0.10.100 a la 10.0.10.200 (la red no está en marcha: lo cogerá cuando arranque). "
+                                     "Hecho y comprobado.")
+        self.assertEqual(self.vb.cambios(), [ADD_10])      # sin servidor de antes: ni restart ni parar la red
+
+    def test_servidor_nuevo_en_una_red_en_marcha_lo_dice(self):
+        # la red en marcha sin servidor: «dhcpserver add» no arranca ningún VBoxNetDHCP (medido) y la app no lo arranca
+        # (nunca «dhcpserver start»): lo dice, y es verdad que entra cuando la red vuelve a arrancar
+        self.vb.natnet("RedClase", "10.0.10.0/24", dhcp=False, activa=True)
+        p = vbox.previsto("red_nat", {"nombre": "RedClase", "valor": "10.0.10.0/24"})
+        self.assertEqual(p["orden"].splitlines(), [
+            "VBoxManage natnetwork modify --netname=RedClase --dhcp=on",
+            "VBoxManage dhcpserver add --network=RedClase --server-ip=10.0.10.2 --netmask=255.255.255.0 "
+            "--lower-ip=10.0.10.100 --upper-ip=10.0.10.200 --enable"])
+        r = self.red_nat()
+        self.assertHecho(r)
+        self.assertEqual(r["texto"], "La red NAT «RedClase» (10.0.10.0/24) ya existe: le activo el DHCP, de la 10.0.10.100 "
+                                     "a la 10.0.10.200. Hecho y comprobado." + AVISO_EN_MARCHA)
+        self.assertEqual(self.vb.cambios(), [("natnetwork", "modify", "--netname=RedClase", "--dhcp=on"), ADD_10])
+        self.assertEqual((self.vb.procesos(), self.vb.sueltos()), ([("VBoxNetNAT", "RedClase")], []))
+        for orden in ("stop", "start"):      # (lo que hace VirtualBox al apagar y encender las máquinas que la usan)
+            self.assertTrue(self.vb(["natnetwork", orden, "--netname", "RedClase"])[0])
+        self.assertEqual(self.vb.reparto("RedClase"), ("10.0.10.100", "10.0.10.200"))
+        # en catalán y en inglés; y si no se puede saber si está en marcha, se dice con un «si»
+        self.vb.natnets["RedClase"].update(dhcp=False)
+        self.vb.dhcps.clear()
+        self.vb.vivos.clear()
+        self.assertTrue(vbox.hacer("red_nat", {"nombre": "RedClase", "valor": "10.0.10.0/24"}, "ca")["texto"].endswith(
+            " Compte: la xarxa està en marxa i el seu servidor DHCP no: el repartiment començarà quan la xarxa torni a "
+            "arrencar (en apagar i engegar les màquines que la fan servir)."))
+        self.vb.natnets["RedClase"].update(dhcp=False)
+        self.vb.dhcps.clear()
+        self.assertIn("Careful: the network is running and its DHCP server is not",
+                      vbox.hacer("red_nat", {"nombre": "RedClase", "valor": "10.0.10.0/24"}, "en")["texto"])
+        self.vb.natnets["RedClase"].update(dhcp=False)
+        self.vb.dhcps.clear()
+        self.vb.sin_proc = True
+        r = self.red_nat()
+        self.assertHecho(r)
+        self.assertTrue(r["texto"].endswith("Hecho y comprobado." + AVISO_NO_SE), r["texto"])
+        self.assertNotIn("no está en marcha", r["texto"])
+        self.assertNotIn(("dhcpserver", "start"), [c[:2] for c in self.vb.cambios()])
+
+    def test_servidor_de_fabrica_se_cambia_sin_parar_la_red(self):
+        self.vb.natnet("RedClase", "10.0.10.0/24", activa=True)      # arrancada sin servidor: VirtualBox pone el suyo
+        self.assertEqual(self.vb.dhcps["RedClase"], {"ip": "10.0.10.2", "mascara": "255.255.255.0", "de": "10.0.10.3",
+                                                     "a": "10.0.10.254", "activo": True})
+        p = vbox.previsto("red_nat", {"nombre": "RedClase", "valor": "10.0.10.0/24"})
+        self.assertEqual(p["orden"].splitlines(), [
+            "VBoxManage dhcpserver modify --network=RedClase --lower-ip=10.0.10.100 --upper-ip=10.0.10.200",
+            "VBoxManage dhcpserver restart --network=RedClase"])
+        self.assertIn("y reinicio su servidor DHCP para que se note sin parar la red", p["texto"])
+        r = self.red_nat()
+        self.assertHecho(r)
+        self.assertEqual(r["texto"], "La red NAT «RedClase» (10.0.10.0/24) ya existe con DHCP: le pongo el reparto de la "
+                                     "10.0.10.100 a la 10.0.10.200, y reinicio su servidor DHCP para que se note sin parar "
+                                     "la red. Hecho y comprobado.")
+        self.assertEqual(self.vb.cambios(), [MODIFY_10, RESTART_10])
+        self.assertEqual(self.vb.reparto("RedClase"), ("10.0.10.100", "10.0.10.200"))      # el nuevo, ya en marcha
+        self.assertTrue(self.vb.natnets["RedClase"]["activa"])                              # y la red no se ha parado
+        self.assertEqual(self.vb.sueltos(), [])
+
+    def test_en_marcha_con_su_servidor_parado_lo_dice(self):
+        # la red en marcha y su servidor parado: «restart» falla (medido: solo vale si está funcionando). No es que la
+        # red esté parada: se mira su VBoxNetNAT y se dice la verdad (y nunca «dhcpserver start»)
+        self.vb.natnet("RedClase", "10.0.10.0/24", activa=True)      # con el de fábrica
+        self.assertTrue(self.vb(["dhcpserver", "stop", "--network=RedClase"])[0])
+        self.vb.llamadas.clear()
+        r = self.red_nat()
+        self.assertHecho(r)
+        self.assertEqual(r["texto"], "La red NAT «RedClase» (10.0.10.0/24) ya existe con DHCP: le pongo el reparto de la "
+                                     "10.0.10.100 a la 10.0.10.200. Hecho y comprobado." + AVISO_EN_MARCHA)
+        self.assertNotIn("no está en marcha", r["texto"])
+        self.assertEqual(self.vb.cambios(), [MODIFY_10, RESTART_10])
+        self.assertEqual((self.vb.procesos(), self.vb.sueltos()), ([("VBoxNetNAT", "RedClase")], []))
+        # sin poder mirar los procesos, ni «no está en marcha» ni «está en marcha»: con un «si»
+        self.vb.dhcps["RedClase"].update(de="10.0.10.3", a="10.0.10.254")
+        self.vb.sin_proc = True
+        r = self.red_nat()
+        self.assertTrue(r["texto"].endswith("10.0.10.200. Hecho y comprobado." + AVISO_NO_SE), r["texto"])
+
+    def test_servidor_apagado_se_enciende(self):
+        self.vb.natnet("RedClase", "10.0.10.0/24")
+        self.vb.servidor_dhcp("RedClase", "10.0.10.2", "10.0.10.100", "10.0.10.200", activo=False)
+        self.assertHecho(self.red_nat())
+        self.assertEqual(self.vb.cambios(), [MODIFY_10 + ("--enable",), RESTART_10])
+        self.assertTrue(self.vb.dhcps["RedClase"]["activo"])
+
+    def test_servidor_huerfano_de_la_misma_red(self):
+        self.vb.servidor_dhcp("RedClase", "10.0.10.2", "10.0.10.3", "10.0.10.254")      # quedó de una red quitada
+        self.assertHecho(self.red_nat())
+        self.assertEqual(self.vb.cambios(), [      # la red es nueva: no estaba en marcha, no se reinicia
+            ("natnetwork", "add", "--netname=RedClase", "--network=10.0.10.0/24", "--enable", "--dhcp=on"), MODIFY_10])
+
+    def test_servidor_huerfano_de_otra_red_se_cambia_entero(self):
+        self.vb.servidor_dhcp("RedClase", "10.9.9.2", "10.9.9.100", "10.9.9.200")
+        self.assertHecho(self.red_nat())
+        self.assertEqual(self.vb.cambios()[1:], [MODIFY_TODO_10])      # la red es nueva: no se reinicia
+        self.assertEqual(self.vb.dhcps["RedClase"]["ip"], "10.0.10.2")
+
+    def test_si_add_falla_la_red_queda_y_lo_dice(self):
+        self.vb.fallo(("dhcpserver", "add"), "VBoxManage: error: algo ha ido mal")
+        r = self.red_nat()
+        self.assertEqual((r["estado"], r["ok"]), ("no_comprobado", False))
+        self.assertEqual(r["texto"], "La red NAT «RedClase» (10.0.10.0/24) está creada y con DHCP, pero no he podido "
+                                     "ponerle el reparto de la 10.0.10.100 a la 10.0.10.200: VirtualBox no lo ha dejado "
+                                     "hacer: algo ha ido mal. Las direcciones las reparte VirtualBox con su rango por defecto.")
+        self.assertEqual(self.vb.natnets["RedClase"]["dhcp"], True)
+        self.assertEqual(self.vb.dhcps, {})
+        self.assertNotIn("comprobado", r["texto"])
+
+    def test_si_modify_falla_dice_lo_que_reparte(self):
+        self.vb.natnet("RedClase", "10.0.10.0/24")
+        self.vb.servidor_dhcp("RedClase", "10.0.10.2", "10.0.10.3", "10.0.10.254")
+        self.vb.fallo(("dhcpserver", "modify"), "VBoxManage: error: no")
+        r = self.red_nat()
+        self.assertEqual(r["estado"], "no_comprobado")
+        self.assertTrue(r["texto"].endswith("Ahora reparte de la 10.0.10.3 a la 10.0.10.254."), r["texto"])
+        self.assertEqual(self.vb.cambios(), [MODIFY_10])      # sin cambio no se para la red
+
+    def test_si_la_comprobacion_no_cuadra_no_dice_el_rango(self):
+        self.vb.mentira(("dhcpserver", "add"))
+        r = self.red_nat()
+        self.assertEqual(r["estado"], "no_comprobado")
+        self.assertIn("VirtualBox dice que sí, pero al volver a mirar no lo veo", r["texto"])
+        self.assertIn("Las direcciones las reparte VirtualBox con su rango por defecto.", r["texto"])
+        self.assertNotIn("Hecho", r["texto"])
+
+    def test_si_no_se_pueden_leer_los_servidores(self):
+        self.vb.fallo(("list", "dhcpservers"), veces=9)
+        r = self.red_nat()
+        self.assertEqual(r["estado"], "no_comprobado")
+        self.assertIn("no puedo leer los servidores DHCP de VirtualBox", r["texto"])
+        self.assertEqual(self.vb.ordenes("dhcpserver"), [])      # a ciegas no se manda nada
+
+    def test_si_la_red_no_se_puede_crear_no_se_toca_el_dhcp(self):
+        self.vb.fallo(("natnetwork", "add"), "VBoxManage: error: no")
+        r = self.red_nat()
+        self.assertEqual(r["estado"], "error")
+        self.assertEqual((self.vb.natnets, self.vb.ordenes("dhcpserver")), ({}, []))
+
+    def test_restart_con_la_red_parada_no_hace_falta_nada(self):
+        self.vb.natnet("RedClase", "10.0.10.0/24")
+        self.vb.servidor_dhcp("RedClase", "10.0.10.2", "10.0.10.3", "10.0.10.254")      # el de fábrica, la red parada
+        r = self.red_nat()
+        self.assertHecho(r)      # «Failed to restart the server»: la red no está en marcha, no es un fallo
+        self.assertEqual(r["texto"], "La red NAT «RedClase» (10.0.10.0/24) ya existe con DHCP: le pongo el reparto de la "
+                                     "10.0.10.100 a la 10.0.10.200 (la red no está en marcha: lo cogerá cuando arranque). "
+                                     "Hecho y comprobado.")
+        self.assertEqual(self.vb.cambios(), [MODIFY_10, RESTART_10])
+        self.assertEqual(self.vb.ordenes("natnetwork"), [])
+        self.vb.arrancar("RedClase")      # (al arrancar, coge el rango guardado: medido)
+        self.assertEqual(self.vb.reparto("RedClase"), ("10.0.10.100", "10.0.10.200"))
+
+    def test_restart_que_falla_por_otra_cosa_no_rompe_la_operacion(self):
+        self.vb.natnet("RedClase", "10.0.10.0/24", activa=True)
+        self.vb.fallo(("dhcpserver", "restart"), "VBoxManage: error: algo raro")
+        r = self.red_nat()
+        self.assertHecho(r)      # el reparto está puesto y se ve en «list dhcpservers»
+        self.assertTrue(r["texto"].endswith("10.0.10.200. Hecho y comprobado. No he podido reiniciar su servidor DHCP "
+                                            "(VirtualBox no lo ha dejado hacer: algo raro): el cambio se notará cuando la "
+                                            "red vuelva a arrancar."), r["texto"])
+        self.assertNotIn("y reinicio", r["texto"])
+        self.assertEqual(self.vb.cambios(), [MODIFY_10, RESTART_10])
+        self.assertEqual(self.vb.reparto("RedClase"), ("10.0.10.3", "10.0.10.254"))      # en marcha, aún el de antes
+        self.assertTrue(self.vb.natnets["RedClase"]["activa"])
+
+    def test_sin_dhcp_quita_el_servidor_que_quedaba(self):
+        self.vb.servidor_dhcp("RedClase", "10.0.10.2", "10.0.10.100", "10.0.10.200")
+        r = self.red_nat(modo="sin dhcp")
+        self.assertHecho(r)
+        self.assertIn("sin DHCP: cada máquina lleva su dirección puesta a mano, y le quito el servidor DHCP", r["texto"])
+        self.assertEqual(self.vb.cambios()[1:], [STOP_SRV_10, ("dhcpserver", "remove", "--network=RedClase")])
+        self.assertEqual(self.vb.dhcps, {})
+        self.assertEqual(self.red_nat(modo="sin dhcp")["estado"], "ya_estaba")
+        self.vb.servidor_dhcp("RedClase", "10.0.10.2", "10.0.10.100", "10.0.10.200")      # la red ya sin DHCP, pero con él
+        r = self.red_nat(modo="sin dhcp")
+        self.assertHecho(r)
+        self.assertIn("ya existe sin DHCP: le quito el servidor DHCP que le quedaba", r["texto"])
+
+    def test_sin_dhcp_comprueba_que_no_queda_servidor(self):
+        self.vb.natnet("RedClase", "10.0.10.0/24", dhcp=False)
+        self.vb.servidor_dhcp("RedClase", "10.0.10.2", "10.0.10.100", "10.0.10.200")
+        self.vb.mentira(("dhcpserver", "remove"))
+        self.assertEqual(self.red_nat(modo="sin dhcp")["estado"], "no_comprobado")
+
+    def test_sin_dhcp_a_medias_se_deshace(self):
+        self.vb.servidor_dhcp("RedClase", "10.0.10.2", "10.0.10.100", "10.0.10.200")
+        self.vb.fallo(("dhcpserver", "remove"), "VBoxManage: error: no", veces=2)      # ni al hacer ni al deshacer
+        r = self.red_nat(modo="sin dhcp")
+        self.assertEqual(r["estado"], "error")
+        self.assertEqual(self.vb.natnets, {})                                          # la red nueva, quitada
+        self.assertIn("ha quedado: el servidor DHCP de la red «RedClase»", r["texto"])
+        self.vb.fallo(("dhcpserver", "remove"), "VBoxManage: error: no")               # al deshacer sí se puede
+        r = self.red_nat(modo="sin dhcp")
+        self.assertIn("no ha quedado nada a medias", r["texto"])
+        self.assertEqual((self.vb.natnets, self.vb.dhcps), ({}, {}))
+
+    def test_sin_dhcp_en_una_red_con_dhcp_a_medias_vuelve_a_encenderlo(self):
+        self.vb.natnet("RedClase", "10.0.10.0/24")
+        self.vb.servidor_dhcp("RedClase", "10.0.10.2", "10.0.10.100", "10.0.10.200")
+        self.vb.fallo(("dhcpserver", "remove"), "VBoxManage: error: no")
+        r = self.red_nat(modo="sin dhcp")
+        self.assertEqual(r["estado"], "error")
+        self.assertIn("no ha quedado nada a medias", r["texto"])
+        self.assertEqual(self.vb.natnets["RedClase"]["dhcp"], True)
+        self.assertEqual(self.vb.cambios()[-1], ("natnetwork", "modify", "--netname=RedClase", "--dhcp=on"))
+
+    def test_si_la_red_no_se_ve_no_se_toca_el_dhcp(self):
+        self.vb.mentira(("natnetwork", "add"))
+        r = self.red_nat()
+        self.assertEqual(r["estado"], "no_comprobado")
+        self.assertEqual(self.vb.ordenes("dhcpserver"), [])
+
+    def test_red_pequena_con_el_reparto_de_virtualbox(self):
+        r = self.red_nat(valor="10.0.10.8/29")
+        self.assertHecho(r)
+        self.assertIn("las direcciones las reparte VirtualBox", r["texto"])
+        self.assertEqual(self.vb.ordenes("dhcpserver"), [])
+        r = vbox.hacer("red_nat", {"nombre": "Otra", "valor": "10.0.10.16/28"})
+        self.assertIn("de la 10.0.10.20 a la 10.0.10.30", r["texto"])
+
+    def test_quitar_la_red_sin_servidor(self):
+        self.vb.natnet("RedClase", "10.0.10.0/24")
+        r = vbox.hacer("quitar_red_nat", {"nombre": "RedClase"})
+        self.assertHecho(r)
+        self.assertNotIn("servidor", r["texto"])
+        self.assertEqual(self.vb.cambios(), [STOP_10, REMOVE_10])      # (parar una red parada va bien: medido)
+
+    def test_quitar_la_red_con_servidor(self):
+        self.vb.natnet("RedClase", "10.0.10.0/24")
+        self.vb.servidor_dhcp("RedClase", "10.0.10.2", "10.0.10.100", "10.0.10.200")
+        self.m["nics"][2].update(tipo="natnetwork", red="RedClase")
+        p = vbox.previsto("quitar_red_nat", {"nombre": "RedClase"})      # (la usa una máquina: nivel 2)
+        self.assertEqual((p["nivel"], p["orden"].splitlines()), (2, [
+            "VBoxManage natnetwork stop --netname RedClase", "VBoxManage dhcpserver stop --network=RedClase",
+            "VBoxManage natnetwork remove --netname RedClase", "VBoxManage dhcpserver remove --network=RedClase"]))
+        self.assertIn("(y su servidor DHCP)", p["texto"])
+        self.assertHecho(vbox.hacer("quitar_red_nat", {"nombre": "RedClase"}))
+        self.assertEqual((self.vb.natnets, self.vb.dhcps), ({}, {}))
+
+    def test_quitar_una_red_en_marcha_no_deja_procesos(self):
+        self.vb.servidor_dhcp("RedClase", "10.0.10.2", "10.0.10.100", "10.0.10.200")
+        self.vb.natnet("RedClase", "10.0.10.0/24", activa=True)
+        self.vb.huerfanos.append(("VBoxNetNAT", "RedClase"))      # (y uno suelto de otra red quitada con ese nombre)
+        self.assertEqual(sorted(self.vb.procesos()), [("VBoxNetDHCP", "RedClase"), ("VBoxNetNAT", "RedClase"),
+                                                      ("VBoxNetNAT", "RedClase")])
+        self.assertHecho(vbox.hacer("quitar_red_nat", {"nombre": "RedClase"}))
+        self.assertEqual(self.vb.cambios(), [STOP_10, STOP_SRV_10, REMOVE_10, ("dhcpserver", "remove", "--network=RedClase")])
+        self.assertEqual((self.vb.natnets, self.vb.dhcps, self.vb.procesos()), ({}, {}, []))
+
+    def test_quitar_si_no_se_puede_parar_no_quita_nada(self):
+        self.vb.natnet("RedClase", "10.0.10.0/24", activa=True)
+        self.vb.fallo(("natnetwork", "stop"), "VBoxManage: error: no")
+        r = vbox.hacer("quitar_red_nat", {"nombre": "RedClase"})
+        self.assertEqual(r["estado"], "error")
+        self.assertEqual(self.vb.cambios(), [STOP_10])
+        self.assertIn("RedClase", self.vb.natnets)
+
+    def test_quitar_si_el_servidor_ya_no_esta_no_lo_manda_quitar(self):
+        # (no medido: si «natnetwork remove» se llevara el servidor, «dhcpserver remove» fallaría sin motivo)
+        self.vb.natnet("RedClase", "10.0.10.0/24")
+        self.vb.servidor_dhcp("RedClase", "10.0.10.2", "10.0.10.100", "10.0.10.200")
+        vb = self.vb
+
+        def se_lo_lleva(args, timeout=30, avance=None):
+            r = vb(args, timeout, avance)
+            if list(args)[:2] == ["natnetwork", "remove"] and r[0]:
+                vb.dhcps.pop("RedClase", None)
+            return r
+
+        with mock.patch.object(vbox, "_vbox", se_lo_lleva):
+            self.assertHecho(vbox.hacer("quitar_red_nat", {"nombre": "RedClase"}))
+        self.assertEqual(self.vb.cambios(), [STOP_10, STOP_SRV_10, REMOVE_10])
+
+    def test_deshacer_una_red_nueva_la_para_y_la_quita(self):
+        # «sin dhcp» sobre un huérfano que no se deja quitar: la red nueva se deshace sin dejar procesos sueltos
+        self.vb.servidor_dhcp("RedClase", "10.0.10.2", "10.0.10.100", "10.0.10.200")
+        self.vb.huerfanos += [("VBoxNetNAT", "RedClase"), ("VBoxNetDHCP", "RedClase")]      # de una red quitada en marcha
+        self.vb.fallo(("dhcpserver", "remove"), "VBoxManage: error: no")
+        r = self.red_nat(modo="sin dhcp")
+        self.assertEqual(r["estado"], "error")
+        self.assertIn("no ha quedado nada a medias", r["texto"])
+        self.assertEqual(self.vb.cambios()[3:], [STOP_10, STOP_SRV_10, REMOVE_10,      # (se quita: nada que rearrancar)
+                                                 ("dhcpserver", "remove", "--network=RedClase")])
+        self.assertEqual((self.vb.natnets, self.vb.dhcps, self.vb.procesos()), ({}, {}, []))
+
+    def test_quitar_la_red_si_el_servidor_no_se_va_lo_dice(self):
+        self.vb.natnet("RedClase", "10.0.10.0/24")
+        self.vb.servidor_dhcp("RedClase", "10.0.10.2", "10.0.10.100", "10.0.10.200")
+        self.vb.fallo(("dhcpserver", "remove"), "VBoxManage: error: no")
+        r = vbox.hacer("quitar_red_nat", {"nombre": "RedClase"})
+        self.assertEqual(r["estado"], "error")
+        self.assertIn("ha quedado: el servidor DHCP de la red «RedClase» (la red sí está quitada)", r["texto"])
+        self.assertNotIn("parad", r["texto"])      # (la red ya no está: no se dice que se ha quedado parada)
+        self.assertEqual((self.vb.natnets, list(self.vb.dhcps)), ({}, ["RedClase"]))
+        self.vb.natnet("RedClase", "10.0.10.0/24")
+        self.vb.mentira(("dhcpserver", "remove"))
+        self.assertEqual(vbox.hacer("quitar_red_nat", {"nombre": "RedClase"})["estado"], "no_comprobado")
+
+    def test_quitar_la_red_sin_poder_leer_los_servidores_no_da_por_hecho(self):
+        self.vb.natnet("RedClase", "10.0.10.0/24")
+        self.vb.fallo(("list", "dhcpservers"), veces=9)
+        r = vbox.hacer("quitar_red_nat", {"nombre": "RedClase"})
+        self.assertEqual(r["estado"], "no_comprobado")
+        self.assertEqual(self.vb.natnets, {})
+
+    # ---- lo del remate (lo que encontró el revisor)
+
+    def test_red_en_uso_tampoco_se_para_ni_se_mira_quien_la_usa(self):
+        self.vb.natnet("RedClase", "10.0.10.0/24", activa=True)
+        self.m["nics"][1].update(tipo="natnetwork", red="RedClase")
+        self.m["estado"] = "running"
+        p = vbox.previsto("red_nat", {"nombre": "RedClase", "valor": "10.0.10.0/24"})
+        self.assertEqual((p["nivel"], p["orden"].splitlines()), (1, [
+            "VBoxManage dhcpserver modify --network=RedClase --lower-ip=10.0.10.100 --upper-ip=10.0.10.200",
+            "VBoxManage dhcpserver restart --network=RedClase"]))
+        self.assertHecho(self.red_nat())
+        self.assertEqual(self.vb.cambios(), [MODIFY_10, RESTART_10])      # ni «natnetwork stop» ni «start»
+        leidas = [c["args"][:2] for c in self.vb.llamadas]
+        self.assertNotIn(("list", "runningvms"), leidas)
+        self.assertNotIn("showvminfo", [a[0] for a in leidas])            # (ya no hace falta saber quién la usa)
+        self.assertTrue(self.vb.natnets["RedClase"]["activa"])
+
+    def test_reparto_puesto_a_mano_no_se_toca(self):
+        self.vb.servidor_dhcp("RedClase", "10.0.10.2", "10.0.10.10", "10.0.10.50")
+        self.vb.natnet("RedClase", "10.0.10.0/24", activa=True)
+        for r in (vbox.previsto("red_nat", {"nombre": "RedClase", "valor": "10.0.10.0/24"}), self.red_nat()):
+            self.assertEqual((r["estado"], r["ok"], r["orden"]), ("ya_estaba", True, ""))
+            self.assertEqual(r["texto"], "La red NAT «RedClase» (10.0.10.0/24) ya tiene DHCP, de la 10.0.10.10 a la "
+                                         "10.0.10.50: no lo cambio porque lo ha puesto alguien a mano.")
+        self.assertIn("l'ha posat algú a mà", vbox.hacer("red_nat", {"nombre": "RedClase", "valor": "10.0.10.0/24"},
+                                                         "ca")["texto"])
+        self.sin_cambios()
+        # apagado: solo se enciende, sin tocarle el rango
+        self.vb.dhcps["RedClase"]["activo"] = False
+        p = vbox.previsto("red_nat", {"nombre": "RedClase", "valor": "10.0.10.0/24"})
+        self.assertEqual(p["orden"].splitlines(), ["VBoxManage dhcpserver modify --network=RedClase --enable",
+                                                   "VBoxManage dhcpserver restart --network=RedClase"])
+        r = self.red_nat()
+        self.assertHecho(r)
+        self.assertEqual(r["texto"], "La red NAT «RedClase» (10.0.10.0/24) ya existe con DHCP: le enciendo su servidor "
+                                     "DHCP, que estaba apagado, y reinicio su servidor DHCP para que se note sin parar la "
+                                     "red. Su servidor DHCP reparte de la 10.0.10.10 a la 10.0.10.50: no lo cambio porque lo "
+                                     "ha puesto alguien a mano. Hecho y comprobado.")
+        self.assertEqual(self.vb.cambios(), [("dhcpserver", "modify", "--network=RedClase", "--enable"), RESTART_10])
+        self.assertEqual(self.vb.dhcps["RedClase"], {"ip": "10.0.10.2", "mascara": "255.255.255.0", "de": "10.0.10.10",
+                                                     "a": "10.0.10.50", "activo": True})
+
+    def test_reparto_a_mano_con_el_dhcp_apagado_solo_enciende_el_dhcp(self):
+        self.vb.natnet("RedClase", "10.0.10.0/24", dhcp=False)
+        self.vb.servidor_dhcp("RedClase", "10.0.10.2", "10.0.10.10", "10.0.10.50")
+        r = self.red_nat()
+        self.assertHecho(r)
+        self.assertEqual(r["texto"], "La red NAT «RedClase» (10.0.10.0/24) ya existe: le activo el DHCP (la red no está en "
+                                     "marcha: lo cogerá cuando arranque). Su servidor DHCP reparte de la 10.0.10.10 a la "
+                                     "10.0.10.50: no lo cambio porque lo ha puesto alguien a mano. Hecho y comprobado.")
+        # (el «restart» no cambia nada guardado: solo dice si su servidor está funcionando)
+        self.assertEqual(self.vb.cambios(), [("natnetwork", "modify", "--netname=RedClase", "--dhcp=on"), RESTART_10])
+        self.assertEqual(self.vb.dhcps["RedClase"], {"ip": "10.0.10.2", "mascara": "255.255.255.0", "de": "10.0.10.10",
+                                                     "a": "10.0.10.50", "activo": True})
+        # en marcha arrancada sin DHCP: lo dice
+        self.vb.natnets["RedClase"]["dhcp"] = False
+        self.vb.arrancar("RedClase")
+        self.assertTrue(self.red_nat()["texto"].endswith(" Hecho y comprobado." + AVISO_EN_MARCHA))
+
+    def test_reparto_a_mano_que_no_se_puede_encender_lo_dice(self):
+        self.vb.natnet("RedClase", "10.0.10.0/24")
+        self.vb.servidor_dhcp("RedClase", "10.0.10.2", "10.0.10.10", "10.0.10.50", activo=False)
+        self.vb.fallo(("dhcpserver", "modify"), "VBoxManage: error: no")
+        r = self.red_nat()
+        self.assertEqual(r["estado"], "no_comprobado")
+        self.assertEqual(r["texto"], "La red NAT «RedClase» (10.0.10.0/24) tiene DHCP, pero no he podido encender su "
+                                     "servidor DHCP: VirtualBox no lo ha dejado hacer: no. Su servidor DHCP está apagado: "
+                                     "puede que no reparta direcciones.")
+        self.vb.mentira(("dhcpserver", "modify"))      # dice que sí y no lo enciende: no se da por hecho
+        self.assertEqual(self.red_nat()["estado"], "no_comprobado")
+
+    def test_si_no_se_quita_el_huerfano_de_otra_red_no_cuenta_su_rango(self):
+        self.vb.servidor_dhcp("RedClase", "10.9.9.2", "10.9.9.100", "10.9.9.200")
+        self.vb.fallo(("dhcpserver", "modify"), "VBoxManage: error: no")
+        r = self.red_nat()
+        self.assertEqual(r["estado"], "no_comprobado")
+        self.assertTrue(r["texto"].endswith("Le ha quedado el servidor DHCP de otra red con el mismo nombre (10.9.9.2): no "
+                                            "sé qué reparte."), r["texto"])
+        self.assertNotIn("10.9.9.100", r["texto"])
+
+    def test_lo_que_reparte_solo_si_se_ve(self):
+        self.vb.fallo(("list", "dhcpservers"), veces=2)      # no se pueden leer: no se sabe (no es «por defecto»)
+        r = self.red_nat()
+        self.assertTrue(r["texto"].endswith("no puedo leer los servidores DHCP de VirtualBox. No sé qué rango reparte "
+                                            "ahora."), r["texto"])
+        self.vb.servidor_dhcp("RedClase", "10.0.10.2", "10.0.10.100", "10.0.10.200", activo=False)
+        self.vb.fallo(("dhcpserver", "modify"), "VBoxManage: error: no")      # apagado y sin poder encenderlo
+        r = self.red_nat()
+        self.assertTrue(r["texto"].endswith("Su servidor DHCP está apagado: puede que no reparta direcciones."), r["texto"])
+
+    def test_si_la_ultima_lectura_falla_no_dice_que_no_lo_ve(self):
+        leer, veces = vbox._dhcps, []
+
+        def tercera_falla():      # (la 1.ª y la 2.ª, antes de crear el servidor; la 3.ª, la de comprobar)
+            veces.append(1)
+            return None if len(veces) >= 3 else leer()
+
+        with mock.patch.object(vbox, "_dhcps", tercera_falla):
+            r = self.red_nat()
+        self.assertEqual(r["estado"], "no_comprobado")
+        self.assertIn("no puedo leer los servidores DHCP de VirtualBox. No sé qué rango reparte ahora.", r["texto"])
+        self.assertNotIn("por defecto", r["texto"])
+        self.assertEqual(self.vb.dhcps["RedClase"]["de"], "10.0.10.100")      # (sí se había puesto)
+
+    def test_nombre_del_servidor_de_una_solo_anfitrion(self):
+        self.vb.red_solo_anfitrion("vboxnet0")
+        self.vb.servidor_dhcp("HostInterfaceNetworking-vboxnet0", "192.168.56.100", "192.168.56.101", "192.168.56.254")
+        antes = dict(self.vb.dhcps)
+        for nombre in ("HostInterfaceNetworking-vboxnet0", "hostinterfacenetworking-vboxnet0"):
+            datos = {"nombre": nombre, "valor": "10.0.10.0/24"}
+            self.assertIn("así llama VirtualBox al reparto de direcciones de una red solo anfitrión",
+                          vbox.validar("red_nat", datos))
+            r = vbox.hacer("red_nat", datos)
+            self.assertEqual(r["estado"], "no_permitido", nombre)
+            self.assertIn("así llama VirtualBox al reparto de direcciones de una red solo anfitrión", r["texto"])
+        self.sin_cambios()
+        # una red NAT que ya se llamaba así (hecha a mano): se quita la red, pero no ese servidor
+        self.vb.natnet("HostInterfaceNetworking-vboxnet0", "10.0.10.0/24")
+        r = vbox.hacer("quitar_red_nat", {"nombre": "HostInterfaceNetworking-vboxnet0"})
+        self.assertHecho(r)
+        self.assertNotIn("servidor", r["texto"])
+        self.assertEqual(self.vb.cambios(), [("natnetwork", "stop", "--netname", "HostInterfaceNetworking-vboxnet0"),
+                                             ("natnetwork", "remove", "--netname", "HostInterfaceNetworking-vboxnet0")])
+        self.assertEqual(self.vb.dhcps, antes)
+
+    def test_servidor_fuera_de_la_2_se_rehace(self):
+        self.vb.natnet("RedClase", "10.0.10.0/24")
+        self.vb.servidor_dhcp("RedClase", "10.0.10.1", "10.0.10.100", "10.0.10.200")      # en la puerta de enlace
+        p = vbox.previsto("red_nat", {"nombre": "RedClase", "valor": "10.0.10.0/24"})
+        self.assertEqual(p["estado"], "previsto")
+        self.assertEqual(p["orden"].splitlines(), [
+            "VBoxManage dhcpserver modify --network=RedClase --server-ip=10.0.10.2 --netmask=255.255.255.0 "
+            "--lower-ip=10.0.10.100 --upper-ip=10.0.10.200 --enable", "VBoxManage dhcpserver restart --network=RedClase"])
+        self.assertHecho(self.red_nat())
+        self.assertEqual(self.vb.cambios(), [MODIFY_TODO_10, RESTART_10])
+        self.assertEqual(self.vb.dhcps["RedClase"]["ip"], "10.0.10.2")
+        # fuera de la .2 con el de fábrica: también; con uno puesto a mano: no se toca
+        self.vb.llamadas.clear()
+        self.vb.servidor_dhcp("RedClase", "10.0.10.5", "10.0.10.3", "10.0.10.254")
+        self.assertHecho(self.red_nat())
+        self.assertEqual(self.vb.cambios(), [MODIFY_TODO_10, RESTART_10])
+        self.vb.llamadas.clear()
+        self.vb.servidor_dhcp("RedClase", "10.0.10.5", "10.0.10.10", "10.0.10.50")
+        r = self.red_nat()
+        self.assertEqual(r["estado"], "ya_estaba")
+        self.assertIn("de la 10.0.10.10 a la 10.0.10.50: no lo cambio porque lo ha puesto alguien a mano", r["texto"])
+        self.sin_cambios()
+
+    def test_huerfano_con_la_misma_ip_y_otra_mascara(self):
+        self.vb.servidor_dhcp("RedClase", "10.0.10.2", "10.0.10.100", "10.0.10.200", mascara="255.255.0.0")
+        self.assertHecho(self.red_nat())
+        self.assertEqual(self.vb.cambios()[1:], [MODIFY_TODO_10])
+        self.assertEqual(self.vb.dhcps["RedClase"]["mascara"], "255.255.255.0")
+
+    # ---- lo del segundo remate (lo que encontró el segundo revisor)
+
+    def test_rehacer_un_servidor_en_marcha_no_deja_procesos_sueltos(self):
+        # fuera de la .2 con el nuestro, y de otra red, con la red en marcha (lo que falló en la prueba real nº6: con
+        # «stop», «remove» y «add» el «restart» fallaba y la red se quedaba sin reparto): UNA orden «modify» con la
+        # dirección y la máscara, y «restart», que va bien; el mismo VBoxNetDHCP, de la mano de la red
+        for ip, de, a in (("10.0.10.5", "10.0.10.100", "10.0.10.200"), ("10.9.9.2", "10.9.9.100", "10.9.9.200")):
+            self.vb.llamadas.clear()
+            self.vb.natnets.clear()
+            self.vb.vivos.clear()
+            self.vb.servidor_dhcp("RedClase", ip, de, a)
+            self.vb.natnet("RedClase", "10.0.10.0/24", activa=True)
+            p = vbox.previsto("red_nat", {"nombre": "RedClase", "valor": "10.0.10.0/24"})
+            self.assertEqual(p["orden"].splitlines(), [
+                "VBoxManage dhcpserver modify --network=RedClase --server-ip=10.0.10.2 --netmask=255.255.255.0 "
+                "--lower-ip=10.0.10.100 --upper-ip=10.0.10.200 --enable", "VBoxManage dhcpserver restart --network=RedClase"])
+            r = self.red_nat()
+            self.assertHecho(r)
+            self.assertIn("y reinicio su servidor DHCP para que se note sin parar la red", r["texto"])
+            self.assertEqual(self.vb.cambios(), [MODIFY_TODO_10, RESTART_10])
+            self.assertEqual(sorted(self.vb.procesos()), [("VBoxNetDHCP", "RedClase"), ("VBoxNetNAT", "RedClase")], ip)
+            self.assertEqual(self.vb.sueltos(), [], ip)
+            self.assertEqual(self.vb.archivos["RedClase"], {"ip": "10.0.10.2", "mascara": "255.255.255.0",
+                                                            "de": "10.0.10.100", "a": "10.0.10.200"}, ip)
+            self.assertTrue(self.vb(["natnetwork", "stop", "--netname", "RedClase"])[0])      # y la red la para entera
+            self.assertEqual(self.vb.procesos(), [], ip)
+
+    def test_reparto_a_mano_con_otra_mascara_no_se_toca(self):
+        # (su dirección cae en la red: es de esta red, aunque la máscara sea otra; solo la dirección dice «de otra red»)
+        self.vb.servidor_dhcp("RedClase", "10.0.10.2", "10.0.10.10", "10.0.10.50", mascara="255.255.0.0")
+        self.vb.natnet("RedClase", "10.0.10.0/24", activa=True)
+        r = self.red_nat()
+        self.assertEqual((r["estado"], r["texto"]), ("ya_estaba", "La red NAT «RedClase» (10.0.10.0/24) ya tiene DHCP, de "
+                                                     "la 10.0.10.10 a la 10.0.10.50: no lo cambio porque lo ha puesto "
+                                                     "alguien a mano."))
+        self.sin_cambios()
+        # con otra máscara y el nuestro o el de fábrica: se rehace con la máscara de la red
+        for de, a in (("10.0.10.100", "10.0.10.200"), ("10.0.10.3", "10.0.10.254")):
+            self.vb.llamadas.clear()
+            self.vb.servidor_dhcp("RedClase", "10.0.10.2", de, a, mascara="255.255.0.0")
+            self.assertHecho(self.red_nat())
+            self.assertEqual(self.vb.cambios(), [MODIFY_TODO_10, RESTART_10])
+            self.assertEqual(self.vb.dhcps["RedClase"]["mascara"], "255.255.255.0")
+
+    def test_comprobar_mira_tambien_encendido_y_mascara(self):
+        # dice que sí y no lo enciende: el rango es el nuestro, pero apagado no está bien
+        self.vb.natnet("RedClase", "10.0.10.0/24")
+        self.vb.servidor_dhcp("RedClase", "10.0.10.2", "10.0.10.100", "10.0.10.200", activo=False)
+        self.vb.mentira(("dhcpserver", "modify"))
+        r = self.red_nat()
+        self.assertEqual(r["estado"], "no_comprobado")
+        self.assertTrue(r["texto"].endswith("Su servidor DHCP está apagado: puede que no reparta direcciones."), r["texto"])
+        # dice que sí y no lo rehace: el nuestro y encendido, pero con otra máscara, no está bien
+        self.vb.servidor_dhcp("RedClase", "10.0.10.2", "10.0.10.100", "10.0.10.200", mascara="255.255.0.0")
+        for orden in ("stop", "remove", "add"):
+            self.vb.mentira(("dhcpserver", orden))
+        self.assertEqual(self.red_nat()["estado"], "no_comprobado")
+
+    def test_reparto_a_mano_que_cambia_al_encenderlo_no_se_da_por_hecho(self):
+        vb = self.vb
+
+        def lo_cambia(**cambio):
+            def vbox_falsa(args, timeout=30, avance=None):
+                r = vb(args, timeout, avance)
+                if list(args)[:2] == ["dhcpserver", "modify"] and r[0]:
+                    vb.dhcps["RedClase"].update(cambio)
+                return r
+            return vbox_falsa
+
+        vb.natnet("RedClase", "10.0.10.0/24")
+        for cambio in ({"de": "10.0.10.20"}, {"a": "10.0.10.60"}, {"mascara": "255.255.0.0"}):
+            vb.servidor_dhcp("RedClase", "10.0.10.2", "10.0.10.10", "10.0.10.50", activo=False)
+            with mock.patch.object(vbox, "_vbox", lo_cambia(**cambio)):
+                r = self.red_nat()
+            self.assertEqual(r["estado"], "no_comprobado", cambio)
+            self.assertNotIn("Hecho", r["texto"])
+
+    def test_quitar_a_medias_dice_que_la_red_queda_parada(self):
+        self.vb.servidor_dhcp("RedClase", "10.0.10.2", "10.0.10.100", "10.0.10.200")
+        for falla in (("dhcpserver", "stop"), ("natnetwork", "remove")):
+            self.vb.natnet("RedClase", "10.0.10.0/24", activa=True)
+            self.vb.fallo(falla, "VBoxManage: error: no")
+            r = vbox.hacer("quitar_red_nat", {"nombre": "RedClase"})
+            self.assertEqual(r["estado"], "error", falla)
+            self.assertIn("ha quedado: la red NAT «RedClase» y su servidor DHCP, parados (no los he quitado)", r["texto"])
+            self.assertFalse(self.vb.natnets["RedClase"]["activa"])
+        self.vb.dhcps.clear()      # sin servidor
+        self.vb.fallo(("natnetwork", "remove"), "VBoxManage: error: no")
+        r = vbox.hacer("quitar_red_nat", {"nombre": "RedClase"})
+        self.assertIn("ha quedado: la red NAT «RedClase», parada (no la he quitado)", r["texto"])
+        self.vb.fallo(("natnetwork", "remove"), "VBoxManage: error: no")
+        self.assertIn("la xarxa NAT «RedClase», aturada (no l'he treta)",
+                      vbox.hacer("quitar_red_nat", {"nombre": "RedClase"}, "ca")["texto"])
+
+    def test_otras_redes_de_punta_a_punta(self):
+        for cidr, mascara, srv, de, a in (("10.0.10.64/26", "255.255.255.192", "10.0.10.66", "10.0.10.68", "10.0.10.126"),
+                                          ("10.7.0.0/16", "255.255.0.0", "10.7.0.2", "10.7.0.100", "10.7.0.200")):
+            self.vb.llamadas.clear()
+            nombre = "Red" + cidr.split("/")[1]
+            r = vbox.hacer("red_nat", {"nombre": nombre, "valor": cidr})
+            self.assertHecho(r)
+            self.assertIn(f"con DHCP de la {de} a la {a}", r["texto"])
+            self.assertEqual(self.vb.cambios(), [
+                ("natnetwork", "add", f"--netname={nombre}", f"--network={cidr}", "--enable", "--dhcp=on"),
+                ("dhcpserver", "add", f"--network={nombre}", f"--server-ip={srv}", f"--netmask={mascara}",
+                 f"--lower-ip={de}", f"--upper-ip={a}", "--enable")])
+            self.assertEqual(self.vb.dhcps[nombre], {"ip": srv, "mascara": mascara, "de": de, "a": a, "activo": True})
+
+    def test_encender_el_dhcp_con_el_servidor_ya_bien(self):
+        # el DHCP apagado y un servidor ya bien: se enciende y se prueba un «restart» (no cambia nada guardado), que dice
+        # si su servidor está funcionando. Con la red parada, lo cogerá al arrancar
+        encender = ("natnetwork", "modify", "--netname=RedClase", "--dhcp=on")
+        self.vb.natnet("RedClase", "10.0.10.0/24", dhcp=False)
+        self.vb.servidor_dhcp("RedClase", "10.0.10.2", "10.0.10.100", "10.0.10.200")
+        p = vbox.previsto("red_nat", {"nombre": "RedClase", "valor": "10.0.10.0/24"})
+        self.assertEqual(p["orden"].splitlines(), ["VBoxManage natnetwork modify --netname=RedClase --dhcp=on",
+                                                   "VBoxManage dhcpserver restart --network=RedClase"])
+        r = self.red_nat()
+        self.assertHecho(r)
+        self.assertEqual(r["texto"], "La red NAT «RedClase» (10.0.10.0/24) ya existe: le activo el DHCP, de la 10.0.10.100 "
+                                     "a la 10.0.10.200 (la red no está en marcha: lo cogerá cuando arranque). Hecho y "
+                                     "comprobado.")
+        self.assertEqual(self.vb.cambios(), [encender, RESTART_10])
+        # la red EN MARCHA arrancada sin DHCP (sin VBoxNetDHCP) y el servidor ya en la lista: no se dice «hecho» a secas
+        self.vb.llamadas.clear()
+        self.vb.natnets["RedClase"]["dhcp"] = False
+        self.vb.arrancar("RedClase")
+        self.assertEqual(self.vb.procesos(), [("VBoxNetNAT", "RedClase")])
+        r = self.red_nat()
+        self.assertHecho(r)
+        self.assertEqual(r["texto"], "La red NAT «RedClase» (10.0.10.0/24) ya existe: le activo el DHCP, de la 10.0.10.100 "
+                                     "a la 10.0.10.200. Hecho y comprobado." + AVISO_EN_MARCHA)
+        self.assertEqual(self.vb.cambios(), [encender, RESTART_10])
+        self.assertEqual((self.vb.procesos(), self.vb.sueltos()), ([("VBoxNetNAT", "RedClase")], []))
+        for orden in ("stop", "start"):      # (al apagar y encender las máquinas que la usan) reparte el nuestro
+            self.assertTrue(self.vb(["natnetwork", orden, "--netname", "RedClase"])[0])
+        self.assertEqual(self.vb.reparto("RedClase"), ("10.0.10.100", "10.0.10.200"))
+        # en marcha, con su VBoxNetDHCP funcionando (el DHCP se apagó a mano con la red en marcha: el proceso sigue,
+        # medido): el «restart» va bien y se dice que se nota sin parar la red
+        self.assertTrue(self.vb(["natnetwork", "modify", "--netname=RedClase", "--dhcp=off"])[0])
+        self.vb.llamadas.clear()
+        r = self.red_nat()
+        self.assertEqual(r["texto"], "La red NAT «RedClase» (10.0.10.0/24) ya existe: le activo el DHCP, de la 10.0.10.100 "
+                                     "a la 10.0.10.200, y reinicio su servidor DHCP para que se note sin parar la red. "
+                                     "Hecho y comprobado.")
+        self.assertEqual(self.vb.cambios(), [encender, RESTART_10])
+        # sin poder mirar los procesos, con un «si»
+        self.assertTrue(self.vb(["dhcpserver", "stop", "--network=RedClase"])[0])
+        self.vb.natnets["RedClase"]["dhcp"] = False
+        self.vb.sin_proc = True
+        self.assertTrue(self.red_nat()["texto"].endswith("Hecho y comprobado." + AVISO_NO_SE))
+
+    def test_si_no_se_puede_deshacer_dice_lo_que_queda(self):
+        self.vb.servidor_dhcp("RedClase", "10.0.10.2", "10.0.10.100", "10.0.10.200")      # huérfano; la red, nueva
+        self.vb.fallo(("dhcpserver", "remove"), "VBoxManage: error: no", veces=2)
+        self.vb.fallo(("natnetwork", "remove"), "VBoxManage: error: no")
+        r = self.red_nat(modo="sin dhcp")
+        self.assertIn("ha quedado: la red NAT «RedClase» (10.0.10.0/24); el servidor DHCP de la red «RedClase»", r["texto"])
+        self.vb.natnets.clear()
+        self.vb.natnet("RedClase", "10.0.10.0/24")      # la red con DHCP: al deshacer no se le vuelve a encender
+        self.vb.fallo(("dhcpserver", "remove"), "VBoxManage: error: no")
+        self.vb.fallo(("natnetwork", "--dhcp=on"), "VBoxManage: error: no")
+        r = self.red_nat(modo="sin dhcp")
+        self.assertIn("ha quedado: la red NAT «RedClase» (10.0.10.0/24, sin DHCP)", r["texto"])
+
+    def test_si_el_servidor_cambia_entre_lecturas_vale_la_segunda(self):
+        # (la 1.ª lectura lo ve bien; tras encender el DHCP, la 2.ª lo ve con otro reparto)
+        vb = self.vb
+
+        def lo_cambia(de, a):
+            def vbox_falsa(args, timeout=30, avance=None):
+                r = vb(args, timeout, avance)
+                if list(args)[:2] == ["natnetwork", "modify"] and "--dhcp=on" in args and r[0]:
+                    vb.dhcps["RedClase"].update(de=de, a=a)
+                return r
+            return vbox_falsa
+
+        vb.natnet("RedClase", "10.0.10.0/24", dhcp=False)
+        vb.servidor_dhcp("RedClase", "10.0.10.2", "10.0.10.100", "10.0.10.200")
+        with mock.patch.object(vbox, "_vbox", lo_cambia("10.0.10.3", "10.0.10.254")):      # el de fábrica: se cambia
+            r = self.red_nat()
+        self.assertHecho(r)
+        self.assertEqual(vb.cambios(), [("natnetwork", "modify", "--netname=RedClase", "--dhcp=on"), MODIFY_10, RESTART_10])
+        vb.llamadas.clear()
+        vb.natnets["RedClase"]["dhcp"] = False
+        with mock.patch.object(vbox, "_vbox", lo_cambia("10.0.10.10", "10.0.10.50")):      # uno a mano: no se toca
+            r = self.red_nat()
+        self.assertHecho(r)
+        self.assertIn("reparte de la 10.0.10.10 a la 10.0.10.50: no lo cambio porque lo ha puesto alguien a mano", r["texto"])
+        self.assertEqual(vb.cambios(), [("natnetwork", "modify", "--netname=RedClase", "--dhcp=on"), RESTART_10])
+
+    def test_sin_dhcp_con_la_red_en_marcha_para_y_quita_el_servidor(self):
+        # («natnetwork modify --dhcp off» no quita el servidor ni para su proceso: medido)
+        self.vb.servidor_dhcp("RedClase", "10.0.10.2", "10.0.10.100", "10.0.10.200")
+        self.vb.natnet("RedClase", "10.0.10.0/24", activa=True)
+        self.assertIn(("VBoxNetDHCP", "RedClase"), self.vb.procesos())
+        p = vbox.previsto("red_nat", {"nombre": "RedClase", "valor": "10.0.10.0/24", "modo": "sin dhcp"})
+        self.assertEqual(p["orden"].splitlines(), ["VBoxManage natnetwork modify --netname=RedClase --dhcp=off",
+                                                   "VBoxManage dhcpserver stop --network=RedClase",
+                                                   "VBoxManage dhcpserver remove --network=RedClase"])
+        self.assertHecho(self.red_nat(modo="sin dhcp"))
+        self.assertEqual(self.vb.cambios(), [("natnetwork", "modify", "--netname=RedClase", "--dhcp=off"), STOP_SRV_10,
+                                             ("dhcpserver", "remove", "--network=RedClase")])
+        self.assertEqual((self.vb.natnets["RedClase"]["dhcp"], self.vb.dhcps), (False, {}))
+        self.assertEqual(self.vb.procesos(), [("VBoxNetNAT", "RedClase")])      # la red sigue, sin su DHCP suelto
+
+    def test_sin_dhcp_en_marcha_a_medias_dice_que_su_servidor_queda_parado(self):
+        # parado su servidor, no hay manera de volver a arrancarlo solo («restart» falla si no está funcionando, medido;
+        # y «dhcpserver start» lo dejaría suelto): se dice en llano, y la red vuelve a tener DHCP
+        self.vb.servidor_dhcp("RedClase", "10.0.10.2", "10.0.10.100", "10.0.10.200")
+        self.vb.natnet("RedClase", "10.0.10.0/24", activa=True)
+        self.vb.fallo(("dhcpserver", "remove"), "VBoxManage: error: no")
+        r = self.red_nat(modo="sin dhcp")
+        self.assertEqual(r["estado"], "error")
+        self.assertIn("ha quedado: el servidor DHCP de la red «RedClase», parado (volverá a repartir cuando la red vuelva "
+                      "a arrancar)", r["texto"])
+        self.assertEqual(self.vb.cambios(), [("natnetwork", "modify", "--netname=RedClase", "--dhcp=off"), STOP_SRV_10,
+                                             ("dhcpserver", "remove", "--network=RedClase"),
+                                             ("natnetwork", "modify", "--netname=RedClase", "--dhcp=on")])
+        self.assertEqual((self.vb.natnets["RedClase"]["dhcp"], self.vb.procesos(), self.vb.sueltos()),
+                         (True, [("VBoxNetNAT", "RedClase")], []))
+        for orden in ("stop", "start"):      # (y es verdad: vuelve al arrancar la red)
+            self.assertTrue(self.vb(["natnetwork", orden, "--netname", "RedClase"])[0])
+        self.assertEqual(self.vb.reparto("RedClase"), ("10.0.10.100", "10.0.10.200"))
+        # sin poder saber si está en marcha, con un «si»; con la red parada no se ha perdido nada
+        self.vb.sin_proc = True
+        self.vb.fallo(("dhcpserver", "remove"), "VBoxManage: error: no")
+        self.assertIn("el servidor DHCP de la red «RedClase», parado si la red estaba en marcha",
+                      self.red_nat(modo="sin dhcp")["texto"])
+        self.vb.sin_proc = False
+        self.assertTrue(self.vb(["natnetwork", "stop", "--netname", "RedClase"])[0])
+        self.vb.fallo(("dhcpserver", "remove"), "VBoxManage: error: no")
+        self.assertIn("no ha quedado nada a medias", self.red_nat(modo="sin dhcp")["texto"])
+        self.assertNotIn("dhcpserver restart", " ".join(" ".join(c) for c in self.vb.cambios()))
+
+    def test_ninguna_orden_de_las_redes_nat_deja_un_servidor_suelto(self):
+        """Recorre TODAS las órdenes de red_nat (con y sin DHCP) y quitar_red_nat, en «previsto» y en «hacer», con sus
+        deshacer: la red sin crear, con y sin DHCP, parada, en marcha y en marcha con su servidor parado; cada clase de
+        servidor (ninguno, el nuestro, el de fábrica, a mano, encendidos o apagados, fuera de la .2, con otra máscara,
+        de otra subred); cada orden fallando una vez; y con y sin poder mirar los procesos. Nunca «dhcpserver start» ni
+        «natnetwork start»; «natnetwork stop» solo para quitar una red; en una red que ya tenía servidor, nunca
+        «dhcpserver add», ni, fuera de quitar la red o de «sin DHCP», «dhcpserver stop» o «remove»; y al acabar,
+        ningún VBoxNetDHCP suelto (los que «natnetwork stop» ya no pararía)."""
+        import itertools
+        vb, b = self.vb, "10.0.10."
+        servidores = {"ninguno": None, "nuestro": (b + "2", b + "100", b + "200", "255.255.255.0", True),
+                      "nuestro_apagado": (b + "2", b + "100", b + "200", "255.255.255.0", False),
+                      "fabrica": (b + "2", b + "3", b + "254", "255.255.255.0", True),
+                      "fabrica_apagado": (b + "2", b + "3", b + "254", "255.255.255.0", False),
+                      "a_mano": (b + "2", b + "10", b + "50", "255.255.255.0", True),
+                      "a_mano_apagado": (b + "2", b + "10", b + "50", "255.255.255.0", False),
+                      "fuera_de_la_2": (b + "5", b + "100", b + "200", "255.255.255.0", True),
+                      "fuera_de_la_2_fabrica": (b + "5", b + "3", b + "254", "255.255.255.0", True),
+                      "otra_mascara": (b + "2", b + "100", b + "200", "255.255.0.0", True),
+                      "otra_subred": ("192.168.77.2", "192.168.77.10", "192.168.77.20", "255.255.255.0", True)}
+        fallos = (None, ("dhcpserver", "add"), ("dhcpserver", "modify"), ("dhcpserver", "restart"),
+                  ("dhcpserver", "stop"), ("dhcpserver", "remove"), ("natnetwork", "add"), ("natnetwork", "modify"),
+                  ("natnetwork", "stop"), ("natnetwork", "remove"), ("list", "dhcpservers"), ("list", "natnets"))
+        vistos, estados = 0, set()
+        for dhcp, (clase, srv), marcha, op, falla, sin_proc in itertools.product(
+                (None, True, False), servidores.items(), ("parada", "en_marcha", "su_dhcp_parado"),
+                ("con", "sin", "quitar"), fallos, (False, True)):
+            if dhcp is None and (marcha != "parada" or op == "quitar"):      # (sin red: ni en marcha ni que quitar)
+                continue
+            for d in (vb.natnets, vb.dhcps, vb.vivos, vb.archivos, vb._num_srv):
+                d.clear()
+            vb.huerfanos.clear()
+            vb._fallos.clear()
+            vb.sin_proc = sin_proc
+            if dhcp is not None:
+                vb.natnet("RedClase", "10.0.10.0/24", dhcp=dhcp)
+            if srv:
+                vb.servidor_dhcp("RedClase", srv[0], srv[1], srv[2], srv[3], activo=srv[4])
+            if marcha != "parada":
+                vb.arrancar("RedClase")
+                if not srv:      # (en marcha sin servidor: el de fábrica que puso al arrancar, quitado a mano)
+                    vb.dhcps.pop("RedClase", None)
+                    vb.vivos.pop("RedClase", None)
+                if marcha == "su_dhcp_parado":
+                    vb.vivos.pop("RedClase", None)
+            datos = {"nombre": "RedClase"} if op == "quitar" else dict(
+                {"nombre": "RedClase", "valor": "10.0.10.0/24"}, **({"modo": "sin dhcp"} if op == "sin" else {}))
+            que = "quitar_red_nat" if op == "quitar" else "red_nat"
+            vb.llamadas.clear()
+            previstas = [ln.split()[1:] for ln in vbox.previsto(que, datos)["orden"].splitlines()]
+            self.assertEqual(vb.cambios(), [])
+            if falla:
+                vb.fallo(falla, "VBoxManage: error: no")
+            r = vbox.hacer(que, datos)
+            caso = (dhcp, clase, marcha, op, falla, sin_proc, r["estado"], r["texto"])
+            estados.add(r["estado"])
+            hechas = [list(o) for o in vb.cambios()]
+            quita_la_red = op == "quitar" or any(o[:2] == ["natnetwork", "remove"] for o in hechas)
+            for o in hechas + previstas:
+                self.assertNotIn(o[:2], (["dhcpserver", "start"], ["natnetwork", "start"]), caso)
+                if o[:2] == ["natnetwork", "stop"]:
+                    self.assertTrue(quita_la_red and (o in hechas or op == "quitar"), caso)
+                if srv:      # la red ya tenía servidor: ni se crea otro ni, para cambiarlo, se quita
+                    self.assertNotEqual(o[:2], ["dhcpserver", "add"], caso)
+                    if op == "con" and not quita_la_red:
+                        self.assertNotIn(o[:2], (["dhcpserver", "stop"], ["dhcpserver", "remove"]), caso)
+            self.assertEqual(vb.sueltos(), [], caso)
+            en_marcha = dhcp is not None and marcha != "parada"      # la frase, la de verdad
+            if "no está en marcha" in r["texto"]:
+                self.assertFalse(en_marcha or sin_proc, caso)
+            if "Ojo: la red está en marcha" in r["texto"]:
+                self.assertTrue(en_marcha and not sin_proc, caso)
+            if en_marcha and op == "con" and not falla and not sin_proc and vb.reparto("RedClase") is None and \
+                    r["estado"] == "hecho" and "dhcpserver" in " ".join(" ".join(o) for o in hechas):
+                self.assertIn(AVISO_EN_MARCHA, r["texto"], caso)
+            if op == "quitar" and r["estado"] == "hecho":
+                self.assertEqual(vb.procesos(), [], caso)
+            vistos += 1
+        self.assertGreater(vistos, 2500)
+        self.assertTrue({"hecho", "ya_estaba", "error", "no_comprobado"} <= estados, estados)
 
 
 class Puerta(unittest.TestCase):

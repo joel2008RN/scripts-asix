@@ -5,8 +5,19 @@ este módulo monta la orden con sus propias reglas. Solo biblioteca estándar. L
   · Todo pasa por UNA sola función, `_vbox`, la única que llama a VBoxManage. Bajo las pruebas revienta si alguien
     llega a la de verdad (como host.py). A VBoxManage no le llegan las variables de Qt que deja opencv.
   · La máquina se nombra por su UUID; cada opción va con «=»; ningún nombre nuevo puede empezar por «-». Salvo en
-    `storagectl` y `natnetwork remove`: esas cuentan los argumentos y con «=» no llegan al mínimo (lo vio la prueba
-    real con VirtualBox 7.2), así que van como «--opción valor» y el valor nunca puede ir vacío ni empezar por «-».
+    `storagectl` y `natnetwork remove/start/stop`: esas cuentan los argumentos y con «=» no llegan al mínimo (lo vio la
+    prueba real con VirtualBox 7.2), así que van como «--opción valor» y el valor nunca puede ir vacío ni empezar por «-».
+  · Una red NAT reparte de la .100 a la .200 con su propio servidor DHCP: «natnetwork add» no lo crea (lo vio la
+    segunda prueba real), así que se mira «list dhcpservers» y se crea o se cambia. Si ya tenía uno con el reparto de
+    fábrica de VirtualBox, se le pone el nuestro con UNA orden «dhcpserver modify» (también la dirección y la máscara
+    si hace falta: nunca se quita y se crea el servidor de una red que ya lo tiene) y se reinicia SOLO su servidor
+    («dhcpserver restart»: la red no se para nunca para esto; y nunca «dhcpserver start», que deja un servidor suelto
+    con el que la red ya no arranca). Si el cambio no entra ahora (su servidor no está funcionando), se mira si la red
+    está en marcha (su proceso VBoxNetNAT, en /proc) solo para decirlo en llano. Un reparto puesto a mano no se toca
+    (se dice cuál es). Al quitar una red se para antes
+    («natnetwork stop» y «dhcpserver stop») y se quita también su servidor: quitada en marcha, sus procesos se quedan
+    vivos (lo vio la tercera prueba real). Ninguna red NAT puede llamarse como el servidor DHCP de una solo anfitrión
+    («HostInterfaceNetworking-…»).
   · Si una operación de varias órdenes falla a medias, se deshace lo que ya había hecho; si algo no se puede deshacer,
     el resultado dice exactamente qué ha quedado.
   · Tras cada cambio se vuelve a leer la configuración: solo es «hecho» si se ve el valor nuevo («no_comprobado» si
@@ -49,6 +60,7 @@ MIN_LIBRE_GB = 5                    # disco que se le deja libre al ordenador
 MIN_MEMORIA, MAX_MEMORIA = 4, 2097152      # lo que admite VirtualBox 7.2 (list systemproperties)
 MAX_VRAM, MAX_CPUS, MAX_DISCO_GB = 256, 64, 2048
 MEMINFO = "/proc/meminfo"
+PROC = "/proc"                      # de aquí se leen los procesos (solo para saber si una red NAT está en marcha)
 NETWORKS_CONF = "/etc/vbox/networks.conf"      # si existe, manda él en las direcciones de solo anfitrión
 PASO = 2                            # segundos entre miradas al esperar un apagado
 ESPERA_APAGADO, ESPERA_APAGADO_WINDOWS, ESPERA_SHUTDOWN = 120, 180, 60
@@ -370,6 +382,11 @@ T = {
     "red_en_marcha": ("La red «{n}» la usa «{m2}», que está encendida: apágala antes.",
                       "La xarxa «{n}» la fa servir «{m2}», que està encesa: apaga-la abans.",
                       "Network «{n}» is used by «{m2}», which is running: shut it down first."),
+    "nombre_red_ho": ("«{n}» no vale como nombre de red NAT: así llama VirtualBox al reparto de direcciones de una red "
+                      "solo anfitrión.",
+                      "«{n}» no val com a nom de xarxa NAT: així anomena VirtualBox el repartiment d'adreces d'una xarxa "
+                      "només amfitrió.",
+                      "«{n}» is not a valid NAT network name: VirtualBox uses it for the DHCP of a host-only network."),
     "no_se_apaga": ("He pedido a «{m}» que se apague, pero sigue {estado} después de {seg} s (una pantalla bloqueada de "
                     "Windows a veces no hace caso). Puedo apagarla a la fuerza, pero se pierde lo no guardado.",
                     "He demanat a «{m}» que s'apagui, però continua {estado} després de {seg} s (una pantalla bloquejada "
@@ -395,6 +412,12 @@ T = {
                       "la controladora «{ctl}» de «{m}» amb {n} ports (abans {antes}; no molesta)",
                       "controller «{ctl}» of «{m}» with {n} ports (it had {antes}; it does no harm)"),
     "queda_red_ho": ("la red solo anfitrión «{n}»", "la xarxa només amfitrió «{n}»", "the host-only network «{n}»"),
+    "queda_red_nat": ("la red NAT «{n}» ({como})", "la xarxa NAT «{n}» ({como})", "the NAT network «{n}» ({como})"),
+    "queda_srv_dhcp": ("el servidor DHCP de la red «{n}»", "el servidor DHCP de la xarxa «{n}»",
+                       "the DHCP server of network «{n}»"),
+    "queda_srv_sin_red": ("el servidor DHCP de la red «{n}» (la red sí está quitada)",
+                          "el servidor DHCP de la xarxa «{n}» (la xarxa sí que està treta)",
+                          "the DHCP server of network «{n}» (the network itself is removed)"),
     "queda_adaptador": ("el adaptador {n} de «{m}» en {red}", "l'adaptador {n} de «{m}» en {red}",
                         "adapter {n} of «{m}» on {red}"),
     "queda_cable": ("el cable del adaptador {n} de «{m}» desconectado", "el cable de l'adaptador {n} de «{m}» desconnectat",
@@ -514,7 +537,7 @@ T = {
     "c_importar": ("Importar «{r}» como la máquina «{n}» (memoria: {mem}; {cpus}; discos: {discos})",
                    "Importar «{r}» com la màquina «{n}» (memòria: {mem}; {cpus}; discos: {discos})",
                    "Import «{r}» as the machine «{n}» (memory: {mem}; {cpus}; disks: {discos})"),
-    # (a una red NAT no se le puede poner rango de DHCP: lo reparte VirtualBox; aquí no se promete ninguno)
+    # (una red NAT de menos de 16 direcciones se queda con el reparto de VirtualBox: no se promete ningún rango)
     "c_red_nat": ("Red NAT nueva «{n}» ({red}) con DHCP: las direcciones las reparte VirtualBox",
                   "Xarxa NAT nova «{n}» ({red}) amb DHCP: les adreces les reparteix VirtualBox",
                   "New NAT network «{n}» ({red}) with DHCP: VirtualBox hands out the addresses"),
@@ -526,6 +549,106 @@ T = {
     "c_red_nat_sin_dhcp": ("La red NAT «{n}» ({red}) ya existe: le apago el DHCP",
                            "La xarxa NAT «{n}» ({red}) ja existeix: li apago el DHCP",
                            "The NAT network «{n}» ({red}) exists: I turn its DHCP off"),
+    "c_red_nat_rango": ("Red NAT nueva «{n}» ({red}) con DHCP de la {de} a la {a}",
+                        "Xarxa NAT nova «{n}» ({red}) amb DHCP de la {de} a la {a}",
+                        "New NAT network «{n}» ({red}) with DHCP from {de} to {a}"),
+    "c_red_nat_dhcp_rango": ("La red NAT «{n}» ({red}) ya existe: le activo el DHCP, de la {de} a la {a}",
+                             "La xarxa NAT «{n}» ({red}) ja existeix: li activo el DHCP, de la {de} a la {a}",
+                             "The NAT network «{n}» ({red}) exists: I turn its DHCP on, from {de} to {a}"),
+    "c_red_nat_pongo_rango": ("La red NAT «{n}» ({red}) ya existe con DHCP: le pongo el reparto de la {de} a la {a}",
+                              "La xarxa NAT «{n}» ({red}) ja existeix amb DHCP: li poso el repartiment de la {de} a la {a}",
+                              "The NAT network «{n}» ({red}) exists with DHCP: I set it to hand out from {de} to {a}"),
+    "c_red_nat_quito_srv": ("La red NAT «{n}» ({red}) ya existe sin DHCP: le quito el servidor DHCP que le quedaba",
+                            "La xarxa NAT «{n}» ({red}) ja existeix sense DHCP: li trec el servidor DHCP que li quedava",
+                            "The NAT network «{n}» ({red}) exists without DHCP: I remove the DHCP server it still had"),
+    "y_quito_srv": (", y le quito el servidor DHCP que quedaba de antes", ", i li trec el servidor DHCP que quedava d'abans",
+                    ", and I remove the DHCP server left over from before"),
+    "y_su_srv": (" (y su servidor DHCP)", " (i el seu servidor DHCP)", " (and its DHCP server)"),
+    "sin_rango": ("La red NAT «{n}» ({red}) está creada y con DHCP, pero no he podido ponerle el reparto de la {de} a la "
+                  "{a}: {dice}. {queda}",
+                  "La xarxa NAT «{n}» ({red}) està creada i amb DHCP, però no li he pogut posar el repartiment de la {de} "
+                  "a la {a}: {dice}. {queda}",
+                  "The NAT network «{n}» ({red}) is created and has DHCP, but I could not set it to hand out from {de} "
+                  "to {a}: {dice}. {queda}"),
+    "no_veo_rango": ("VirtualBox dice que sí, pero al volver a mirar no lo veo",
+                     "VirtualBox diu que sí, però en tornar a mirar no ho veig",
+                     "VirtualBox says yes, but when I look again I don't see it"),
+    "no_leo_dhcp": ("no puedo leer los servidores DHCP de VirtualBox", "no puc llegir els servidors DHCP de VirtualBox",
+                    "I can't read VirtualBox's DHCP servers"),
+    "queda_defecto": ("Las direcciones las reparte VirtualBox con su rango por defecto.",
+                      "Les adreces les reparteix VirtualBox amb el seu rang per defecte.",
+                      "VirtualBox hands out the addresses with its default range."),
+    "queda_rango": ("Ahora reparte de la {de} a la {a}.", "Ara reparteix de la {de} a la {a}.",
+                    "It now hands out from {de} to {a}."),
+    "queda_no_se": ("No sé qué rango reparte ahora.", "No sé quin rang reparteix ara.",
+                    "I don't know which range it hands out now."),
+    "queda_otro": ("Le ha quedado el servidor DHCP de otra red con el mismo nombre ({ip}): no sé qué reparte.",
+                   "Li ha quedat el servidor DHCP d'una altra xarxa amb el mateix nom ({ip}): no sé què reparteix.",
+                   "It still has the DHCP server of another network with the same name ({ip}): I don't know what it "
+                   "hands out."),
+    "queda_apagado": ("Su servidor DHCP está apagado: puede que no reparta direcciones.",
+                      "El seu servidor DHCP està apagat: potser no reparteix adreces.",
+                      "Its DHCP server is off: it may not hand out any address."),
+    # (para que el servidor DHCP en marcha coja el reparto nuevo: «dhcpserver restart», que no para la red; medido)
+    "y_reinicio": (", y reinicio su servidor DHCP para que se note sin parar la red",
+                   ", i reinicio el seu servidor DHCP perquè es noti sense aturar la xarxa",
+                   ", and I restart its DHCP server so it takes effect without stopping the network"),
+    "y_al_arrancar": (" (la red no está en marcha: lo cogerá cuando arranque)",
+                      " (la xarxa no està en marxa: l'agafarà quan arrenqui)",
+                      " (the network is not running: it will use it when it starts)"),
+    # (la red en marcha y su servidor DHCP sin funcionar: el reparto no empieza hasta que la red vuelva a arrancar; medido)
+    "aviso_en_marcha": (" Ojo: la red está en marcha y su servidor DHCP no: el reparto empezará cuando la red vuelva a "
+                        "arrancar (al apagar y encender las máquinas que la usan).",
+                        " Compte: la xarxa està en marxa i el seu servidor DHCP no: el repartiment començarà quan la "
+                        "xarxa torni a arrencar (en apagar i engegar les màquines que la fan servir).",
+                        " Careful: the network is running and its DHCP server is not: it will start handing out "
+                        "addresses when the network starts again (when the machines that use it are shut down and "
+                        "started again)."),
+    "aviso_no_se_si_en_marcha": (" Si la red está en marcha, el reparto empezará cuando vuelva a arrancar.",
+                                 " Si la xarxa està en marxa, el repartiment començarà quan torni a arrencar.",
+                                 " If the network is running, it will start handing out addresses when it starts "
+                                 "again."),
+    "sin_reinicio": (" No he podido reiniciar su servidor DHCP ({dice}): el cambio se notará cuando la red vuelva a "
+                     "arrancar.",
+                     " No he pogut reiniciar el seu servidor DHCP ({dice}): el canvi es notarà quan la xarxa torni a "
+                     "arrencar.",
+                     " I couldn't restart its DHCP server ({dice}): the change applies when the network starts again."),
+    # (un reparto que no es el nuestro ni el de fábrica de VirtualBox lo ha puesto alguien a mano: no se toca)
+    "a_mano_ya": ("La red NAT «{n}» ({red}) ya tiene DHCP, de la {de} a la {a}: no lo cambio porque lo ha puesto alguien "
+                  "a mano.",
+                  "La xarxa NAT «{n}» ({red}) ja té DHCP, de la {de} a la {a}: no el canvio perquè l'ha posat algú a mà.",
+                  "The NAT network «{n}» ({red}) already has DHCP, from {de} to {a}: I don't change it because someone "
+                  "set it by hand."),
+    "y_a_mano": (". Su servidor DHCP reparte de la {de} a la {a}: no lo cambio porque lo ha puesto alguien a mano",
+                 ". El seu servidor DHCP reparteix de la {de} a la {a}: no el canvio perquè l'ha posat algú a mà",
+                 ". Its DHCP server hands out from {de} to {a}: I don't change it because someone set it by hand"),
+    "c_red_nat_con": ("Red NAT nueva «{n}» ({red}) con DHCP", "Xarxa NAT nova «{n}» ({red}) amb DHCP",
+                      "New NAT network «{n}» ({red}) with DHCP"),
+    "c_red_nat_enciendo": ("La red NAT «{n}» ({red}) ya existe con DHCP: le enciendo su servidor DHCP, que estaba apagado",
+                           "La xarxa NAT «{n}» ({red}) ja existeix amb DHCP: li engego el servidor DHCP, que estava apagat",
+                           "The NAT network «{n}» ({red}) exists with DHCP: I turn on its DHCP server, which was off"),
+    "y_enciendo": (", y le enciendo su servidor DHCP, que estaba apagado", ", i li engego el servidor DHCP, que estava apagat",
+                   ", and I turn on its DHCP server, which was off"),
+    "no_enciendo": ("La red NAT «{n}» ({red}) tiene DHCP, pero no he podido encender su servidor DHCP: {dice}. {queda}",
+                    "La xarxa NAT «{n}» ({red}) té DHCP, però no he pogut engegar el seu servidor DHCP: {dice}. {queda}",
+                    "The NAT network «{n}» ({red}) has DHCP, but I couldn't turn on its DHCP server: {dice}. {queda}"),
+    "queda_red_parada": ("la red NAT «{n}», parada (no la he quitado)", "la xarxa NAT «{n}», aturada (no l'he treta)",
+                         "the NAT network «{n}», stopped (not removed)"),
+    "queda_red_parada_srv": ("la red NAT «{n}» y su servidor DHCP, parados (no los he quitado)",
+                             "la xarxa NAT «{n}» i el seu servidor DHCP, aturats (no els he tret)",
+                             "the NAT network «{n}» and its DHCP server, stopped (not removed)"),
+    "queda_srv_parado": ("el servidor DHCP de la red «{n}», parado (volverá a repartir cuando la red vuelva a arrancar)",
+                         "el servidor DHCP de la xarxa «{n}», aturat (tornarà a repartir quan la xarxa torni a arrencar)",
+                         "the DHCP server of network «{n}», stopped (it will hand out addresses again when the network "
+                         "starts again)"),
+    "queda_srv_parado_si": ("el servidor DHCP de la red «{n}», parado si la red estaba en marcha (volverá a repartir "
+                            "cuando la red vuelva a arrancar)",
+                            "el servidor DHCP de la xarxa «{n}», aturat si la xarxa estava en marxa (tornarà a "
+                            "repartir quan la xarxa torni a arrencar)",
+                            "the DHCP server of network «{n}», stopped if the network was running (it will hand out "
+                            "addresses again when the network starts again)"),
+    "v_con_rango": ("{red}, con DHCP de la {de} a la {a}", "{red}, amb DHCP de la {de} a la {a}",
+                    "{red}, with DHCP from {de} to {a}"),
     "v_con_dhcp": ("{red}, con DHCP", "{red}, amb DHCP", "{red}, with DHCP"),
     "v_sin_dhcp": ("{red}, sin DHCP", "{red}, sense DHCP", "{red}, without DHCP"),
     "q_dhcp": ("el DHCP", "el DHCP", "the DHCP"),
@@ -791,6 +914,207 @@ def _natnets():
     ok, out, _err = _vbox(["list", "natnets"], 20)
     return {b["Name"]: {"red": b.get("Network", ""), "dhcp": b.get("DHCP Server", b.get("DHCP Enabled", "")).lower()
                         in ("yes", "true")} for b in _lista(out if ok else "") if b.get("Name")}
+
+
+def _dhcps():
+    """{red: {"ip", "mascara", "de", "a", "activo"}} de los servidores DHCP de VirtualBox («list dhcpservers»), o None
+    si VirtualBox no contesta. Cada servidor empieza en su renglón «NetworkName:» (el de una red NAT se llama como
+    ella; el de una solo anfitrión, «HostInterfaceNetworking-vboxnetN»); detrás van sus opciones, que no se miran."""
+    ok, out, _err = _vbox(["list", "dhcpservers"], 20)
+    if not ok:
+        return None
+    claves = {"Dhcpd IP": "ip", "NetworkMask": "mascara", "LowerIPAddress": "de", "UpperIPAddress": "a", "Enabled": "activo"}
+    servidores, cur = {}, None
+    for linea in out.splitlines():
+        k, sep, v = linea.partition(":")
+        k, v = k.strip(), v.strip()
+        if not sep:
+            continue
+        if k == "NetworkName":
+            cur = servidores.setdefault(v, {"ip": "", "mascara": "", "de": "", "a": "", "activo": False})
+        elif cur is not None and k in claves:
+            cur[claves[k]] = v.lower() in ("yes", "true") if k == "Enabled" else v
+    return servidores
+
+
+def _procesos(nombre):
+    """[argumentos] de cada proceso que se llama exactamente `nombre`, o None si no se puede saber (sin /proc). Se mira
+    primero el NOMBRE del proceso (/proc/<pid>/comm) y solo de esos su línea de órdenes (/proc/<pid>/cmdline): un
+    patrón sobre la línea entera casaría con cualquier programa que nombre la red. Solo lee: nunca para nada. También
+    None si en ese /proc no sale este mismo programa (está vacío o es el de otro espacio de procesos: no se ve nada) o
+    si uno con ese nombre sigue ahí y no deja leer su línea. Bajo las pruebas, nunca el /proc de verdad (revienta, como
+    `_vbox`)."""
+    if os.environ.get("SCRIPTS_ASIX_PRUEBAS") and os.path.realpath(PROC) == "/proc":
+        raise AssertionError("una prueba ha intentado mirar los procesos de verdad")
+    try:
+        pids = [d for d in os.listdir(PROC) if d.isdigit()]
+    except OSError:
+        return None
+    if str(os.getpid()) not in pids:
+        return None
+    out = []
+    for pid in pids:
+        try:
+            with open(os.path.join(PROC, pid, "comm"), encoding="utf-8", errors="replace") as f:
+                if f.read().rstrip("\n") != nombre:
+                    continue
+        except OSError:      # (se ha ido mientras se miraba)
+            continue
+        try:
+            with open(os.path.join(PROC, pid, "cmdline"), "rb") as f:
+                out.append([x.decode("utf-8", "replace") for x in f.read().split(b"\0") if x])
+        except OSError:
+            if os.path.isdir(os.path.join(PROC, pid)):      # (sigue ahí y no deja: no se sabe)
+                return None
+    return out
+
+
+def _red_en_marcha(nombre):
+    """¿Está en marcha la red NAT `nombre`? True si hay un proceso VBoxNetNAT con «--network» y ese nombre exacto (así
+    lo lanza VirtualBox: «…/VBoxNetNAT --network <nombre>», medido), False si no, None si no se puede saber. Solo sirve
+    para escoger la frase: nunca decide qué órdenes se mandan."""
+    lineas = _procesos("VBoxNetNAT")
+    if lineas is None:
+        return None
+    return any(a[i:i + 2] == ["--network", nombre] or a[i] == f"--network={nombre}" for a in lineas for i in range(len(a)))
+
+
+def _rango_nat(red):
+    """(servidor, primera, última) del reparto de una red NAT: el servidor en la .2 (la que usa VirtualBox: la .1 es la
+    puerta de enlace y la .3 su servidor de nombres) y de la .100 a la .200 en una /24 o mayor; en una más pequeña, de
+    la .4 a la penúltima (como vm.nat_network). None si tiene menos de 16 direcciones: se deja el reparto de VirtualBox."""
+    base, tam = int(red.network_address), red.num_addresses
+    if tam < 16:
+        return None
+    de, a = (base + 100, base + 200) if tam >= 256 else (base + 4, base + tam - 2)
+    return tuple(str(ipaddress.ip_address(x)) for x in (base + 2, de, a))
+
+
+def _srv_de_la_red(srv, red):
+    """¿El servidor DHCP es de esta red (su dirección cae dentro)? Uno que quedó de otra red con el mismo nombre no lo
+    es. La máscara no cuenta aquí: un reparto puesto a mano con otra máscara sigue siendo de esta red (y no se toca)."""
+    try:
+        return ipaddress.ip_address(srv["ip"]) in red
+    except ValueError:
+        return False
+
+
+def _sin_servidor(nombre):
+    """¿Se ve que la red `nombre` no tiene servidor DHCP? (si VirtualBox no deja leerlos, no se ve)"""
+    servidores = _dhcps()
+    return servidores is not None and nombre not in servidores
+
+
+def _srv_bien(srv, red, rango):
+    """¿El servidor es de esta red, está en la .2 (la de VirtualBox), con su máscara, reparte justo `rango` y está
+    encendido?"""
+    return bool(srv) and _srv_de_la_red(srv, red) and srv["ip"] == rango[0] and srv["mascara"] == str(red.netmask) \
+        and (srv["de"], srv["a"]) == rango[1:] and srv["activo"]
+
+
+def _de_solo_anfitrion(nombre):
+    """¿Ese nombre es el del servidor DHCP de una red solo anfitrión («HostInterfaceNetworking-vboxnetN»)? Una red NAT
+    que se llamara así tocaría ese servidor al ponerle o quitarle el suyo."""
+    return nombre.casefold().startswith("hostinterfacenetworking-")
+
+
+_EN_MARCHA = ("encendida", "pausada", "colgada", "cambiando")
+
+
+def _rango_fabrica(red):
+    """(primera, última) del reparto que pone VirtualBox solo al arrancar una red NAT con DHCP y sin servidor: su
+    servidor en la .2, de red+3 a la penúltima (lo midió la tercera prueba real en una /24: de la .3 a la .254)."""
+    base, ultima = int(red.network_address), int(red.broadcast_address)
+    return str(ipaddress.ip_address(base + 3)), str(ipaddress.ip_address(ultima - 1))
+
+
+def _plan_dhcp(nombre, red, rango, srv):
+    """Las órdenes que dejan el servidor DHCP de la red NAT `nombre` como toca, y qué es: (órdenes, clase).
+      · "nuevo": no hay servidor → «dhcpserver add» (servidor en la .2, `rango`, encendido).
+      · "bien": es de esta red, en la .2, reparte `rango` y está encendido → nada.
+      · "cambio": se pone el nuestro, siempre con UNA orden «dhcpserver modify» (el servidor no se quita ni se crea:
+        quitado y creado con la red en marcha, la red ya no lo lleva de la mano y su proceso puede quedarse suelto e
+        impedir que la red vuelva a arrancar; medido). Si es de esta red, en la .2, con su máscara, y reparte el nuestro
+        (apagado) o el de fábrica, solo el rango («--enable» si estaba apagado; así salió bien en la prueba real). Si
+        quedó de otra red con el mismo nombre (su dirección no cae en la red), o está fuera de la .2 o con otra máscara
+        con el nuestro o el de fábrica, también la dirección y la máscara («--server-ip», «--netmask»: medido, cambian
+        aunque venga de otra subred) y «--enable».
+      · "a_mano": es de esta red con cualquier otro reparto: lo ha puesto alguien a mano y no se toca; si está apagado,
+        solo se enciende («dhcpserver modify … --enable», medido).
+    «dhcpserver add» solo cuando la red no tiene NINGÚN servidor; «stop» y «remove», nunca aquí (solo al quitar la red
+    y en «sin DHCP»)."""
+    servidor, de, a = rango
+    nuevo = ["dhcpserver", "add", f"--network={nombre}", f"--server-ip={servidor}", f"--netmask={red.netmask}",
+             f"--lower-ip={de}", f"--upper-ip={a}", "--enable"]
+    rehacer = [["dhcpserver", "modify", f"--network={nombre}", f"--server-ip={servidor}", f"--netmask={red.netmask}",
+                f"--lower-ip={de}", f"--upper-ip={a}", "--enable"]]
+    if not srv:
+        return [nuevo], "nuevo"
+    if not _srv_de_la_red(srv, red):
+        return rehacer, "cambio"
+    reparto = (srv["de"], srv["a"])
+    if reparto not in (rango[1:], _rango_fabrica(red)):
+        return ([] if srv["activo"] else [["dhcpserver", "modify", f"--network={nombre}", "--enable"]]), "a_mano"
+    if srv["ip"] != servidor or srv["mascara"] != str(red.netmask):
+        return rehacer, "cambio"
+    if reparto == rango[1:] and srv["activo"]:
+        return [], "bien"
+    return [["dhcpserver", "modify", f"--network={nombre}", f"--lower-ip={de}", f"--upper-ip={a}"]
+            + ([] if srv["activo"] else ["--enable"])], "cambio"
+
+
+def _sigue_a_mano(srv, antes, red):
+    """¿El servidor sigue siendo el de esta red con el reparto puesto a mano que tenía (`antes`), y encendido?"""
+    return bool(srv) and _srv_de_la_red(srv, red) and (srv["ip"], srv["mascara"], srv["de"], srv["a"]) == \
+        (antes["ip"], antes["mascara"], antes["de"], antes["a"]) and srv["activo"]
+
+
+def _reiniciar_srv(c, nombre):
+    """«dhcpserver restart» de la red NAT `nombre`, para que su servidor coja lo nuevo sin parar la red (medido:
+    «dhcpserver modify» solo cambia lo guardado). Nunca «natnetwork stop/start» (cortaría la red a las máquinas que la
+    usan) ni «dhcpserver start» (arranca un servidor suelto que la red no lleva de la mano y con el que ya no vuelve a
+    arrancar; medido). Devuelve "bien"; "no_va" si falla con «Failed to restart the server» (medido: su servidor no
+    está funcionando ahora, esté o no la red en marcha; la frase la escoge `_cuando_entra`); o, si falla por otra
+    cosa, el motivo (el cambio está puesto y comprobado, y se notará cuando la red vuelva a arrancar: la operación no
+    falla por eso)."""
+    args = ["dhcpserver", "restart", f"--network={nombre}"]
+    c.vistas.append(c.ver(args))
+    ok, out, err = _vbox(args, OPS[c.op].tope)
+    if ok:
+        return "bien"
+    if "failed to restart the server" in f"{err}\n{out}".lower():
+        return "no_va"
+    return _traducir(err or out, c.idioma)[1].rstrip(".")
+
+
+def _cuando_entra(c, nombre):
+    """El cambio está puesto pero su servidor DHCP no está funcionando (el «restart» ha dicho «Failed to restart the
+    server», o se acaba de crear el servidor en una red que ya existía: «dhcpserver add» no arranca nada, medido).
+    Si la red está parada, lo cogerá al arrancar; si está en marcha, el reparto no empieza hasta que vuelva a arrancar.
+    Devuelve (lo que va detrás del cambio, el aviso que va detrás de «Hecho y comprobado»)."""
+    en_marcha = _red_en_marcha(nombre)
+    if en_marcha is False:
+        return c.t("y_al_arrancar"), ""
+    return "", c.t("aviso_en_marcha" if en_marcha else "aviso_no_se_si_en_marcha")
+
+
+def _volver_a_arrancar_srv(c, nombre):
+    """Para deshacer un «dhcpserver stop» («sin DHCP» de una red que ya existía): no hay manera de volver a arrancar
+    solo su servidor («dhcpserver restart» falla si no está funcionando, medido; y «dhcpserver start» no se manda
+    nunca: lo dejaría suelto). "" si la red está parada (no se ha perdido nada: lo cogerá al arrancar); si no, lo que
+    queda dicho en llano."""
+    en_marcha = _red_en_marcha(nombre)
+    if en_marcha is False:
+        return ""
+    return c.t("queda_srv_parado" if en_marcha else "queda_srv_parado_si", n=nombre)
+
+
+def _quitar_srv_si_sigue(c, nombre):
+    """Tras «natnetwork remove»: «dhcpserver remove» de su servidor si sigue en la lista (la prueba real vio que se
+    queda). Si no se pueden leer los servidores, no se manda a ciegas: lo dice la comprobación de detrás."""
+    servidores = _dhcps()
+    if servidores is not None and nombre in servidores:
+        c.mandar(["dhcpserver", "remove", f"--network={nombre}"])
 
 
 def _hostonlys():
@@ -2586,6 +2910,8 @@ def _borrar(c):
 def _red_nat(c):
     con_barra = lambda k: "/" in str(c.d.get(k) or "")  # noqa: E731  (la dirección puede venir en «red» o en «valor»)
     nombre = c.nombre_nuevo(("nombre",) if con_barra("red") else ("nombre", "red"), _NOMBRE_RED, "nombre_red_mal")
+    if _de_solo_anfitrion(nombre):
+        raise _NoVale(c.t("nombre_red_ho", n=nombre))
     v = c.texto("valor", "q_red") if c.d.get("valor") or not con_barra("red") else c.texto("red", "q_red")
     try:
         red = ipaddress.ip_network(v.strip(), strict=True)
@@ -2593,36 +2919,177 @@ def _red_nat(c):
             raise ValueError
     except ValueError:
         raise _NoVale(c.t("cidr_mal", v=v[:40])) from None
-    # el DHCP de la red NAT solo se enciende o se apaga (por defecto, encendido): VirtualBox no deja ponerle rango con
-    # «dhcpserver modify» («DHCP server does not exist», lo vio la prueba real), así que no se promete ninguno
     dhcp = c.elegir(("dhcp", "modo"), _DHCP, "q_dhcp", "on, off") if any(
         c.d.get(k) not in (None, "") for k in ("dhcp", "modo")) else True
+    netname = c.par("--netname", nombre)      # (para deshacerla: «natnetwork stop/remove» cuentan los argumentos)
     c.listo()
     c.nivel = 1
     hay = _natnets().get(nombre)
+    if hay and hay["red"] != str(red):
+        raise _NoVale(c.t("red_existe_otra", n=nombre, tiene=hay["red"], pide=red))
+    srv = (_dhcps() or {}).get(nombre)
     etiqueta = c.t("l_red_nat", n=nombre)
     llano = lambda d: c.t("v_con_dhcp" if d else "v_sin_dhcp", red=red)  # noqa: E731
+    antes = llano(hay["dhcp"]) if hay else c.t("v_no_habia")
     onoff = "on" if dhcp else "off"
-    if hay:
-        if hay["red"] != str(red):
-            raise _NoVale(c.t("red_existe_otra", n=nombre, tiene=hay["red"], pide=red))
-        if hay["dhcp"] == dhcp:
-            return c.ya_estaba(etiqueta, llano(dhcp))
-        return c.cambiar([["natnetwork", "modify", f"--netname={nombre}", f"--dhcp={onoff}"]],
-                         lambda i: _natnets().get(nombre, {}).get("dhcp") == dhcp,
-                         c.t("c_red_nat_dhcp" if dhcp else "c_red_nat_sin_dhcp", n=nombre, red=red), llano(hay["dhcp"]),
-                         llano(dhcp))
-    ordenes = [["natnetwork", "add", f"--netname={nombre}", f"--network={red}", "--enable", f"--dhcp={onoff}"]]
-    return c.cambiar(ordenes, lambda i: _natnets().get(nombre, {}).get("red") == str(red)
-                     and _natnets().get(nombre, {}).get("dhcp") == dhcp,
-                     c.t("c_red_nat" if dhcp else "c_red_nat_sin", n=nombre, red=red), c.t("v_no_habia"), llano(dhcp))
+    paso_red = None      # (la orden de la red, con la que la deshace si falla una de detrás)
+    if not hay:
+        paso_red = (["natnetwork", "add", f"--netname={nombre}", f"--network={red}", "--enable", f"--dhcp={onoff}"],
+                    lambda: _quitar_red_nat_creada(c, nombre, netname))
+    elif hay["dhcp"] != dhcp:
+        paso_red = (["natnetwork", "modify", f"--netname={nombre}", f"--dhcp={onoff}"],
+                    lambda: _volver_dhcp_nat(c, nombre, red, hay["dhcp"]))
+
+    def red_bien(_i=None):
+        n = _natnets().get(nombre, {})
+        return n.get("red") == str(red) and n.get("dhcp") == dhcp
+
+    rango = _rango_nat(red) if dhcp else None
+    if not dhcp:      # sin DHCP: y sin servidor. «natnetwork modify --dhcp off» no lo quita ni para su proceso
+        if not paso_red and not srv:      # (medido): se para («dhcpserver stop») y se quita
+            return c.ya_estaba(etiqueta, llano(False))
+        cambio = c.t("c_red_nat_sin" if not hay else "c_red_nat_sin_dhcp" if paso_red else "c_red_nat_quito_srv",
+                     n=nombre, red=red) + (c.t("y_quito_srv") if srv and paso_red else "")
+        ordenes = [paso_red] if paso_red else []
+        if srv:      # (si falla detrás, en una red que ya existía se dice cómo queda su servidor; una nueva se quita)
+            ordenes += [(["dhcpserver", "stop", f"--network={nombre}"],
+                         (lambda: _volver_a_arrancar_srv(c, nombre)) if hay else None),
+                        ["dhcpserver", "remove", f"--network={nombre}"]]
+        return c.cambiar(ordenes, lambda i: red_bien() and _sin_servidor(nombre), cambio, antes, llano(False))
+    if not rango:      # una red tan pequeña se queda con el reparto de VirtualBox (como en vm.nat_network)
+        if not paso_red:
+            return c.ya_estaba(etiqueta, llano(True))
+        return c.cambiar([paso_red[0]], red_bien, c.t("c_red_nat" if not hay else "c_red_nat_dhcp", n=nombre, red=red),
+                         antes, llano(True))
+
+    def plan(srv):
+        """(órdenes, clase, cambio, ahora, reinicia) con el servidor `srv` leído."""
+        ordenes, clase = _plan_dhcp(nombre, red, rango, srv)
+        de, a = (srv["de"], srv["a"]) if clase == "a_mano" else rango[1:]
+        if clase != "a_mano":
+            cambio = c.t("c_red_nat_rango" if not hay else "c_red_nat_dhcp_rango" if paso_red else "c_red_nat_pongo_rango",
+                         n=nombre, red=red, de=de, a=a)
+        else:      # (el reparto se dice tal como se ha leído en «list dhcpservers»)
+            enciende = bool(ordenes)
+            cambio = (c.t("c_red_nat_con" if not hay else "c_red_nat_dhcp", n=nombre, red=red)
+                      + (c.t("y_enciendo") if enciende else "") if not hay or paso_red
+                      else c.t("c_red_nat_enciendo", n=nombre, red=red))
+        # el servidor ya estaba y la red también: podía estar en marcha con el reparto de antes (una red nueva, no). Al
+        # encenderle el DHCP a una red que ya tenía servidor, también: «natnetwork modify --dhcp on» no arranca nada
+        # (medido sin servidor; con él, sin medir) y el «restart» dice si su servidor está funcionando
+        return ordenes, clase, cambio, c.t("v_con_rango", red=red, de=de, a=a), bool(hay and srv and (ordenes or paso_red))
+
+    ordenes, clase, cambio, ahora, reinicia = plan(srv)
+    a_mano = (lambda: c.t("y_a_mano", de=srv["de"], a=srv["a"])) if clase == "a_mano" else (lambda: "")  # noqa: E731
+    if not paso_red and not ordenes:
+        if clase == "a_mano":
+            return c.res("ya_estaba", c.t("a_mano_ya", n=nombre, red=red, de=srv["de"], a=srv["a"]), ahora, ahora)
+        return c.ya_estaba(etiqueta, ahora)
+    if c.modo != "hacer":
+        c.prever(([paso_red[0]] if paso_red else []) + ordenes
+                 + ([["dhcpserver", "restart", f"--network={nombre}"]] if reinicia else []))
+        return c.res("previsto", cambio + (c.t("y_reinicio") if reinicia else "") + a_mano(), antes, ahora)
+    if paso_red:      # 1) la red (si falla, sale con el motivo de VirtualBox: no queda nada a medias)
+        c.mandar(paso_red[0])
+        if not red_bien():
+            return c.res("no_comprobado", c.t("no_comprobado", cambio=cambio), antes, ahora)
+    # 2) tras crear la red se mira su servidor DHCP: «natnetwork add» no lo crea; si ya lo hay (uno que quedó de antes,
+    # o el de una red que ya existía), se mira qué reparte (puede haber cambiado desde la primera lectura)
+    servidores = _dhcps()
+    sin_rango = lambda dice, *leidos: _sin_rango(c, nombre, red, rango, dice, antes, *leidos)  # noqa: E731
+    if servidores is None:
+        return sin_rango(c.t("no_leo_dhcp"), None)
+    srv = servidores.get(nombre)
+    ordenes, clase, cambio, ahora, reinicia = plan(srv)
+    a_mano = (lambda: c.t("y_a_mano", de=srv["de"], a=srv["a"])) if clase == "a_mano" else (lambda: "")  # noqa: E731
+    try:
+        for o in ordenes:
+            c.mandar(o)
+    except _NoVale as e:
+        return sin_rango(e.texto, False, "no_enciendo" if clase == "a_mano" else "sin_rango")
+    # 3) el servidor ya existía (la red podía estar en marcha con el reparto de antes): «dhcpserver restart». Si su
+    # servidor no está funcionando, o se acaba de crear en una red que ya existía, se dice la verdad según la red esté
+    # en marcha o no (nunca «dhcpserver start»: dejaría un servidor suelto)
+    aviso = ""
+    if reinicia:
+        como = _reiniciar_srv(c, nombre)
+        if como == "bien":
+            cambio += c.t("y_reinicio")
+        elif como == "no_va":
+            extra, aviso = _cuando_entra(c, nombre)
+            cambio += extra
+        else:
+            aviso = c.t("sin_reinicio", dice=como)
+    elif hay and clase == "nuevo":
+        extra, aviso = _cuando_entra(c, nombre)
+        cambio += extra
+    # 4) se comprueba leyendo «list dhcpservers»: el rango solo se dice si se ve
+    servidores = _dhcps()
+    if servidores is None:
+        return sin_rango(c.t("no_leo_dhcp"), None)
+    bien = _sigue_a_mano(servidores.get(nombre), srv, red) if clase == "a_mano" else \
+        _srv_bien(servidores.get(nombre), red, rango)
+    if not red_bien() or not bien:
+        return sin_rango(c.t("no_veo_rango"), False, "no_enciendo" if clase == "a_mano" else "sin_rango")
+    return c.res("hecho", c.t("hecho", cambio=cambio + a_mano()) + aviso, antes, ahora)
+
+
+def _sin_rango(c, nombre, red, rango, dice, antes, servidores=False, clave="sin_rango"):
+    """La red está (con DHCP) pero el rango no se ha podido poner o comprobar (o, con `clave` «no_enciendo», no se ha
+    podido encender su servidor): se dice en llano y qué reparte ahora, solo lo que se ve en «list dhcpservers» (si no
+    se puede leer, no se sabe). `servidores`: los ya leídos (None si no se han podido leer); si no se dan, se leen."""
+    servidores = _dhcps() if servidores is False else servidores
+    srv = (servidores or {}).get(nombre)
+    if servidores is None:
+        queda = c.t("queda_no_se")
+    elif not srv:      # (sin servidor, VirtualBox crea el suyo al arrancar la red, con su rango: lo midió la prueba real)
+        queda = c.t("queda_defecto")
+    elif not _srv_de_la_red(srv, red):
+        queda = c.t("queda_otro", ip=srv["ip"] or "?")
+    elif not srv["activo"]:
+        queda = c.t("queda_apagado")
+    else:
+        queda = c.t("queda_rango", de=srv["de"], a=srv["a"]) if srv["de"] and srv["a"] else c.t("queda_no_se")
+    texto = c.t(clave, n=nombre, red=red, de=rango[1], a=rango[2], dice=str(dice).rstrip("."), queda=queda)
+    return c.res("no_comprobado", texto, antes, c.t("v_con_dhcp", red=red))
+
+
+def _quitar_nat_directo(nombre, netname):
+    """Quitar la red NAT `nombre` sin dejar nada en marcha (para deshacer; lo mismo que `_quitar_red`, medido en la
+    tercera prueba real): «natnetwork stop» (va bien aunque esté parada), «dhcpserver stop», «natnetwork remove» y
+    «dhcpserver remove» si su servidor sigue en la lista. Quitarla en marcha sin pararla deja vivos sus procesos."""
+    _vbox(["natnetwork", "stop", *netname], 60)
+    if nombre in (_dhcps() or {}):
+        _vbox(["dhcpserver", "stop", f"--network={nombre}"], 60)
+    _vbox(["natnetwork", "remove", *netname], 60)
+    if nombre in (_dhcps() or {}):
+        _vbox(["dhcpserver", "remove", f"--network={nombre}"], 60)
+
+
+def _quitar_red_nat_creada(c, nombre, netname):
+    """Para deshacer: la red NAT recién creada y su servidor DHCP si lo tiene. "" si no queda nada; si no, lo que queda."""
+    _quitar_nat_directo(nombre, netname)
+    quedan, sigue = [], _natnets().get(nombre)
+    if sigue:
+        quedan.append(c.t("queda_red_nat", n=nombre, como=sigue["red"]))
+    if nombre in (_dhcps() or {}):
+        quedan.append(c.t("queda_srv_dhcp", n=nombre))
+    return "; ".join(quedan)
+
+
+def _volver_dhcp_nat(c, nombre, red, dhcp):
+    """Para deshacer: el DHCP de la red NAT como estaba. "" si ha vuelto; si no, cómo ha quedado."""
+    _vbox(["natnetwork", "modify", f"--netname={nombre}", f"--dhcp={'on' if dhcp else 'off'}"], 60)
+    if _natnets().get(nombre, {}).get("dhcp") == dhcp:
+        return ""
+    return c.t("queda_red_nat", n=nombre, como=c.t("v_sin_dhcp" if dhcp else "v_con_dhcp", red=red))
 
 
 def _quitar_red(c, tipo):
     nombre = c.texto("nombre", "q_red") if c.d.get("nombre") else c.texto("red", "q_red")
     if tipo == "hostonly" and not re.fullmatch(r"vboxnet\d{1,3}", nombre):
         raise _NoVale(c.t("hostonly_mal", v=nombre[:40]))
-    # «natnetwork remove» cuenta los argumentos: con «--netname=N» no llega («Not enough parameters»); va en dos
+    # «natnetwork stop/remove» cuentan los argumentos: con «--netname=N» no llegan («Not enough parameters»); van en dos
     netname = c.par("--netname", nombre) if tipo == "natnetwork" else []
     c.listo()
     if nombre not in (_natnets() if tipo == "natnetwork" else _hostonlys()):
@@ -2630,12 +3097,33 @@ def _quitar_red(c, tipo):
     uso, clases = _uso_redes()
     usan = uso.get((tipo, nombre), [])
     for m in usan:
-        if clases.get(m) in ("encendida", "pausada", "colgada", "cambiando"):
+        if clases.get(m) in _EN_MARCHA:
             raise _NoVale(c.t("red_en_marcha", n=nombre, m2=m), "ocupado")
-    ordenes = [["natnetwork", "remove", *netname]] if tipo == "natnetwork" else \
-        [["hostonlyif", "remove", nombre]]
-    comprobar = lambda i: nombre not in (_natnets() if tipo == "natnetwork" else _hostonlys())  # noqa: E731
     cambio = c.t("c_quitar_red", n=nombre)
+    if tipo == "natnetwork":
+        # se para antes de quitarla: quitada en marcha, sus procesos (VBoxNetNAT y VBoxNetDHCP) se quedan vivos y
+        # huérfanos (lo midió la tercera prueba real); «natnetwork stop» va bien aunque esté parada. Su servidor DHCP
+        # no se va con ella: se para, y tras quitar la red se quita si sigue en la lista; si eso falla, la red ya no
+        # está y se dice que queda el servidor
+        # (si la red se llama como el servidor de una solo anfitrión, ese servidor no es suyo: no se toca)
+        suyo = not _de_solo_anfitrion(nombre)
+        srv = suyo and nombre in (_dhcps() or {})
+        # (si falla algo de detrás, la red y su servidor ya están parados: se dice, si la red sigue)
+        parada = lambda: c.t("queda_red_parada" + ("_srv" if srv else ""), n=nombre) \
+            if nombre in _natnets() else None  # noqa: E731
+        ordenes = [(["natnetwork", "stop", *netname], parada)] \
+            + ([["dhcpserver", "stop", f"--network={nombre}"]] if srv else []) \
+            + [(["natnetwork", "remove", *netname], lambda: c.t("queda_srv_sin_red", n=nombre))]
+        if c.modo == "hacer" and suyo:
+            ordenes.append(lambda: _quitar_srv_si_sigue(c, nombre))
+        elif srv:
+            ordenes.append(["dhcpserver", "remove", f"--network={nombre}"])
+        if srv:
+            cambio += c.t("y_su_srv")
+        comprobar = lambda i: nombre not in _natnets() and (not suyo or _sin_servidor(nombre))  # noqa: E731
+    else:
+        ordenes = [["hostonlyif", "remove", nombre]]
+        comprobar = lambda i: nombre not in _hostonlys()  # noqa: E731
     if usan:
         c.nivel = 2
         return _nivel2(c, ordenes, comprobar, cambio, c.t("p_quitar_red", maquinas=", ".join(f"«{m}»" for m in usan)))
